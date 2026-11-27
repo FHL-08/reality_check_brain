@@ -253,6 +253,7 @@ class PyBulletSimAdapter:
         tau_target: np.ndarray | None = None,
         mode: str = "velocity",
         step_sim: bool = True,
+        allow_grasp: bool = True,
     ) -> None:
         """Apply smooth 240 Hz joint command (VPP-VC velocity, VPP-TC torque, or manual position)."""
         q_arr = np.asarray(q_target, dtype=np.float64).reshape(6)
@@ -323,7 +324,7 @@ class PyBulletSimAdapter:
                     physicsClientId=self.cid,
                 )
 
-            self._update_physical_grasp_unlocked()
+            self._update_physical_grasp_unlocked(allow_grasp=allow_grasp)
 
             if step_sim and not self.twin.paused:
                 p.stepSimulation(physicsClientId=self.cid)
@@ -351,11 +352,11 @@ class PyBulletSimAdapter:
             except Exception:
                 pass
 
-    def _update_physical_grasp_unlocked(self) -> None:
+    def _update_physical_grasp_unlocked(self, allow_grasp: bool = True) -> None:
         """Stabilize finger-pad pinch grasps on small fasteners/chips/cards when fingers physically close around them."""
         g_norm = float(self.twin.gripper_target)
-        # Release immediately when gripper opens
-        if g_norm < 0.25:
+        # Release immediately when gripper opens OR when closed fingers are acting as a flat tamping punch
+        if g_norm < 0.25 or not allow_grasp:
             if self._grasp_constraint_id is not None:
                 prev_bid = self._grasped_body_id
                 try:

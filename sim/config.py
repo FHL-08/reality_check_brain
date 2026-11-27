@@ -98,8 +98,31 @@ class SceneConfig:
     table: TableConfig = field(default_factory=TableConfig)
     robot: RobotConfig = field(default_factory=RobotConfig)
     physics: PhysicsConfig = field(default_factory=PhysicsConfig)
-    # Overhead boom camera placed on the +X side looking straight down at the green mat,
-    # well clear of the UR12e workspace on the -X side.
+    # Official 3-camera competition rig: wrist + left side + right side (two opposing oblique
+    # cameras on the -Y and +Y workbench edges so the robot arm never occludes both views at once!)
+    left_cam: CameraSpec = field(
+        default_factory=lambda: CameraSpec(
+            name="left",
+            width=640,
+            height=480,
+            focal_length_mm=16.0,
+            horizontal_aperture_mm=20.955,
+            pos=(0.08, -0.68, 0.56),
+            target=(0.0, 0.0, 0.02),
+        )
+    )
+    right_cam: CameraSpec = field(
+        default_factory=lambda: CameraSpec(
+            name="right",
+            width=640,
+            height=480,
+            focal_length_mm=16.0,
+            horizontal_aperture_mm=20.955,
+            pos=(0.08, 0.68, 0.56),
+            target=(0.0, 0.0, 0.02),
+        )
+    )
+    # Legacy top-down reference camera spec (retained for goal-image rendering & backward compatibility)
     overhead_cam: CameraSpec = field(
         default_factory=lambda: CameraSpec(
             name="overhead",

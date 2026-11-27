@@ -211,6 +211,7 @@ class AutonomousPipeline:
             cfg=twin.cfg,
             overhead_res=self.cfg.overhead_res,
             wrist_res=self.cfg.wrist_res,
+            side_res=(160, 120),
             apriltags_allowed=self.cfg.apriltags_allowed,
         )
         self._camera_sim: PyBulletCameraSim | None = camera_sim
@@ -276,6 +277,12 @@ class AutonomousPipeline:
         self._recovering_open_gripper: bool = False
         self._recovery_goal: SymbolicGoal | None = None
         self._headless_mode: bool = False
+        # Closed-jaw Tactile Tamp-Flush seating state machine & ghost-pick purge registry
+        self._tamp_state: dict[str, Any] | None = None
+        self._tamped_pairs: set[tuple[str, str]] = set()
+        self._purged_ghost_ids: set[str] = set()
+        self._wrist_empty_counts: dict[str, int] = {}
+        self._seating_settle_t: float | None = None
 
         # Smooth velocity/gripper blending state (fast loop private)
         self._last_skill_sig: str = "IDLE"
@@ -486,6 +493,11 @@ class AutonomousPipeline:
             self._canonical_fixture_track_id = None
             self._recovering_open_gripper = False
             self._recovery_goal = None
+            self._tamp_state = None
+            self._tamped_pairs.clear()
+            self._purged_ghost_ids.clear()
+            self._wrist_empty_counts.clear()
+            self._seating_settle_t = None
             self._goal_image_rgb = None
             self._goal_image_b64 = None
             self._goal_start_time = None
@@ -600,6 +612,9 @@ class AutonomousPipeline:
         with self._state_lock:
             self._pending_grounding_id = None
             self._active_action = None
+            self._tamp_state = None
+            self._tamped_pairs.clear()
+            self._seating_settle_t = None
             self._active_goal_avoid.clear()
             self.monitor.goal = None
             self.monitor.plan_actions = []
@@ -639,6 +654,7 @@ class AutonomousPipeline:
                 cfg=self.twin.cfg,
                 overhead_res=self.cfg.overhead_res,
                 wrist_res=self.cfg.wrist_res,
+                side_res=(160, 120),
                 apriltags_allowed=self.apriltags_allowed,
             )
             if self._camera_sim is not None:
@@ -671,6 +687,11 @@ class AutonomousPipeline:
             self._canonical_fixture_track_id = None
             self._recovering_open_gripper = False
             self._recovery_goal = None
+            self._tamp_state = None
+            self._tamped_pairs.clear()
+            self._purged_ghost_ids.clear()
+            self._wrist_empty_counts.clear()
+            self._seating_settle_t = None
             self._filt_lin[:] = 0.0
             self._filt_ang[:] = 0.0
             self._filt_grip = 0.0
@@ -756,7 +777,84 @@ class AutonomousPipeline:
     ) -> TwistCommand:
         precision_seating = False
         seating_target_pose: PoseSE3 | None = None
-        if self._recovering_open_gripper:
+        if self._tamp_state is not None:
+            # Closed-jaw Tactile Tamp-Flush & Micro-Spiral Nudge:
+            # 0) RELEASE_SETTLE (0.12s): hold open jaws briefly so fastener settles into chamfer mouth
+            # 1) LIFT_AND_CLOSE (0.24s): lift clear & close 2F-140 fingertips into a rigid flat punch
+            # 2) SPIRAL_TAMP_FLUSH (0.58s): gentle inward spiral + C6 micro-wiggle pressing flush
+            # 3) RETRACT_OPEN (0.22s): open fingers & lift clear for unobstructed camera verification
+            ts = self._tamp_state
+            elapsed = max(0.0, now - float(ts["t_start"]))
+            slot_pose: PoseSE3 = ts["slot_pose"]
+            z_clear = float(ts["z_clear_ee"])
+            z_press = float(ts["z_press_ee"])
+            xy_center = slot_pose.pos[:2]
+            ee_p = robot_state.ee_pose.pos
+            ee_R = robot_state.ee_pose.rot_matrix()
+
+            if elapsed < 0.12:
+                ts["stage"] = "RELEASE_SETTLE"
+                tgt_pos = np.array([xy_center[0], xy_center[1], float(ts["z_release_ee"]) + 0.008], dtype=np.float64)
+                raw_grip = 0.0
+                yaw_wiggle = 0.0
+            elif elapsed < 0.36:
+                ts["stage"] = "LIFT_AND_CLOSE"
+                tgt_pos = np.array([xy_center[0], xy_center[1], z_clear], dtype=np.float64)
+                raw_grip = 0.96 if (ee_p[2] >= z_clear - 0.015 or elapsed > 0.22) else 0.0
+                yaw_wiggle = 0.0
+            elif elapsed < 0.90:
+                ts["stage"] = "SPIRAL_TAMP_FLUSH"
+                u_s = min(1.0, (elapsed - 0.36) / 0.54)
+                # Gentle inward micro-spiral (1.6 mm -> 0.0 mm) with zero yaw twist so the C6-aligned
+                # hex nut slides through the 1.4 mm CNC chamfer and seats completely flush in the pocket!
+                r_sp = 0.0016 * max(0.0, 1.0 - u_s / 0.72)
+                ang = 2.0 * math.pi * 2.2 * (elapsed - 0.36)
+                z_des = z_clear + min(1.0, u_s / 0.45) * (z_press - z_clear)
+                tgt_pos = np.array(
+                    [xy_center[0] + r_sp * math.cos(ang), xy_center[1] + r_sp * math.sin(ang), z_des],
+                    dtype=np.float64,
+                )
+                raw_grip = 0.96
+                yaw_wiggle = 0.0
+                if u_s >= 0.45:
+                    ts["tamped_flush"] = True
+            elif elapsed < 1.12:
+                ts["stage"] = "RETRACT_OPEN"
+                tgt_pos = np.array([xy_center[0], xy_center[1], z_clear + 0.030], dtype=np.float64)
+                raw_grip = 0.0
+                yaw_wiggle = 0.0
+            else:
+                self._tamped_pairs.add((str(ts["obj_id"]), str(ts["slot_name"])))
+                self._tamp_state = None
+                raw_lin = np.zeros(3, dtype=np.float64)
+                raw_ang = np.zeros(3, dtype=np.float64)
+                raw_grip = 0.0
+                skill_sig = "TampFlush_done"
+                ds_attractor = None
+                stiff = 0.90
+                tgt_pos = None
+                yaw_wiggle = 0.0
+
+            if self._tamp_state is not None and tgt_pos is not None:
+                pos_err = tgt_pos - ee_p
+                kp_xy = 16.0
+                kp_z = 9.0 if ts["stage"] == "SPIRAL_TAMP_FLUSH" else 11.0
+                v_xy = np.clip(kp_xy * pos_err[:2], -0.22, 0.22)
+                vz_lim = 0.085 if ts["stage"] == "SPIRAL_TAMP_FLUSH" else 0.16
+                v_z = float(np.clip(kp_z * pos_err[2], -vz_lim, 0.16))
+                raw_lin = np.array([v_xy[0], v_xy[1], v_z], dtype=np.float64)
+                # Keep fingertips strictly vertical (+Z down) with small C6 torsional wiggle
+                R_des: np.ndarray = ts["tamp_rot"]
+                if abs(yaw_wiggle) > 1e-5:
+                    c_w, s_w = math.cos(yaw_wiggle), math.sin(yaw_wiggle)
+                    R_des = np.array([[c_w, -s_w, 0.0], [s_w, c_w, 0.0], [0.0, 0.0, 1.0]]) @ R_des
+                from brain.types import log_so3 as _log_so3
+
+                raw_ang = np.clip(4.0 * _log_so3(R_des @ ee_R.T), -1.1, 1.1)
+                skill_sig = f"TampFlush_{ts['slot_name']}_{ts['stage']}"
+                ds_attractor = PoseSE3.from_pos_rot(tgt_pos, R_des)
+                stiff = 0.85
+        elif self._recovering_open_gripper:
             # Smoothly open empty jaws & gently lift clear before replanning
             raw_lin = np.array([0.0, 0.0, 0.04 if robot_state.ee_pose.pos[2] < 0.14 else 0.0], dtype=np.float64)
             raw_ang = np.zeros(3, dtype=np.float64)
@@ -810,8 +908,9 @@ class AutonomousPipeline:
             precision_seating = bool(getattr(raw_cmd, "precision_seating", False))
             seating_target_pose = getattr(raw_cmd, "seating_target_pose", None)
             # Ensure clean release (raw_grip -> 0.0) when a Place/Seat skill has settled at its
-            # attractor (strictly ahead of skill.is_converged() so Place_in_tray never triggers
-            # spurious RESAMPLE_CURR_SKILL loops while jaws are still at the sigmoid midpoint!).
+            # attractor. For `precision_seat` (hex pockets & bolt holes), require tight centering
+            # (`d_xy < 4.0 mm` & low Z right at the pocket mouth) — NEVER drop from 3 cm high —
+            # and trigger closed-jaw Tactile `TampFlush` spiral push-in right after release!
             if (
                 ds_attractor is not None
                 and act.operator.op_kind in ("motion", "precision_seat")
@@ -830,10 +929,54 @@ class AutonomousPipeline:
                     ):
                         raw_grip = 0.0
                 else:
-                    if (d_att < 0.018 and d_xy < 0.008 and raw_spd < 0.055) or (
-                        d_xy < 0.008 and d_att < 0.032 and ee_spd < 0.015
-                    ):
+                    # Precision seating: carefully settle centered directly over the pocket/hole mouth
+                    # before releasing, preventing early high drops onto the rim!
+                    tight_ready = d_xy < 0.0045 and d_att < 0.016 and (raw_spd < 0.050 or ee_spd < 0.020)
+                    if d_xy < 0.0085 and d_att < 0.026 and ee_spd < 0.018:
+                        if self._seating_settle_t is None:
+                            self._seating_settle_t = now
+                        settled_ok = (now - self._seating_settle_t) >= 0.18
+                    else:
+                        self._seating_settle_t = None
+                        settled_ok = False
+                    if tight_ready or settled_ok:
                         raw_grip = 0.0
+                        self._seating_settle_t = None
+                        # Arm closed-jaw Tactile Tamp-Flush push-in once released into a recessed hex pocket!
+                        slot_name = act.ref_object_name or ""
+                        obj_id = act.target_object_name or ""
+                        slot_spec = FIXTURE_SLOTS.get(slot_name)
+                        slot_pose = belief.get_slot_pose(slot_name) if slot_spec is not None else None
+                        if (
+                            slot_spec is not None
+                            and slot_pose is not None
+                            and slot_spec.kind == "hex_pocket"
+                            and (obj_id, slot_name) not in self._tamped_pairs
+                            and robot_state.gripper_norm <= 0.25
+                        ):
+                            z_fix_top = float(slot_pose.pos[2]) + float(slot_spec.depth_m)
+                            # Closed 2F-140 rubber pad bottom sits 41.5 mm below TCP (`ee_pose`).
+                            # Press pad bottom right to the recessed fixture surface (-0.4 mm compliance)
+                            # so M6/M8/M10 hex nuts seat 100% flush onto the pocket floor!
+                            z_press_ee = z_fix_top + 0.0411
+                            z_clear_ee = z_fix_top + 0.072
+                            self._tamp_state = {
+                                "slot_name": slot_name,
+                                "slot_kind": slot_spec.kind,
+                                "slot_pose": slot_pose,
+                                "obj_id": obj_id,
+                                "t_start": now,
+                                "stage": "RELEASE_SETTLE",
+                                "z_release_ee": float(robot_state.ee_pose.pos[2]),
+                                "z_clear_ee": z_clear_ee,
+                                "z_press_ee": z_press_ee,
+                                "tamp_rot": robot_state.ee_pose.rot_matrix().copy(),
+                                "tamped_flush": False,
+                            }
+                    else:
+                        # Hold grasp firmly until properly aligned over the pocket/hole!
+                        if robot_state.gripper_norm > 0.30 and d_xy > 0.0085:
+                            raw_grip = max(raw_grip, float(robot_state.gripper_norm))
             elif (
                 ds_attractor is not None
                 and act.operator.op_kind == "premotion"
@@ -996,7 +1139,7 @@ class AutonomousPipeline:
         ):
             self.adapter.align_grasped_bolt_for_hole()
 
-        # Apply smooth safe command to simulator
+        # Apply smooth safe command to simulator (disable grasp welding while closed fingers tamp flush!)
         self.adapter.apply_joint_command(
             q_target=vpp_cmd.q_cmd,
             q_dot_target=vpp_cmd.q_dot_cmd,
@@ -1004,6 +1147,7 @@ class AutonomousPipeline:
             tau_target=vpp_cmd.tau_cmd,
             mode=self.cfg.control_mode,
             step_sim=step_sim,
+            allow_grasp=(self._tamp_state is None),
         )
 
         # Smoothness & latency telemetry
@@ -1170,6 +1314,8 @@ class AutonomousPipeline:
             }
 
         for pid in plan_ids:
+            if pid in self._purged_ghost_ids:
+                continue
             if belief.get_object(pid) is None and pid in self._last_seen_objects:
                 prev_obj = self._last_seen_objects[pid]
                 use_pose = (
@@ -1263,7 +1409,24 @@ class AutonomousPipeline:
             elif rid in self._last_seen_objects:
                 belief.objects.append(self._last_seen_objects[rid])
 
-        if g < 0.30:
+        # When Tactile TampFlush presses a hex nut down flush into its recessed pocket, sync
+        # the occluded release-memory Z downward to the tamped flush height until unoccluded cameras confirm!
+        if self._tamp_state is not None and self._tamp_state.get("tamped_flush"):
+            ts = self._tamp_state
+            tid_tamp = str(ts["obj_id"])
+            sp_tamp: PoseSE3 = ts["slot_pose"]
+            if ts["slot_kind"] == "hex_pocket" and tid_tamp in self._recently_released:
+                nut_h = 0.0052 if "m6" in tid_tamp else (0.0068 if "m8" in tid_tamp else 0.0084)
+                flush_p = sp_tamp.transform_point(np.array([0.0, 0.0, 0.5 * nut_h], dtype=np.float64))
+                flush_pose = PoseSE3(pos=flush_p, quat_xyzw=sp_tamp.quat_xyzw)
+                self._recently_released[tid_tamp] = (flush_pose, self._now())
+                if tid_tamp in self._last_seen_objects:
+                    self._last_seen_objects[tid_tamp].pose = flush_pose
+                ex_t = belief.get_object(tid_tamp)
+                if ex_t is not None:
+                    ex_t.pose = flush_pose
+
+        if g < 0.30 or self._tamp_state is not None:
             return belief
 
         # Check if we just closed around a visible tracked object: require physical 2F-140 jaw
@@ -1397,19 +1560,65 @@ class AutonomousPipeline:
                     oh_frame = self._camera_sim.render_overhead(hide_robot=False)
                     if self._running:
                         time.sleep(0.002)
+                    # Official 3-camera competition rig: render Left & Right side cameras + Wrist camera!
+                    # Render BOTH side cameras on initial frames for full 3-view consensus, then alternate
+                    # Left/Right cleanly (with a brief GIL yield in live threaded mode to keep 240 Hz VPP silky!).
+                    if self._perc_tick_count < 2:
+                        left_frame = self._camera_sim.render_left(hide_robot=False)
+                        if self._running:
+                            time.sleep(0.003)
+                        right_frame = self._camera_sim.render_right(hide_robot=False)
+                    elif self._running:
+                        left_frame = self._camera_sim.render_left(hide_robot=False) if (self._perc_tick_count % 4 == 0) else None
+                        right_frame = self._camera_sim.render_right(hide_robot=False) if (self._perc_tick_count % 4 == 2) else None
+                        if left_frame is not None or right_frame is not None:
+                            time.sleep(0.003)
+                    else:
+                        left_frame = self._camera_sim.render_left(hide_robot=False) if (self._perc_tick_count % 2 == 0) else None
+                        right_frame = self._camera_sim.render_right(hide_robot=False) if (self._perc_tick_count % 2 == 1) else None
                     use_wrist = (not self._running) or (
-                        robot_state.ee_pose.pos[2] < 0.15 and (self._perc_tick_count % 2 == 0)
+                        robot_state.ee_pose.pos[2] < 0.16 and (self._perc_tick_count % 2 == 0)
                     )
                     wr_frame = self._camera_sim.render_wrist() if use_wrist else None
                     link_positions = self._camera_sim.get_robot_link_positions()
                     belief = self._perception.process_frames(
                         overhead_frame=oh_frame,
                         wrist_frame=wr_frame,
+                        left_frame=left_frame,
+                        right_frame=right_frame,
                         ee_pose=robot_state.ee_pose,
                         gripper_norm=robot_state.gripper_norm,
                         robot_link_positions=link_positions,
                         excluded_object_ids=list(excluded),
                     )
+                    # Active wrist-camera pre-grasp verification: if hovering directly above a Pick target
+                    # and the close-up wrist depth sees flat empty mat for 3 ticks, purge the ghost BEFORE grabbing!
+                    if (
+                        wr_frame is not None
+                        and act is not None
+                        and act.operator.op_kind == "premotion"
+                        and act.target_object_name
+                        and robot_state.gripper_norm < 0.25
+                        and robot_state.ee_pose.pos[2] < 0.16
+                    ):
+                        tgt_chk = belief.get_object(act.target_object_name)
+                        if tgt_chk is not None:
+                            d_xy_chk = math.hypot(
+                                float(robot_state.ee_pose.pos[0] - tgt_chk.pose.pos[0]),
+                                float(robot_state.ee_pose.pos[1] - tgt_chk.pose.pos[1]),
+                            )
+                            if d_xy_chk < 0.022:
+                                wr_stat = self._perception.verify_point_in_frame_depth(
+                                    tgt_chk.pose.pos, wr_frame, patch_r_px=6, min_height_m=0.0018
+                                )
+                                if wr_stat == "empty":
+                                    cnt = self._wrist_empty_counts.get(act.target_object_name, 0) + 1
+                                    self._wrist_empty_counts[act.target_object_name] = cnt
+                                    if cnt >= 3:
+                                        self._purge_ghost_and_retarget(act.target_object_name, tgt_chk.pose.pos[:2], belief)
+                                        self._wrist_empty_counts.pop(act.target_object_name, None)
+                                else:
+                                    self._wrist_empty_counts[act.target_object_name] = 0
                     belief = self._apply_held_object_propagation(belief, robot_state)
                     oh_rgb = self._perception.last_overhead_rgb
                     self._last_cam_render_s = time.perf_counter() - t_r0
@@ -1490,24 +1699,42 @@ class AutonomousPipeline:
 
         # 4. Run Continuous SymSkill ExecutionMonitor (maintain/effects/timeout -> <10 ms replan)
         if self.monitor.goal is not None and not self.manual_override:
-            # Reject empty-jaw Pick transitions: if 2F-140 closed almost fully (g >= 0.80) during a
-            # Pick premotion without physical jaw contact (OBJ_DETECTED=False), smoothly open & lift
-            # clear to re-pick instead of falsely transitioning to Place/Seat on empty air!
+            # Wait cleanly while closed-jaw Tactile TampFlush pushes the fastener flush and lifts clear!
+            if self._tamp_state is not None:
+                with self._state_lock:
+                    self._plan_status.active_skill = (
+                        f"TampFlush_{self._tamp_state['slot_name']} ({self._tamp_state['stage']})"
+                    )
+                    self._plan_status.message = (
+                        f"Seating flush in {self._tamp_state['slot_name']}: {self._tamp_state['stage']}"
+                    )
+                return belief
+
+            # Reject empty-jaw Pick transitions: if 2F-140 closed almost fully (g >= 0.78) during a
+            # Pick premotion without physical jaw contact (OBJ_DETECTED=False), purge any ghost track,
+            # swap to a verified twin fastener if available, and smoothly open & lift clear to re-pick!
             if (
                 act is not None
                 and act.operator.op_kind == "premotion"
-                and robot_state.gripper_norm >= 0.80
+                and robot_state.gripper_norm >= 0.78
                 and self.adapter.grasped_object_name is None
                 and self._held_track_obj is None
                 and self.monitor.replan_count <= self.cfg.max_replans
             ):
+                if act.target_object_name:
+                    gt = belief.get_object(act.target_object_name) or self._last_seen_objects.get(act.target_object_name)
+                    self._purge_ghost_and_retarget(
+                        act.target_object_name,
+                        gt.pose.pos[:2] if gt is not None else robot_state.ee_pose.pos[:2],
+                        belief,
+                    )
                 with self._state_lock:
                     self._recovering_open_gripper = True
                     self._recovery_goal = self.monitor.goal
                     self._active_action = None
                     self._plan_status.state = "RECOVERING"
                     self._plan_status.active_skill = "OpenGripper_recovery"
-                    self._plan_status.message = "Empty jaw closure detected — opening to re-pick"
+                    self._plan_status.message = "Empty jaw closure — purged ghost target, retargeting verified part"
                 return belief
 
             # Do not declare premature "converged without satisfying effects" while the 2F-140 jaws
@@ -1557,6 +1784,47 @@ class AutonomousPipeline:
                 self._competition_score = self._plan_status.competition_score
 
         return belief
+
+    def _purge_ghost_and_retarget(
+        self,
+        ghost_id: str,
+        ghost_xy: np.ndarray | None,
+        belief: SceneBelief,
+    ) -> None:
+        """Purge a nonexistent/phantom Pick target and immediately swap any goal atom onto a verified twin."""
+        self._purged_ghost_ids.add(ghost_id)
+        self._last_seen_objects.pop(ghost_id, None)
+        if self._perception is not None:
+            self._perception.purge_ghost_track(
+                track_id=ghost_id,
+                xy=ghost_xy,
+                radius_m=0.030,
+                ttl_s=12.0,
+                now=float(belief.timestamp),
+            )
+        belief.objects = [o for o in belief.objects if o.id != ghost_id]
+        # Swap goal atoms targeting the purged ghost to an alternate verified object of the same mesh class!
+        goal = self.monitor.goal
+        if goal is not None:
+            base_prefix = "_".join(ghost_id.split("_")[:-1]) if "_" in ghost_id else ghost_id
+            used_ids = {tok for a in goal.target_atoms for tok in a[1:]}
+            alt = next(
+                (
+                    o
+                    for o in belief.objects
+                    if o.id != ghost_id
+                    and o.id not in used_ids
+                    and o.id not in self._purged_ghost_ids
+                    and (o.mesh_name == base_prefix or o.id.startswith(base_prefix))
+                    and "occluded_memory" not in o.source_cams
+                ),
+                None,
+            )
+            if alt is not None:
+                goal.target_atoms = [
+                    tuple(alt.id if tok == ghost_id else tok for tok in atom)
+                    for atom in goal.target_atoms
+                ]
 
     def _perception_monitor_loop(self) -> None:
         dt_target = 1.0 / max(self.cfg.perception_hz, 5.0)

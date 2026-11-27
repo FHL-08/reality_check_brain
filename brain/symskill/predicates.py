@@ -588,7 +588,7 @@ class PredicateEvaluator:
         slot_view: SceneObjectView,
         max_c6_deg: float = 15.0,
     ) -> bool:
-        """Check `SeatedInHexPocket(obj, slot)` enforcing radial, depth, and exact C6 hex-flat alignment."""
+        """Check `SeatedInHexPocket(obj, slot)` enforcing radial, flush recessed depth, and C6 hex-flat alignment."""
         slot = FIXTURE_SLOTS.get(slot_view.name)
         if slot is None or slot.kind != "hex_pocket":
             return False
@@ -598,10 +598,14 @@ class PredicateEvaluator:
             return False
         rel_p, rel_q = relative_pose(slot_view.pos, slot_view.quat_xyzw, obj.pos, obj.quat_xyzw)
         r_xy = math.hypot(float(rel_p[0]), float(rel_p[1]))
-        rad_tol = max(slot.radius_m * 0.75, 0.0065)
+        rad_tol = max(slot.radius_m * 0.72, 0.0055)
         if r_xy > rad_tol:
             return False
-        if not (-0.002 <= float(rel_p[2]) <= slot.depth_m + 0.006):
+        # Require the hex nut to be genuinely recessed/flush inside the pocket cavity (NOT sitting proud
+        # on top of the fixture deck at `slot.depth_m + 0.5 * nut_h` = 8.6 / 10.4 / 12.2 mm!).
+        nut_h = 0.0052 if "m6" in obj.name else (0.0068 if "m8" in obj.name else 0.0084)
+        max_flush_z = 0.5 * nut_h + 0.0032
+        if not (-0.002 <= float(rel_p[2]) <= max_flush_z):
             return False
         # Enforce C6 hex-flat alignment modulo 60 deg AND flat tilt!
         c6_err_rad = symmetry_orientation_distance(rel_q, np.array([0.0, 0.0, 0.0, 1.0]), symmetry="C6")

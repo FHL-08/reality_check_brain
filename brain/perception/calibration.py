@@ -759,12 +759,16 @@ class DeltilleCalibrator:
 
 @dataclass
 class MultiCameraRig:
-    """Calibrated multi-camera rig for UR12e tabletop cell (tag-free online by default)."""
+    """Calibrated 3-camera competition rig (`left`, `right`, `wrist`) + legacy overhead reference."""
 
     overhead_intrinsics: CameraIntrinsics
     overhead_extrinsics: PoseSE3  # T_world_cam_overhead (OpenCV optical convention)
     wrist_intrinsics: CameraIntrinsics
     T_tool0_wrist_cam: PoseSE3  # calibrated eye-in-hand extrinsic (OpenCV optical convention)
+    left_intrinsics: CameraIntrinsics | None = None
+    left_extrinsics: PoseSE3 | None = None  # T_world_cam_left (-Y side camera)
+    right_intrinsics: CameraIntrinsics | None = None
+    right_extrinsics: PoseSE3 | None = None  # T_world_cam_right (+Y side camera)
     table_plane_z: float = 0.0025  # top surface of green felt mat in world frame (m)
     table_normal: np.ndarray = field(default_factory=lambda: np.array([0.0, 0.0, 1.0], dtype=np.float64))
     mat_half_extents_xy: tuple[float, float] = (0.28, 0.45)
@@ -774,6 +778,21 @@ class MultiCameraRig:
         n = np.asarray(self.table_normal, dtype=np.float64).reshape(3)
         self.table_normal = n / (np.linalg.norm(n) + 1e-12)
         self.apriltags_allowed = bool(self.apriltags_allowed)
+        # Populate calibrated left & right side cameras if omitted by legacy callers
+        if self.left_intrinsics is None:
+            self.left_intrinsics = CameraIntrinsics.from_fov_y(
+                self.overhead_intrinsics.width, self.overhead_intrinsics.height, fov_y_deg=50.0
+            )
+        if self.left_extrinsics is None:
+            lc = DEFAULT_SCENE_CFG.left_cam
+            self.left_extrinsics = look_at_extrinsics_cv(eye=lc.pos, target=lc.target, up=(0.0, 0.0, 1.0))
+        if self.right_intrinsics is None:
+            self.right_intrinsics = CameraIntrinsics.from_fov_y(
+                self.overhead_intrinsics.width, self.overhead_intrinsics.height, fov_y_deg=50.0
+            )
+        if self.right_extrinsics is None:
+            rc = DEFAULT_SCENE_CFG.right_cam
+            self.right_extrinsics = look_at_extrinsics_cv(eye=rc.pos, target=rc.target, up=(0.0, 0.0, 1.0))
 
     @classmethod
     def default_ur12e_rig(
@@ -781,15 +800,22 @@ class MultiCameraRig:
         cfg: SceneConfig = DEFAULT_SCENE_CFG,
         overhead_res: tuple[int, int] = (640, 480),
         wrist_res: tuple[int, int] = (320, 240),
+        side_res: tuple[int, int] | None = None,
         apriltags_allowed: bool = False,
     ) -> MultiCameraRig:
-        """Build calibrated rig matching `sim/config.py`, `local_studio.html`, and `ur12e_2f140_wristcam.urdf`."""
+        """Build calibrated 3-camera (`left`, `right`, `wrist`) + overhead rig matching `sim/config.py`."""
         oc = cfg.overhead_cam
-        # Match local_studio.html overhead FOV = 48 deg (4:3 aspect) which frames the full 0.56 x 0.90 m mat
         overhead_intr = CameraIntrinsics.from_fov_y(overhead_res[0], overhead_res[1], fov_y_deg=48.0)
         overhead_ext = look_at_extrinsics_cv(eye=oc.pos, target=oc.target, up=(-1.0, 0.0, 0.0))
 
-        # Match local_studio.html Robotiq Wrist Camera FOV = 54 deg (4:3 aspect)
+        s_res = side_res or overhead_res
+        lc = cfg.left_cam
+        rc = cfg.right_cam
+        left_intr = CameraIntrinsics.from_fov_y(s_res[0], s_res[1], fov_y_deg=50.0)
+        left_ext = look_at_extrinsics_cv(eye=lc.pos, target=lc.target, up=(0.0, 0.0, 1.0))
+        right_intr = CameraIntrinsics.from_fov_y(s_res[0], s_res[1], fov_y_deg=50.0)
+        right_ext = look_at_extrinsics_cv(eye=rc.pos, target=rc.target, up=(0.0, 0.0, 1.0))
+
         wrist_intr = CameraIntrinsics.from_fov_y(wrist_res[0], wrist_res[1], fov_y_deg=54.0)
         # Exact URDF offset `wrist_camera_optical_joint` relative to `tool0`: xyz=(0, -0.052, 0.024), +Z forward
         T_tool0_wrist = PoseSE3(
@@ -802,6 +828,10 @@ class MultiCameraRig:
             overhead_extrinsics=overhead_ext,
             wrist_intrinsics=wrist_intr,
             T_tool0_wrist_cam=T_tool0_wrist,
+            left_intrinsics=left_intr,
+            left_extrinsics=left_ext,
+            right_intrinsics=right_intr,
+            right_extrinsics=right_ext,
             table_plane_z=cfg.table.mat_thickness,
             mat_half_extents_xy=(cfg.table.mat_size_x * 0.5, cfg.table.mat_size_y * 0.5),
             apriltags_allowed=apriltags_allowed,
@@ -811,12 +841,24 @@ class MultiCameraRig:
         """Return calibrated static overhead camera pose in world frame (zero tags queried)."""
         return self.overhead_extrinsics
 
+    def get_left_cam_pose_world(self) -> PoseSE3:
+        """Return calibrated static Left Side camera pose in world frame (zero tags queried)."""
+        assert self.left_extrinsics is not None
+        return self.left_extrinsics
+
+    def get_right_cam_pose_world(self) -> PoseSE3:
+        """Return calibrated static Right Side camera pose in world frame (zero tags queried)."""
+        assert self.right_extrinsics is not None
+        return self.right_extrinsics
+
     def with_camera_pose(
         self,
         overhead_extrinsics: PoseSE3 | None = None,
         T_tool0_wrist_cam: PoseSE3 | None = None,
         overhead_intrinsics: CameraIntrinsics | None = None,
         wrist_intrinsics: CameraIntrinsics | None = None,
+        left_extrinsics: PoseSE3 | None = None,
+        right_extrinsics: PoseSE3 | None = None,
     ) -> MultiCameraRig:
         """Return a new `MultiCameraRig` with per-run updated/perturbed camera poses or intrinsics."""
         return MultiCameraRig(
@@ -824,6 +866,10 @@ class MultiCameraRig:
             overhead_extrinsics=overhead_extrinsics or self.overhead_extrinsics,
             wrist_intrinsics=wrist_intrinsics or self.wrist_intrinsics,
             T_tool0_wrist_cam=T_tool0_wrist_cam or self.T_tool0_wrist_cam,
+            left_intrinsics=self.left_intrinsics,
+            left_extrinsics=left_extrinsics or self.left_extrinsics,
+            right_intrinsics=self.right_intrinsics,
+            right_extrinsics=right_extrinsics or self.right_extrinsics,
             table_plane_z=self.table_plane_z,
             table_normal=self.table_normal.copy(),
             mat_half_extents_xy=self.mat_half_extents_xy,

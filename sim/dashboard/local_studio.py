@@ -694,6 +694,18 @@ class LocalPhysicsTwin:
                 "pedestal_pos": list(t.pedestal_pos),
                 "pedestal_radius": t.pedestal_radius,
             },
+            "left_cam": {
+                "pos": list(self.cfg.left_cam.pos),
+                "target": list(self.cfg.left_cam.target),
+                "focal_length_mm": self.cfg.left_cam.focal_length_mm,
+                "horizontal_aperture_mm": self.cfg.left_cam.horizontal_aperture_mm,
+            },
+            "right_cam": {
+                "pos": list(self.cfg.right_cam.pos),
+                "target": list(self.cfg.right_cam.target),
+                "focal_length_mm": self.cfg.right_cam.focal_length_mm,
+                "horizontal_aperture_mm": self.cfg.right_cam.horizontal_aperture_mm,
+            },
             "overhead_cam": {
                 "pos": list(self.cfg.overhead_cam.pos),
                 "target": list(self.cfg.overhead_cam.target),

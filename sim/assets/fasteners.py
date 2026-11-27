@@ -158,12 +158,13 @@ def _tile_with_cutout(
     inner_r: float,
     inner_sides: int,
     inner_yaw: float = 0.0,
+    chamfer_m: float = 0.0014,
 ) -> trimesh.Trimesh:
-    """Create a watertight rectangular tile [x0,x1] x [y0,y1] x [z_bottom,z_top] with a central cutout.
+    """Create a watertight rectangular tile [x0,x1] x [y0,y1] x [z_bottom,z_top] with a chamfered cutout.
 
     `inner_sides == 6` produces an exact flat-sided hex pocket (circumradius `inner_r`, flat-aligned
     with `make_hex_nut` at `inner_yaw = 0.0`); `inner_sides >= 24` produces a smooth cylindrical bore.
-    The cutout is open at `z_top` and closed by a flat cavity floor at `z_bottom`.
+    A machined `chamfer_m` x 45 deg lead-in bevel at `z_top` guides nuts/bolts flush when nudged in.
     """
     n_ring = 48 if inner_sides == 6 else max(24, inner_sides)
 
@@ -186,14 +187,19 @@ def _tile_with_cutout(
     angles = np.asarray(angles_list, dtype=np.float64)
     n = len(angles)
 
-    # Inner polygon radius along each ray
+    # Inner polygon radius along each ray (exact cavity radius + wider top lead-in chamfer mouth)
+    ch = max(0.0, min(float(chamfer_m), 0.35 * (z_top - z_bottom)))
+    z_ch = z_top - ch
     if inner_sides < 20:
         sector = 2.0 * math.pi / inner_sides
         rel = ((angles - inner_yaw + sector * 0.5) % sector) - sector * 0.5
         apothem = inner_r * math.cos(math.pi / inner_sides)
         r_in = apothem / np.cos(rel)
+        apothem_ch = (inner_r + ch) * math.cos(math.pi / inner_sides)
+        r_ch = apothem_ch / np.cos(rel)
     else:
         r_in = np.full(n, inner_r, dtype=np.float64)
+        r_ch = np.full(n, inner_r + ch, dtype=np.float64)
 
     # Outer rectangle intersection distance along each ray from (cx, cy)
     cos_a = np.cos(angles)
@@ -211,29 +217,36 @@ def _tile_with_cutout(
         elif sa < -1e-9:
             t_best = min(t_best, (y0 - cy) / sa)
         r_out[i] = t_best
+    # Clamp chamfer mouth safely inside outer tile boundary
+    r_ch = np.minimum(r_ch, r_out - 0.0005)
 
     ob = np.column_stack([cx + r_out * cos_a, cy + r_out * sin_a, np.full(n, z_bottom)])
     ot = np.column_stack([cx + r_out * cos_a, cy + r_out * sin_a, np.full(n, z_top)])
     ib = np.column_stack([cx + r_in * cos_a, cy + r_in * sin_a, np.full(n, z_bottom)])
-    it = np.column_stack([cx + r_in * cos_a, cy + r_in * sin_a, np.full(n, z_top)])
+    im = np.column_stack([cx + r_in * cos_a, cy + r_in * sin_a, np.full(n, z_ch)])
+    it = np.column_stack([cx + r_ch * cos_a, cy + r_ch * sin_a, np.full(n, z_top)])
     # Center vertex for bottom underside cap (at z_bottom)
     c_bot = np.array([[cx, cy, z_bottom]], dtype=np.float64)
 
-    verts = np.vstack([ob, ot, ib, it, c_bot])
-    c_idx = 4 * n
+    verts = np.vstack([ob, ot, ib, im, it, c_bot])
+    c_idx = 5 * n
     faces: list[list[int]] = []
     for i in range(n):
         j = (i + 1) % n
         ob_i, ob_j = i, j
         ot_i, ot_j = n + i, n + j
         ib_i, ib_j = 2 * n + i, 2 * n + j
-        it_i, it_j = 3 * n + i, 3 * n + j
+        im_i, im_j = 3 * n + i, 3 * n + j
+        it_i, it_j = 4 * n + i, 4 * n + j
         # Outer wall (+outward)
         faces.append([ob_i, ob_j, ot_j])
         faces.append([ob_i, ot_j, ot_i])
-        # Inner cavity wall (-radial, facing into pocket/hole)
-        faces.append([ib_i, it_j, ib_j])
-        faces.append([ib_i, it_i, it_j])
+        # Vertical inner cavity wall (z_bottom -> z_ch)
+        faces.append([ib_i, im_j, ib_j])
+        faces.append([ib_i, im_i, im_j])
+        # 45-deg machined CNC lead-in chamfer funnel (z_ch -> z_top)
+        faces.append([im_i, it_j, im_j])
+        faces.append([im_i, it_i, it_j])
         # Top annular deck (+Z)
         faces.append([ot_i, ot_j, it_j])
         faces.append([ot_i, it_j, it_i])

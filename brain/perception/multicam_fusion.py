@@ -374,6 +374,261 @@ class MultiCamPerception:
         self._plane_frame_count = 0
         self._cached_cam_key = None
         self._cached_T_wc = None
+        if hasattr(self, "_ghost_blacklist"):
+            self._ghost_blacklist.clear()
+
+    def purge_ghost_track(
+        self,
+        track_id: str | None = None,
+        xy: Sequence[float] | None = None,
+        radius_m: float = 0.028,
+        ttl_s: float = 12.0,
+        now: float | None = None,
+    ) -> None:
+        """Delete a phantom track and temporarily blacklist its XY spot so empty-air picks never repeat."""
+        import time as _time
+
+        t_now = float(_time.time() if now is None else now)
+        if not hasattr(self, "_ghost_blacklist"):
+            self._ghost_blacklist = []
+        pos_xy: np.ndarray | None = None
+        if track_id is not None and track_id in self._tracks:
+            pos_xy = self._tracks[track_id].pos[:2].copy()
+            del self._tracks[track_id]
+        if xy is not None:
+            pos_xy = np.asarray(xy, dtype=np.float64).reshape(2)
+        if pos_xy is not None:
+            self._ghost_blacklist.append((pos_xy, float(radius_m), t_now + float(ttl_s)))
+
+    def _is_blacklisted_xy(self, pos_xy: np.ndarray, now: float) -> bool:
+        bl = getattr(self, "_ghost_blacklist", None)
+        if not bl:
+            return False
+        alive = [(xy, r, exp) for (xy, r, exp) in bl if exp > now]
+        self._ghost_blacklist = alive
+        for xy, r, _ in alive:
+            if float(np.linalg.norm(pos_xy[:2] - xy)) <= r:
+                return True
+        return False
+
+    def verify_point_in_frame_depth(
+        self,
+        world_xyz: np.ndarray,
+        frame: RGBDFrame,
+        patch_r_px: int = 4,
+        min_height_m: float = 0.0018,
+    ) -> str:
+        """Check whether `world_xyz` has elevated 3D depth support in `frame` ('present' | 'empty' | 'occluded')."""
+        if frame.depth_m is None:
+            return "occluded"
+        h, w = frame.depth_m.shape[:2]
+        intr = frame.intrinsics
+        T_wc = frame.extrinsics
+        pt_cam = T_wc.inverse().transform_point(np.asarray(world_xyz, dtype=np.float64).reshape(3))
+        if pt_cam[2] <= 0.05:
+            return "occluded"
+        uv, valid = intr.project(pt_cam[None, :])
+        if not bool(valid[0]):
+            return "occluded"
+        u = int(round(float(uv[0, 0])))
+        v = int(round(float(uv[0, 1])))
+        u0, u1 = max(0, u - patch_r_px), min(w, u + patch_r_px + 1)
+        v0, v1 = max(0, v - patch_r_px), min(h, v + patch_r_px + 1)
+        if u1 <= u0 or v1 <= v0:
+            return "occluded"
+
+        d_patch = frame.depth_m[v0:v1, u0:u1].astype(np.float64)
+        ys, xs = np.mgrid[v0:v1, u0:u1]
+        ok = np.isfinite(d_patch) & (d_patch > 0.05) & (d_patch < 2.8)
+        if not np.any(ok):
+            return "occluded"
+        xc = (xs[ok] - intr.cx) * d_patch[ok] / intr.fx
+        yc = (ys[ok] - intr.cy) * d_patch[ok] / intr.fy
+        zc = d_patch[ok]
+        R = T_wc.rot_matrix()
+        t = T_wc.pos
+        zw = R[2, 0] * xc + R[2, 1] * yc + R[2, 2] * zc + t[2]
+        h_above = zw - self.rig.table_plane_z
+        # If robot arm / fingers block the line of sight (h > 4.5 cm), camera cannot rule out presence
+        if float(np.mean(h_above > 0.045)) > 0.30:
+            return "occluded"
+        valid_low = h_above[h_above <= 0.045]
+        if len(valid_low) == 0:
+            return "occluded"
+        max_h = float(np.percentile(valid_low, 95))
+        return "present" if max_h >= min_height_m else "empty"
+
+    def _verify_and_fuse_side_cameras(
+        self,
+        detections: list[_RawDetection],
+        side_frames: Sequence[RGBDFrame],
+        robot_link_positions: Sequence[np.ndarray] | None = None,
+        ee_pose: PoseSE3 | None = None,
+    ) -> tuple[list[_RawDetection], int]:
+        """Cross-check candidate fasteners against Left & Right side cameras to eliminate single-view ghosts
+        and recover arm-occluded fasteners visible from the opposing side vantage points."""
+        if not side_frames:
+            return detections, 0
+
+        verified: list[_RawDetection] = []
+        side_confirmed = 0
+        for det in detections:
+            if det.obj_type not in ("bolt", "nut", "washer"):
+                verified.append(det)
+                continue
+            empty_votes = 0
+            present_cams: list[str] = []
+            for sf in side_frames:
+                status = self.verify_point_in_frame_depth(
+                    det.pose.pos, sf, patch_r_px=4, min_height_m=0.0016
+                )
+                if status == "present":
+                    present_cams.append(sf.camera_name)
+                elif status == "empty":
+                    empty_votes += 1
+            # If every unobstructed side view sees flat empty mat where a tiny fastener was claimed
+            # (and wrist hasn't confirmed it), reject the single-view phantom immediately!
+            if empty_votes >= 1 and not present_cams and "wrist" not in det.source_cams:
+                if empty_votes >= len(side_frames) or (empty_votes >= 1 and det.area_px <= 12):
+                    continue
+            if present_cams:
+                for cn in present_cams:
+                    if cn not in det.source_cams:
+                        det.source_cams.append(cn)
+                det.confidence = min(0.98, det.confidence + 0.06 * len(present_cams))
+                side_confirmed += 1
+            verified.append(det)
+
+        # Also recover tabletop fasteners from Left & Right side views that are occluded in the
+        # primary view (e.g. sitting under the UR12e forearm shadow), while rejecting oblique
+        # duplicates near the moving gripper TCP or inside the fixture footprint.
+        for sf in side_frames:
+            side_dets = self._segment_side_camera(
+                sf,
+                robot_link_positions=robot_link_positions,
+                ee_pose=ee_pose,
+            )
+            for sd in side_dets:
+                if sd.obj_type not in ("bolt", "nut", "washer"):
+                    continue
+                # Never spawn oblique side-view duplicates near the active gripper jaws (held part!)
+                if ee_pose is not None:
+                    if float(np.linalg.norm(sd.pose.pos[:2] - ee_pose.pos[:2])) < 0.11:
+                        continue
+                # Check if already matched to an existing detection within 4.5 cm XY
+                dup = False
+                for ed in verified:
+                    if float(np.linalg.norm(ed.pose.pos[:2] - sd.pose.pos[:2])) < 0.045:
+                        if sf.camera_name not in ed.source_cams:
+                            ed.source_cams.append(sf.camera_name)
+                        dup = True
+                        break
+                if dup:
+                    continue
+                # Require BOTH side cameras to confirm an added detection (zero single-view oblique ghosts!)
+                if len(side_frames) >= 2:
+                    all_ok = all(
+                        self.verify_point_in_frame_depth(sd.pose.pos, other_sf, patch_r_px=4, min_height_m=0.0018)
+                        == "present"
+                        for other_sf in side_frames
+                        if other_sf.camera_name != sf.camera_name
+                    )
+                    if not all_ok:
+                        continue
+                verified.append(sd)
+                side_confirmed += 1
+
+        return verified, side_confirmed
+
+    def _segment_side_camera(
+        self,
+        frame: RGBDFrame,
+        robot_link_positions: Sequence[np.ndarray] | None = None,
+        ee_pose: PoseSE3 | None = None,
+    ) -> list[_RawDetection]:
+        """Extract elevated 3D tabletop fasteners from an oblique Left or Right side RGB-D camera."""
+        if frame.depth_m is None:
+            return []
+        rgb = frame.rgb
+        depth_m = frame.depth_m
+        h, w = depth_m.shape[:2]
+        intr = frame.intrinsics
+        T_wc = frame.extrinsics
+
+        ys, xs = np.mgrid[0:h, 0:w]
+        z_cam = depth_m.astype(np.float64)
+        valid = np.isfinite(z_cam) & (z_cam > 0.12) & (z_cam < 2.2)
+        x_cam = (xs.astype(np.float64) - intr.cx) * z_cam / intr.fx
+        y_cam = (ys.astype(np.float64) - intr.cy) * z_cam / intr.fy
+
+        R = T_wc.rot_matrix()
+        t = T_wc.pos
+        xw = R[0, 0] * x_cam + R[0, 1] * y_cam + R[0, 2] * z_cam + t[0]
+        yw = R[1, 0] * x_cam + R[1, 1] * y_cam + R[1, 2] * z_cam + t[1]
+        zw = R[2, 0] * x_cam + R[2, 1] * y_cam + R[2, 2] * z_cam + t[2]
+
+        hx, hy = self.rig.mat_half_extents_xy
+        in_mat = valid & (np.abs(xw) <= hx + 0.003) & (np.abs(yw) <= hy + 0.003)
+        z_min_fg = self.rig.table_plane_z + 0.0018
+        z_max_fg = self.rig.table_plane_z + 0.028
+        robot_self = self._build_robot_exclusion_mask(
+            xw, yw, zw, robot_link_positions=robot_link_positions, ee_pose=ee_pose
+        )
+        fg = in_mat & (zw >= z_min_fg) & (zw <= z_max_fg) & (~robot_self)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+
+        dets: list[_RawDetection] = []
+        for lbl in range(1, num_labels):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area < 5 or area > 450:
+                continue
+            inst_mask = labels == lbl
+            ys_i, xs_i = np.nonzero(inst_mask)
+            pts_w = np.column_stack([xw[ys_i, xs_i], yw[ys_i, xs_i], zw[ys_i, xs_i]])
+            z_hi = float(np.percentile(pts_w[:, 2], 95))
+            lz = max(z_hi - self.rig.table_plane_z, 0.0015)
+            pts_mm = (pts_w[:, :2] * 1000.0).astype(np.float32)
+            (cx_mm, cy_mm), (w_mm, h_mm), angle_deg = cv2.minAreaRect(pts_mm)
+            cx_m, cy_m = float(cx_mm) * 0.001, float(cy_mm) * 0.001
+            w_m, h_m = float(w_mm) * 0.001, float(h_mm) * 0.001
+            yaw = math.radians(float(angle_deg))
+            if w_m < h_m:
+                lx, ly = h_m, w_m
+                yaw += math.pi * 0.5
+            else:
+                lx, ly = w_m, h_m
+            yaw = ((yaw + math.pi * 0.5) % math.pi) - math.pi * 0.5
+            obj_type, material, color, mesh_name, symmetry = classify_object_geometry_first(
+                lx=lx,
+                ly=ly,
+                lz=lz,
+                rgb_pixels=rgb[ys_i, xs_i],
+                hsv_pixels=hsv[ys_i, xs_i],
+                center_xy=(cx_m, cy_m),
+                mat_half_extents=self.rig.mat_half_extents_xy,
+            )
+            if obj_type not in ("bolt", "nut", "washer"):
+                continue
+            cz_m = self.rig.table_plane_z + 0.5 * lz
+            pose = PoseSE3.from_pos_rot(np.array([cx_m, cy_m, cz_m], dtype=np.float64), _rot_z(yaw))
+            dets.append(
+                _RawDetection(
+                    obj_type=obj_type,
+                    material=material,
+                    color=color,
+                    mesh_name=mesh_name,
+                    symmetry=symmetry,
+                    pose=pose,
+                    bbox_extents=np.array([lx, ly, lz], dtype=np.float64),
+                    confidence=0.76,
+                    bbox_2d_px=(int(xs_i.min()), int(ys_i.min()), int(xs_i.max()) + 1, int(ys_i.max()) + 1),
+                    mask=inst_mask,
+                    source_cams=[frame.camera_name],
+                    area_px=area,
+                )
+            )
+        return dets
 
     def get_slot_pose(self, slot_name: str) -> PoseSE3 | None:
         """Return latest world-frame `PoseSE3` of a localized fixture slot (`tray`, `hole_m8`, `hex_m8`, etc.)."""
@@ -1741,13 +1996,19 @@ class MultiCamPerception:
         robot_link_positions: Sequence[np.ndarray] | None = None,
         external_masks: list[dict[str, Any]] | None = None,
         excluded_object_ids: Sequence[str] | None = None,
+        left_frame: RGBDFrame | None = None,
+        right_frame: RGBDFrame | None = None,
     ) -> SceneBelief:
-        """Fuse Overhead + optional Wrist RGB-D frames into a smooth, tag-free `SceneBelief`."""
+        """Fuse Left/Right side + Overhead + Wrist RGB-D frames into a smooth, tag-free `SceneBelief`."""
         self.last_overhead_rgb = overhead_frame.rgb
         if wrist_frame is not None:
             self.last_wrist_rgb = wrist_frame.rgb
+        if left_frame is not None:
+            self.last_left_rgb = left_frame.rgb
+        if right_frame is not None:
+            self.last_right_rgb = right_frame.rgb
 
-        # 1. Overhead segmentation & 3D OBB extraction (+ exact overhead arm occlusion mask)
+        # 1. Primary segmentation & 3D OBB extraction (+ exact arm occlusion mask)
         detections, robot_occluded_mask = self._segment_overhead(
             overhead_frame,
             robot_link_positions=robot_link_positions,
@@ -1765,6 +2026,28 @@ class MultiCamPerception:
                 ee_pose=ee_pose,
                 robot_link_positions=robot_link_positions,
             )
+
+        # 2a. Left & Right side-camera cross-view consensus (eliminates single-view phantoms
+        #     and recovers arm-occluded fasteners from opposing side angles!)
+        side_frames = [f for f in (left_frame, right_frame) if f is not None]
+        side_confirmed = 0
+        if side_frames:
+            detections, side_confirmed = self._verify_and_fuse_side_cameras(
+                detections,
+                side_frames,
+                robot_link_positions=robot_link_positions,
+                ee_pose=ee_pose,
+            )
+
+        # Filter out any ghost-blacklisted XY locations unless verified close-up by wrist camera
+        now_ts = float(overhead_frame.timestamp)
+        detections = [
+            d
+            for d in detections
+            if ("wrist" in d.source_cams)
+            or (d.obj_type not in ("bolt", "nut", "washer"))
+            or (not self._is_blacklisted_xy(d.pose.pos[:2], now_ts))
+        ]
 
         # 2b. Multi-camera arm-shadow fixture recovery: if overhead missed `fixture_plate` due to heavy
         #     forearm occlusion (e.g. fixture directly beneath UR12e forearm at ready_joints!), fuse
@@ -1855,6 +2138,9 @@ class MultiCamPerception:
             "raw_detections": len(detections),
             "tracked_objects": len(objects),
             "wrist_refined": wrist_refined,
+            "side_confirmed": side_confirmed,
+            "cameras_active": [c for c, f in (("left", left_frame), ("right", right_frame), ("wrist", wrist_frame)) if f is not None]
+            or ["overhead"],
             "fixture_slots_localized": len(self.fixture_slots_world),
             "apriltags_allowed": self.rig.apriltags_allowed,
             "pose_backend": self.pose_adapter.backend_name,

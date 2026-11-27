@@ -386,10 +386,16 @@ def apply_domain_randomization(
     if rig is not None:
         from brain.perception.calibration import MultiCameraRig
 
+        side_res_cur = (
+            (rig.left_intrinsics.width, rig.left_intrinsics.height)
+            if getattr(rig, "left_intrinsics", None) is not None
+            else (160, 120)
+        )
         base_rig = MultiCameraRig.default_ur12e_rig(
             cfg=twin.cfg,
             overhead_res=(rig.overhead_intrinsics.width, rig.overhead_intrinsics.height),
             wrist_res=(rig.wrist_intrinsics.width, rig.wrist_intrinsics.height),
+            side_res=side_res_cur,
             apriltags_allowed=rig.apriltags_allowed,
         )
         rig.overhead_extrinsics = perturb_overhead_extrinsics(
@@ -397,6 +403,18 @@ def apply_domain_randomization(
             rand_cfg.overhead_cam_pos_delta,
             rand_cfg.overhead_cam_rpy_delta_deg,
         )
+        if base_rig.left_extrinsics is not None:
+            rig.left_extrinsics = perturb_overhead_extrinsics(
+                base_rig.left_extrinsics,
+                tuple(0.6 * float(v) for v in rand_cfg.overhead_cam_pos_delta),
+                tuple(0.6 * float(v) for v in rand_cfg.overhead_cam_rpy_delta_deg),
+            )
+        if base_rig.right_extrinsics is not None:
+            rig.right_extrinsics = perturb_overhead_extrinsics(
+                base_rig.right_extrinsics,
+                tuple(-0.6 * float(v) for v in rand_cfg.overhead_cam_pos_delta),
+                tuple(-0.6 * float(v) for v in rand_cfg.overhead_cam_rpy_delta_deg),
+            )
 
     # 4. Apply randomized visual RGBA + lighting + mat color + rig to PyBulletCameraSim (if provided)
     if cam_sim is not None:

@@ -489,11 +489,41 @@ class PyBulletCameraSim:
         hide_robot: bool = False,
         hide_aruco: bool = False,
     ) -> RGBDFrame:
-        """Render Overhead Boom Camera RGB + linearized metric depth from calibrated pose."""
+        """Render Overhead reference RGB + linearized metric depth from calibrated pose."""
         return self._render_from_pose(
             camera_name="overhead",
             intrinsics=self.rig.overhead_intrinsics,
             T_world_cam=self.rig.get_overhead_cam_pose_world(),
+            hide_robot=hide_robot,
+            hide_aruco=hide_aruco,
+        )
+
+    def render_left(
+        self,
+        hide_robot: bool = False,
+        hide_aruco: bool = False,
+    ) -> RGBDFrame:
+        """Render Left Side Camera (-Y workbench edge) RGB + linearized metric depth."""
+        assert self.rig.left_intrinsics is not None
+        return self._render_from_pose(
+            camera_name="left",
+            intrinsics=self.rig.left_intrinsics,
+            T_world_cam=self.rig.get_left_cam_pose_world(),
+            hide_robot=hide_robot,
+            hide_aruco=hide_aruco,
+        )
+
+    def render_right(
+        self,
+        hide_robot: bool = False,
+        hide_aruco: bool = False,
+    ) -> RGBDFrame:
+        """Render Right Side Camera (+Y workbench edge) RGB + linearized metric depth."""
+        assert self.rig.right_intrinsics is not None
+        return self._render_from_pose(
+            camera_name="right",
+            intrinsics=self.rig.right_intrinsics,
+            T_world_cam=self.rig.get_right_cam_pose_world(),
             hide_robot=hide_robot,
             hide_aruco=hide_aruco,
         )

@@ -554,8 +554,13 @@
       </div>
 
       <div class="card cam-feed">
-        <div class="card-header"><span>Overhead Boom Camera</span><span>LIVE</span></div>
-        <canvas id="overheadCanvas" width="320" height="240"></canvas>
+        <div class="card-header"><span>Left Side Camera</span><span>LIVE</span></div>
+        <canvas id="leftCanvas" width="320" height="240"></canvas>
+      </div>
+
+      <div class="card cam-feed">
+        <div class="card-header"><span>Right Side Camera</span><span>LIVE</span></div>
+        <canvas id="rightCanvas" width="320" height="240"></canvas>
       </div>
 
       <div class="card cam-feed">
@@ -603,9 +608,11 @@ THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 const vpEl = document.getElementById("viewport");
 const mainCanvas = document.getElementById("mainCanvas");
-const overheadCanvas = document.getElementById("overheadCanvas");
+const leftCanvas = document.getElementById("leftCanvas");
+const rightCanvas = document.getElementById("rightCanvas");
 const wristCanvas = document.getElementById("wristCanvas");
-const overheadCtx = overheadCanvas.getContext("2d");
+const leftCtx = leftCanvas.getContext("2d");
+const rightCtx = rightCanvas.getContext("2d");
 const wristCtx = wristCanvas.getContext("2d");
 
 // Single shared hardware-accelerated WebGL2 renderer (RTX PRO 1000 Blackwell!)
@@ -632,9 +639,12 @@ scene.background = new THREE.Color(0xc8ced6);
 const mainCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.02, 30.0);
 mainCam.up.set(0, 0, 1);
 
-// Overhead boom camera (Z-up, exact boom pose looking straight down at mat)
-const overheadCam = new THREE.PerspectiveCamera(48, 4 / 3, 0.05, 8.0);
-overheadCam.up.set(-1, 0, 0);
+// Left & Right Side Cameras (official 3-camera competition rig: left, right, wrist!)
+const leftCam = new THREE.PerspectiveCamera(50, 4 / 3, 0.05, 8.0);
+leftCam.up.set(0, 0, 1);
+
+const rightCam = new THREE.PerspectiveCamera(50, 4 / 3, 0.05, 8.0);
+rightCam.up.set(0, 0, 1);
 
 // Robotiq Wrist Camera (dynamically driven by live wrist_camera_optical_frame pose)
 const wristCam = new THREE.PerspectiveCamera(54, 4 / 3, 0.015, 5.0);
@@ -803,49 +813,39 @@ function buildEnvironment(manifest) {
     addBox(scene, [lx, ly, zFloor + legH * 0.5], [0.055, 0.055, legH], MATS.steel_edge);
   }
 
-  // Grounded Articulated Black Overhead Camera Scissor-Boom Stand
-  const stand = new THREE.Group();
-  const sx = t.size_x * 0.5 + 0.045;
-  const hubPos = new THREE.Vector3(sx, 0, zFloor + 0.16);
-  addCylZ(stand, [hubPos.x, hubPos.y, hubPos.z], 0.024, 0.10, MATS.steel_dark);
-  const upZ = new THREE.Vector3(0, 0, 1);
-  for (const deg of [0, 120, 240]) {
-    const rad = (deg * Math.PI) / 180;
-    const footPos = new THREE.Vector3(sx + 0.28 * Math.cos(rad), 0.28 * Math.sin(rad), zFloor + 0.010);
-    const diff = new THREE.Vector3().subVectors(footPos, hubPos);
-    const len = diff.length();
-    const mid = new THREE.Vector3().addVectors(hubPos, footPos).multiplyScalar(0.5);
-    const leg = addCylZ(stand, [mid.x, mid.y, mid.z], 0.010, len, MATS.steel_dark);
-    leg.quaternion.setFromUnitVectors(upZ, diff.clone().normalize());
-    // Rubber foot pad resting flush on the concrete floor
-    addCylZ(stand, [footPos.x, footPos.y, zFloor + 0.008], 0.016, 0.016, MATS.pedestal);
+  // Official 3-Camera Rig Physical Mounts: Left (-Y) and Right (+Y) Table-Mounted Side Cameras
+  const mounts = new THREE.Group();
+  const sideSpecs = [
+    manifest.left_cam || { pos: [0.08, -0.68, 0.56], target: [0.0, 0.0, 0.02] },
+    manifest.right_cam || { pos: [0.08, 0.68, 0.56], target: [0.0, 0.0, 0.02] },
+  ];
+  for (const sc of sideSpecs) {
+    const cx = sc.pos[0], cy = sc.pos[1], cz = sc.pos[2];
+    const baseY = cy < 0 ? -t.size_y * 0.44 : t.size_y * 0.44;
+    // Weighted table clamp base + vertical black aluminum extrusion post + ball head
+    addBox(mounts, [cx, baseY, 0.012], [0.068, 0.068, 0.024], MATS.steel_dark);
+    const postH = Math.max(0.10, cz - 0.024);
+    addCylZ(mounts, [cx, baseY, 0.024 + postH * 0.5], 0.011, postH, MATS.steel_dark);
+    // Horizontal cross-arm from post to camera optical position
+    const armDy = cy - baseY;
+    if (Math.abs(armDy) > 0.01) {
+      addBox(mounts, [cx, 0.5 * (baseY + cy), cz], [0.016, Math.abs(armDy) + 0.02, 0.016], MATS.steel_dark);
+    }
+    // Camera housing + lens barrel aimed squarely at table target
+    const camHead = new THREE.Group();
+    camHead.position.set(cx, cy, cz);
+    camHead.lookAt(sc.target[0], sc.target[1], sc.target[2]);
+    const bodyM = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.032, 0.034), MATS.pedestal);
+    bodyM.castShadow = true;
+    camHead.add(bodyM);
+    const lensG = new THREE.CylinderGeometry(0.011, 0.011, 0.014, 20);
+    lensG.rotateX(Math.PI / 2);
+    const lensM = new THREE.Mesh(lensG, MATS.steel_dark);
+    lensM.position.set(0, 0, 0.020);
+    camHead.add(lensM);
+    mounts.add(camHead);
   }
-  const zLow = 0.06, zElbow = 0.62;
-  const colH = zLow - hubPos.z;
-  addCylZ(stand, [sx, 0, hubPos.z + colH * 0.5], 0.013, colH, MATS.steel_dark);
-  addBox(stand, [sx - 0.025, 0, -t.thickness * 0.5], [0.065, 0.048, t.thickness + 0.024], MATS.steel_dark);
-  addCylZ(stand, [sx + 0.028, 0, -t.thickness * 0.5], 0.016, 0.022, MATS.steel_dark, [0, Math.PI / 2, 0]);
-  addBox(stand, [sx, 0, zLow], [0.056, 0.026, 0.058], MATS.steel_dark);
-  addCylZ(stand, [sx, 0, zLow], 0.005, 0.032, MATS.aluminum, [Math.PI / 2, 0, 0]);
-  const armH = zElbow - zLow;
-  addBox(stand, [sx - 0.015, 0, zLow + armH * 0.5], [0.013, 0.014, armH], MATS.steel_dark);
-  addBox(stand, [sx + 0.015, 0, zLow + armH * 0.5], [0.013, 0.014, armH], MATS.steel_dark);
-  addCylZ(stand, [sx + 0.028, 0, zLow + 0.14], 0.006, 0.18, MATS.aluminum);
-  addBox(stand, [sx, 0, zElbow], [0.064, 0.028, 0.068], MATS.steel_dark);
-  addCylZ(stand, [sx - 0.014, 0, zElbow + 0.014], 0.0055, 0.034, MATS.aluminum, [Math.PI / 2, 0, 0]);
-  addCylZ(stand, [sx + 0.014, 0, zElbow - 0.014], 0.0055, 0.034, MATS.aluminum, [Math.PI / 2, 0, 0]);
-  addCylZ(stand, [sx, -0.028, zElbow], 0.016, 0.020, MATS.steel_dark, [Math.PI / 2, 0, 0]);
-
-  const oc = manifest.overhead_cam;
-  const zMount = oc.pos[2] + 0.055;
-  const dx = oc.pos[0] - sx, dz = zMount - zElbow;
-  const boomLen = Math.hypot(dx, dz);
-  const boomAngle = Math.atan2(dx, dz);
-  addBox(stand, [0.5 * (sx + oc.pos[0]), 0, 0.5 * (zElbow + zMount)], [0.016, 0.016, boomLen], MATS.steel_dark, [0, boomAngle, 0]);
-  addCylZ(stand, [oc.pos[0], oc.pos[1], zMount - 0.008], 0.014, 0.028, MATS.steel_dark);
-  addBox(stand, [oc.pos[0], oc.pos[1], zMount - 0.024], [0.034, 0.092, 0.026], MATS.pedestal);
-  addCylZ(stand, [oc.pos[0], oc.pos[1], zMount - 0.040], 0.011, 0.010, MATS.steel_dark);
-  scene.add(stand);
+  scene.add(mounts);
 
   // Clean 3D Makerspace Room (walls, concrete floor, columns, window bay, benches, printers, stools, lights, power reels)
   const room = new THREE.Group();
@@ -897,9 +897,13 @@ function buildEnvironment(manifest) {
   }
   scene.add(room);
 
-  // Position Overhead Boom Camera
-  overheadCam.position.set(oc.pos[0], oc.pos[1], oc.pos[2]);
-  overheadCam.lookAt(oc.target[0], oc.target[1], oc.target[2]);
+  // Position Left & Right Side Cameras
+  const lc = manifest.left_cam || { pos: [0.08, -0.68, 0.56], target: [0.0, 0.0, 0.02] };
+  const rc = manifest.right_cam || { pos: [0.08, 0.68, 0.56], target: [0.0, 0.0, 0.02] };
+  leftCam.position.set(lc.pos[0], lc.pos[1], lc.pos[2]);
+  leftCam.lookAt(lc.target[0], lc.target[1], lc.target[2]);
+  rightCam.position.set(rc.pos[0], rc.pos[1], rc.pos[2]);
+  rightCam.lookAt(rc.target[0], rc.target[1], rc.target[2]);
 }
 
 // --- Load Robot URDF Visuals & All 56 Interactive Rigid-Body Meshes ---
@@ -1392,9 +1396,13 @@ function applyRandomizationToWebGL(rand) {
   if (rand.light_color && rand.light_color.length === 3) {
     keyLight.color.setRGB(rand.light_color[0], rand.light_color[1], rand.light_color[2]);
   }
-  if (rand.overhead_cam_pos && rand.overhead_cam_target) {
-    overheadCam.position.set(rand.overhead_cam_pos[0], rand.overhead_cam_pos[1], rand.overhead_cam_pos[2]);
-    overheadCam.lookAt(rand.overhead_cam_target[0], rand.overhead_cam_target[1], rand.overhead_cam_target[2]);
+  if (rand.left_cam_pos && rand.left_cam_target) {
+    leftCam.position.set(rand.left_cam_pos[0], rand.left_cam_pos[1], rand.left_cam_pos[2]);
+    leftCam.lookAt(rand.left_cam_target[0], rand.left_cam_target[1], rand.left_cam_target[2]);
+  }
+  if (rand.right_cam_pos && rand.right_cam_target) {
+    rightCam.position.set(rand.right_cam_pos[0], rand.right_cam_pos[1], rand.right_cam_pos[2]);
+    rightCam.lookAt(rand.right_cam_target[0], rand.right_cam_target[1], rand.right_cam_target[2]);
   }
   if (rand.part_materials && window.__BODY_META) {
     for (let i = 0; i < window.__BODY_META.length && i < bodyGroups.length; i++) {
@@ -1613,11 +1621,15 @@ function animate(now) {
   renderer.render(scene, mainCam);
   if (totalFrames === 0) window.__FIRST_FRAME_MS = Math.round(performance.now());
 
-  // 2. Render stacked Overhead Boom + Robotiq Wrist cameras starting Frame 2 (alternating 30 FPS)
+  // 2. Render all 3 competition cameras (Left Side, Right Side, Robotiq Wrist) round-robin starting Frame 2
   if (totalFrames >= 2) {
-    if (totalFrames % 2 === 0) {
-      auxRenderer.render(scene, overheadCam);
-      overheadCtx.drawImage(auxRenderer.domElement, 0, 0);
+    const slot = totalFrames % 3;
+    if (slot === 0) {
+      auxRenderer.render(scene, leftCam);
+      leftCtx.drawImage(auxRenderer.domElement, 0, 0);
+    } else if (slot === 1) {
+      auxRenderer.render(scene, rightCam);
+      rightCtx.drawImage(auxRenderer.domElement, 0, 0);
     } else {
       auxRenderer.render(scene, wristCam);
       wristCtx.drawImage(auxRenderer.domElement, 0, 0);
