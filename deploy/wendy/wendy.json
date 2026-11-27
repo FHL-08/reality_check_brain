@@ -1,0 +1,62 @@
+{
+  "$schema": "https://wendy.dev/schemas/wendy.json",
+  "appId": "reality-check-brain-ur12e",
+  "version": "0.2.0",
+  "platform": "linux",
+  "language": "python",
+  "restartPolicy": "on-failure",
+  "entitlements": [
+    {
+      "type": "network",
+      "mode": "host"
+    },
+    {
+      "type": "http",
+      "port": 8080
+    },
+    {
+      "type": "camera"
+    },
+    {
+      "type": "usb"
+    },
+    {
+      "type": "gpu"
+    },
+    {
+      "type": "persist",
+      "name": "reality-check-brain-data",
+      "path": "/data"
+    }
+  ],
+  "readiness": {
+    "tcpSocket": {
+      "port": 8080
+    },
+    "timeoutSeconds": 45
+  },
+  "env": {
+    "HARDWARE_MODE": "${HARDWARE_MODE}",
+    "UR12E_HOST": "${UR12E_HOST}",
+    "ROBOTIQ_HOST": "${ROBOTIQ_HOST}",
+    "ROBOTIQ_PORT": "${ROBOTIQ_PORT}",
+    "OAKD_MXID": "${OAKD_MXID}",
+    "WRIST_CAM_DEVICE": "${WRIST_CAM_DEVICE}",
+    "SIM_BRIDGE_URL": "${SIM_BRIDGE_URL}",
+    "VLM_BACKEND": "${VLM_BACKEND}",
+    "VLM_MODAL_URL": "${VLM_MODAL_URL}",
+    "VLM_BASE_URL": "${VLM_BASE_URL}",
+    "VLM_MODEL": "${VLM_MODEL}",
+    "DANIEL_ONNX_PATH": "${DANIEL_ONNX_PATH}",
+    "CONTROL_HZ": "240",
+    "PERCEPTION_HZ": "25",
+    "APRILTAGS_ALLOWED": "0",
+    "HTTP_PORT": "8080",
+    "TELEMETRY_DIR": "/data/telemetry"
+  },
+  "hooks": {
+    "postStart": {
+      "openURL": "http://${WENDY_HOSTNAME}:8080"
+    }
+  }
+}

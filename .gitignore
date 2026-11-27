@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Generated / downloaded heavy sim assets & renders
+assets/generated/
+assets/robot/
+out/
+.build/
+*.usd
+*.usda
+*.usdc
+*.usdz

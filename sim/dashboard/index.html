@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Reality Check Brain — Interactive 3D Isaac Sim Twin</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131820;
+    --panel-2: #1a212c;
+    --border: #263040;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #3fb950;
+    --blue: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    flex: 0 0 auto;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .stats {
+    display: flex;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .stats strong { color: var(--accent); }
+
+  /* Main workspace: 3D third-person viewport on left, stacked camera views + controls on right */
+  .workspace {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .viewport-wrap {
+    position: relative;
+    background: #05070a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    touch-action: none;
+    cursor: grab;
+  }
+  .viewport-wrap.dragging { cursor: grabbing; }
+  .viewport-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    display: block;
+  }
+
+  .hud-top {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    pointer-events: none;
+    gap: 8px;
+  }
+  .hud-group {
+    display: flex;
+    gap: 6px;
+    background: rgba(13, 17, 23, 0.78);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 4px 6px;
+    pointer-events: auto;
+  }
+  .hud-btn {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .hud-btn:hover { background: rgba(255, 255, 255, 0.1); }
+  .hud-btn.active {
+    background: rgba(88, 166, 255, 0.22);
+    border-color: rgba(88, 166, 255, 0.55);
+    color: #9ecbff;
+  }
+
+  .hud-bottom {
+    position: absolute;
+    bottom: 10px;
+    left: 10px;
+    background: rgba(13, 17, 23, 0.72);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 11px;
+    color: #c9d1d9;
+    pointer-events: none;
+  }
+  .hud-bottom kbd {
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 3px;
+    padding: 1px 4px;
+    font-family: ui-monospace, monospace;
+    font-size: 10px;
+  }
+
+  /* Right sidebar: vertically stacked camera feeds + compact controls */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    overflow: hidden;
+    flex: 0 0 auto;
+  }
+  .card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #c9d1d9;
+  }
+  .cam-feed img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+    background: #000;
+  }
+  .controls-body {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .btn-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  button.ctrl-btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button.ctrl-btn:hover { background: #263040; }
+  button.ctrl-btn.primary {
+    background: #238636;
+    border-color: #2ea043;
+    font-weight: 600;
+    width: 100%;
+  }
+  button.ctrl-btn.primary:hover { background: #2ea043; }
+  .slider-row { display: flex; flex-direction: column; gap: 2px; }
+  .slider-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: ui-monospace, monospace;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--blue); margin: 0; }
+  details summary {
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    padding: 2px 0;
+  }
+  .joints-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  @media (max-width: 960px) {
+    .workspace { grid-template-columns: 1fr; grid-template-rows: 58vh 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Reality Check Brain — Interactive 3D Isaac Sim Twin</h1>
+    <div class="stats">
+      <span>FPS: <strong id="fps">--</strong></span>
+      <span>Step: <strong id="stepMs">--</strong> ms</span>
+      <span>Objects: <strong id="objCount">--</strong></span>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Main 3D Third-Person Interactive Viewport -->
+    <div class="viewport-wrap" id="viewport">
+      <img id="heroImg" src="/stream/hero.mjpg" alt="3D Scene Viewport" draggable="false" />
+
+      <div class="hud-top">
+        <div class="hud-group">
+          <button class="hud-btn active" id="v_front_34" onclick="applyPresetView('front_34')">3/4 View</button>
+          <button class="hud-btn" id="v_side" onclick="applyPresetView('side')">Side</button>
+          <button class="hud-btn" id="v_high" onclick="applyPresetView('high')">Top-Down</button>
+          <button class="hud-btn" id="v_mat_closeup" onclick="applyPresetView('mat_closeup')">Mat Close-up</button>
+        </div>
+        <div class="hud-group">
+          <button class="hud-btn active" id="navModeBtn" onclick="toggleNavMode()" title="Switch two-finger scroll between Orbit (Touchpad) and Zoom (Mouse Wheel)">Touchpad Mode</button>
+          <button class="hud-btn active" id="ispBtn" onclick="toggleISP()">ISP: ON</button>
+        </div>
+      </div>
+
+      <div class="hud-bottom" id="hudHint">
+        <kbd>2-Finger Swipe</kbd> / <kbd>Drag</kbd> Orbit &nbsp;·&nbsp;
+        <kbd>Shift+Drag</kbd> / <kbd>Right-Drag</kbd> Pan &nbsp;·&nbsp;
+        <kbd>Pinch</kbd> Zoom &nbsp;·&nbsp;
+        <kbd>WASD</kbd> Move &nbsp;·&nbsp;
+        <kbd>R</kbd> Reset
+      </div>
+    </div>
+
+    <!-- Vertically Stacked Side Camera Views + Controls -->
+    <aside class="sidebar">
+      <div class="card cam-feed">
+        <div class="card-header"><span>Overhead Boom Camera</span></div>
+        <img src="/stream/overhead.mjpg" alt="Overhead boom camera" />
+      </div>
+
+      <div class="card cam-feed">
+        <div class="card-header"><span>Robotiq Wrist Camera</span></div>
+        <img src="/stream/wrist.mjpg" alt="Robotiq wrist camera" />
+      </div>
+
+      <div class="card">
+        <div class="card-header"><span>Robot &amp; Scene Controls</span></div>
+        <div class="controls-body">
+          <button class="ctrl-btn primary" onclick="resetScene()">Re-Scatter Fasteners &amp; Clutter</button>
+          <div class="btn-grid">
+            <button class="ctrl-btn" onclick="setPreset('home')">Home</button>
+            <button class="ctrl-btn" onclick="setPreset('ready')">Ready</button>
+            <button class="ctrl-btn" onclick="setPreset('inspect')">Inspect</button>
+            <button class="ctrl-btn" onclick="setPreset('low_grasp')">Low Grasp</button>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>2F-140 Gripper</span>
+              <span id="val_grip">0.00</span>
+            </div>
+            <input type="range" id="grip" min="0" max="1" step="0.02" value="0" oninput="pushTargets()" />
+          </div>
+
+          <details>
+            <summary>UR12e Joint Sliders (6-DoF)</summary>
+            <div class="joints-list" id="jointSliders"></div>
+          </details>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+// --- 3D Third-Person Orbit / Pan / Zoom Controller ---
+const VIEW_PRESETS = {
+  front_34:    { yaw: -0.86, pitch: 0.40, dist: 1.60, target: [-0.06, 0.00, 0.18] },
+  side:        { yaw: -1.57, pitch: 0.27, dist: 1.35, target: [-0.12, 0.00, 0.20] },
+  high:        { yaw: -0.78, pitch: 1.05, dist: 1.38, target: [-0.08, 0.00, 0.05] },
+  mat_closeup: { yaw: -0.82, pitch: 0.54, dist: 0.72, target: [ 0.00, 0.00, 0.02] },
+};
+
+const cam = {
+  yaw: VIEW_PRESETS.front_34.yaw,
+  pitch: VIEW_PRESETS.front_34.pitch,
+  dist: VIEW_PRESETS.front_34.dist,
+  target: [...VIEW_PRESETS.front_34.target],
+};
+
+let touchpadMode = true; // true: 2-finger scroll orbits, pinch zooms; false: wheel zooms
+let camDirty = false;
+let camInFlight = false;
+
+function clampCam() {
+  cam.pitch = Math.max(0.06, Math.min(1.50, cam.pitch));
+  cam.dist = Math.max(0.35, Math.min(3.80, cam.dist));
+  cam.target[0] = Math.max(-1.8, Math.min(1.8, cam.target[0]));
+  cam.target[1] = Math.max(-1.8, Math.min(1.8, cam.target[1]));
+  cam.target[2] = Math.max(-0.4, Math.min(1.4, cam.target[2]));
+}
+
+function flushCamera() {
+  if (camInFlight || !camDirty) return;
+  camDirty = false;
+  camInFlight = true;
+  const payload = JSON.stringify({
+    yaw: cam.yaw,
+    pitch: cam.pitch,
+    dist: cam.dist,
+    target: cam.target,
+  });
+  fetch("/api/camera", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+  }).finally(() => {
+    camInFlight = false;
+    if (camDirty) requestAnimationFrame(flushCamera);
+  });
+}
+
+function scheduleCameraUpdate() {
+  clampCam();
+  camDirty = true;
+  flushCamera();
+}
+
+function panCamera(dxPx, dyPx) {
+  // Pan in camera right / screen-up plane proportional to orbit distance
+  const scale = cam.dist * 0.0018;
+  const rightX = -Math.sin(cam.yaw);
+  const rightY =  Math.cos(cam.yaw);
+  const fwdX = -Math.cos(cam.yaw);
+  const fwdY = -Math.sin(cam.yaw);
+  cam.target[0] += (-dxPx * rightX + dyPx * fwdX * Math.sin(cam.pitch)) * scale;
+  cam.target[1] += (-dxPx * rightY + dyPx * fwdY * Math.sin(cam.pitch)) * scale;
+  cam.target[2] += (dyPx * Math.cos(cam.pitch)) * scale;
+  scheduleCameraUpdate();
+}
+
+function applyPresetView(name) {
+  const p = VIEW_PRESETS[name];
+  if (!p) return;
+  cam.yaw = p.yaw;
+  cam.pitch = p.pitch;
+  cam.dist = p.dist;
+  cam.target = [...p.target];
+  document.querySelectorAll("[id^='v_']").forEach((el) => el.classList.remove("active"));
+  const btn = document.getElementById("v_" + name);
+  if (btn) btn.classList.add("active");
+  scheduleCameraUpdate();
+}
+
+function toggleNavMode() {
+  touchpadMode = !touchpadMode;
+  const btn = document.getElementById("navModeBtn");
+  btn.textContent = touchpadMode ? "Touchpad Mode" : "Mouse Mode";
+  document.getElementById("hudHint").innerHTML = touchpadMode
+    ? '<kbd>2-Finger Swipe</kbd> / <kbd>Drag</kbd> Orbit &nbsp;·&nbsp; <kbd>Shift+Drag</kbd> / <kbd>Right-Drag</kbd> Pan &nbsp;·&nbsp; <kbd>Pinch</kbd> Zoom &nbsp;·&nbsp; <kbd>WASD</kbd> Move &nbsp;·&nbsp; <kbd>R</kbd> Reset'
+    : '<kbd>Left-Drag</kbd> Orbit &nbsp;·&nbsp; <kbd>Right-Drag</kbd> / <kbd>Shift+Drag</kbd> Pan &nbsp;·&nbsp; <kbd>Scroll</kbd> Zoom &nbsp;·&nbsp; <kbd>WASD</kbd> Move &nbsp;·&nbsp; <kbd>R</kbd> Reset';
+}
+
+const vp = document.getElementById("viewport");
+let dragMode = null; // "orbit" | "pan"
+let lastX = 0, lastY = 0;
+
+vp.addEventListener("contextmenu", (e) => e.preventDefault());
+
+vp.addEventListener("pointerdown", (e) => {
+  vp.setPointerCapture(e.pointerId);
+  dragMode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+  lastX = e.clientX;
+  lastY = e.clientY;
+  vp.classList.add("dragging");
+});
+
+vp.addEventListener("pointermove", (e) => {
+  if (!dragMode) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  if (dragMode === "orbit") {
+    cam.yaw -= dx * 0.0075;
+    cam.pitch += dy * 0.0065;
+    scheduleCameraUpdate();
+  } else {
+    panCamera(dx, dy);
+  }
+});
+
+vp.addEventListener("pointerup", () => {
+  dragMode = null;
+  vp.classList.remove("dragging");
+});
+vp.addEventListener("pointercancel", () => {
+  dragMode = null;
+  vp.classList.remove("dragging");
+});
+
+vp.addEventListener("dblclick", () => applyPresetView("front_34"));
+
+// Standard Touchpad (2-finger orbit + Shift pan + Pinch zoom) & Mouse Wheel support
+vp.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (e.ctrlKey) {
+    // Trackpad pinch-to-zoom
+    cam.dist *= Math.exp(e.deltaY * 0.008);
+    scheduleCameraUpdate();
+  } else if (touchpadMode) {
+    if (e.shiftKey) {
+      panCamera(-e.deltaX * 1.1, -e.deltaY * 1.1);
+    } else {
+      cam.yaw -= e.deltaX * 0.0045;
+      cam.pitch += e.deltaY * 0.0040;
+      scheduleCameraUpdate();
+    }
+  } else {
+    // Classic mouse wheel dolly zoom
+    cam.dist *= Math.exp(e.deltaY * 0.0018);
+    scheduleCameraUpdate();
+  }
+}, { passive: false });
+
+// Keyboard WASD / Arrows / Q / E / R navigation
+window.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  const step = cam.dist * 0.06;
+  const fwdX = -Math.cos(cam.yaw), fwdY = -Math.sin(cam.yaw);
+  const rightX = -Math.sin(cam.yaw), rightY = Math.cos(cam.yaw);
+  const k = e.key.toLowerCase();
+  if (k === "w" || e.key === "ArrowUp")    { cam.target[0] += fwdX * step; cam.target[1] += fwdY * step; scheduleCameraUpdate(); }
+  else if (k === "s" || e.key === "ArrowDown") { cam.target[0] -= fwdX * step; cam.target[1] -= fwdY * step; scheduleCameraUpdate(); }
+  else if (k === "d" || e.key === "ArrowRight") { cam.target[0] += rightX * step; cam.target[1] += rightY * step; scheduleCameraUpdate(); }
+  else if (k === "a" || e.key === "ArrowLeft")  { cam.target[0] -= rightX * step; cam.target[1] -= rightY * step; scheduleCameraUpdate(); }
+  else if (k === "e") { cam.target[2] += step * 0.6; scheduleCameraUpdate(); }
+  else if (k === "q") { cam.target[2] -= step * 0.6; scheduleCameraUpdate(); }
+  else if (k === "+" || k === "=") { cam.dist *= 0.88; scheduleCameraUpdate(); }
+  else if (k === "-") { cam.dist *= 1.14; scheduleCameraUpdate(); }
+  else if (k === "r") { applyPresetView("front_34"); }
+});
+
+// --- Robot Joint & Scene Controls ---
+const JOINT_META = [
+  { id: "j0", name: "shoulder_pan",  min: -3.14, max: 3.14, val: 0.0 },
+  { id: "j1", name: "shoulder_lift", min: -2.60, max: -0.30, val: -1.25 },
+  { id: "j2", name: "elbow",         min: 0.00,  max: 2.60, val: 1.65 },
+  { id: "j3", name: "wrist_1",       min: -3.14, max: 0.00, val: -1.97 },
+  { id: "j4", name: "wrist_2",       min: -3.14, max: 3.14, val: -1.57 },
+  { id: "j5", name: "wrist_3",       min: -3.14, max: 3.14, val: 0.0 },
+];
+
+const container = document.getElementById("jointSliders");
+JOINT_META.forEach((j) => {
+  const row = document.createElement("div");
+  row.className = "slider-row";
+  row.innerHTML = `
+    <div class="slider-label"><span>${j.name}</span><span id="val_${j.id}">${j.val.toFixed(2)}</span></div>
+    <input type="range" id="${j.id}" min="${j.min}" max="${j.max}" step="0.02" value="${j.val}" oninput="pushTargets()" />
+  `;
+  container.appendChild(row);
+});
+
+let ispOn = true;
+let targetTimer = null;
+
+function pushTargets() {
+  const joints = JOINT_META.map((j) => {
+    const v = parseFloat(document.getElementById(j.id).value);
+    document.getElementById("val_" + j.id).textContent = v.toFixed(2);
+    return v;
+  });
+  const g = parseFloat(document.getElementById("grip").value);
+  document.getElementById("val_grip").textContent = g.toFixed(2);
+  clearTimeout(targetTimer);
+  targetTimer = setTimeout(() => {
+    fetch("/api/targets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arm_joints: joints, gripper_norm: g }),
+    });
+  }, 30);
+}
+
+async function setPreset(name) {
+  const r = await fetch("/api/preset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  const data = await r.json();
+  if (data.arm_targets_rad) {
+    data.arm_targets_rad.forEach((v, i) => {
+      document.getElementById("j" + i).value = v;
+      document.getElementById("val_j" + i).textContent = v.toFixed(2);
+    });
+  }
+}
+
+async function resetScene() {
+  const seed = Math.floor(Math.random() * 100000);
+  await fetch("/api/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ seed }),
+  });
+}
+
+async function toggleISP() {
+  ispOn = !ispOn;
+  const btn = document.getElementById("ispBtn");
+  btn.textContent = "ISP: " + (ispOn ? "ON" : "OFF");
+  btn.classList.toggle("active", ispOn);
+  await fetch("/api/isp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: ispOn }),
+  });
+}
+
+async function pollState() {
+  try {
+    const r = await fetch("/api/state");
+    if (r.ok) {
+      const s = await r.json();
+      document.getElementById("fps").textContent = s.fps ?? "--";
+      document.getElementById("stepMs").textContent = s.step_ms ?? "--";
+      document.getElementById("objCount").textContent = s.num_objects ?? "--";
+    }
+  } catch (e) {}
+  setTimeout(pollState, 1200);
+}
+pollState();
+</script>
+</body>
+</html>
