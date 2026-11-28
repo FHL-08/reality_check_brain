@@ -1,0 +1,520 @@
+{
+  "branch": "main",
+  "commit": "0136311",
+  "rc_engine": {
+    "bolt_to_tray": [
+      {
+        "seed": 0,
+        "instruction": "Set the bolt down in the tray.",
+        "score": 4.14,
+        "doneness": 0.966,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 240,
+        "wall_s": 7.51,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "bolt",
+            "seat": "tray",
+            "doneness": 0.966,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 6.4,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 1,
+        "instruction": "Pick up the washer and put it in the tray.",
+        "score": 108.58,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "quality_limit": "-",
+        "success": true,
+        "steps": 117,
+        "wall_s": 3.92,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "washer",
+            "seat": "tray",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.0,
+            "quality": 1.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 2,
+        "instruction": "Place the bolt in the tray.",
+        "score": 105.29,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "quality_limit": "-",
+        "success": true,
+        "steps": 147,
+        "wall_s": 4.54,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "bolt",
+            "seat": "tray",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.0,
+            "quality": 1.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 3,
+        "instruction": "Put the washer in the tray.",
+        "score": 0.0,
+        "doneness": 0.0,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 240,
+        "wall_s": 6.61,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "washer",
+            "seat": "tray",
+            "doneness": 0.0,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 387.8,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 4,
+        "instruction": "Drop the bolt into the tray.",
+        "score": 103.98,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "quality_limit": "-",
+        "success": true,
+        "steps": 161,
+        "wall_s": 4.7,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "bolt",
+            "seat": "tray",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.0,
+            "quality": 1.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 5,
+        "instruction": "Move the washer to the tray.",
+        "score": 108.34,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "quality_limit": "-",
+        "success": true,
+        "steps": 119,
+        "wall_s": 3.59,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "washer",
+            "seat": "tray",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.0,
+            "quality": 1.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      }
+    ],
+    "bolt_and_nut_to_fixture": [
+      {
+        "seed": 0,
+        "instruction": "Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.",
+        "score": 9.32,
+        "doneness": 0.926,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 480,
+        "wall_s": 15.65,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 0.851,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 48.6,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 2.6,
+            "quality": 0.362,
+            "quality_limit": "nut_m30 position",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 1,
+        "instruction": "Place the nut in the hex pocket that matches its size and the smaller bolt in the hole that matches its size.",
+        "score": 3.62,
+        "doneness": 0.844,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 480,
+        "wall_s": 15.16,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 0.753,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 35.7,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 0.935,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 13.5,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 2,
+        "instruction": "Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.",
+        "score": 1.32,
+        "doneness": 0.307,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 480,
+        "wall_s": 14.96,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 0.614,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 109.3,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 0.0,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 208.9,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 3,
+        "instruction": "Put the smaller bolt in the hole that matches its size and the nut in the hex pocket that matches its size.",
+        "score": 2.05,
+        "doneness": 0.478,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 480,
+        "wall_s": 13.5,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 0.427,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 88.1,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 0.529,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 104.5,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 4,
+        "instruction": "Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.",
+        "score": 78.3,
+        "doneness": 1.0,
+        "quality": 0.349,
+        "quality_limit": "nut_m30 flat alignment",
+        "success": true,
+        "steps": 327,
+        "wall_s": 10.26,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.9,
+            "quality": 0.546,
+            "quality_limit": "bolt_m16x50 position",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.2,
+            "quality": 0.353,
+            "quality_limit": "nut_m30 flat alignment",
+            "wrong_seat": "-"
+          }
+        ]
+      },
+      {
+        "seed": 5,
+        "instruction": "Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.",
+        "score": 7.5,
+        "doneness": 0.5,
+        "quality": 0.0,
+        "quality_limit": "-",
+        "success": false,
+        "steps": 480,
+        "wall_s": 16.35,
+        "speed_scaled": {
+          "tcp_speed": 0,
+          "elbow_speed": 0,
+          "joint_clamp": 0
+        },
+        "decoys_clear": true,
+        "violations": [],
+        "subgoals": [
+          {
+            "part": "small_bolt",
+            "seat": "bore_m16",
+            "doneness": 0.0,
+            "pose_ok": false,
+            "met": false,
+            "dist_mm": 486.1,
+            "quality": 0.0,
+            "quality_limit": "-",
+            "wrong_seat": "-"
+          },
+          {
+            "part": "nut",
+            "seat": "hex_m30",
+            "doneness": 1.0,
+            "pose_ok": true,
+            "met": true,
+            "dist_mm": 0.0,
+            "quality": 0.066,
+            "quality_limit": "nut_m30 flat alignment",
+            "wrong_seat": "-"
+          }
+        ]
+      }
+    ]
+  },
+  "isaac_sim": {
+    "environment": "reality_check_learn_rc_isaac_env",
+    "physics_engine": "isaac_sim_physx_6.2",
+    "zero_cheat_physics": true,
+    "room": "office",
+    "simready_items": [
+      "bolt_m30x100_00",
+      "bolt_m24x70_00",
+      "bolt_m16x50_00",
+      "nut_m36_00",
+      "nut_m30_00",
+      "nut_m24_00",
+      "washer_m33_00",
+      "washer_m16_00",
+      "bolt_m16x50_01"
+    ],
+    "seed": 42,
+    "results": [
+      {
+        "task_id": "bolt_to_fixture",
+        "instruction": "Pick the bolt and insert it into the matching round hole on the fixture.",
+        "steps_executed": 200,
+        "target_z_m": {
+          "bolt_m16x50_00": 0.1108
+        },
+        "eval": {
+          "success": true,
+          "goal_hits": {
+            "bolt_m16x50_00": true
+          },
+          "dists_m": {
+            "bolt_m16x50_00": 0.0004
+          }
+        }
+      },
+      {
+        "task_id": "nut_to_fixture",
+        "instruction": "Pick the hex nut and seat it in the matching hexagonal pocket on the fixture.",
+        "steps_executed": 220,
+        "target_z_m": {
+          "nut_m30_00": 0.2363
+        },
+        "eval": {
+          "success": false,
+          "goal_hits": {
+            "nut_m30_00": false
+          },
+          "dists_m": {
+            "nut_m30_00": 0.0315
+          }
+        }
+      },
+      {
+        "task_id": "bolt_to_tray",
+        "instruction": "Pick up the bolt and place it in the tray.",
+        "steps_executed": 140,
+        "target_z_m": {
+          "bolt_m30x100_00": 0.0269
+        },
+        "eval": {
+          "success": true,
+          "goal_hits": {
+            "bolt_m30x100_00": true
+          },
+          "dists_m": {
+            "bolt_m30x100_00": 0.0722
+          }
+        }
+      }
+    ],
+    "all_passed": false
+  }
+}
