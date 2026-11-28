@@ -30,12 +30,18 @@ from policy.kinematics_safety import (
     CAM_H,
     CAM_W,
     FIXTURE_SEATS_LOCAL,
+    HOME_Q,
     cam_pose_and_fovy,
     project_world_to_cam,
     resolve_weights_dir,
     seat_world_pos,
 )
-from policy.perception import DetectedCandidate, SceneAnalysis
+from policy.perception import (
+    DetectedCandidate,
+    SceneAnalysis,
+    _lab_delta_e,
+    tabletop_mask_for_view,
+)
 
 
 @dataclass
@@ -69,6 +75,81 @@ def render_som_cur_right(cur_right: np.ndarray, candidates: list[DetectedCandida
     return Image.fromarray(img, mode="RGB")
 
 
+SEAT_SHORT: dict[str, str] = {
+    "tray": "T",
+    "bore_m16": "B16",
+    "bore_m24": "B24",
+    "bore_m30": "B30",
+    "hex_m24": "H24",
+    "hex_m30": "H30",
+    "hex_m36": "H36",
+}
+SHORT_TO_SEAT: dict[str, str] = {v: k for k, v in SEAT_SHORT.items()}
+SEAT_LEGEND = "T=tray, B16/B24/B30=small/medium/large round bore, H24/H30/H36=small/medium/large hex pocket"
+GOAL_VIEW_ORDER: tuple[str, ...] = ("right", "left", "wrist")
+_GOAL_VIEW_DESC = {
+    "right": "right exterior camera, same viewpoint as Image 1",
+    "left": "left exterior camera, opposite side of the table",
+    "wrist": "wrist camera looking down at the fixture",
+}
+_CHANGE_COLOR = (255, 0, 255)
+
+
+def _goal_change_contours(
+    goal_img: np.ndarray,
+    cur_img: np.ndarray | None,
+    view: str,
+    q: np.ndarray | None,
+    max_regions: int = 8,
+) -> list[np.ndarray]:
+    """Outline tabletop regions that differ between the current and goal frame of the same camera."""
+    if cur_img is None or cur_img.shape != goal_img.shape:
+        return []
+    de = _lab_delta_e(cv2.GaussianBlur(goal_img, (5, 5), 0), cv2.GaussianBlur(cur_img, (5, 5), 0))
+    mask = (de > 22.0).astype(np.uint8) * 255
+    h, w = goal_img.shape[:2]
+    try:
+        mask &= tabletop_mask_for_view(view, q=q if q is not None else HOME_Q, w=w, h=h)
+    except (ValueError, AssertionError, cv2.error) as exc:
+        print(f"[local_vlm] tabletop mask unavailable for goal.{view} ({exc})", flush=True)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cnts = [c for c in cnts if cv2.contourArea(c) >= 80.0]
+    cnts.sort(key=cv2.contourArea, reverse=True)
+    return cnts[:max_regions]
+
+
+def render_goal_view(
+    goal_img: np.ndarray,
+    view: str,
+    fixture_pose: tuple[float, float, float],
+    cur_img: np.ndarray | None = None,
+    q: np.ndarray | None = None,
+) -> Image.Image:
+    """Annotate a goal frame with projected fixture seat labels and outlines of what changed vs. the current frame."""
+    img = goal_img.copy()
+    h, w = img.shape[:2]
+    cnts = _goal_change_contours(goal_img, cur_img, view, q)
+    if cnts:
+        cv2.drawContours(img, cnts, -1, _CHANGE_COLOR, 2, cv2.LINE_AA)
+    fx, fy, fyaw = fixture_pose
+    if view not in GOAL_VIEW_ORDER:
+        return Image.fromarray(img, mode="RGB")
+    p_cam, R_cam, fovy = cam_pose_and_fovy(view, q=q if q is not None else HOME_Q)
+    pts_w = np.array([seat_world_pos(fx, fy, fyaw, sid) for sid in ALL_SEAT_IDS], dtype=np.float64)
+    in_front = (-((pts_w - p_cam) @ R_cam)[:, 2]) > 0.05
+    uvs = project_world_to_cam(pts_w, p_cam, R_cam, fovy, w=w, h=h)
+    for sid, (u, v), ok in zip(ALL_SEAT_IDS, uvs, in_front):
+        ui, vi = round(float(u)), round(float(v))
+        if ok and 10 <= ui < w - 10 and 10 <= vi < h - 10:
+            short = SEAT_SHORT.get(sid, sid)
+            cv2.circle(img, (ui, vi), 4, (255, 70, 70), -1)
+            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 3, cv2.LINE_AA)
+            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (20, 20, 20), 1, cv2.LINE_AA)
+    return Image.fromarray(img, mode="RGB")
+
+
 def render_som_goal_seats(
     goal_right: np.ndarray,
     fx: float,
@@ -76,30 +157,151 @@ def render_som_goal_seats(
     fyaw: float,
 ) -> Image.Image:
     """Annotate all 7 fixture seat IDs directly on `goal.right` so the VLM names exact seat IDs."""
-    img = goal_right.copy()
-    p_cam, R_cam, fovy = cam_pose_and_fovy("right")
-    pts_w = np.array([seat_world_pos(fx, fy, fyaw, sid) for sid in ALL_SEAT_IDS], dtype=np.float64)
-    uvs = project_world_to_cam(pts_w, p_cam, R_cam, fovy, w=CAM_W, h=CAM_H)
-    for sid, (u, v) in zip(ALL_SEAT_IDS, uvs):
-        ui, vi = int(round(u)), int(round(v))
-        if 10 <= ui < CAM_W - 10 and 10 <= vi < CAM_H - 10:
-            cv2.circle(img, (ui, vi), 4, (255, 70, 70), -1)
-            short = sid.replace("bore_", "B").replace("hex_", "H").replace("tray", "T")
-            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (20, 20, 20), 1, cv2.LINE_AA)
-    return Image.fromarray(img, mode="RGB")
+    return render_goal_view(goal_right, "right", (fx, fy, fyaw))
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    text = text.strip()
+    """Parse the VLM JSON reply; salvage complete step objects if the reply was truncated or malformed."""
+    text = re.sub(r"```(?:json)?", "", text.strip())
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    steps: list[dict[str, Any]] = []
+    for frag in re.findall(r"\{[^{}]*\}", text):
+        try:
+            o = json.loads(frag)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(o, dict) and "part_mark" in o:
+            steps.append(o)
+    return {"steps": steps} if steps else None
+
+
+_PART_KINDS = ("bolt", "nut", "washer")
+_DEST_RE = re.compile(r"\b(?:hole|bore|pocket|tray|table|fixture|slot|seat|shank)\b")
+_SEQ_SPLIT_RE = re.compile(
+    r"\s*(?:[.;]|,?\s*\b(?:and\s+then|then|after\s+that|afterwards|next|finally|lastly|followed\s+by)\b)\s*"
+)
+
+
+def _split_instruction_clauses(instruction: str) -> list[str]:
+    """Split a compound instruction into ordered single-action sub-instructions (execution order)."""
+    inst = instruction.strip().lower()
+    if not inst:
+        return []
+    inst = _reorder_clauses_chronological(inst.rstrip(". "))
+    out: list[str] = []
+    for part in _SEQ_SPLIT_RE.split(inst):
+        part = re.sub(r"^(?:first(?:ly)?|and|then|,)\s+", "", part.strip(" ,")).strip(" ,")
+        if not part:
+            continue
+        sub = [x.strip(" ,") for x in re.split(r",?\s+\band\b\s+", part) if x.strip(" ,")]
+        if len(sub) > 1 and all(_DEST_RE.search(x) for x in sub):
+            out.extend(sub)
+        else:
+            out.append(part)
+    return out or [instruction.strip()]
+
+
+def _size_from_text(text: str, target_type: str | None) -> str | None:
+    if re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter)\b", text):
+        return "small"
+    if re.search(r"\b(?:large|larger|largest|big|bigger|biggest|long|longer)\b", text):
+        return "large"
+    if re.search(r"\b(?:medium|middle|mid-sized)\b", text):
+        return "medium"
+    mm = re.search(r"\bm(16|24|30|36)\b", text)
+    if mm:
+        n = int(mm.group(1))
+        if target_type == "hex_pocket":
+            return {24: "small", 30: "medium", 36: "large"}.get(n)
+        return {16: "small", 24: "medium", 30: "large"}.get(n)
+    return None
+
+
+def _clause_expectations(clause: str) -> dict[str, str]:
+    """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
+    c = _strip_negated_clauses(clause.lower())
+    exp: dict[str, str] = {}
+    first = re.search(r"\b(bolt|nut|washer)s?\b", c)
+    if first:
+        exp["kind"] = first.group(1)
+    kind = exp.get("kind")
+    ttype: str | None = None
+    if kind == "washer":
+        if re.search(r"\b(?:hole|bore)\b", c):
+            ttype = "washer_on_bore"
+        elif re.search(r"\b(?:bolt|shank)\b", c[first.end():] if first else c):
+            ttype = "washer_on_bolt"
+        elif "tray" in c:
+            ttype = "tray"
+    elif re.search(r"\b(?:hex\s+pocket|pocket|hexagonal)\b", c):
+        ttype = "hex_pocket"
+    elif re.search(r"\b(?:hole|bore)\b", c):
+        ttype = "bore"
+    elif "tray" in c:
+        ttype = "tray"
+    if ttype:
+        exp["target_type"] = ttype
+    sz = _size_from_text(c, ttype)
+    if sz:
+        exp["size"] = sz
+    return exp
+
+
+def _candidate_geom_kind(c: DetectedCandidate) -> str:
+    if c.est_kind in _PART_KINDS:
+        return c.est_kind
+    if c.is_tall or c.aspect >= 1.55:
+        return "bolt"
+    return "nut_or_washer"
+
+
+def _kind_conflict(c: DetectedCandidate, kind: str | None) -> bool:
+    """True when the 3D geometry of a candidate clearly contradicts the requested part kind."""
+    if kind not in _PART_KINDS:
+        return False
+    g = _candidate_geom_kind(c)
+    if kind == "bolt":
+        return g != "bolt" and not c.is_tall and c.aspect < 1.4
+    if g == "bolt":
+        return True
+    return (kind == "nut" and g == "washer") or (kind == "washer" and g == "nut")
+
+
+def _describe_candidate(c: DetectedCandidate) -> str:
+    g = _candidate_geom_kind(c)
+    look = {
+        "bolt": "elongated, bolt-like",
+        "nut": "compact hex, nut-like",
+        "washer": "thin flat ring, washer-like",
+    }.get(g, "compact, nut or washer")
+    extra = f"; currently seated in {SEAT_SHORT.get(c.from_seat_id, c.from_seat_id)}" if c.from_seat_id else ""
+    return (
+        f"[{c.mark_id}] {look}{' (standing upright)' if c.is_tall else ''}; size~{c.est_size_m * 1000:.0f}mm, "
+        f"height~{c.est_height_m * 1000:.0f}mm; {c.dist_to_tray * 100:.0f}cm from tray, "
+        f"{c.dist_to_robot * 100:.0f}cm from robot{extra}"
+    )
+
+
+_TARGET_FOR_KIND = {"bolt": ("bore", "tray", "table"), "nut": ("hex_pocket", "tray", "table"),
+                    "washer": ("washer_on_bore", "washer_on_bolt", "tray", "table")}
+_SEAT_TARGETS = {"T": ("tray",), "B": ("bore", "washer_on_bore"), "H": ("hex_pocket",)}
+_SIZE_OF_SHORT = {"16": "small", "24": "medium", "30": "large"}
+_SIZE_OF_HEX = {"24": "small", "30": "medium", "36": "large"}
+
+
+def _seat_label_size(short: str) -> str | None:
+    if short.startswith("B"):
+        return _SIZE_OF_SHORT.get(short[1:])
+    if short.startswith("H"):
+        return _SIZE_OF_HEX.get(short[1:])
+    return None
 
 
 def _wants_standing_bolt_goal(instruction: str) -> bool:
@@ -271,116 +473,235 @@ class LocalVLMReasoner:
             self.is_neural_vlm = False
             print(f"[local_vlm] offline VLM load fallback ({exc}); using multi-view geometric goal composer", flush=True)
 
+    def _build_vlm_messages(
+        self,
+        cur_imgs: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
+        analysis: SceneAnalysis,
+        instruction: str,
+        clauses: list[str],
+    ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
+        """Interleave every image with its own caption so Qwen3-VL knows exactly which view/state it is looking at."""
+        content: list[dict[str, Any]] = []
+        images: list[Image.Image] = []
+
+        def _add(caption: str, img: Image.Image) -> None:
+            content.append({"type": "text", "text": caption})
+            content.append({"type": "image", "image": img})
+            images.append(img)
+
+        _add(
+            f"Image 1 - CURRENT scene, right camera. Every movable part has a numbered box [1]..[{len(analysis.candidates)}].",
+            render_som_cur_right(cur_imgs["right"], analysis.candidates),
+        )
+        for view in GOAL_VIEW_ORDER:
+            if view not in goal_imgs:
+                continue
+            _add(
+                f"Image {len(images) + 1} - GOAL scene (desired final state), {_GOAL_VIEW_DESC[view]}. "
+                f"Fixture seats are labelled ({SEAT_LEGEND}); magenta outlines mark what changed vs. the current scene.",
+                render_goal_view(goal_imgs[view], view, analysis.fixture_pose, cur_imgs.get(view), HOME_Q),
+            )
+        n_goal = len(images) - 1
+
+        cand_lines = "\n".join(_describe_candidate(c) for c in analysis.candidates) or "(none detected)"
+        clause_lines = "\n".join(f"{i}. {c}" for i, c in enumerate(clauses, start=1))
+        cv_seen: list[str] = []
+        for e in analysis.goal_seats:
+            if e.score >= 0.85:
+                lbl = "washer on standing bolt (table)" if e.kind == "washer_on_bolt" else SEAT_SHORT.get(e.seat_id, e.seat_id)
+                if lbl not in cv_seen:
+                    cv_seen.append(lbl)
+        goal_refs = f"Images 2-{n_goal + 1}" if n_goal > 1 else "Image 2"
+        content.append(
+            {
+                "type": "text",
+                "text": (
+                    f"Instruction: {instruction}\n"
+                    f"Sub-instructions in execution order:\n{clause_lines}\n"
+                    f"Movable parts in Image 1:\n{cand_lines}\n"
+                    f"Geometric check found these seats filled in the goal: [{', '.join(cv_seen) or 'unknown'}].\n"
+                    "Task: for every part that must move, look at the goal images to see WHERE that part ends up "
+                    "(which labelled seat or tray, and its pose), then output one step per moved part in execution order.\n"
+                    "For each step: first copy which sub-instruction it serves, then name the part kind that sub-instruction "
+                    "talks about, then pick the mark [k] in Image 1 whose shape matches that kind and size, then the seat "
+                    f"label where {goal_refs} show it."
+                ),
+            }
+        )
+        system = (
+            "You are the perception planner of a UR12e robot arm on a tabletop with a cyan fixture "
+            "(round bores, hex pockets, a tray) and loose bolts, nuts and washers.\n"
+            "The GOAL images are the ground truth for where each part must end up; the instruction tells you which "
+            "parts, their order, and which parts to leave alone. Use both: never plan a placement that the goal images "
+            "contradict, and never skip a part that visibly moved into a seat in the goal images.\n"
+            "Keep parts separate: a bolt is elongated, a nut is a compact hexagon, a washer is a thin flat ring. Never "
+            "assign one sub-instruction's part or seat to another, and never use the same mark twice.\n"
+            "Rules:\n"
+            "- target_type: 'bore' = bolt in a round hole, 'hex_pocket' = nut in a hex pocket, 'washer_on_bore' = washer "
+            "over a round hole, 'washer_on_bolt' = washer around a standing bolt shank, 'tray' = fixture tray, "
+            "'table' = elsewhere on the table.\n"
+            "- goal_seat: the seat label from the goal images (T, B16, B24, B30, H24, H30, H36), 'TABLE', or 'NONE'.\n"
+            "- size: small/medium/large of the destination seat, or 'any'.\n"
+            "- 'nearest/closest to the tray' = smallest distance from tray; 'nearest/closest to the robot' = smallest "
+            "distance from robot.\n"
+            "- Negations ('leave X out', 'keep Y empty', 'do not', 'only'): exclude those parts/seats and list "
+            "untouched marks in ignored_marks.\n"
+            "- goal_pose='standing' ONLY when a bolt must stand upright on its head (shank up); otherwise 'default'.\n"
+            "Return ONLY compact JSON, no markdown:\n"
+            '{"steps": [{"clause": <int>, "kind": "bolt"|"nut"|"washer", "part_mark": <int>, '
+            '"target_type": "bore"|"hex_pocket"|"tray"|"washer_on_bore"|"washer_on_bolt"|"table", '
+            '"goal_seat": "<label>", "size": "small"|"medium"|"large"|"any", "goal_pose": "default"|"standing"}], '
+            '"ignored_marks": [<int>]}'
+        )
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": system}]},
+            {"role": "user", "content": content},
+        ]
+        return messages, images
+
+    @staticmethod
+    def _clean_vlm_steps(parsed: dict[str, Any], analysis: SceneAnalysis, n_clauses: int) -> list[dict[str, Any]]:
+        valid_marks = {c.mark_id for c in analysis.candidates}
+        valid_types = {"bore", "hex_pocket", "tray", "washer_on_bore", "washer_on_bolt", "table"}
+        steps_clean: list[dict[str, Any]] = []
+        for item in parsed.get("steps") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                mk = int(item.get("part_mark", -1))
+            except (TypeError, ValueError):
+                mk = -1
+            try:
+                clause = int(item.get("clause", 0))
+            except (TypeError, ValueError):
+                clause = 0
+            ttype = str(item.get("target_type", item.get("seat", ""))).strip().lower()
+            seat_lbl = str(item.get("goal_seat", "")).strip().upper().replace("BORE_M", "B").replace("HEX_M", "H")
+            if seat_lbl == "TRAY":
+                seat_lbl = "T"
+            if ttype.startswith("bore_"):
+                ttype = "bore"
+            elif ttype.startswith("hex_"):
+                ttype = "hex_pocket"
+            elif ttype in ("washer_on_hole", "washer_on_bore_hole"):
+                ttype = "washer_on_bore"
+            elif ttype.upper() in SHORT_TO_SEAT:
+                seat_lbl = seat_lbl or ttype.upper()
+                ttype = _SEAT_TARGETS[ttype.upper()[0]][0]
+            gpose = str(item.get("goal_pose", "default")).strip().lower()
+            if gpose not in ("default", "standing"):
+                gpose = "default"
+            if mk in valid_marks and ttype in valid_types:
+                steps_clean.append(
+                    {
+                        "part_mark": mk,
+                        "kind": str(item.get("kind", "unknown")).strip().lower(),
+                        "target_type": ttype,
+                        "size": str(item.get("size", "any")).strip().lower(),
+                        "goal_pose": gpose,
+                        "goal_seat": seat_lbl if seat_lbl in SHORT_TO_SEAT else None,
+                        "clause": clause if 1 <= clause <= n_clauses else 0,
+                    }
+                )
+        return steps_clean
+
+    def _reconcile_vlm_steps(
+        self,
+        steps: list[dict[str, Any]],
+        analysis: SceneAnalysis,
+        clauses: list[str],
+        inst_low: str,
+    ) -> list[dict[str, Any]]:
+        """Bind each VLM step to its sub-instruction and to a geometrically consistent, unused part mark."""
+        cand_by_mark = {c.mark_id: c for c in analysis.candidates}
+        used: set[int] = set()
+        out: list[dict[str, Any]] = []
+        for st in steps:
+            st = dict(st)
+            exp = _clause_expectations(clauses[st["clause"] - 1]) if st.get("clause") else {}
+            want_kind = exp.get("kind") or (st["kind"] if st["kind"] in _PART_KINDS else None)
+            ttype = st["target_type"]
+            if exp.get("target_type") and exp["target_type"] != ttype:
+                print(f"[local_vlm] step target {ttype} -> {exp['target_type']} (from sub-instruction)", flush=True)
+                ttype = exp["target_type"]
+            elif want_kind and ttype not in _TARGET_FOR_KIND[want_kind]:
+                ttype = _TARGET_FOR_KIND[want_kind][0]
+            st["target_type"] = ttype
+            if exp.get("size"):
+                st["size"] = exp["size"]
+            seat_lbl = st.get("goal_seat")
+            if seat_lbl and ttype not in _SEAT_TARGETS.get(seat_lbl[0], ()):
+                seat_lbl = None
+            lbl_size = _seat_label_size(seat_lbl) if seat_lbl else None
+            if seat_lbl and exp.get("size") and lbl_size and lbl_size != exp["size"]:
+                seat_lbl = None
+            elif lbl_size and st["size"] not in ("small", "medium", "large"):
+                st["size"] = lbl_size
+            st["goal_seat"] = seat_lbl
+            if want_kind:
+                st["kind"] = want_kind
+
+            mk = st["part_mark"]
+            c = cand_by_mark.get(mk)
+            if c is None or mk in used or _kind_conflict(c, want_kind):
+                alts = [x for x in analysis.candidates if x.mark_id not in used and x.mark_id != mk]
+                if want_kind:
+                    alts = [x for x in alts if not _kind_conflict(x, want_kind)]
+                    exact = [x for x in alts if _candidate_geom_kind(x) == want_kind]
+                    alts = exact or alts
+                if alts:
+                    seat_sid = SHORT_TO_SEAT.get(seat_lbl or "", "tray")
+                    seat_kind = {"bore": "hole_vertical", "hex_pocket": "hex_pocket", "washer_on_bore": "washer_on_hole",
+                                 "washer_on_bolt": "washer_on_bolt"}.get(ttype, "tray")
+                    best, _ = self._pick_best_candidate_for_seat(alts, seat_sid, seat_kind, inst_low)
+                    print(f"[local_vlm] remapped step mark [{mk}] -> [{best.mark_id}] to match '{want_kind}'", flush=True)
+                    st["part_mark"] = best.mark_id
+                elif mk in used or c is None:
+                    print(f"[local_vlm] dropped step reusing mark [{mk}]", flush=True)
+                    continue
+            used.add(st["part_mark"])
+            out.append(st)
+        return out
+
     def _query_neural_vlm(
         self,
-        cur_right: np.ndarray,
-        goal_right: np.ndarray,
-        goal_wrist: np.ndarray,
+        cur_imgs: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
         analysis: SceneAnalysis,
         instruction: str,
     ) -> list[dict[str, Any]] | None:
         if not self.is_neural_vlm or self.model is None or self.processor is None:
             return None
+        if "right" not in cur_imgs or "right" not in goal_imgs or not analysis.candidates:
+            return None
 
-        som_cur = render_som_cur_right(cur_right, analysis.candidates)
-        goal_r_pil = Image.fromarray(goal_right, mode="RGB")
-
-        cand_desc = ", ".join(
-            f"[{c.mark_id}](xy=({c.pos_world[0]:.2f},{c.pos_world[1]:.2f}),size={int(round(c.est_size_m * 1000))}mm,"
-            f"height={int(round(c.est_height_m * 1000))}mm,"
-            f"d_tray={int(round(c.dist_to_tray * 100))}cm,d_robot={int(round(c.dist_to_robot * 100))}cm,"
-            f"aspect={c.aspect:.1f},tall={c.is_tall}"
-            + (f",from={c.from_seat_id})" if c.from_seat_id else ")")
-            for c in analysis.candidates
-        )
-        # Tell Qwen3-VL ALL 3D-CV-detected filled targets (with exact size category so multi-bore/multi-nut tasks ground cleanly!)
-        _sz_label = {
-            "bore_m16": "small bore",
-            "bore_m24": "medium bore",
-            "bore_m30": "large bore",
-            "hex_m24": "small hex_pocket",
-            "hex_m30": "medium hex_pocket",
-            "hex_m36": "large hex_pocket",
-            "tray": "tray",
-            "table_target": "washer_on_bolt",
-        }
-        cv_types: list[str] = []
-        for e in analysis.goal_seats:
-            if e.score >= 0.85:
-                tname = "washer_on_bolt" if e.kind == "washer_on_bolt" else _sz_label.get(e.seat_id, e.kind)
-                if tname not in cv_types:
-                    cv_types.append(tname)
-        cv_type_str = ", ".join(cv_types) if cv_types else "unknown"
-        prompt = (
-            "You are a robotic manipulation planner for a UR12e fastener tabletop cell.\n"
-            f"Instruction: {instruction}\n"
-            f"Detected moving parts marked on Image 1 (current view): {cand_desc}\n"
-            f"3D multi-view CV observed filled destination targets in Image 2 (goal state): [{cv_type_str}].\n"
-            "Identify EVERY part that must be moved in the exact EXECUTION order required by the instruction.\n"
-            "Return ONLY valid JSON matching:\n"
-            '{"steps": [{"part_mark": <int>, "kind": "bolt"|"nut"|"washer", "target_type": "bore"|"hex_pocket"|"tray"|"washer_on_bore"|"washer_on_bolt"|"table", "size": "small"|"medium"|"large"|"any", "goal_pose": "default"|"standing"}]}\n'
-            "Rules:\n"
-            "- Match each moving part's size (mm) to the matching destination size (small/medium/large).\n"
-            "- Honor spatial referents: 'nearest/closest to the tray' = smallest d_tray; 'nearest/closest to the robot' = smallest d_robot.\n"
-            "- Honor ALL chronological order phrasing ('after A, B'; 'B after A'; 'before B, A'; 'B, but first A'; 'finally B') by outputting steps in EXECUTION order.\n"
-            "- Honor negations/decoys ('leave X out', 'keep Y empty', 'only ...'): EXCLUDE negated parts or seats.\n"
-            "- Use target_type='bore' for a bolt in a round hole; 'hex_pocket' for a nut in a hex pocket; 'washer_on_bore' for a washer over a round hole; 'washer_on_bolt' for a washer around a standing bolt shank; 'tray' for the fixture tray.\n"
-            "- Set goal_pose='standing' ONLY when a bolt must stand upright on its head (shank UP) in the tray/table; otherwise 'default'."
-        )
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": som_cur},
-                    {"type": "image", "image": goal_r_pil},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ]
+        clauses = _split_instruction_clauses(instruction)
+        messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction, clauses)
+        n_steps = max(len(analysis.candidates), len(clauses), 1)
+        max_new = min(640, 128 + 72 * n_steps)
         try:
             text_in = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
             inputs = self.processor(
                 text=[text_in],
-                images=[som_cur, goal_r_pil],
+                images=images,
                 padding=True,
                 return_tensors="pt",
             ).to(self.model.device)
             with torch.inference_mode():
-                out_ids = self.model.generate(**inputs, max_new_tokens=180, do_sample=False)
+                out_ids = self.model.generate(**inputs, max_new_tokens=max_new, do_sample=False)
             gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
             raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             parsed = _extract_json_object(raw_text)
-            if parsed and isinstance(parsed.get("steps"), list):
-                valid_marks = {c.mark_id for c in analysis.candidates}
-                valid_types = {"bore", "hex_pocket", "tray", "washer_on_bore", "washer_on_bolt", "table"}
-                steps_clean = []
-                for item in parsed["steps"]:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        mk = int(item.get("part_mark", -1))
-                    except (TypeError, ValueError):
-                        mk = -1
-                    ttype = str(item.get("target_type", item.get("seat", ""))).strip().lower()
-                    # Map legacy exact seat IDs cleanly if the model ever emits one
-                    if ttype.startswith("bore_"):
-                        ttype = "bore"
-                    elif ttype.startswith("hex_"):
-                        ttype = "hex_pocket"
-                    kind = str(item.get("kind", "unknown")).strip().lower()
-                    sz = str(item.get("size", "any")).strip().lower()
-                    gpose = str(item.get("goal_pose", "default")).strip().lower()
-                    if gpose not in ("default", "standing"):
-                        gpose = "default"
-                    if mk in valid_marks and ttype in valid_types:
-                        steps_clean.append(
-                            {"part_mark": mk, "kind": kind, "target_type": ttype, "size": sz, "goal_pose": gpose}
-                        )
+            if parsed:
+                steps_clean = self._clean_vlm_steps(parsed, analysis, len(clauses))
+                steps_clean = self._reconcile_vlm_steps(steps_clean, analysis, clauses, instruction.lower())
                 if steps_clean:
-                    print(f"[local_vlm] semantic plan={steps_clean}", flush=True)
+                    print(f"[local_vlm] semantic plan={steps_clean} (clauses={clauses})", flush=True)
                     return steps_clean
+            print(f"[local_vlm] unusable VLM reply: {raw_text[:240]!r}", flush=True)
         except Exception as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -394,8 +715,13 @@ class LocalVLMReasoner:
         analysis: SceneAnalysis,
         used_seat_pairs: set[tuple[str, str]],
         instruction_low: str,
+        pref_seat: str | None = None,
     ) -> tuple[str, np.ndarray, str]:
-        """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats."""
+        """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats.
+
+        `pref_seat` is the seat the VLM read off the labelled goal images; it wins among CV-verified seats of the
+        right kind, and over the default size ordering when CV missed that seat.
+        """
         fx, fy, fyaw = analysis.fixture_pose
         # Desired CV seat kind
         if ttype in ("bore", "washer_on_bore"):
@@ -427,7 +753,16 @@ class LocalVLMReasoner:
             and e.seat_id != "table_target"
             and (out_kind == "tray" or (e.seat_id, out_kind) not in used_seat_pairs)
         ]
+        pref_ok = (
+            pref_seat in FIXTURE_SEATS_LOCAL
+            and FIXTURE_SEATS_LOCAL[pref_seat]["kind"] == cv_kind
+            and (out_kind == "tray" or (pref_seat, out_kind) not in used_seat_pairs)
+        )
         if matches:
+            if pref_ok:
+                hit = next((e for e in matches if e.seat_id == pref_seat), None)
+                if hit is not None:
+                    return hit.seat_id, hit.world_pos.copy(), out_kind
             if len(matches) >= 2 and cv_kind in ("hole_vertical", "hex_pocket"):
                 pref_map = {
                     ("hole_vertical", "small"): "bore_m16",
@@ -465,7 +800,9 @@ class LocalVLMReasoner:
             print(f"[local_vlm] 3D CV override: no {cv_kind} filled, snapped -> {fb.seat_id} ({fb_kind}, score={fb.score:.1f})", flush=True)
             return fb.seat_id, fb.world_pos.copy(), fb_kind
 
-        # 2. Fallback if CV missed a recessed seat: use size hint + instruction cues, skipping already-used pairs
+        # 2. Fallback if CV missed a recessed seat: VLM goal-image seat label, then size hint + instruction cues
+        if pref_ok and cv_kind in ("hole_vertical", "hex_pocket"):
+            return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if cv_kind == "hole_vertical":
             if size_hint == "large" or ("m30" in instruction_low and ("bore_m30", out_kind) not in used_seat_pairs):
                 order = ("bore_m30", "bore_m24", "bore_m16")
@@ -607,7 +944,7 @@ class LocalVLMReasoner:
                 )
 
         # 2. Try local offline Qwen3-VL semantic + ordering plan, grounded STRICTLY to 3D multi-view CV seats!
-        vlm_steps = self._query_neural_vlm(cur_imgs["right"], goal_imgs["right"], goal_imgs["wrist"], analysis, instruction)
+        vlm_steps = self._query_neural_vlm(cur_imgs, goal_imgs, analysis, instruction)
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         inst_seats = _detect_instruction_seat_order(instruction)
         if vlm_steps:
@@ -622,7 +959,12 @@ class LocalVLMReasoner:
                 if wants_wob and ttype in ("table", "tray"):
                     ttype = "washer_on_bolt"
                 sid, spos, out_kind = self._resolve_cv_seat_for_target_type(
-                    ttype, step.get("size", "any"), analysis, used_seat_pairs, inst_low
+                    ttype,
+                    step.get("size", "any"),
+                    analysis,
+                    used_seat_pairs,
+                    inst_low,
+                    pref_seat=SHORT_TO_SEAT.get(step.get("goal_seat") or ""),
                 )
                 used_marks.add(mk)
                 used_seat_pairs.add((sid, out_kind))
