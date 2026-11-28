@@ -50,17 +50,21 @@ This automatically:
 ```
 *(Note: On 8 GB local GPUs, `local_vlm.py` automatically caps GPU memory so `Qwen3-VL-4B` offloads cleanly without OOM; on the judged 96 GB RTX PRO 6000 it stays 100% on GPU and loads in ~0.93 s.)*
 
-### 3. Publish updates to the `submit` branch & submit on EngineExchange
+### 3. Publish updates to all submit branches & submit on EngineExchange
 ```bash
-# After committing edits under submission/ on main:
+# After committing edits under submission/ on main (updates submit, submit-vlm, and submit-novlm):
 ./scripts/publish_submit.sh
 ```
 
-**Current Verified Submission Manifest (EngineExchange):**
+**Verified Submission Branches (all share the same HF repo & revision):**
 - **GitHub Repository:** `https://github.com/FHL-08/reality_check_brain`
-- **Pinned `submit` Ref:** `b059f5b8cd423f86a7db77c12150eb5681b23cd9`
 - **Hugging Face Model:** `https://huggingface.co/azarath-faisal/reality-check-brain-weights`
 - **Pinned HF Revision:** `e24793ca654dcdf438e7cbb9663d5508fd64081e`
+
+| Branch | Pinned Commit SHA | What Runs | Local Public `rc_engine` |
+|---|---|---|---|
+| **`submit-vlm`** *(also `submit`)* | `b059f5b8cd423f86a7db77c12150eb5681b23cd9` | **Full Stack:** Live `Qwen3-VL-4B` + `DepthAnythingV2` + 3D CV + SymSkills + VPP-VC (`V_jnt + V_box + V_sca + V_eca`) | **12/12 (100%)** · mean `91.74` · `0` stops |
+| **`submit-novlm`** | `b6d4cf0e216f46db2b5bf2d9c29e23b6cfad73b6` | **Fast No-VLM:** 3D CV + `DepthAnythingV2` + SymSkills + VPP-VC (`V_jnt + V_box + V_sca + V_eca`; skips Qwen3-VL) | **12/12 (100%)** · mean `93.14` · `0` stops |
 
 ---
 
