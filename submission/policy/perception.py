@@ -534,11 +534,11 @@ def detect_source_parts(
 
         # Leaning / standing bolt near fixture -y face (works for M16x50 [~23px], M24x70 [~36px], and M30x100 [~50px]!)
         depth_tall = False
-        if depth_r is not None and h_box >= 20:
+        if depth_r is not None and h_box >= 20 and h_box > int(1.05 * w_box):
             d_top = float(np.median(depth_r[max(0, y0) : min(CAM_H, y0 + max(4, h_box // 4)), x0 : x0 + w_box]))
             d_bot = float(np.median(depth_r[max(0, y0 + (3 * h_box) // 4) : min(CAM_H, y0 + h_box), x0 : x0 + w_box]))
-            depth_tall = (d_top - d_bot) > 0.045
-        is_tall = ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22)) or (depth_tall and dist_fix < 0.25)
+            depth_tall = (d_top - d_bot) > 0.065
+        is_tall = ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22)) or (depth_tall and dist_fix < 0.24)
 
         # Reject dim blobs whose tabletop intersection lies INSIDE the solid cyan fixture footprint
         # (bright `mean_de >= 65` leaning bolts leaning right against the fixture wall are preserved!)
