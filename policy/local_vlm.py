@@ -46,10 +46,11 @@ class PlannedPlacement:
     est_kind: str  # "bolt" | "nut" | "washer" | "unknown"
     seat_id: str
     seat_pos: np.ndarray
-    seat_kind: str  # "tray" | "hole_vertical" | "hex_pocket" | "washer_on_hole"
+    seat_kind: str  # "tray" | "hole_vertical" | "hex_pocket" | "washer_on_hole" | "washer_on_bolt"
     fixture_yaw: float
     is_blocker_clear: bool = False
     from_seat_id: str | None = None
+    goal_pose: str = "default"  # "default" | "standing" (bolt upright on head, shank up)
 
 
 def render_som_cur_right(cur_right: np.ndarray, candidates: list[DetectedCandidate]) -> Image.Image:
@@ -101,32 +102,115 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _detect_instruction_seat_order(instruction: str) -> list[str]:
-    """Extract seat kinds/IDs in the exact chronological order mentioned in `instruction`."""
+def _wants_standing_bolt_goal(instruction: str) -> bool:
+    """Detect instructions asking to stand a bolt upright on its head (shank pointing UP)."""
     inst = instruction.lower()
-    mentions: list[tuple[int, str]] = []
+    return any(
+        kw in inst
+        for kw in (
+            "stand it upright",
+            "stand the bolt",
+            "upright on its head",
+            "on its head",
+            "standing on its head",
+            "head down",
+            "shank up",
+        )
+    )
 
-    # Check explicit ordered clauses ("first ... then ...", "and then ...")
-    patterns = [
-        (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nut|pocket)", "hex_m36"),
-        (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nut|pocket)", "hex_m24"),
-        (r"\b(?:hex\s+pocket|hexagonal\s+pocket|pocket|nut)\b", "hex_m30"),
-        (r"\b(?:smaller|shorter|small|m16)\s+(?:of\s+the\s+two\s+)?(?:bolt|hole|bore)", "bore_m16"),
-        (r"\b(?:m24|medium)\s+(?:bolt|hole|bore)", "bore_m24"),
-        (r"\b(?:m30|larger|longer|big|biggest)\s+(?:bolt|hole|bore)", "bore_m30"),
-        (r"\b(?:round\s+hole|hole|bore)\b", "bore_m16"),
-        (r"\btray\b", "tray"),
+
+def _wants_washer_on_bolt(instruction: str) -> bool:
+    """Detect instructions asking to stack/place a washer onto a standing bolt on the table."""
+    inst = instruction.lower()
+    if "washer" not in inst:
+        return False
+    if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
+        return False
+    return any(kw in inst for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt"))
+
+
+def _strip_negated_clauses(inst: str) -> str:
+    """Remove negated / decoy exclusion clauses (`leave X out`, `keep Y empty`, `do not ...`) before parsing goals."""
+    cleaned = re.sub(
+        r"\b(?:leave|keep)\s+[^.,;]{1,45}\b(?:out|empty|alone|untouched|on the table)\b",
+        " ",
+        inst,
+    )
+    cleaned = re.sub(r"\b(?:do\s+not|don'?t|never)\s+[^.,;]{1,50}", " ", cleaned)
+    return cleaned
+
+
+def _reorder_clauses_chronological(inst: str) -> str:
+    """Normalize reverse-order English (`B after A`, `before B, do A`, `B, but first A`) into execution order."""
+    # Pattern: "<B>, but first <A>" -> "<A>, then <B>"
+    m = re.match(r"^\s*(.+?)[,;]\s*but\s+first\s+(.+)$", inst)
+    if m:
+        return f"{m.group(2).strip()}, then {m.group(1).strip()}"
+    # Pattern: "before <B>, <A>" -> "<A>, then <B>"
+    m = re.match(r"^\s*before\s+(.+?)[,;]\s+(.+)$", inst)
+    if m:
+        return f"{m.group(2).strip()}, then {m.group(1).strip()}"
+    # Pattern: "<B> after <A>" (when `after` is NOT at the start of the sentence)
+    m = re.match(r"^\s*(.+?)\s+after\s+(.+)$", inst)
+    if m and not m.group(1).strip().startswith(("first", "after")):
+        return f"{m.group(2).strip()}, then {m.group(1).strip()}"
+    return inst
+
+
+def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
+    """Extract ordered `(seat_id_or_tag, out_kind)` targets in the exact chronological order mentioned in `instruction`.
+
+    Handles negation (`leave ... out`, `keep ... empty`), reverse-order clauses (`after`, `before`, `but first`),
+    and deduplicates by specific `(seat_id, out_kind)` so multi-bolt, multi-nut, and stacked goals all stay intact!
+    """
+    inst = _reorder_clauses_chronological(_strip_negated_clauses(instruction.lower()))
+    if _wants_washer_on_bolt(inst):
+        return [("table_target", "washer_on_bolt")]
+    # Strip source-referent phrases (`nearest/closest to the tray|robot|fixture`) BEFORE matching destination seats!
+    inst_dest = re.sub(r"\b(?:nearest|closest)\s+(?:to\s+)?(?:the\s+)?(?:tray|robot|fixture|base)\b", " ", inst)
+
+    mentions: list[tuple[int, str, str]] = []
+    # Explicit washer-over-hole stack ("washer ... over/on ... hole/bore")
+    m_wh = re.search(r"\bwasher\b.{0,45}\b(?:largest|big|m30|medium|m24|small|m16|round)?\s*(?:round\s+)?(?:hole|bore)\b", inst_dest)
+    if m_wh:
+        seg = m_wh.group(0)
+        wsid = "bore_m30" if any(k in seg for k in ("largest", "big", "m30")) else ("bore_m24" if any(k in seg for k in ("medium", "m24")) else "bore_m16")
+        mentions.append((m_wh.start(), wsid, "washer_on_hole"))
+
+    patterns: list[tuple[str, str, str]] = [
+        (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m36", "hex_pocket"),
+        (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m24", "hex_pocket"),
+        (r"\b(?:m30|medium)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m30", "hex_pocket"),
+        (r"\b(?:smaller|shorter|small|m16)\s+(?:of\s+the\s+two\s+)?(?:bolt|hole|bore)\b", "bore_m16", "hole_vertical"),
+        (r"\b(?:m24|medium|middle)\s+(?:bolt|hole|bore)\b", "bore_m24", "hole_vertical"),
+        (r"\b(?:m30|larger|longer|big|biggest|largest)\s+(?:bolt|hole|bore)\b", "bore_m30", "hole_vertical"),
+        (r"\btray\b", "tray", "tray"),
     ]
-    seen_kinds: set[str] = set()
-    for pat, sid in patterns:
-        m = re.search(pat, inst)
+    seen_pairs: set[tuple[str, str]] = {(s, k) for _, s, k in mentions}
+    has_wh = any(k == "washer_on_hole" for _, _, k in mentions)
+    for pat, sid, kind in patterns:
+        if has_wh and kind == "hole_vertical" and "bolt" not in inst_dest:
+            continue
+        m = re.search(pat, inst_dest)
+        if m and (sid, kind) not in seen_pairs:
+            mentions.append((m.start(), sid, kind))
+            seen_pairs.add((sid, kind))
+
+    # Generic single-mention fallbacks ONLY if no sized mention of that kind already matched
+    if not any(k == "hex_pocket" for _, _, k in mentions):
+        m = re.search(r"\b(?:hex\s+pocket|hexagonal\s+pocket|pocket)\b", inst_dest)
         if m:
-            kind = FIXTURE_SEATS_LOCAL[sid]["kind"]
-            if kind not in seen_kinds:
-                mentions.append((m.start(), sid))
-                seen_kinds.add(kind)
+            mentions.append((m.start(), "hex_m30", "hex_pocket"))
+    if not any(k == "hole_vertical" for _, _, k in mentions):
+        if (not has_wh) or ("bolt" in inst_dest):
+            m = re.search(r"\b(?:insert\s+the\s+bolt|bolt\s+through|round\s+hole|hole|bore)\b", inst_dest)
+            if m:
+                # If washer_on_hole already picked a bore (e.g. bore_m30), share that bore for the bolt!
+                wh_sid = next((s for _, s, k in mentions if k == "washer_on_hole"), "bore_m16")
+                mentions.append((m.start(), wh_sid, "hole_vertical"))
+
     mentions.sort(key=lambda x: x[0])
-    return [sid for _, sid in mentions]
+    return [(sid, kind) for _, sid, kind in mentions]
 
 
 class LocalVLMReasoner:
@@ -202,15 +286,28 @@ class LocalVLMReasoner:
         goal_r_pil = Image.fromarray(goal_right, mode="RGB")
 
         cand_desc = ", ".join(
-            f"[{c.mark_id}](xy=({c.pos_world[0]:.2f},{c.pos_world[1]:.2f}),area={c.area_px},aspect={c.aspect:.1f},tall={c.is_tall}"
+            f"[{c.mark_id}](xy=({c.pos_world[0]:.2f},{c.pos_world[1]:.2f}),size={int(round(c.est_size_m * 1000))}mm,"
+            f"height={int(round(c.est_height_m * 1000))}mm,"
+            f"d_tray={int(round(c.dist_to_tray * 100))}cm,d_robot={int(round(c.dist_to_robot * 100))}cm,"
+            f"aspect={c.aspect:.1f},tall={c.is_tall}"
             + (f",from={c.from_seat_id})" if c.from_seat_id else ")")
             for c in analysis.candidates
         )
-        # Tell Qwen3-VL the 3D-CV-detected filled target CATEGORIES (not noisy B16/B24/B30 dot IDs!)
+        # Tell Qwen3-VL ALL 3D-CV-detected filled targets (with exact size category so multi-bore/multi-nut tasks ground cleanly!)
+        _sz_label = {
+            "bore_m16": "small bore",
+            "bore_m24": "medium bore",
+            "bore_m30": "large bore",
+            "hex_m24": "small hex_pocket",
+            "hex_m30": "medium hex_pocket",
+            "hex_m36": "large hex_pocket",
+            "tray": "tray",
+            "table_target": "washer_on_bolt",
+        }
         cv_types: list[str] = []
         for e in analysis.goal_seats:
-            if e.score >= 1.0:
-                tname = "table" if e.seat_id == "table_target" else ("bore" if e.kind == "hole_vertical" else e.kind)
+            if e.score >= 0.85:
+                tname = "washer_on_bolt" if e.kind == "washer_on_bolt" else _sz_label.get(e.seat_id, e.kind)
                 if tname not in cv_types:
                     cv_types.append(tname)
         cv_type_str = ", ".join(cv_types) if cv_types else "unknown"
@@ -218,18 +315,17 @@ class LocalVLMReasoner:
             "You are a robotic manipulation planner for a UR12e fastener tabletop cell.\n"
             f"Instruction: {instruction}\n"
             f"Detected moving parts marked on Image 1 (current view): {cand_desc}\n"
-            f"3D multi-view CV observed filled destination categories in Image 2 (goal state): [{cv_type_str}].\n"
-            "Identify EVERY part that must be moved in the exact order required by the instruction.\n"
+            f"3D multi-view CV observed filled destination targets in Image 2 (goal state): [{cv_type_str}].\n"
+            "Identify EVERY part that must be moved in the exact EXECUTION order required by the instruction.\n"
             "Return ONLY valid JSON matching:\n"
-            '{"steps": [{"part_mark": <int>, "kind": "bolt"|"nut"|"washer", "target_type": "bore"|"hex_pocket"|"tray"|"washer_on_bore"|"table", "size": "small"|"medium"|"large"|"any"}]}\n'
+            '{"steps": [{"part_mark": <int>, "kind": "bolt"|"nut"|"washer", "target_type": "bore"|"hex_pocket"|"tray"|"washer_on_bore"|"washer_on_bolt"|"table", "size": "small"|"medium"|"large"|"any", "goal_pose": "default"|"standing"}]}\n'
             "Rules:\n"
-            "- Prefer target_type values that match the instruction AND the 3D CV observed destination categories.\n"
-            "- Use target_type='bore' for a bolt going into a round hole.\n"
-            "- Use target_type='hex_pocket' for a hex nut going into a hexagonal pocket.\n"
-            "- Use target_type='washer_on_bore' for a washer placed over a round hole.\n"
-            "- Use target_type='tray' for any part going into the fixture tray.\n"
-            "- Use target_type='table' if placed on open tabletop outside the fixture.\n"
-            "- Include ALL moving parts mentioned in the instruction or moved in Image 2."
+            "- Match each moving part's size (mm) to the matching destination size (small/medium/large).\n"
+            "- Honor spatial referents: 'nearest/closest to the tray' = smallest d_tray; 'nearest/closest to the robot' = smallest d_robot.\n"
+            "- Honor ALL chronological order phrasing ('after A, B'; 'B after A'; 'before B, A'; 'B, but first A'; 'finally B') by outputting steps in EXECUTION order.\n"
+            "- Honor negations/decoys ('leave X out', 'keep Y empty', 'only ...'): EXCLUDE negated parts or seats.\n"
+            "- Use target_type='bore' for a bolt in a round hole; 'hex_pocket' for a nut in a hex pocket; 'washer_on_bore' for a washer over a round hole; 'washer_on_bolt' for a washer around a standing bolt shank; 'tray' for the fixture tray.\n"
+            "- Set goal_pose='standing' ONLY when a bolt must stand upright on its head (shank UP) in the tray/table; otherwise 'default'."
         )
         messages = [
             {
@@ -250,7 +346,7 @@ class LocalVLMReasoner:
                 return_tensors="pt",
             ).to(self.model.device)
             with torch.inference_mode():
-                out_ids = self.model.generate(**inputs, max_new_tokens=110, do_sample=False)
+                out_ids = self.model.generate(**inputs, max_new_tokens=180, do_sample=False)
             gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
             raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
             if torch.cuda.is_available():
@@ -258,7 +354,7 @@ class LocalVLMReasoner:
             parsed = _extract_json_object(raw_text)
             if parsed and isinstance(parsed.get("steps"), list):
                 valid_marks = {c.mark_id for c in analysis.candidates}
-                valid_types = {"bore", "hex_pocket", "tray", "washer_on_bore", "table"}
+                valid_types = {"bore", "hex_pocket", "tray", "washer_on_bore", "washer_on_bolt", "table"}
                 steps_clean = []
                 for item in parsed["steps"]:
                     if not isinstance(item, dict):
@@ -275,8 +371,13 @@ class LocalVLMReasoner:
                         ttype = "hex_pocket"
                     kind = str(item.get("kind", "unknown")).strip().lower()
                     sz = str(item.get("size", "any")).strip().lower()
+                    gpose = str(item.get("goal_pose", "default")).strip().lower()
+                    if gpose not in ("default", "standing"):
+                        gpose = "default"
                     if mk in valid_marks and ttype in valid_types:
-                        steps_clean.append({"part_mark": mk, "kind": kind, "target_type": ttype, "size": sz})
+                        steps_clean.append(
+                            {"part_mark": mk, "kind": kind, "target_type": ttype, "size": sz, "goal_pose": gpose}
+                        )
                 if steps_clean:
                     print(f"[local_vlm] semantic plan={steps_clean}", flush=True)
                     return steps_clean
@@ -291,39 +392,43 @@ class LocalVLMReasoner:
         ttype: str,
         size_hint: str,
         analysis: SceneAnalysis,
-        used_seats: set[str],
+        used_seat_pairs: set[tuple[str, str]],
         instruction_low: str,
     ) -> tuple[str, np.ndarray, str]:
-        """Map semantic `target_type` (`bore`|`hex_pocket`|`tray`|`washer_on_bore`|`table`) to the EXACT 3D CV-verified seat."""
+        """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats."""
         fx, fy, fyaw = analysis.fixture_pose
         # Desired CV seat kind
         if ttype in ("bore", "washer_on_bore"):
             cv_kind = "hole_vertical"
             out_kind = "washer_on_hole" if ttype == "washer_on_bore" else "hole_vertical"
-            # Note: washer_on_bore and bore CAN share the same physical bore!
-            allow_reuse = True
         elif ttype == "hex_pocket":
             cv_kind = "hex_pocket"
             out_kind = "hex_pocket"
-            allow_reuse = False
-        elif ttype == "table":
+        elif ttype in ("washer_on_bolt", "table"):
             tbl = next((e for e in analysis.goal_seats if e.seat_id == "table_target"), None)
             if tbl is not None:
-                return "table_target", tbl.world_pos.copy(), "tray"
+                is_wob = (ttype == "washer_on_bolt") or (tbl.kind == "washer_on_bolt") or _wants_washer_on_bolt(instruction_low)
+                return "table_target", tbl.world_pos.copy(), ("washer_on_bolt" if is_wob else "tray")
+            if ttype == "washer_on_bolt" or _wants_washer_on_bolt(instruction_low):
+                wob = next((e for e in analysis.goal_seats if e.kind == "washer_on_bolt"), None)
+                if wob is not None:
+                    return wob.seat_id, wob.world_pos.copy(), "washer_on_bolt"
             return "tray", seat_world_pos(fx, fy, fyaw, "tray"), "tray"
         else:
             cv_kind = "tray"
             out_kind = "tray"
-            allow_reuse = True
 
-        # 1. Pick the HIGHEST-SCORING CV-detected filled seat of this exact kind!
+        # 1. Pick among CV-detected filled seats of this exact kind not already assigned for `(seat_id, out_kind)`.
+        #    (`washer_on_hole` and `hole_vertical` have distinct `out_kind`, so a stacked washer+bolt CAN share one bore,
+        #    while two `hole_vertical` bolts or two `hex_pocket` nuts NEVER reuse the same seat!)
         matches = [
             e for e in analysis.goal_seats
-            if e.kind == cv_kind and e.seat_id != "table_target" and (allow_reuse or e.seat_id not in used_seats)
+            if e.kind == cv_kind
+            and e.seat_id != "table_target"
+            and (out_kind == "tray" or (e.seat_id, out_kind) not in used_seat_pairs)
         ]
         if matches:
-            # If two bores/hex pockets both have close CV scores (neighbor spillover), break ties using size hint!
-            if len(matches) >= 2 and matches[1].score >= 0.75 * matches[0].score:
+            if len(matches) >= 2 and cv_kind in ("hole_vertical", "hex_pocket"):
                 pref_map = {
                     ("hole_vertical", "small"): "bore_m16",
                     ("hole_vertical", "medium"): "bore_m24",
@@ -337,39 +442,135 @@ class LocalVLMReasoner:
                     hit = next((e for e in matches if e.seat_id == pref), None)
                     if hit is not None:
                         return hit.seat_id, hit.world_pos.copy(), out_kind
+                if size_hint == "small":
+                    best = min(matches, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
+                    return best.seat_id, best.world_pos.copy(), out_kind
+                if size_hint == "large":
+                    best = max(matches, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
+                    return best.seat_id, best.world_pos.copy(), out_kind
             best = matches[0]
             return best.seat_id, best.world_pos.copy(), out_kind
 
-        # 1b. If VLM hallucinated a target category with ZERO CV evidence (e.g. 'hex_pocket' when ONLY 'tray' filled!),
-        # snap to the strongest unused CV-verified filled seat instead of an empty hallucinated seat!
-        alt_cv = [e for e in analysis.goal_seats if e.score >= 1.5 and e.seat_id not in used_seats]
+        # 1b. If VLM hallucinated a target category with ZERO CV evidence (e.g. 'hex_pocket' when ONLY 'tray' or
+        # 'washer_on_bolt' filled!), snap to the strongest unused CV-verified filled seat!
+        used_sids = {s for s, _ in used_seat_pairs}
+        alt_cv = [e for e in analysis.goal_seats if e.score >= 1.2 and e.seat_id not in used_sids]
         if alt_cv and not (
             (cv_kind == "hole_vertical" and any(w in instruction_low for w in ("hole", "bore")))
             or (cv_kind == "hex_pocket" and any(w in instruction_low for w in ("pocket", "hex")))
             or (cv_kind == "tray" and "tray" in instruction_low)
         ):
             fb = alt_cv[0]
-            print(f"[local_vlm] 3D CV override: no {cv_kind} filled, snapped -> {fb.seat_id} (score={fb.score:.1f})", flush=True)
-            return fb.seat_id, fb.world_pos.copy(), ("tray" if fb.seat_id == "table_target" else fb.kind)
+            fb_kind = fb.kind if fb.kind == "washer_on_bolt" else ("tray" if fb.seat_id == "table_target" else fb.kind)
+            print(f"[local_vlm] 3D CV override: no {cv_kind} filled, snapped -> {fb.seat_id} ({fb_kind}, score={fb.score:.1f})", flush=True)
+            return fb.seat_id, fb.world_pos.copy(), fb_kind
 
-        # 2. Fallback if CV missed a recessed seat: use size hint + instruction cues
+        # 2. Fallback if CV missed a recessed seat: use size hint + instruction cues, skipping already-used pairs
         if cv_kind == "hole_vertical":
-            if size_hint == "large" or "m30" in instruction_low or "larger" in instruction_low or "longer" in instruction_low:
-                sid = "bore_m30"
-            elif size_hint == "medium" or "m24" in instruction_low or "medium" in instruction_low:
-                sid = "bore_m24"
+            if size_hint == "large" or ("m30" in instruction_low and ("bore_m30", out_kind) not in used_seat_pairs):
+                order = ("bore_m30", "bore_m24", "bore_m16")
+            elif size_hint == "medium" or "m24" in instruction_low:
+                order = ("bore_m24", "bore_m16", "bore_m30")
             else:
-                sid = "bore_m16"
+                order = ("bore_m16", "bore_m24", "bore_m30")
+            sid = next((s for s in order if (s, out_kind) not in used_seat_pairs), order[0])
         elif cv_kind == "hex_pocket":
-            if size_hint == "large" or "m36" in instruction_low or "largest" in instruction_low:
-                sid = "hex_m36"
+            if size_hint == "large" or "m36" in instruction_low:
+                order = ("hex_m36", "hex_m30", "hex_m24")
             elif size_hint == "small" or "m24" in instruction_low:
-                sid = "hex_m24"
+                order = ("hex_m24", "hex_m30", "hex_m36")
             else:
-                sid = "hex_m30"
+                order = ("hex_m30", "hex_m24", "hex_m36")
+            sid = next((s for s in order if (s, out_kind) not in used_seat_pairs), order[0])
         else:
             sid = "tray"
         return sid, seat_world_pos(fx, fy, fyaw, sid), out_kind
+
+    @staticmethod
+    def _pick_best_candidate_for_seat(
+        rem_cands: list[DetectedCandidate],
+        sid: str,
+        skind: str,
+        inst_low: str,
+    ) -> tuple[DetectedCandidate, str]:
+        """Match remaining candidates to a physical seat using spatial referents, shape, & metric 3D size."""
+        target_mm = float(FIXTURE_SEATS_LOCAL.get(sid, {}).get("part_size_mm", 55.0))
+        wants_near_tray = bool(re.search(r"\b(?:nearest|closest)\b.{0,22}\btray\b", inst_low))
+        wants_near_robot = bool(re.search(r"\b(?:nearest|closest)\b.{0,22}\b(?:robot|base|arm)\b", inst_low))
+        if skind in ("washer_on_hole", "washer_on_bolt"):
+            compact = [c for c in rem_cands if (not c.is_tall) and c.aspect < 1.65] or rem_cands
+            if wants_near_tray:
+                return min(compact, key=lambda c: c.dist_to_tray), "washer"
+            if wants_near_robot:
+                return min(compact, key=lambda c: c.dist_to_robot), "washer"
+            # Multi-view 3D stereo height cleanly separates thin flat washers (~4 mm) from tall hex nuts (~20 mm)!
+            chosen = min(compact, key=lambda c: (c.est_height_m, c.aspect, abs(c.est_size_m * 1000.0 - 56.0)))
+            return chosen, "washer"
+        if skind == "hole_vertical":
+            bolts = [c for c in rem_cands if c.aspect >= 1.45 or c.is_tall] or rem_cands
+            if len(bolts) > 1:
+                if wants_near_tray:
+                    return min(bolts, key=lambda c: c.dist_to_tray), "bolt"
+                if wants_near_robot:
+                    return min(bolts, key=lambda c: c.dist_to_robot), "bolt"
+                chosen = min(bolts, key=lambda c: abs(c.est_size_m * 1000.0 - target_mm))
+            else:
+                chosen = bolts[0]
+            return chosen, "bolt"
+        if skind == "hex_pocket":
+            nuts = [c for c in rem_cands if (not c.is_tall) and c.aspect < 2.25] or rem_cands
+            if len(nuts) > 1:
+                if wants_near_tray:
+                    return min(nuts, key=lambda c: c.dist_to_tray), "nut"
+                if wants_near_robot:
+                    return min(nuts, key=lambda c: c.dist_to_robot), "nut"
+                chosen = min(nuts, key=lambda c: abs(c.est_size_m * 1000.0 - target_mm))
+            else:
+                chosen = min(nuts, key=lambda c: c.aspect)
+            return chosen, "nut"
+        # Tray or generic surface
+        if _wants_standing_bolt_goal(inst_low):
+            bolts = [c for c in rem_cands if c.is_tall or c.aspect >= 1.45] or rem_cands
+            if wants_near_tray:
+                return min(bolts, key=lambda c: c.dist_to_tray), "bolt"
+            if wants_near_robot:
+                return min(bolts, key=lambda c: c.dist_to_robot), "bolt"
+            chosen = max(bolts, key=lambda c: (1 if c.is_tall else 0, c.area_px))
+            return chosen, "bolt"
+        if wants_near_tray:
+            chosen = min(rem_cands, key=lambda c: c.dist_to_tray)
+        elif wants_near_robot:
+            chosen = min(rem_cands, key=lambda c: c.dist_to_robot)
+        else:
+            chosen = max(rem_cands, key=lambda c: c.area_px)
+        ek = "washer" if "washer" in inst_low else ("bolt" if (chosen.aspect >= 1.45 or chosen.is_tall) else chosen.est_kind)
+        return chosen, ek
+
+    @staticmethod
+    def _assign_tray_packing_slots(
+        placements: list[PlannedPlacement],
+        fx: float,
+        fy: float,
+        fyaw: float,
+    ) -> list[PlannedPlacement]:
+        """Spread multi-part tray goals along the 222 mm tray long axis so parts pack cleanly without stacking."""
+        tray_pls = [p for p in placements if (not p.is_blocker_clear) and p.seat_id == "tray"]
+        n = len(tray_pls)
+        if n >= 2:
+            if n == 2:
+                y_offs = (-0.056, 0.056)
+            elif n == 3:
+                y_offs = (-0.068, 0.0, 0.068)
+            else:
+                y_offs = tuple(np.linspace(-0.074, 0.074, n).tolist())
+            cf, sf = math.cos(fyaw), math.sin(fyaw)
+            base_x, _ = FIXTURE_SEATS_LOCAL["tray"]["xy"]
+            top_z = float(FIXTURE_SEATS_LOCAL["tray"]["top_z"])
+            for p, y_loc in zip(tray_pls, y_offs):
+                wx = fx + cf * base_x - sf * float(y_loc)
+                wy = fy + sf * base_x + cf * float(y_loc)
+                p.seat_pos = np.array([wx, wy, top_z], dtype=np.float64)
+        return placements
 
     def plan_episode(
         self,
@@ -381,6 +582,8 @@ class LocalVLMReasoner:
         """Compose an ordered list of verified `(part -> seat)` placements for ANY known or unknown task."""
         fx, fy, fyaw = analysis.fixture_pose
         inst_low = instruction.lower()
+        wants_standing = _wants_standing_bolt_goal(instruction)
+        wants_wob = _wants_washer_on_bolt(instruction)
         placements: list[PlannedPlacement] = []
 
         # 1. Clear any pre-existing blocker/decoy occupying a destination seat at t=0
@@ -406,21 +609,35 @@ class LocalVLMReasoner:
         # 2. Try local offline Qwen3-VL semantic + ordering plan, grounded STRICTLY to 3D multi-view CV seats!
         vlm_steps = self._query_neural_vlm(cur_imgs["right"], goal_imgs["right"], goal_imgs["wrist"], analysis, instruction)
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
+        inst_seats = _detect_instruction_seat_order(instruction)
         if vlm_steps:
             used_marks: set[int] = set()
-            used_seats: set[str] = set()
+            used_seat_pairs: set[tuple[str, str]] = set()
             for step in vlm_steps:
                 mk = step["part_mark"]
                 if mk in used_marks or mk not in cand_by_mark:
                     continue
                 c = cand_by_mark[mk]
+                ttype = step["target_type"]
+                if wants_wob and ttype in ("table", "tray"):
+                    ttype = "washer_on_bolt"
                 sid, spos, out_kind = self._resolve_cv_seat_for_target_type(
-                    step["target_type"], step.get("size", "any"), analysis, used_seats, inst_low
+                    ttype, step.get("size", "any"), analysis, used_seat_pairs, inst_low
                 )
                 used_marks.add(mk)
-                if out_kind != "washer_on_hole":
-                    used_seats.add(sid)
+                used_seat_pairs.add((sid, out_kind))
                 est_k = step["kind"] if step["kind"] in ("bolt", "nut", "washer") else c.est_kind
+                if out_kind in ("washer_on_hole", "washer_on_bolt"):
+                    est_k = "washer"
+                gpose = (
+                    "standing"
+                    if (
+                        out_kind == "tray"
+                        and est_k == "bolt"
+                        and (step.get("goal_pose") == "standing" or wants_standing)
+                    )
+                    else "default"
+                )
                 placements.append(
                     PlannedPlacement(
                         mark_id=mk,
@@ -432,61 +649,86 @@ class LocalVLMReasoner:
                         seat_kind=out_kind,
                         fixture_yaw=fyaw,
                         from_seat_id=c.from_seat_id,
+                        goal_pose=gpose,
                     )
                 )
-            # Ensure VLM never drops a required part when 3D CV clearly sees an uncovered filled seat + unused candidate!
-            covered_kinds = {p.seat_kind for p in placements if not p.is_blocker_clear}
+            # Ensure VLM never drops a required seat when instruction or 3D CV clearly shows an uncovered filled seat!
+            covered_pairs = {(p.seat_id, p.seat_kind) for p in placements if not p.is_blocker_clear}
             rem_cands = [c for c in analysis.candidates if c.mark_id not in used_marks]
-            inst_seats = _detect_instruction_seat_order(instruction)
-            for isid in inst_seats:
-                ikind = FIXTURE_SEATS_LOCAL[isid]["kind"]
-                if ikind not in covered_kinds and rem_cands:
-                    # Find best CV seat of this missing kind (or fallback to inst_seat)
-                    cv_match = next((e for e in analysis.goal_seats if e.kind == ikind and e.seat_id not in used_seats), None)
+            for isid, ikind in inst_seats:
+                if not rem_cands:
+                    break
+                # Check if this specific seat (or enough seats of this kind) is already covered
+                if ikind == "washer_on_bolt":
+                    if any(pk == "washer_on_bolt" for _, pk in covered_pairs):
+                        continue
+                    tbl = next((e for e in analysis.goal_seats if e.seat_id == "table_target" or e.kind == "washer_on_bolt"), None)
+                    if tbl is None:
+                        continue
+                    sid, spos = tbl.seat_id, tbl.world_pos.copy()
+                elif ikind == "washer_on_hole":
+                    if any(pk == "washer_on_hole" for _, pk in covered_pairs):
+                        continue
+                    cv_match = next((e for e in analysis.goal_seats if e.kind == "hole_vertical"), None)
                     sid = cv_match.seat_id if cv_match is not None else isid
                     spos = cv_match.world_pos.copy() if cv_match is not None else seat_world_pos(fx, fy, fyaw, sid)
-                    if ikind == "hole_vertical":
-                        best_c = max(rem_cands, key=lambda x: (1 if (x.aspect >= 1.45 or x.is_tall) else 0, -x.area_px))
-                        ek = "bolt"
-                    elif ikind == "hex_pocket":
-                        best_c = min(rem_cands, key=lambda x: x.aspect)
-                        ek = "nut"
+                else:
+                    # Need one distinct seat per requested `(isid, ikind)`
+                    want_count = sum(1 for _, k in inst_seats if k == ikind)
+                    have_count = sum(1 for _, k in covered_pairs if k == ikind)
+                    if have_count >= want_count:
+                        continue
+                    cv_unused = [
+                        e for e in analysis.goal_seats
+                        if e.kind == ikind and e.seat_id != "table_target" and (e.seat_id, ikind) not in covered_pairs
+                    ]
+                    if cv_unused:
+                        if isid in ("bore_m16", "hex_m24"):
+                            cv_match = min(cv_unused, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
+                        elif isid in ("bore_m30", "hex_m36"):
+                            cv_match = max(cv_unused, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
+                        else:
+                            cv_match = cv_unused[0]
+                        sid, spos = cv_match.seat_id, cv_match.world_pos.copy()
                     else:
-                        best_c = max(rem_cands, key=lambda x: x.area_px)
-                        ek = best_c.est_kind
-                    rem_cands.remove(best_c)
-                    used_seats.add(sid)
-                    covered_kinds.add(ikind)
-                    placements.append(
-                        PlannedPlacement(
-                            mark_id=best_c.mark_id,
-                            pick_pos=best_c.pos_world.copy(),
-                            is_tall=best_c.is_tall,
-                            est_kind=ek,
-                            seat_id=sid,
-                            seat_pos=spos,
-                            seat_kind=ikind,
-                            fixture_yaw=fyaw,
-                            from_seat_id=best_c.from_seat_id,
-                        )
+                        sid = isid
+                        spos = seat_world_pos(fx, fy, fyaw, sid)
+                best_c, ek = self._pick_best_candidate_for_seat(rem_cands, sid, ikind, inst_low)
+                rem_cands.remove(best_c)
+                used_marks.add(best_c.mark_id)
+                used_seat_pairs.add((sid, ikind))
+                covered_pairs.add((sid, ikind))
+                gpose = "standing" if (ikind == "tray" and wants_standing) else "default"
+                placements.append(
+                    PlannedPlacement(
+                        mark_id=best_c.mark_id,
+                        pick_pos=best_c.pos_world.copy(),
+                        is_tall=best_c.is_tall,
+                        est_kind=ek,
+                        seat_id=sid,
+                        seat_pos=spos,
+                        seat_kind=ikind,
+                        fixture_yaw=fyaw,
+                        from_seat_id=best_c.from_seat_id,
+                        goal_pose=gpose,
                     )
-                    print(f"[local_vlm] CV completeness added missing {ek}->{sid} from mark [{best_c.mark_id}]", flush=True)
+                )
+                print(f"[local_vlm] CV completeness added missing {ek}->{sid} ({ikind}) from mark [{best_c.mark_id}]", flush=True)
+
+            # Also add any high-confidence 3D CV filled seat missed by both VLM and regex (novel hidden instructions!)
             for ev in analysis.goal_seats:
                 if not rem_cands:
                     break
-                if ev.score >= 1.8 and ev.seat_id not in used_seats and ev.kind not in covered_kinds:
-                    if ev.kind == "hole_vertical":
-                        chosen = max(rem_cands, key=lambda x: (1 if (x.aspect >= 1.45 or x.is_tall) else 0, -x.area_px))
-                        ek = "bolt"
-                    elif ev.kind == "hex_pocket":
-                        chosen = min(rem_cands, key=lambda x: x.aspect)
-                        ek = "nut"
-                    else:
-                        chosen = max(rem_cands, key=lambda x: x.area_px)
-                        ek = chosen.est_kind
+                ev_out_kind = ev.kind if ev.kind == "washer_on_bolt" else ("tray" if ev.seat_id == "table_target" else ev.kind)
+                if ev.score >= 1.5 and (ev.seat_id, ev_out_kind) not in covered_pairs:
+                    # Skip table_target if we already have a fixture seat and instruction doesn't ask for table/washer_on_bolt
+                    if ev.seat_id == "table_target" and ev_out_kind != "washer_on_bolt" and covered_pairs:
+                        continue
+                    chosen, ek = self._pick_best_candidate_for_seat(rem_cands, ev.seat_id, ev_out_kind, inst_low)
                     rem_cands.remove(chosen)
-                    used_seats.add(ev.seat_id)
-                    covered_kinds.add(ev.kind)
+                    used_marks.add(chosen.mark_id)
+                    covered_pairs.add((ev.seat_id, ev_out_kind))
+                    gpose = "standing" if (ev_out_kind == "tray" and wants_standing) else "default"
                     placements.append(
                         PlannedPlacement(
                             mark_id=chosen.mark_id,
@@ -495,39 +737,75 @@ class LocalVLMReasoner:
                             est_kind=ek,
                             seat_id=ev.seat_id,
                             seat_pos=ev.world_pos.copy(),
-                            seat_kind=ev.kind,
+                            seat_kind=ev_out_kind,
                             fixture_yaw=fyaw,
                             from_seat_id=chosen.from_seat_id,
+                            goal_pose=gpose,
                         )
                     )
+                    print(f"[local_vlm] CV novel-seat guard added {ek}->{ev.seat_id} ({ev_out_kind}) from mark [{chosen.mark_id}]", flush=True)
             if placements:
-                return placements
+                return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
 
         # 3. Deterministic multi-view geometric goal-seat + instruction composer (works offline & on unknown tasks!)
-        inst_seats = _detect_instruction_seat_order(instruction)
-        cv_seats = [e.seat_id for e in analysis.goal_seats if e.seat_id in FIXTURE_SEATS_LOCAL]
+        cv_fixture_ev = [e for e in analysis.goal_seats if e.seat_id in FIXTURE_SEATS_LOCAL]
         cv_custom = next((e for e in analysis.goal_seats if e.seat_id == "table_target"), None)
-        if cv_seats and inst_seats:
-            # Fuse CV-detected goal seats (exact physical size/location from goal images!) with instruction seat kinds & order:
-            # For each requested seat kind in instruction order, pick the highest-scoring CV seat of that kind (fallback to inst_seat).
-            selected_seats: list[str] = []
-            used_cv: set[str] = set()
-            for isid in inst_seats:
-                ikind = FIXTURE_SEATS_LOCAL[isid]["kind"]
-                match = next((s for s in cv_seats if s not in used_cv and FIXTURE_SEATS_LOCAL[s]["kind"] == ikind), None)
-                chosen_s = match if match is not None else isid
-                selected_seats.append(chosen_s)
-                used_cv.add(chosen_s)
-        elif cv_seats:
+        selected_pairs: list[tuple[str, str]] = []
+
+        if wants_wob and cv_custom is not None:
+            selected_pairs = [("table_target", "washer_on_bolt")]
+        elif cv_fixture_ev and inst_seats:
+            # Fuse CV-detected filled fixture seats (exact physical size/location from goal images!) with
+            # instruction seat kinds & chronological order (preserving multi-bore, multi-nut, and washer+bolt stacks!).
+            used_pairs: set[tuple[str, str]] = set()
+            for isid, ikind in inst_seats:
+                if ikind == "washer_on_bolt":
+                    if cv_custom is not None:
+                        selected_pairs.append(("table_target", "washer_on_bolt"))
+                    continue
+                cv_kind = "hole_vertical" if ikind == "washer_on_hole" else ikind
+                cand_ev = [
+                    e for e in cv_fixture_ev
+                    if e.kind == cv_kind and (ikind == "tray" or (e.seat_id, ikind) not in used_pairs)
+                ]
+                if cand_ev:
+                    # Honor relative size cues ("smaller" -> min size, "larger" -> max size) across detected CV seats!
+                    if len(cand_ev) >= 2 and cv_kind in ("hole_vertical", "hex_pocket"):
+                        exact = next((e for e in cand_ev if e.seat_id == isid), None)
+                        if exact is not None:
+                            chosen_s = exact.seat_id
+                        elif isid in ("bore_m16", "hex_m24"):
+                            chosen_s = min(cand_ev, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"]).seat_id
+                        elif isid in ("bore_m30", "hex_m36"):
+                            chosen_s = max(cand_ev, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"]).seat_id
+                        else:
+                            chosen_s = cand_ev[0].seat_id
+                    else:
+                        chosen_s = cand_ev[0].seat_id
+                else:
+                    chosen_s = isid
+                selected_pairs.append((chosen_s, ikind))
+                used_pairs.add((chosen_s, ikind))
+            # Multi-part tray packing: if ONLY `tray` is requested & filled in CV, pack ALL moving candidates!
+            if (
+                len(selected_pairs) == 1
+                and selected_pairs[0] == ("tray", "tray")
+                and len(analysis.candidates) >= 2
+                and all(e.seat_id == "tray" for e in cv_fixture_ev if e.score >= 1.2)
+                and not re.search(r"\b(?:only|nearest|closest|smaller|larger|one)\b", inst_low)
+            ):
+                selected_pairs = [("tray", "tray")] * min(4, len(analysis.candidates))
+        elif cv_fixture_ev:
             # Completely novel/vague instruction ("match the goal photo") -> trust multi-view CV goal occupancy directly!
-            n_target = max(1, min(2, len(analysis.candidates) if analysis.candidates else len(cv_seats)))
-            selected_seats = cv_seats[:n_target]
+            n_target = max(1, min(len(analysis.candidates) if analysis.candidates else len(cv_fixture_ev), len(cv_fixture_ev)))
+            selected_pairs = [(e.seat_id, e.kind) for e in cv_fixture_ev[:n_target]]
         elif cv_custom is not None:
-            selected_seats = ["table_target"]
+            out_k = "washer_on_bolt" if (cv_custom.kind == "washer_on_bolt" or wants_wob) else "tray"
+            selected_pairs = [("table_target", out_k)]
         elif inst_seats:
-            selected_seats = inst_seats
+            selected_pairs = list(inst_seats)
         else:
-            selected_seats = ["tray"]
+            selected_pairs = [("tray", "tray")]
 
         # Fallback candidate if lighting made foreground diff empty
         remaining = list(analysis.candidates)
@@ -545,46 +823,16 @@ class LocalVLMReasoner:
                 )
             ]
 
-        inst_low = instruction.lower()
-        for sid in selected_seats:
+        for sid, skind in selected_pairs:
             if not remaining:
                 break
-            if sid.startswith("bore_"):
-                # Match elongated bolts (aspect >= 1.65 or leaning/standing); if multiple bolts, pick by bore size / instruction
-                bolt_idx = [i for i, c in enumerate(remaining) if c.aspect >= 1.65 or c.is_tall]
-                if len(bolt_idx) > 1:
-                    if sid == "bore_m16" or "smaller" in inst_low or "shorter" in inst_low:
-                        best_i = min(bolt_idx, key=lambda i: remaining[i].area_px)
-                    elif sid == "bore_m30" or "larger" in inst_low or "longer" in inst_low:
-                        best_i = max(bolt_idx, key=lambda i: remaining[i].area_px)
-                    else:
-                        best_i = max(bolt_idx, key=lambda i: remaining[i].aspect)
-                elif len(bolt_idx) == 1:
-                    best_i = bolt_idx[0]
-                else:
-                    best_i = max(range(len(remaining)), key=lambda i: remaining[i].aspect)
-                est_kind = "bolt"
-            elif sid.startswith("hex_"):
-                # Match compact hex nuts; if multiple nuts, match area to M24/M30/M36
-                nut_idx = [i for i, c in enumerate(remaining) if not c.is_tall] or list(range(len(remaining)))
-                if sid == "hex_m24":
-                    best_i = min(nut_idx, key=lambda i: (remaining[i].aspect, remaining[i].area_px))
-                elif sid == "hex_m36":
-                    best_i = max(nut_idx, key=lambda i: (-remaining[i].aspect, remaining[i].area_px))
-                else:
-                    best_i = min(nut_idx, key=lambda i: remaining[i].aspect)
-                est_kind = "nut"
-            else:
-                best_i = max(range(len(remaining)), key=lambda i: remaining[i].area_px)
-                est_kind = "washer" if "washer" in inst_low else ("bolt" if remaining[best_i].aspect >= 1.45 else "unknown")
-
-            chosen = remaining.pop(best_i)
-            if sid == "table_target" and cv_custom is not None:
-                spos = cv_custom.world_pos.copy()
-                skind = "tray"
+            chosen, est_kind = self._pick_best_candidate_for_seat(remaining, sid, skind, inst_low)
+            remaining.remove(chosen)
+            if sid == "table_target":
+                spos = cv_custom.world_pos.copy() if cv_custom is not None else np.array([fx, fy - 0.30, 0.018], dtype=np.float64)
             else:
                 spos = seat_world_pos(fx, fy, fyaw, sid)
-                skind = FIXTURE_SEATS_LOCAL[sid]["kind"]
+            gpose = "standing" if (skind == "tray" and wants_standing) else "default"
             placements.append(
                 PlannedPlacement(
                     mark_id=chosen.mark_id,
@@ -596,6 +844,7 @@ class LocalVLMReasoner:
                     seat_kind=skind,
                     fixture_yaw=fyaw,
                     from_seat_id=chosen.from_seat_id,
+                    goal_pose=gpose,
                 )
             )
-        return placements
+        return self._assign_tray_packing_slots(placements, fx, fy, fyaw)

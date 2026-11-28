@@ -26,6 +26,7 @@ import numpy as np
 
 from policy.kinematics_safety import (
     BOLT_PINCH_Z,
+    FIXTURE_SEATS_LOCAL,
     HOME_Q,
     PAD_PINCH_Z,
     R_down_with_yaw,
@@ -42,6 +43,7 @@ from policy.perception import (
     detect_source_parts,
     find_open_tabletop_spot,
     refine_part_from_wrist,
+    refine_standing_bolt_tip_from_wrist,
     verify_seat_occupied_visual,
 )
 
@@ -55,24 +57,22 @@ class SkillTaskState:
     aspect: float = 1.0
     length_m: float = 0.06
     width_m: float = 0.03
+    head_to_center_m: float = 0.035
     has_center_hole: bool = False
     posture: str = "flat"  # "flat" | "on_edge_nut" | "leaning_or_standing"
     inferred_kind: str = "unknown"
     is_tall: bool = False
     refined: bool = False
     refined_twice: bool = False
+    seat_refined: bool = False
+    seat_refined_twice: bool = False
     was_laid_flat: bool = False
     lay_flat_spot: np.ndarray | None = None
     retries: int = 0
 
 
 def _seat_kind_score(inferred_kind: str, posture: str, aspect: float, has_hole: bool, seat_kind: str) -> float:
-    """High-confidence compatibility score between an overhead wrist-measured part and a destination seat kind.
-
-    Only returns negative (< 0) when the physical geometry is UNAMBIGUOUSLY incompatible:
-    - Flat center-holed nut OR on-edge hex nut CANNOT be a vertical bolt (`hole_vertical`).
-    - Strongly elongated rod (`aspect >= 2.35, has_hole=False`) CANNOT be a nut (`hex_pocket`).
-    """
+    """High-confidence compatibility score between an overhead wrist-measured part and a destination seat kind."""
     if seat_kind == "hole_vertical":
         if (has_hole and aspect < 1.35) or posture == "on_edge_nut" or inferred_kind == "nut":
             return -2.0
@@ -85,7 +85,40 @@ def _seat_kind_score(inferred_kind: str, posture: str, aspect: float, has_hole: 
         if (has_hole and aspect < 1.38) or posture == "on_edge_nut" or inferred_kind == "nut":
             return 2.0
         return 0.8
+    if seat_kind in ("washer_on_hole", "washer_on_bolt"):
+        if (not has_hole) and aspect >= 1.50:
+            return -2.0
+        if has_hole and aspect < 1.35:
+            return 2.0
+        return 0.8
     return 1.0
+
+
+def _part_size_error_mm(
+    seat_id: str,
+    seat_kind: str,
+    length_m: float,
+    width_m: float,
+    posture: str,
+    is_tall: bool,
+) -> tuple[float, float]:
+    """Return `(abs_error_mm, tolerance_mm)` comparing wrist-measured 3D size against `FIXTURE_SEATS_LOCAL[seat_id]`."""
+    info = FIXTURE_SEATS_LOCAL.get(seat_id)
+    if info is None or is_tall or posture == "leaning_or_standing":
+        return 0.0, 999.0
+    expected_mm = float(info["part_size_mm"])
+    if seat_kind == "hole_vertical":
+        # Lying bolt length: M16=60mm, M24=85mm, M30=118.7mm (gaps 25-33 mm -> tol 13 mm)
+        measured_mm = length_m * 1000.0
+        return abs(measured_mm - expected_mm), 13.0
+    if seat_kind == "hex_pocket":
+        # Hex nut across-flats: M24=36mm, M30=46mm, M36=55mm (gaps 9-10 mm -> tol 5.2 mm)
+        if posture == "on_edge_nut":
+            measured_mm = (length_m * 1000.0) / 1.12
+        else:
+            measured_mm = (0.5 * (length_m + width_m) * 1000.0) / 1.07
+        return abs(measured_mm - expected_mm), 5.2
+    return 0.0, 999.0
 
 
 @dataclass
@@ -96,6 +129,9 @@ class EpisodeExecutor:
     tasks: list[SkillTaskState] = field(default_factory=list)
     all_candidates: list[DetectedCandidate] = field(default_factory=list)
     rejected_marks: set[int] = field(default_factory=set)
+    tried_marks_per_task: dict[int, set[int]] = field(default_factory=dict)
+    washer_placed_bores: set[str] = field(default_factory=set)
+    pick_swaps_done: int = 0
     task_idx: int = 0
     phase: str = "APPROACH_PICK"
     phase_steps: int = 0
@@ -126,53 +162,96 @@ class EpisodeExecutor:
             ],
             all_candidates=list(all_candidates or []),
             rejected_marks=set(),
+            washer_placed_bores=set(),
+            pick_swaps_done=0,
             task_idx=0,
             phase="APPROACH_PICK",
             phase_steps=0,
         )
 
-    def _maybe_swap_seats_from_wrist(self, task: SkillTaskState) -> None:
-        """If overhead wrist measurement proves this part belongs to a later pending seat, swap seat assignments!"""
-        if task.was_laid_flat or self.task_idx + 1 >= len(self.tasks):
-            return
+    def _verify_or_swap_pick_from_wrist(self, task: SkillTaskState) -> bool:
+        """Order-preserving wrist verification: verify BOTH part kind AND 3D metric size against `task.placement`.
+
+        NEVER swaps seat order (preserves `ordered=True` task goals like `bore_m16` before `bore_m24`!).
+        Instead, if the measured part mismatches the current seat (wrong kind OR wrong bolt/nut size),
+        swaps the PICK target (`mark_id`, `pick_pos`, `is_tall`, `from_seat_id`) with a later compatible
+        pending task, or pivots to an unused candidate (e.g. rejecting a decoy M30 nut). Returns `True` if
+        `task.pick_pos` changed and we should re-approach the new pick target!
+        """
+        if task.was_laid_flat or self.pick_swaps_done >= max(4, len(self.all_candidates) + 2):
+            return False
         cur_sk = task.placement.seat_kind
-        if cur_sk not in ("hole_vertical", "hex_pocket"):
-            return
-        cur_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, cur_sk)
-        if cur_sc >= 0.5:
-            return
-        # Check if swapping with a pending task strictly improves physical shape compatibility
+        cur_sid = task.placement.seat_id
+        if cur_sk not in ("hole_vertical", "hex_pocket", "washer_on_hole", "washer_on_bolt"):
+            return False
+
+        cur_kind_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, cur_sk)
+        size_err, size_tol = _part_size_error_mm(cur_sid, cur_sk, task.length_m, task.width_m, task.posture, task.is_tall)
+        kind_bad = cur_kind_sc < 0.0
+        size_bad = (not kind_bad) and (size_err > size_tol)
+        if not (kind_bad or size_bad):
+            return False
+
+        # 1. Check if this physical part matches a LATER pending task strictly better -> swap PICK targets, keep SEAT order!
+        tried = self.tried_marks_per_task.setdefault(self.task_idx, set())
+        tried.add(task.placement.mark_id)
         for j in range(self.task_idx + 1, len(self.tasks)):
             other = self.tasks[j]
-            oth_sk = other.placement.seat_kind
-            if oth_sk == cur_sk or oth_sk not in ("hole_vertical", "hex_pocket"):
+            if other.placement.mark_id in tried:
                 continue
-            new_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, oth_sk)
-            if new_sc >= 1.5:
-                # Swap destination seats between current task and `other` (preserving their physical pick positions!)
+            oth_sk = other.placement.seat_kind
+            oth_sid = other.placement.seat_id
+            oth_kind_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, oth_sk)
+            oth_err, oth_tol = _part_size_error_mm(oth_sid, oth_sk, task.length_m, task.width_m, task.posture, task.is_tall)
+            if oth_kind_sc >= 0.8 and oth_err <= oth_tol:
+                # Swap PICK targets between `task` and `other` while keeping `seat_id` execution order 100% invariant!
                 cur_pl, oth_pl = task.placement, other.placement
-                cur_pl.seat_id, oth_pl.seat_id = oth_pl.seat_id, cur_pl.seat_id
-                cur_pl.seat_pos, oth_pl.seat_pos = oth_pl.seat_pos.copy(), cur_pl.seat_pos.copy()
-                cur_pl.seat_kind, oth_pl.seat_kind = oth_pl.seat_kind, cur_pl.seat_kind
-                cur_pl.est_kind, oth_pl.est_kind = task.inferred_kind, ("bolt" if cur_sk == "hole_vertical" else "nut")
+                cur_pl.mark_id, oth_pl.mark_id = oth_pl.mark_id, cur_pl.mark_id
+                cur_pl.pick_pos, oth_pl.pick_pos = oth_pl.pick_pos.copy(), cur_pl.pick_pos.copy()
+                cur_pl.is_tall, oth_pl.is_tall = oth_pl.is_tall, cur_pl.is_tall
+                cur_pl.from_seat_id, oth_pl.from_seat_id = oth_pl.from_seat_id, cur_pl.from_seat_id
+                task.pick_pos, other.pick_pos = cur_pl.pick_pos.copy(), oth_pl.pick_pos.copy()
+                task.pick_pos[2] = 0.015
+                other.pick_pos[2] = 0.015
+                task.is_tall, other.is_tall = other.is_tall, task.is_tall
+                task.posture = "leaning_or_standing" if task.is_tall else "flat"
+                other.posture = "leaning_or_standing" if other.is_tall else "flat"
+                task.refined = False
+                task.refined_twice = False
+                other.refined = False
+                other.refined_twice = False
+                self.pick_swaps_done += 1
                 print(
-                    f"[skills] wrist shape check swapped seats: {task.inferred_kind} (post={task.posture}, asp={task.aspect:.2f}, hole={task.has_center_hole}) -> {cur_pl.seat_id}",
+                    f"[skills] order-preserving pick swap: measured ({task.inferred_kind}, L={task.length_m*1000:.0f}mm, W={task.width_m*1000:.0f}mm) "
+                    f"reassigned to later {oth_sid}; {cur_sid} now picking mark [{cur_pl.mark_id}]",
                     flush=True,
                 )
-                break
+                return True
+
+        # 2. Not needed by any later task (e.g. decoy M30 nut!) -> reject this mark and pivot to an unused candidate!
+        if self._try_pivot_unused_candidate(task):
+            self.pick_swaps_done += 1
+            return True
+        return False
 
     def _try_pivot_unused_candidate(self, task: SkillTaskState) -> bool:
-        """If wrist camera confirms NO physical part at `pick_pos` (ghost), pivot to an unused step-0 candidate."""
+        """Pivot to an unused step-0 candidate (matching metric size when known)."""
         self.rejected_marks.add(task.placement.mark_id)
         active_marks = {t.placement.mark_id for idx, t in enumerate(self.tasks) if idx != self.task_idx}
         unused = [c for c in self.all_candidates if c.mark_id not in self.rejected_marks and c.mark_id not in active_marks]
         if not unused:
             return False
         sk = task.placement.seat_kind
+        target_mm = float(FIXTURE_SEATS_LOCAL.get(task.placement.seat_id, {}).get("part_size_mm", 55.0))
         if sk == "hole_vertical":
-            cand = max(unused, key=lambda c: (1 if (c.aspect >= 1.45 or c.is_tall) else 0, -c.area_px))
+            bolts = [c for c in unused if c.aspect >= 1.45 or c.is_tall] or unused
+            cand = min(bolts, key=lambda c: abs(c.est_size_m * 1000.0 - target_mm))
         elif sk == "hex_pocket":
-            cand = min(unused, key=lambda c: c.aspect)
+            nuts = [c for c in unused if (not c.is_tall) and c.aspect < 2.25] or unused
+            cand = min(nuts, key=lambda c: abs(c.est_size_m * 1000.0 - target_mm))
+        elif sk in ("washer_on_hole", "washer_on_bolt"):
+            compact = [c for c in unused if (not c.is_tall) and c.aspect < 1.65] or unused
+            cand = min(compact, key=lambda c: c.aspect)
         else:
             cand = max(unused, key=lambda c: c.area_px)
         task.placement.mark_id = cand.mark_id
@@ -184,7 +263,7 @@ class EpisodeExecutor:
         task.refined = False
         task.refined_twice = False
         print(
-            f"[skills] wrist saw empty wood at ghost; pivoted {task.placement.seat_id} -> cand [{cand.mark_id}] at {cand.pos_world.round(3).tolist()}",
+            f"[skills] pivoted {task.placement.seat_id} -> unused cand [{cand.mark_id}] (est={cand.est_size_m*1000:.0f}mm) at {cand.pos_world.round(3).tolist()}",
             flush=True,
         )
         return True
@@ -200,6 +279,7 @@ class EpisodeExecutor:
         pl = task.placement
         seat_p = pl.seat_pos
         seat_kind = pl.seat_kind
+        goal_standing = (pl.goal_pose == "standing") and (seat_kind == "tray") and (pl.est_kind != "washer")
         pick_p = task.pick_pos
         from_seat = pl.from_seat_id
         from_bore = bool(from_seat and from_seat.startswith("bore_"))
@@ -207,24 +287,24 @@ class EpisodeExecutor:
         is_washer = (
             task.inferred_kind == "washer"
             or pl.est_kind == "washer"
+            or seat_kind in ("washer_on_hole", "washer_on_bolt")
             or (len(self.tasks) == 1 and "washer" in str(obs.get("instruction", "")).lower())
-        ) and seat_kind in ("tray", "washer_on_hole")
+        ) and seat_kind in ("tray", "washer_on_hole", "washer_on_bolt")
         is_on_edge_nut = (seat_kind == "hex_pocket") and (task.posture == "on_edge_nut") and (not from_hex)
+        # Note: if `goal_standing` and bolt is ALREADY standing free on table (`dist_fix >= 0.22`), DO NOT lay it flat;
+        # if leaning tilted against the fixture (`dist_fix < 0.22`), lay flat first then stand cleanly upright!
+        dist_pick_fix = math.hypot(float(pick_p[0] - self.fixture_pose[0]), float(pick_p[1] - self.fixture_pose[1]))
         needs_lay_flat = (
             (seat_kind == "hole_vertical") and (not from_bore) and (task.is_tall or task.posture == "leaning_or_standing")
+        ) or (
+            goal_standing and task.is_tall and (dist_pick_fix < 0.22)
         ) or is_on_edge_nut
+        # Pitch a lying bolt head-down / shank-up when placing standing in tray!
+        needs_pitch_standing = goal_standing and (not task.is_tall) and (not from_bore)
 
-        # Pick orientation:
-        # - Already seated in a fixture bore/hex: simple top-down vertical pull-out (`0.0` yaw)
-        # - Vertical-bore lying bolt: exact `shaft_yaw + pi/2` so `tool_mount +Y` points TOWARD hex head!
-        # - Flat hex nut (`hex_pocket`, `has_center_hole`): exact `pick_yaw` (6-fold hex flat normal) so jaws pinch
-        #   two opposite parallel flats and `R_down_with_yaw(fixture_yaw + pi/2)` aligns flats dead-on with `±y` walls!
-        # - On-edge nut or lying elongated tray bolt: `shaft_yaw + pi/2` wrapped into [-pi/2, pi/2]
-        # - Standing/leaning bolt near the rotated fixture block: align jaws strictly PARALLEL to the nearest
-        #   fixture wall so the open 2F-140 finger linkage never snags on the rotated 115 mm fixture rim!
         is_flat_hex_nut = (seat_kind == "hex_pocket") and (not is_on_edge_nut) and (not from_hex) and task.has_center_hole
         use_shaft_yaw = (not task.is_tall) and (not from_bore) and (not from_hex) and (
-            (seat_kind == "hole_vertical") or is_on_edge_nut or (task.aspect > 1.45)
+            (seat_kind == "hole_vertical") or is_on_edge_nut or needs_pitch_standing or (task.aspect > 1.45)
         )
         # Compute distance & outward normal from the perceived 3D fixture raised block for wall-clearance grasps
         wall_pick_xy = pick_p[:2].copy()
@@ -252,8 +332,15 @@ class EpisodeExecutor:
         if is_flat_hex_nut:
             grasp_open_yaw = float(task.pick_yaw)
         elif use_shaft_yaw:
-            raw_y = float(task.pick_yaw) + math.pi * 0.5
-            grasp_open_yaw = raw_y if seat_kind == "hole_vertical" else (((raw_y + math.pi * 0.5) % math.pi) - math.pi * 0.5)
+            # For standing-in-tray (`needs_pitch_standing`), rotate grasp 180 deg (`-pi/2` instead of `+pi/2`)
+            # so `tool_mount +Y` (and the camera bracket!) points toward the SHANK -> pitching `+Y` UP (`+Z`)
+            # puts the hex head DEAD-DOWN on the tray floor while keeping the camera bracket high and clear!
+            raw_y = float(task.pick_yaw) + (-math.pi * 0.5 if needs_pitch_standing else math.pi * 0.5)
+            grasp_open_yaw = (
+                raw_y
+                if (seat_kind == "hole_vertical" or needs_pitch_standing)
+                else (((raw_y + math.pi * 0.5) % math.pi) - math.pi * 0.5)
+            )
         elif wall_tangent_yaw is not None:
             grasp_open_yaw = wall_tangent_yaw
         else:
@@ -262,31 +349,27 @@ class EpisodeExecutor:
         R_pick = R_down_with_yaw(grasp_open_yaw)
 
         # Target placement / lay-flat orientation:
-        # Choose sideways approach_yaw adaptively so wrist_2 (~0.34 m behind TCP along -tool_mount Z)
-        # ALWAYS stays well inside the real-arm SafetyBox (`y in [-0.60, +0.45]` -> never hits `plane:left`!).
         side_ref_y = float(task.lay_flat_spot[1]) if (needs_lay_flat and task.lay_flat_spot is not None and self.phase.startswith("LAY_FLAT")) else float(seat_p[1])
-        safe_side_yaw = (math.pi * 0.5) if side_ref_y > 0.095 else (-math.pi * 0.5)
+        if needs_pitch_standing and seat_kind == "tray":
+            # Approach from +Y (-90 deg, shifted slightly -10 deg toward +X when tray is far +Y to stay >6 cm inside plane:left!)
+            safe_side_yaw = -math.pi * 0.58 if side_ref_y > 0.075 else (-math.pi * 0.5)
+        else:
+            safe_side_yaw = (math.pi * 0.5) if side_ref_y > 0.095 else (-math.pi * 0.5)
         if is_on_edge_nut:
-            # On-edge nut is pinched across its flat hex faces along `tool_mount ±X` -> tilt `tool_mount +X`
-            # by -42 deg (< 61 deg hex tipping cone, > rubber pad friction angle!) so:
-            # 1) nut slides IMMEDIATELY off the lower pad under gravity and lands DEAD-FLAT (`z_ax = [0,0,1]`), AND
-            # 2) `tool_mount +Y` (wrist_mount_plate camera bracket) points UPWARD (`+0.67` in Z), clearing the 115 mm fixture!
             R_seat = R_side_nut_lay_flat(approach_yaw=safe_side_yaw, tilt_rad=-math.radians(42.0))
-        elif (seat_kind == "hole_vertical" and not from_bore) or (seat_kind == "tray" and task.is_tall):
-            # Singularity-free sideways -90/+90 deg pitch keeping wrist_2 strictly inside the safety box:
-            # - Lying bolt -> turns bolt STRICTLY VERTICAL (head UP, shank DOWN)
-            # - Leaning/standing bolt -> lays bolt HORIZONTALLY FLAT (in tray or on open table for re-grasp!)
+        elif (seat_kind == "hole_vertical" and not from_bore) or needs_pitch_standing or (seat_kind == "tray" and task.is_tall and not goal_standing):
+            # Always pitch `tool_mount +Y` (and camera bracket) UP (`+Z`)!
+            # - Lying bolt (`hole_vertical`, picked at `+pi/2`): head UP, shank DOWN
+            # - Lying bolt (`needs_pitch_standing`, picked at `-pi/2`): shank UP, head DOWN!
             R_seat = R_side_bolt_insert(head_was_pos_y=task.head_is_pos, approach_yaw=safe_side_yaw)
         elif seat_kind == "hex_pocket":
             R_seat = R_down_with_yaw(float(pl.fixture_yaw) + math.pi * 0.5)
-        elif seat_kind == "tray" and task.aspect > 1.45 and not task.is_tall and not from_bore:
-            # Align lying long bolt shaft along the 222 mm long axis of the tray
+        elif seat_kind == "tray" and task.aspect > 1.45 and not task.is_tall and not from_bore and not goal_standing:
             R_seat = R_down_with_yaw(float(pl.fixture_yaw))
         else:
-            # Already-vertical unseated bolt or flat washer -> clean top-down release!
+            # Already-standing upright bolt -> standing in tray, or flat washer -> clean top-down release!
             R_seat = R_down_with_yaw(0.0)
 
-        # Exact closed-pad pinch depth (`BOLT_PINCH_Z = 0.258 m`) whenever using the pitched sideways wrist
         pitched_phases = (
             "TRANSIT_SEAT",
             "LOWER_SEAT",
@@ -297,29 +380,32 @@ class EpisodeExecutor:
             "LAY_FLAT_OPEN",
             "LAY_FLAT_RETRACT",
         )
-        using_pitched = ((seat_kind == "hole_vertical" and not from_bore) or is_on_edge_nut or (seat_kind == "tray" and task.is_tall)) and (self.phase in pitched_phases)
+        uses_side_release = (
+            (seat_kind == "hole_vertical" and not from_bore)
+            or is_on_edge_nut
+            or needs_pitch_standing
+            or (seat_kind == "tray" and task.is_tall and not goal_standing)
+        )
+        using_pitched = uses_side_release and (self.phase in pitched_phases)
         use_tcp_z = BOLT_PINCH_Z if using_pitched else PAD_PINCH_Z
         tcp_pos, tcp_R, _ = ur12e_fk_world(q_cur, tcp_z=use_tcp_z)
 
         target_p = tcp_pos.copy()
         target_R = R_pick
         gripper = 1.0
-        max_lin = 0.58
-        kp_pos = 4.6
+        max_lin = 0.46
+        kp_pos = 4.4
         kp_rot = 2.8
 
         if self.phase == "APPROACH_PICK":
             target_p = np.array([pick_p[0], pick_p[1], 0.21], dtype=np.float64)
             target_R = R_down_with_yaw(0.0)
             gripper = 1.0
-            # Require tool +Z pointing straight down (z_axis[2] < -0.96) so wrist cam looks at table after lay-flat,
-            # without waiting on irrelevant J6 yaw rotation!
             if (float(np.linalg.norm(tcp_pos - target_p)) < 0.025 and float(tcp_R[2, 2]) < -0.96) or self.phase_steps > 55:
                 self.phase, self.phase_steps = "SERVO_PICK", 0
 
         elif self.phase == "SERVO_PICK":
             if from_bore or from_hex:
-                # Part starts directly inside a known fixture seat (`pick_pos` already calibrated to ~1-2 mm from wrist CAD!)
                 task.refined = True
             elif not task.refined and self.phase_steps >= 2:
                 w_rgb = decode_rgb(obs["images"]["wrist"])
@@ -327,11 +413,10 @@ class EpisodeExecutor:
                     w_rgb,
                     q_meas,
                     pick_p[:2],
-                    expected_z=0.003 if is_washer else float(pick_p[2]),
+                    expected_z=0.003 if is_washer else (0.036 if (task.is_tall and goal_standing) else float(pick_p[2])),
                     was_tall_hint=task.is_tall,
                 )
                 if ref is None:
-                    # Overhead wrist camera sees EMPTY wood (ghost diff blob!) -> pivot to unused candidate!
                     if self._try_pivot_unused_candidate(task):
                         self.phase, self.phase_steps = "APPROACH_PICK", 0
                         target_p = np.array([task.pick_pos[0], task.pick_pos[1], 0.21], dtype=np.float64)
@@ -348,8 +433,6 @@ class EpisodeExecutor:
                 else:
                     shift = math.hypot(float(ref.center_xyz[0] - pick_p[0]), float(ref.center_xyz[1] - pick_p[1]))
                     if shift > 0.028 and (not task.is_tall) and (not task.refined_twice):
-                        # Two-pass visual servoing: flat part was near edge of wrist frame (e.g. rolled after lay-flat) ->
-                        # center wrist directly overhead and re-measure cleanly before committing grasp!
                         task.pick_pos = ref.center_xyz.copy()
                         task.refined_twice = True
                         task.refined = False
@@ -365,15 +448,18 @@ class EpisodeExecutor:
                         self.q_target = q_cur
                         return {"type": "action_chunk", "actions": chunk_actions}
 
-                    # Physical bore-size guard (generalizes across M16/M24/M30 hidden bolt tasks!):
-                    # If wrist measurement proves this bolt is physically too large/small for the target bore,
-                    # pivot to an unused candidate rather than trying to jam an M30 bolt into an M16 bore!
-                    sid_now = task.placement.seat_id
-                    wrong_bore_size = (
-                        (sid_now == "bore_m16" and (not task.is_tall) and ref.length_m > 0.075 and ref.width_m > 0.032)
-                        or (sid_now == "bore_m30" and (not task.is_tall) and ref.length_m < 0.070 and ref.aspect >= 2.0)
-                    )
-                    if wrong_bore_size and self._try_pivot_unused_candidate(task):
+                    task.aspect = ref.aspect
+                    task.length_m = ref.length_m
+                    task.width_m = ref.width_m
+                    task.head_to_center_m = ref.head_to_center_m
+                    task.has_center_hole = ref.has_center_hole
+                    task.posture = ref.posture
+                    task.inferred_kind = ref.inferred_kind
+                    task.pick_yaw = ref.shaft_yaw
+                    task.head_is_pos = ref.head_is_pos
+
+                    # Order-preserving wrist kind + 3D size verification!
+                    if self._verify_or_swap_pick_from_wrist(task):
                         self.phase, self.phase_steps = "APPROACH_PICK", 0
                         target_p = np.array([task.pick_pos[0], task.pick_pos[1], 0.21], dtype=np.float64)
                         target_R = R_down_with_yaw(0.0)
@@ -386,21 +472,11 @@ class EpisodeExecutor:
                         self.q_target = q_cur
                         return {"type": "action_chunk", "actions": chunk_actions}
 
-                    task.aspect = ref.aspect
-                    task.length_m = ref.length_m
-                    task.width_m = ref.width_m
-                    task.has_center_hole = ref.has_center_hole
-                    task.posture = ref.posture
-                    task.inferred_kind = ref.inferred_kind
-                    task.pick_yaw = ref.shaft_yaw
-                    task.head_is_pos = ref.head_is_pos
-
-                    # Dynamically verify/swap seats if overhead wrist view caught a step-0 part-kind swap!
-                    self._maybe_swap_seats_from_wrist(task)
                     seat_kind = task.placement.seat_kind
                     seat_p = task.placement.seat_pos
 
                     # For vertical bore insertion of a LYING bolt, grip near the hex head so bare shank hangs below pads!
+                    # For standing-in-tray of a LYING bolt, grip at center (`ref.center_xyz`) for balanced upright release!
                     if seat_kind == "hole_vertical" and not task.is_tall and ref.aspect > 1.35:
                         task.pick_pos = ref.head_grasp_xyz.copy()
                     else:
@@ -408,15 +484,16 @@ class EpisodeExecutor:
                     pick_p = task.pick_pos
                     task.refined = True
 
-            # Recompute pick orientation right after wrist refinement & possible seat swap
+            # Recompute pick orientation right after wrist refinement
             is_on_edge_nut = (task.placement.seat_kind == "hex_pocket") and (task.posture == "on_edge_nut")
             is_flat_hex_nut = (task.placement.seat_kind == "hex_pocket") and (not is_on_edge_nut) and task.has_center_hole
-            use_sy = (not task.is_tall) and ((task.placement.seat_kind == "hole_vertical") or is_on_edge_nut or (task.aspect > 1.45))
+            needs_pitch_standing = goal_standing and (not task.is_tall) and (not from_bore)
+            use_sy = (not task.is_tall) and ((task.placement.seat_kind == "hole_vertical") or is_on_edge_nut or needs_pitch_standing or (task.aspect > 1.45))
             if is_flat_hex_nut:
                 s_yaw = float(task.pick_yaw)
             elif use_sy:
-                ry = float(task.pick_yaw) + math.pi * 0.5
-                s_yaw = ry if task.placement.seat_kind == "hole_vertical" else (((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5)
+                ry = float(task.pick_yaw) + (-math.pi * 0.5 if needs_pitch_standing else math.pi * 0.5)
+                s_yaw = ry if (task.placement.seat_kind == "hole_vertical" or needs_pitch_standing) else (((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5)
             else:
                 s_yaw = wall_tangent_yaw if wall_tangent_yaw is not None else 0.0
             target_p = np.array([wall_pick_xy[0], wall_pick_xy[1], 0.20 if (from_bore or from_hex) else 0.14], dtype=np.float64)
@@ -434,12 +511,15 @@ class EpisodeExecutor:
                 z_pick = float(pick_p[2]) - 0.003
                 max_lin = 0.22
             elif task.is_tall:
-                # Leaning/standing M16 bolt is 60 mm tall (grip at 28 mm); M30 bolt is 119 mm tall (grip at 56 mm)
-                z_pick = 0.028 if (seat_kind == "hole_vertical" and task.length_m < 0.075) else 0.056
+                # Standing bolt grasped to stay upright -> grip mid-shank (`0.036 m`, works for M16/M24/M30!)
+                if goal_standing:
+                    z_pick = 0.036
+                else:
+                    z_pick = 0.028 if (seat_kind == "hole_vertical" and task.length_m < 0.075) else 0.056
                 max_lin = 0.22
             elif is_washer:
-                z_pick = -0.003
-                max_lin = 0.24
+                z_pick = -0.0045
+                max_lin = 0.22
             elif is_on_edge_nut:
                 z_pick = 0.012
                 max_lin = 0.24
@@ -458,9 +538,12 @@ class EpisodeExecutor:
             elif from_hex:
                 z_pick = float(pick_p[2]) - 0.003
             elif task.is_tall:
-                z_pick = 0.028 if (seat_kind == "hole_vertical" and task.length_m < 0.075) else 0.056
+                if goal_standing:
+                    z_pick = 0.036
+                else:
+                    z_pick = 0.028 if (seat_kind == "hole_vertical" and task.length_m < 0.075) else 0.056
             elif is_washer:
-                z_pick = -0.003
+                z_pick = -0.0045
             elif is_on_edge_nut:
                 z_pick = 0.012
             else:
@@ -472,14 +555,12 @@ class EpisodeExecutor:
                 self.phase, self.phase_steps = "LIFT_CLEAR", 0
 
         elif self.phase == "LIFT_CLEAR":
-            z_lift = 0.28 if (from_bore or seat_kind == "hole_vertical" or is_on_edge_nut) else 0.25
+            z_lift = 0.28 if (from_bore or seat_kind in ("hole_vertical", "washer_on_bolt") or is_on_edge_nut or goal_standing) else 0.25
             target_p = np.array([pick_p[0], pick_p[1], z_lift], dtype=np.float64)
             target_R = R_pick
             gripper = 0.0
             if float(tcp_pos[2]) >= (z_lift - 0.025) or self.phase_steps > 34:
                 if needs_lay_flat:
-                    # Picked a non-flat part (standing/leaning bolt OR on-edge nut) -> lay it canonically flat
-                    # on a VISUALLY VERIFIED EMPTY tabletop spot (never on top of another fastener or clutter!)
                     if "right" in obs.get("images", {}):
                         cur_r_img = decode_rgb(obs["images"]["right"])
                         task.lay_flat_spot = find_open_tabletop_spot(cur_r_img, self.fixture_pose, prefer_xy=pick_p[:2])
@@ -524,12 +605,10 @@ class EpisodeExecutor:
         elif self.phase == "LAY_FLAT_RETRACT":
             spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.80, -0.38, 0.015])
             if self.phase_steps < 8:
-                # First lift straight up 10 cm clear of the dropped part before unwinding the wrist!
                 target_p = np.array([spot[0], spot[1], 0.16], dtype=np.float64)
                 target_R = R_seat
                 gripper = 1.0
             else:
-                # Singularity-free joint-space unwind toward HOME_Q (avoids q5=0 wrist singularity cleanly!)
                 chunk_actions = []
                 for _ in range(2):
                     dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.20, fixture_pose=self.fixture_pose)
@@ -553,10 +632,14 @@ class EpisodeExecutor:
             if seat_kind == "hole_vertical":
                 shank_hang = max(0.035, task.length_m - 0.015)
                 z_high = float(seat_p[2]) + shank_hang + 0.055
+            elif seat_kind == "washer_on_bolt":
+                z_high = 0.275
             elif is_on_edge_nut:
                 z_high = float(seat_p[2]) + 0.095
             elif seat_kind == "hex_pocket":
                 z_high = 0.25
+            elif goal_standing:
+                z_high = 0.25 if task.is_tall else max(0.18, 0.06 + 0.55 * task.length_m + 0.08)
             else:
                 z_high = 0.20
             target_p = np.array([seat_p[0], seat_p[1], z_high], dtype=np.float64)
@@ -565,26 +648,76 @@ class EpisodeExecutor:
             kp_rot = 3.2
             rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
             pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < 0.014
-            rot_ok = (rot_err < 0.08) if (seat_kind == "hole_vertical" or is_on_edge_nut) else (rot_err < 0.16)
+            rot_ok = (rot_err < 0.08) if (seat_kind == "hole_vertical" or is_on_edge_nut or needs_pitch_standing) else (rot_err < 0.16)
             if (pos_ok and rot_ok) or self.phase_steps > 88:
+                if seat_kind == "washer_on_bolt" and not task.seat_refined:
+                    self.phase, self.phase_steps = "SERVO_SEAT", 0
+                else:
+                    self.phase, self.phase_steps, self.spiral_tick = "LOWER_SEAT", 0, 0
+
+        elif self.phase == "SERVO_SEAT":
+            # Overhead wrist-camera fine centering directly over a standing bolt shank tip before threading washer!
+            if not task.seat_refined and self.phase_steps >= 2:
+                w_rgb = decode_rgb(obs["images"]["wrist"])
+                tip_xy = refine_standing_bolt_tip_from_wrist(w_rgb, q_meas, seat_p[:2], expected_tip_z=0.060)
+                if tip_xy is not None:
+                    shift = math.hypot(float(tip_xy[0] - seat_p[0]), float(tip_xy[1] - seat_p[1]))
+                    pl.seat_pos[0] = float(tip_xy[0])
+                    pl.seat_pos[1] = float(tip_xy[1])
+                    seat_p = pl.seat_pos
+                    print(f"[skills] SERVO_SEAT refined standing bolt tip -> {seat_p[:2].round(4).tolist()} (shift={shift*1000:.1f}mm)", flush=True)
+                    if shift > 0.010 and not task.seat_refined_twice:
+                        task.seat_refined_twice = True
+                        task.seat_refined = False
+                        self.phase, self.phase_steps = "TRANSIT_SEAT", 0
+                    else:
+                        task.seat_refined = True
+                else:
+                    task.seat_refined = True
+            target_p = np.array([seat_p[0], seat_p[1], 0.275], dtype=np.float64)
+            target_R = R_down_with_yaw(0.0)
+            gripper = 0.0
+            if (task.seat_refined and float(np.linalg.norm(tcp_pos - target_p)) < 0.012) or self.phase_steps > 24:
                 self.phase, self.phase_steps, self.spiral_tick = "LOWER_SEAT", 0, 0
 
         elif self.phase == "LOWER_SEAT":
-            if seat_kind == "tray":
+            washer_z_bonus = 0.004 if (seat_kind == "hole_vertical" and pl.seat_id in self.washer_placed_bores) else 0.0
+            if seat_kind == "washer_on_bolt":
+                # Thread washer bore smoothly over the top of the standing bolt shank (pads at r=28mm clear r=15mm shank!)
+                z_drop = 0.095
+                self.spiral_tick += 1
+                if float(tcp_pos[2]) < 0.145:
+                    r_sp = 0.0032 * max(0.0, (float(tcp_pos[2]) - z_drop) / 0.050)
+                    ang = 0.70 * self.spiral_tick
+                    ox, oy = r_sp * math.cos(ang), r_sp * math.sin(ang)
+                else:
+                    ox, oy = 0.0, 0.0
+                target_p = np.array([seat_p[0] + ox, seat_p[1] + oy, z_drop], dtype=np.float64)
+                max_lin = 0.13
+                kp_pos = 3.8
+            elif seat_kind == "tray" and goal_standing:
+                # Set bolt hex head cleanly ~4 mm above tray floor (`z = 0.004 m`) without pressing/torquing into the tray!
+                if task.is_tall:
+                    z_drop = 0.004 + 0.036 + 0.004
+                else:
+                    z_drop = 0.004 + max(0.044, 0.52 * task.length_m) + 0.004
+                target_p = np.array([seat_p[0], seat_p[1], z_drop], dtype=np.float64)
+                max_lin = 0.13
+                kp_pos = 3.2
+            elif seat_kind == "tray":
                 z_drop = float(seat_p[2]) + (0.078 if task.is_tall else 0.038)
                 target_p = np.array([seat_p[0], seat_p[1], z_drop], dtype=np.float64)
                 max_lin = 0.22
             elif seat_kind == "washer_on_hole":
-                z_drop = float(seat_p[2]) + 0.010
+                z_drop = float(seat_p[2]) + 0.008
                 target_p = np.array([seat_p[0], seat_p[1], z_drop], dtype=np.float64)
-                max_lin = 0.25
+                max_lin = 0.20
             elif is_on_edge_nut:
-                # Lay on-edge nut flat right on top of hex pocket mouth (pad half-width 13.5 mm clears top deck!)
                 z_drop = float(seat_p[2]) + 0.022
                 target_p = np.array([seat_p[0], seat_p[1], z_drop], dtype=np.float64)
                 max_lin = 0.25
             elif seat_kind == "hole_vertical":
-                z_drop = float(seat_p[2]) + 0.017
+                z_drop = float(seat_p[2]) + 0.017 + washer_z_bonus
                 rot_err = float(np.linalg.norm(log_so3(R_seat @ tcp_R.T)))
                 xy_err = math.hypot(float(tcp_pos[0] - seat_p[0]), float(tcp_pos[1] - seat_p[1]))
                 if rot_err > 0.10 or xy_err > 0.008:
@@ -608,23 +741,33 @@ class EpisodeExecutor:
 
             target_R = R_seat
             gripper = 0.0
-            if float(np.linalg.norm(tcp_pos - np.array([seat_p[0], seat_p[1], z_drop]))) < 0.008 or self.phase_steps > 54:
+            lower_timeout = 95 if seat_kind == "hole_vertical" else 62
+            if float(np.linalg.norm(tcp_pos - np.array([seat_p[0], seat_p[1], z_drop]))) < 0.008 or self.phase_steps > lower_timeout:
                 self.phase, self.phase_steps = "RELEASE_OPEN", 0
 
         elif self.phase == "RELEASE_OPEN":
-            if seat_kind == "tray":
+            washer_z_bonus = 0.004 if (seat_kind == "hole_vertical" and pl.seat_id in self.washer_placed_bores) else 0.0
+            if seat_kind == "washer_on_bolt":
+                z_drop = 0.095
+            elif seat_kind == "washer_on_hole":
+                z_drop = float(seat_p[2]) + 0.008
+            elif seat_kind == "tray" and goal_standing:
+                z_drop = (0.004 + 0.036 + 0.004) if task.is_tall else (0.004 + max(0.044, 0.52 * task.length_m) + 0.004)
+            elif seat_kind == "tray":
                 z_drop = float(seat_p[2]) + (0.078 if task.is_tall else 0.038)
             elif is_on_edge_nut:
                 z_drop = float(seat_p[2]) + 0.022
             elif seat_kind == "hole_vertical":
-                z_drop = float(seat_p[2]) + 0.017
+                z_drop = float(seat_p[2]) + 0.017 + washer_z_bonus
             else:
                 z_drop = float(seat_p[2]) + 0.018
             target_p = np.array([seat_p[0], seat_p[1], z_drop], dtype=np.float64)
             target_R = R_seat
             gripper = 1.0
-            if self.phase_steps >= 10:
-                if (seat_kind == "hole_vertical" and not from_bore) or is_on_edge_nut or (seat_kind == "tray" and task.is_tall):
+            if self.phase_steps >= (14 if (goal_standing or seat_kind == "washer_on_bolt") else 10):
+                if seat_kind == "washer_on_hole":
+                    self.washer_placed_bores.add(pl.seat_id)
+                if uses_side_release:
                     self.phase, self.phase_steps = "RETRACT_SIDE", 0
                 elif seat_kind == "hex_pocket":
                     self.phase, self.phase_steps = "TAMP_FLUSH", 0
@@ -632,15 +775,19 @@ class EpisodeExecutor:
                     self.phase, self.phase_steps = "RETRACT", 0
 
         elif self.phase == "RETRACT_SIDE":
-            retract_dy = -0.055 if safe_side_yaw > 0.0 else 0.055
-            target_p = np.array([seat_p[0], seat_p[1] + retract_dy, float(seat_p[2]) + 0.09], dtype=np.float64)
+            if needs_pitch_standing:
+                # Lift straight UP along +Z (open pads are ±70 mm wide -> clear the standing shank without moving toward plane:left!)
+                target_p = np.array([seat_p[0], seat_p[1], 0.21], dtype=np.float64)
+            else:
+                retract_dx = -0.065 * math.cos(safe_side_yaw)
+                retract_dy = -0.065 * math.sin(safe_side_yaw)
+                target_p = np.array([seat_p[0] + retract_dx, seat_p[1] + retract_dy, float(seat_p[2]) + 0.09], dtype=np.float64)
             target_R = R_seat
             gripper = 1.0
-            if float(np.linalg.norm(tcp_pos - target_p)) < 0.025 or self.phase_steps > 22:
+            if float(np.linalg.norm(tcp_pos - target_p)) < 0.025 or self.phase_steps > 24:
                 self.phase, self.phase_steps = ("TAMP_FLUSH" if is_on_edge_nut else "RETRACT"), 0
 
         elif self.phase == "TAMP_FLUSH":
-            # Gentle compliant flush press (`z = top_z + 0.012`, `max_lin = 0.12`, `kp_pos = 2.6`) to keep TCP force < 100 N!
             if self.phase_steps < 8:
                 target_p = np.array([seat_p[0], seat_p[1], float(seat_p[2]) + 0.068], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
@@ -661,12 +808,11 @@ class EpisodeExecutor:
                 self.phase, self.phase_steps = "RETRACT", 0
 
         else:  # RETRACT + Closed-Loop Visual Verification & Single-Shot Recovery
-            target_p = np.array([seat_p[0], seat_p[1], 0.25], dtype=np.float64)
+            z_ret = 0.27 if (seat_kind == "washer_on_bolt" or goal_standing) else 0.25
+            target_p = np.array([seat_p[0], seat_p[1], z_ret], dtype=np.float64)
             target_R = R_down_with_yaw(0.0)
             gripper = 1.0
-            if float(tcp_pos[2]) >= 0.22 or self.phase_steps > 28:
-                # Closed-loop recovery: ONLY retry if the source part is STILL visibly sitting untouched at `pick_pos`
-                # (immune to gripper/arm shadow over the destination seat right after retract!)
+            if float(tcp_pos[2]) >= (z_ret - 0.03) or self.phase_steps > 28:
                 if task.retries < 1 and "right" in obs.get("images", {}) and "right" in obs.get("goal", {}):
                     cur_r = decode_rgb(obs["images"]["right"])
                     goal_r = decode_rgb(obs["goal"]["right"])

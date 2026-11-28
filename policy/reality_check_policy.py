@@ -19,6 +19,7 @@ Composes all four architectural pillars locally inside the judged container (zer
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import numpy as np
@@ -32,28 +33,33 @@ from policy.kinematics_safety import (
 from policy.local_vlm import LocalVLMReasoner
 from policy.perception import OfflineDepthEstimator, analyze_scene_and_goal, decode_rgb, fit_fixture_from_wrist
 from policy.skills import EpisodeExecutor
+from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
 
 # Re-export helpers used by diagnostics / scripts
 _fit_fixture_from_wrist = fit_fixture_from_wrist
 
 
 class RealityCheckPolicy(Policy):
-    """Full offline local VLM + DepthAnythingV2 + multi-view CV + compositional SymSkill + VPP-TC SCA policy."""
+    """Full offline local VLM + DepthAnythingV2 + multi-view CV + SymSkill LPV-DS/A* + VPP-VC safety policy."""
 
     def __init__(self) -> None:
         self.safety = SafetyController()
         self.vlm = LocalVLMReasoner()
         self.depth = OfflineDepthEstimator()
-        self._episodes: dict[str, EpisodeExecutor] = {}
+        self.symskill = SymSkillLibraryRuntime()
+        self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "0").strip().lower() in ("1", "true", "yes")
+        self._episodes: dict[str, Any] = {}
 
     def load(self) -> None:
-        """Load offline SCA viability weights + optional local Qwen3-VL & DepthAnythingV2 strictly from `/weights`."""
+        """Load offline SCA/ECA viability weights + SymSkill LPV-DS library + Qwen3-VL & DepthAnythingV2 from `/weights`."""
         wdir = resolve_weights_dir()
         self.safety.load(wdir)
         self.depth.load(wdir)
         self.vlm.load(wdir)
+        if self.use_symskill:
+            self.symskill.load(wdir)
 
-    def _get_or_init_episode(self, obs: dict[str, Any]) -> EpisodeExecutor:
+    def _get_or_init_episode(self, obs: dict[str, Any]) -> Any:
         ep_id = str(obs["episode_id"])
         step = int(obs["step"])
         if ep_id not in self._episodes or step == 0:
@@ -63,13 +69,22 @@ class RealityCheckPolicy(Policy):
             goal_imgs = {k: decode_rgb(obs["goal"][k]) for k in ("wrist", "left", "right") if k in obs["goal"]}
             analysis = analyze_scene_and_goal(cur_imgs, goal_imgs, q0, depth_est=self.depth)
             plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, str(obs.get("instruction", "")))
-            exe = EpisodeExecutor.from_plan(
-                ep_id,
-                q0,
-                analysis.fixture_pose,
-                plan,
-                all_candidates=analysis.candidates,
-            )
+            if self.use_symskill and self.symskill.available:
+                exe: Any = SymSkillEpisodeExecutor(
+                    ep_id,
+                    q0,
+                    analysis,
+                    plan,
+                    self.symskill,
+                )
+            else:
+                exe = EpisodeExecutor.from_plan(
+                    ep_id,
+                    q0,
+                    analysis.fixture_pose,
+                    plan,
+                    all_candidates=analysis.candidates,
+                )
             if len(self._episodes) > 8:
                 self._episodes.clear()
             self._episodes[ep_id] = exe

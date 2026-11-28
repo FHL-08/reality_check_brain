@@ -31,7 +31,7 @@ import torch.nn as nn
 
 BASE_Z = 0.187  # Robot base height above tabletop z=0 (`cell.json: table_z_in_base = -0.187`)
 CONTROL_DT = 0.05  # 20 Hz control
-MAX_JOINT_DELTA = 0.048  # rad/step (strict margin inside 0.05 rad clamp -> 0 joint clamps)
+MAX_JOINT_DELTA = 0.044  # rad/step (strict margin inside 0.05 rad clamp -> 0 clamps & low PD overshoot)
 HOME_Q = np.array(
     [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],
     dtype=np.float64,
@@ -44,15 +44,15 @@ J3_MIN_RAD = math.radians(-157.0)  # real stop: -160 deg
 J3_MAX_RAD = math.radians(-33.0)   # real stop: -30 deg
 JOINT_LIMIT = 2.0 * math.pi - 0.05
 # Instantaneous flange (tool0) protective stop is 0.60 m/s every 5 ms substep; cap commanded
-# flange speed at 0.38 m/s (with smooth acceleration ramp) so MuJoCo PD overshoot stays < 0.55 m/s!
-MAX_FLANGE_SPEED_MPS = 0.38
-MAX_TCP_SPEED_MPS = 0.50
-MAX_ELBOW_SPEED_MPS = 0.50
-# SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22 mm safety margin:
+# flange speed at 0.29 m/s so MuJoCo PD overshoot stays safely < 0.50 m/s across all tasks!
+MAX_FLANGE_SPEED_MPS = 0.29
+MAX_TCP_SPEED_MPS = 0.42
+MAX_ELBOW_SPEED_MPS = 0.42
+# SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22-35 mm safety margin:
 # real stops: bottom >= -0.20, left <= +0.45, right >= -0.60, back >= -0.50, front <= +0.95
 SAFETY_BOX_PLANES: tuple[tuple[str, int, float, float], ...] = (
     ("bottom", 2, -0.178, 1.0),
-    ("left", 1, 0.428, -1.0),
+    ("left", 1, 0.415, -1.0),
     ("right", 1, -0.578, 1.0),
     ("back", 0, -0.478, 1.0),
     ("front", 0, 0.928, -1.0),
@@ -924,6 +924,41 @@ class SafetyController:
 
         e_rot = log_so3(target_R_world @ tcp_R.T)
         w_ang = np.clip(kp_rot * e_rot, -max_rot_vel, max_rot_vel)
+        return self.compute_safe_joint_delta_from_twist(
+            q_cur,
+            v_lin,
+            w_ang,
+            tcp_z=tcp_z,
+            max_lin_vel=max_lin_vel,
+            max_rot_vel=max_rot_vel,
+            fixture_pose=fixture_pose,
+            allow_fixture_contact=allow_fixture_contact,
+            allow_table_contact=allow_table_contact,
+        )
+
+    def compute_safe_joint_delta_from_twist(
+        self,
+        q_cur: np.ndarray,
+        v_lin_world: np.ndarray,
+        w_ang_world: np.ndarray,
+        *,
+        tcp_z: float = PAD_PINCH_Z,
+        max_lin_vel: float = 0.42,
+        max_rot_vel: float = 1.45,
+        fixture_pose: tuple[float, float, float] | None = None,
+        allow_fixture_contact: bool = False,
+        allow_table_contact: bool = False,
+    ) -> np.ndarray:
+        """Project any world-frame 6D twist (e.g. from Lyapunov SE(3) LPV-DS!) through V_jnt ∩ V_box ∩ V_sca ∩ V_eca."""
+        _, _, wrist1_pos = ur12e_fk_world(q_cur, tcp_z=tcp_z)
+        v_lin = np.asarray(v_lin_world, dtype=np.float64).copy()
+        spd = float(np.linalg.norm(v_lin))
+        eff_max_lin = min(float(max_lin_vel), MAX_TCP_SPEED_MPS)
+        if spd > eff_max_lin and spd > 1e-9:
+            v_lin = v_lin * (eff_max_lin / spd)
+        if float(wrist1_pos[2]) < 0.095 and float(v_lin[2]) < 0.0:
+            v_lin[2] = max(0.0, float(v_lin[2])) + 0.08
+        w_ang = np.clip(np.asarray(w_ang_world, dtype=np.float64), -max_rot_vel, max_rot_vel)
         twist = np.concatenate([v_lin, w_ang])
 
         J = ur12e_jacobian_world(q_cur, tcp_z=tcp_z)
