@@ -23,8 +23,12 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-import pybullet as p
 from scipy import sparse
+
+try:
+    import pybullet as p
+except ImportError:  # Optional inside Isaac Sim 6.2 PhysX containers (VPP-VC needs zero PyBullet)
+    p = None  # type: ignore[assignment]
 
 from brain.control.dq_kinematics import (
     UR12E_Q_MAX,
@@ -84,6 +88,8 @@ class UR12eDynamics:
     """
 
     def __init__(self, urdf_path: str | Path = DEFAULT_URDF_PATH) -> None:
+        if p is None:
+            raise RuntimeError("PyBullet is not installed; UR12eDynamics requires PyBullet or an injected dynamics model.")
         self.urdf_path = Path(urdf_path)
         self.cid = p.connect(p.DIRECT)
         p.setGravity(0.0, 0.0, -9.81, physicsClientId=self.cid)

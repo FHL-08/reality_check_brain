@@ -138,7 +138,15 @@ class AutonomousPipeline:
     ) -> None:
         self.cfg = config if config is not None else PipelineConfig()
         self.twin = twin
-        self.adapter = adapter if adapter is not None else PyBulletSimAdapter(twin)
+        self._is_isaac_sim: bool = str(getattr(twin, "physics_engine", "")).startswith("isaac_sim")
+        if adapter is not None:
+            self.adapter = adapter
+        elif self._is_isaac_sim:
+            from brain.runtime.isaac_adapter import IsaacSimAdapter
+
+            self.adapter = IsaacSimAdapter(twin)
+        else:
+            self.adapter = PyBulletSimAdapter(twin)
 
         # Shared state lock (held ONLY for microseconds when copying references/telemetry!)
         self._state_lock = threading.RLock()
@@ -325,7 +333,12 @@ class AutonomousPipeline:
     def _ensure_multicam_initialized(self) -> None:
         with self._perception_lock:
             if self._camera_sim is None:
-                self._camera_sim = PyBulletCameraSim(rig=self.rig, cfg=self.twin.cfg)
+                if self._is_isaac_sim:
+                    from brain.runtime.isaac_adapter import IsaacCameraProvider
+
+                    self._camera_sim = IsaacCameraProvider(self.twin, rig=self.rig)
+                else:
+                    self._camera_sim = PyBulletCameraSim(rig=self.rig, cfg=self.twin.cfg)
             if self._perception is None:
                 self._perception = MultiCamPerception(
                     rig=self.rig,
@@ -907,6 +920,44 @@ class AutonomousPipeline:
             stiff = raw_cmd.stiffness_scale
             precision_seating = bool(getattr(raw_cmd, "precision_seating", False))
             seating_target_pose = getattr(raw_cmd, "seating_target_pose", None)
+
+            # Zero-cheat real 6-DOF UR12e wrist-pitch bolt reorientation (NO mid-air bolt teleport!):
+            # Once lifted clear of the tabletop during `Seat_bolt_in_hole`, physically tilt the wrist
+            # 90 deg so the grasped horizontal bolt's threaded shank points straight down (-Z) into
+            # `hole_m6/m8/m10` while keeping the 2F-140 finger pads horizontal in XY!
+            if (
+                bool(getattr(self.adapter, "zero_cheat_physics", False))
+                and act.operator.name == "Seat_bolt_in_hole"
+                and robot_state.ee_pose.pos[2] >= 0.085
+                and robot_state.gripper_norm >= 0.30
+            ):
+                from brain.types import log_so3 as _log_so3
+
+                # Target EE frame: +X_ee = [0, 0, -1] (shank down), +Y_ee = [0, 1, 0] (horizontal jaws),
+                # +Z_ee = [1, 0, 0] (wrist extending forward away from pedestal at X = -0.58 m)
+                R_bolt_vert = np.array(
+                    [
+                        [0.0, 0.0, 1.0],
+                        [0.0, 1.0, 0.0],
+                        [-1.0, 0.0, 0.0],
+                    ],
+                    dtype=np.float64,
+                )
+                # Flip sign if the grasped bolt's shank points along -X_ee instead of +X_ee
+                bolt_id = act.target_object_name or ""
+                if hasattr(self.adapter, "get_held_bolt_shank_in_ee") and bolt_id:
+                    shank_ee = self.adapter.get_held_bolt_shank_in_ee(bolt_id)
+                    if shank_ee is not None and float(shank_ee[0]) < -0.25:
+                        R_bolt_vert = np.array(
+                            [
+                                [0.0, 0.0, 1.0],
+                                [0.0, -1.0, 0.0],
+                                [1.0, 0.0, 0.0],
+                            ],
+                            dtype=np.float64,
+                        )
+                ee_R_cur = robot_state.ee_pose.rot_matrix()
+                raw_ang = np.clip(3.2 * _log_so3(R_bolt_vert @ ee_R_cur.T), -1.35, 1.35)
             # Ensure clean release (raw_grip -> 0.0) when a Place/Seat skill has settled at its
             # attractor. For `precision_seat` (hex pockets & bolt holes), require tight centering
             # (`d_xy < 4.0 mm` & low Z right at the pocket mouth) — NEVER drop from 3 cm high —
@@ -1130,9 +1181,10 @@ class AutonomousPipeline:
             mode=self.cfg.control_mode,
         )
 
-        # When carrying a lifted bolt to Seat_bolt_in_hole, pivot shank straight down once clear of tabletop
+        # Legacy PyBullet-only mid-air bolt flip (DISABLED on zero-cheat Isaac Sim PhysX!)
         if (
-            act is not None
+            not bool(getattr(self.adapter, "zero_cheat_physics", False))
+            and act is not None
             and act.operator.name == "Seat_bolt_in_hole"
             and robot_state.ee_pose.pos[2] >= 0.095
             and hasattr(self.adapter, "align_grasped_bolt_for_hole")
@@ -2002,6 +2054,8 @@ class AutonomousPipeline:
                 )
 
         return {
+            "physics_engine": str(getattr(self.twin, "physics_engine", "pybullet")),
+            "zero_cheat_physics": bool(getattr(self.adapter, "zero_cheat_physics", False)),
             "plan": plan_d,
             "safety": safety_d,
             "control": {

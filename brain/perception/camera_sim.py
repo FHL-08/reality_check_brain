@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pybullet as p
+
+try:
+    import pybullet as p
+except ImportError:  # Allows importing RGBDFrame/MATERIAL_RGBA inside Isaac Sim 6.2 without PyBullet
+    p = None  # type: ignore[assignment]
 
 from brain.perception.calibration import (
     CameraIntrinsics,

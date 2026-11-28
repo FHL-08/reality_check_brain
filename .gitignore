@@ -8,8 +8,10 @@ dist/
 build/
 
 # Generated / downloaded heavy sim assets & renders
+.env
 assets/generated/
 assets/robot/
+contestant_pack/
 out/
 .build/
 *.usd

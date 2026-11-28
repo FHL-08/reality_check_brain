@@ -11,7 +11,9 @@ Combines:
 from __future__ import annotations
 
 import math
+import threading
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ import numpy as np
 from sim.assets.fasteners import FastenerSpec, build_all_fasteners
 from sim.assets.poker_props import build_all_poker_props
 from sim.assets.robot_assembler import assemble_ur12e_urdf, convert_urdf_to_usd
-from sim.config import DEFAULT_SCENE_CFG, ENV_IMAGES_DIR, GENERATED_DIR, ROBOT_DIR, SceneConfig
+from sim.config import ASSETS_DIR, DEFAULT_SCENE_CFG, ENV_IMAGES_DIR, GENERATED_DIR, ROBOT_DIR, SceneConfig
 from sim.sensors.isp import apply_isp
 from sim.visuals.lighting import LightingPreset, configure_rtx_render_settings, spawn_makerspace_lighting
 from sim.visuals.materials import build_material_library
@@ -36,6 +38,71 @@ ARM_JOINT_NAMES = [
     "wrist_3_joint",
 ]
 
+# Convert USD/OpenGL camera axes (+X right, +Y up, -Z forward) <-> OpenCV optical axes (+X right, +Y down, +Z forward)
+_USD_TO_CV_CAM = np.diag([1.0, -1.0, -1.0])
+
+
+def _asset_url(path: Path) -> str:
+    try:
+        rel = path.resolve().relative_to(ASSETS_DIR.resolve())
+        return "/assets/" + rel.as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _parse_urdf_visuals(urdf_path: Path) -> list[dict[str, Any]]:
+    """Extract robot link visual mesh URLs & local origins from URDF for the Three.js studio."""
+    tree = ET.parse(urdf_path)
+    root = tree.getroot()
+    visuals: list[dict[str, Any]] = []
+    for link in root.findall("link"):
+        lname = link.attrib.get("name", "")
+        for vis in link.findall("visual"):
+            geom = vis.find("geometry")
+            if geom is None:
+                continue
+            origin = vis.find("origin")
+            xyz = [float(x) for x in origin.attrib.get("xyz", "0 0 0").split()] if origin is not None else [0.0, 0.0, 0.0]
+            rpy = [float(x) for x in origin.attrib.get("rpy", "0 0 0").split()] if origin is not None else [0.0, 0.0, 0.0]
+            rgba = [0.68, 0.72, 0.76, 1.0]
+            mat = vis.find("material")
+            if mat is not None:
+                col = mat.find("color")
+                if col is not None and "rgba" in col.attrib:
+                    rgba = [float(x) for x in col.attrib["rgba"].split()]
+            mesh = geom.find("mesh")
+            box = geom.find("box")
+            cyl = geom.find("cylinder")
+            if mesh is not None and "filename" in mesh.attrib:
+                raw_fn = mesh.attrib["filename"].replace("file://", "")
+                p_mesh = Path(raw_fn)
+                if not p_mesh.is_absolute():
+                    p_mesh = (urdf_path.parent / p_mesh).resolve()
+                scale = [float(x) for x in mesh.attrib.get("scale", "1 1 1").split()]
+                visuals.append({
+                    "link": lname,
+                    "type": "mesh",
+                    "url": _asset_url(p_mesh),
+                    "xyz": xyz,
+                    "rpy": rpy,
+                    "scale": scale,
+                    "rgba": rgba,
+                })
+            elif box is not None:
+                size = [float(x) for x in box.attrib.get("size", "0.02 0.02 0.02").split()]
+                visuals.append({"link": lname, "type": "box", "size": size, "xyz": xyz, "rpy": rpy, "rgba": rgba})
+            elif cyl is not None:
+                visuals.append({
+                    "link": lname,
+                    "type": "cylinder",
+                    "radius": float(cyl.attrib.get("radius", "0.01")),
+                    "length": float(cyl.attrib.get("length", "0.02")),
+                    "xyz": xyz,
+                    "rpy": rpy,
+                    "rgba": rgba,
+                })
+    return visuals
+
 
 @dataclass
 class SpawnedBody:
@@ -44,6 +111,11 @@ class SpawnedBody:
     prim_path: str
     radius_m: float
     height_m: float
+    material_key: str = "steel_zinc"
+    mesh_url: str = ""
+    texture_url: str | None = None
+    z_offset: float = 0.0
+    spec_name: str = ""
 
 
 def _look_at_quat_xyzw(eye: tuple[float, float, float], target: tuple[float, float, float]) -> tuple[float, float, float, float]:
@@ -159,6 +231,10 @@ class TabletopSimEnv:
         self.hero_view = hero_view
         self.use_isp = use_isp
         self.rng = np.random.default_rng(0)
+        self.sim_lock = threading.RLock()
+        self.paused: bool = False
+        self.active_randomization: Any = None
+        self.physics_engine: str = "isaac_sim_physx_6.2"
 
         # Ensure generated fastener, poker, and real-photo textures exist
         self.fastener_specs: list[FastenerSpec] = build_all_fasteners(GENERATED_DIR)
@@ -169,6 +245,8 @@ class TabletopSimEnv:
 
         # Assemble unified UR12e + Robotiq Wrist Camera + 2F-140 URDF -> USD
         urdf_path = assemble_ur12e_urdf(ROBOT_DIR)
+        self.urdf_path = urdf_path
+        self.urdf_visuals = _parse_urdf_visuals(urdf_path)
         self.robot_usd = ROBOT_DIR / "ur12e_2f140_wristcam_v2.usd"
         if not self.robot_usd.exists():
             self.robot_usd = convert_urdf_to_usd(urdf_path, self.robot_usd)
@@ -201,11 +279,14 @@ class TabletopSimEnv:
         self.robot = SingleArticulation(prim_path="/World/UR12e")
         self.robot.initialize()
         self._configure_robot_drives()
+        self._index_robot_links()
+        self._init_live_physx_prims()
 
         self.arm_targets = np.array(cfg.robot.ready_joints, dtype=np.float64)
         self.gripper_target = 0.0  # 0.0 = open, 1.0 = closed
         self.last_step_ms = 0.0
         self.step_count = 0
+        self._sim_time = 0.0
 
         self.reset(seed=0)
 
@@ -247,9 +328,10 @@ class TabletopSimEnv:
         specs = {
             "felt_mat": (p.mat_static_friction, p.mat_dynamic_friction, 0.0, "average", None, None),
             "wood_table": (p.table_static_friction, p.table_dynamic_friction, 0.0, "min", None, None),
-            "fastener": (p.fastener_static_friction, p.fastener_dynamic_friction, 0.05, "max", None, None),
-            "poker_prop": (0.40, 0.32, 0.04, "average", None, None),
-            "gripper_pad": (p.gripper_pad_static_friction, p.gripper_pad_dynamic_friction, 0.0, "average", 12000.0, 80.0),
+            "fastener": (p.fastener_static_friction, p.fastener_dynamic_friction, 0.02, "max", None, None),
+            "poker_prop": (0.40, 0.32, 0.02, "average", None, None),
+            # High-friction compliant silicone Robotiq 2F-140 pads for true zero-cheat pinch grasping
+            "gripper_pad": (1.45, 1.30, 0.0, "max", 18000.0, 150.0),
         }
         out = {}
         for name, (sf, df, rest, comb, k_comp, d_comp) in specs.items():
@@ -443,22 +525,29 @@ class TabletopSimEnv:
         w, x, y, z = self.cfg.robot.base_quat_wxyz
         rxf.AddOrientOp().Set(Gf.Quatf(w, x, y, z))
 
-        # Disable self-collisions & tune articulation solver before world.reset()
+        # Disable self-collisions on EVERY ArticulationRootAPI prim inside `/World/UR12e`
+        # (urdf_usd_converter puts ArticulationRootAPI on a nested child prim, not just `/World/UR12e`!)
         art = PhysxSchema.PhysxArticulationAPI.Apply(robot_prim)
         art.CreateEnabledSelfCollisionsAttr(False)
         art.CreateSolverPositionIterationCountAttr(self.cfg.physics.solver_position_iterations)
         art.CreateSolverVelocityIterationCountAttr(self.cfg.physics.solver_velocity_iterations)
 
-        # Ensure base_link is fixed to world, all links have safe non-singular inertias, and drives are stable
-        base_link_path = None
+        heavy_arm = {"shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint"}
+        wrist_arm = {"wrist_1_joint", "wrist_2_joint", "wrist_3_joint"}
         for prim in self.stage.Traverse():
             p = str(prim.GetPath())
             if not p.startswith("/World/UR12e"):
                 continue
-            if p.endswith("/base_link") or p.endswith("/base_link_inertia"):
-                base_link_path = p if base_link_path is None else base_link_path
+            if prim.HasAPI(UsdPhysics.ArticulationRootAPI) or prim.HasAPI(PhysxSchema.PhysxArticulationAPI):
+                pa = PhysxSchema.PhysxArticulationAPI.Apply(prim)
+                pa.CreateEnabledSelfCollisionsAttr(False)
+                pa.CreateSolverPositionIterationCountAttr(self.cfg.physics.solver_position_iterations)
+                pa.CreateSolverVelocityIterationCountAttr(self.cfg.physics.solver_velocity_iterations)
             if "finger_pad" in p and prim.HasAPI(UsdPhysics.CollisionAPI):
                 self._bind_physics_material(prim, self.phys_materials["gripper_pad"])
+                pcol_pad = PhysxSchema.PhysxCollisionAPI.Apply(prim)
+                pcol_pad.CreateContactOffsetAttr(0.0006)
+                pcol_pad.CreateRestOffsetAttr(0.0)
             if prim.HasAPI(UsdPhysics.RigidBodyAPI):
                 m_api = UsdPhysics.MassAPI.Apply(prim)
                 m_val = m_api.GetMassAttr().Get()
@@ -470,15 +559,19 @@ class TabletopSimEnv:
             if prim.IsA(UsdPhysics.RevoluteJoint):
                 jname = prim.GetName()
                 drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
-                is_arm = jname in ARM_JOINT_NAMES
                 drive.CreateTypeAttr("force")
-                drive.CreateStiffnessAttr(400.0 if is_arm else 10.0)
-                drive.CreateDampingAttr(40.0 if is_arm else 1.5)
-                drive.CreateMaxForceAttr(330.0 if is_arm else 25.0)
-
-        if base_link_path is not None:
-            fix = UsdPhysics.FixedJoint.Define(self.stage, "/World/UR12eFixedBase")
-            fix.CreateBody1Rel().SetTargets([base_link_path])
+                if jname in heavy_arm:
+                    drive.CreateStiffnessAttr(6000.0)
+                    drive.CreateDampingAttr(180.0)
+                    drive.CreateMaxForceAttr(330.0)
+                elif jname in wrist_arm:
+                    drive.CreateStiffnessAttr(1200.0)
+                    drive.CreateDampingAttr(35.0)
+                    drive.CreateMaxForceAttr(54.0)
+                else:
+                    drive.CreateStiffnessAttr(40.0)
+                    drive.CreateDampingAttr(2.0)
+                    drive.CreateMaxForceAttr(45.0)
 
     def _configure_robot_drives(self) -> None:
         """Identify UR12e + 2F-140 DOF indices and apply explicit controller PD gains."""
@@ -501,12 +594,56 @@ class TabletopSimEnv:
         self.all_dof_names = dof_names
 
         if dof_names:
-            kp = np.full(len(dof_names), 10.0, dtype=np.float32)
-            kd = np.full(len(dof_names), 1.5, dtype=np.float32)
-            for idx in self.arm_dof_indices:
-                kp[idx] = 400.0
-                kd[idx] = 40.0
+            kp = np.full(len(dof_names), 40.0, dtype=np.float32)
+            kd = np.full(len(dof_names), 2.0, dtype=np.float32)
+            for k, idx in enumerate(self.arm_dof_indices):
+                kp[idx] = 6000.0 if k < 3 else 1200.0
+                kd[idx] = 180.0 if k < 3 else 35.0
             self.robot.get_articulation_controller().set_gains(kps=kp, kds=kd)
+            self._default_kps = kp
+            self._default_kds = kd
+            self._drive_mode = "position"
+
+    def _index_robot_links(self) -> None:
+        """Map URDF link names -> exact USD prim paths for fast FK readout & studio pose streaming."""
+        self.link_name_to_prim: dict[str, Any] = {}
+        wanted = {v["link"] for v in self.urdf_visuals}
+        wanted.update({
+            "base_link",
+            "tool0",
+            "wrist_camera_optical_frame",
+            "left_inner_finger_pad",
+            "right_inner_finger_pad",
+            "shoulder_link",
+            "upper_arm_link",
+            "forearm_link",
+            "wrist_1_link",
+            "wrist_2_link",
+            "wrist_3_link",
+        })
+        for prim in self.stage.Traverse():
+            p = str(prim.GetPath())
+            if not p.startswith("/World/UR12e"):
+                continue
+            name = prim.GetName()
+            if name in wanted and name not in self.link_name_to_prim:
+                self.link_name_to_prim[name] = prim
+
+    def _init_live_physx_prims(self) -> None:
+        """Wrap interactive rigid bodies with live PhysX/Fabric `SingleRigidPrim` views.
+
+        Do NOT wrap `/World/UR12e` child links with `SingleXFormPrim` (which mutates xformOpOrder
+        and invalidates PhysX's articulation simulationView); robot FK is read directly from live
+        PhysX articulation joint angles `robot.get_joint_positions()` via `UR12eDQKinematics`.
+        """
+        from isaacsim.core.prims import SingleRigidPrim
+
+        self._rigid_prims: dict[str, Any] = {}
+        self._link_xforms: dict[str, Any] = {}
+        for b in self.bodies:
+            rp = SingleRigidPrim(prim_path=b.prim_path)
+            rp.initialize()
+            self._rigid_prims[b.prim_path] = rp
 
     def _spawn_rigid_mesh(
         self,
@@ -514,23 +651,36 @@ class TabletopSimEnv:
         obj_path: Path,
         mass_kg: float,
         material_key: str,
-        use_sdf: bool = False,
+        collision_approx: str = "convexHull",
+        kinematic: bool = False,
     ) -> None:
         from pxr import PhysxSchema, UsdPhysics
 
         prim = _import_obj_as_usd_mesh(self.stage, prim_path, obj_path)
-        UsdPhysics.RigidBodyAPI.Apply(prim)
+        rb = UsdPhysics.RigidBodyAPI.Apply(prim)
+        if kinematic:
+            rb.CreateKinematicEnabledAttr(True)
         mass_api = UsdPhysics.MassAPI.Apply(prim)
         mass_api.CreateMassAttr(float(mass_kg))
 
         UsdPhysics.CollisionAPI.Apply(prim)
         mesh_col = UsdPhysics.MeshCollisionAPI.Apply(prim)
-        if use_sdf:
-            # NVIDIA Factory/IndustReal SDF collision for hollow nuts, washers, and machined fixture
+        if collision_approx == "sdf":
+            # NVIDIA Factory/IndustReal SDF collision for watertight hollow hex nuts & washers
             mesh_col.CreateApproximationAttr("sdf")
             sdf_api = PhysxSchema.PhysxSDFMeshCollisionAPI.Apply(prim)
             if hasattr(sdf_api, "CreateSdfResolutionAttr"):
                 sdf_api.CreateSdfResolutionAttr(256)
+        elif collision_approx == "convexDecomposition":
+            # Exact multi-hull convex decomposition for chamfered concave fixture & narrow-shank bolts!
+            mesh_col.CreateApproximationAttr("convexDecomposition")
+            cd_api = PhysxSchema.PhysxConvexDecompositionCollisionAPI.Apply(prim)
+            if hasattr(cd_api, "CreateMaxConvexHullsAttr"):
+                cd_api.CreateMaxConvexHullsAttr(64)
+            if hasattr(cd_api, "CreateVoxelResolutionAttr"):
+                cd_api.CreateVoxelResolutionAttr(500000)
+            if hasattr(cd_api, "CreateShrinkWrapAttr"):
+                cd_api.CreateShrinkWrapAttr(True)
         else:
             mesh_col.CreateApproximationAttr("convexHull")
 
@@ -542,7 +692,8 @@ class TabletopSimEnv:
         prb.CreateSolverPositionIterationCountAttr(self.cfg.physics.solver_position_iterations)
         prb.CreateSolverVelocityIterationCountAttr(self.cfg.physics.solver_velocity_iterations)
         prb.CreateMaxDepenetrationVelocityAttr(self.cfg.physics.max_depenetration_velocity)
-        prb.CreateEnableCCDAttr(True)
+        if not kinematic:
+            prb.CreateEnableCCDAttr(True)
 
         pmat_key = "fastener" if material_key in ("steel_zinc", "steel_dark", "brass", "aluminum") else "poker_prop"
         self._bind_physics_material(prim, self.phys_materials[pmat_key])
@@ -556,86 +707,181 @@ class TabletopSimEnv:
         for s in self.fastener_specs:
             by_kind[s.kind].append(s)
 
-        # 1. Bolts, nuts, washers (loose competition fasteners)
+        # 1. Bolts, nuts, washers with exact competition naming (bolt_m6_0, nut_m8_0, washer_m10_0, ...)
         for kind, count in [("bolt", self.cfg.num_bolts), ("nut", self.cfg.num_nuts), ("washer", self.cfg.num_washers)]:
             pool = by_kind[kind]
+            if not pool:
+                continue
             for i in range(count):
                 spec = pool[i % len(pool)]
-                p = f"/World/Objects/{kind}_{i}"
+                inst_idx = i // len(pool)
+                bname = f"{spec.name}_{inst_idx}"
+                p = f"/World/Objects/{bname}"
+                # Bolts use convexDecomposition (narrow shank + hex head); hollow nuts & washers use SDF!
+                approx = "sdf" if kind in ("nut", "washer") else "convexDecomposition"
                 self._spawn_rigid_mesh(
-                    p, Path(spec.mesh_path), spec.mass_kg, spec.material, use_sdf=(kind in ("nut", "washer"))
+                    p, Path(spec.mesh_path), spec.mass_kg, spec.material, collision_approx=approx
                 )
-                self.bodies.append(SpawnedBody(f"{kind}_{i}", kind, p, spec.radius_m, spec.height_m))
+                self.bodies.append(
+                    SpawnedBody(
+                        name=bname,
+                        kind=kind,
+                        prim_path=p,
+                        radius_m=spec.radius_m,
+                        height_m=spec.height_m,
+                        material_key=spec.material,
+                        mesh_url=_asset_url(Path(spec.mesh_path)),
+                        texture_url=None,
+                        z_offset=0.0,
+                        spec_name=spec.name,
+                    )
+                )
 
-        # 2. Machined fixture plate
+        # 2. Machined fixture plate (bolted kinematic rigid body with high-res convexDecomposition for 7 chamfered slots!)
         if self.cfg.include_fixture and by_kind["fixture"]:
             fspec = by_kind["fixture"][0]
             p = "/World/Objects/fixture_plate"
-            self._spawn_rigid_mesh(p, Path(fspec.mesh_path), fspec.mass_kg, fspec.material, use_sdf=True)
-            self.bodies.append(SpawnedBody("fixture_plate", "fixture", p, fspec.radius_m, fspec.height_m))
+            self._spawn_rigid_mesh(
+                p, Path(fspec.mesh_path), fspec.mass_kg, fspec.material, collision_approx="convexDecomposition", kinematic=True
+            )
+            self.bodies.append(
+                SpawnedBody(
+                    name="fixture_plate",
+                    kind="fixture",
+                    prim_path=p,
+                    radius_m=fspec.radius_m,
+                    height_m=fspec.height_m,
+                    material_key=fspec.material,
+                    mesh_url=_asset_url(Path(fspec.mesh_path)),
+                    texture_url=None,
+                    z_offset=0.0,
+                    spec_name="fixture_plate",
+                )
+            )
 
         # 3. Interactive playing cards
         card_obj = Path(self.poker_manifest["card_mesh"])
-        n_tex = len(self.poker_manifest["card_textures"])
+        card_texs = self.poker_manifest["card_textures"]
+        n_tex = len(card_texs)
         for i in range(self.cfg.num_cards):
             p = f"/World/Objects/card_{i}"
-            self._spawn_rigid_mesh(p, card_obj, 0.0025, f"card_{i % n_tex}", use_sdf=False)
-            self.bodies.append(SpawnedBody(f"card_{i}", "card", p, 0.052, 0.0012))
+            tex_p = Path(card_texs[i % n_tex])
+            self._spawn_rigid_mesh(p, card_obj, 0.0025, f"card_{i % n_tex}", collision_approx="convexHull")
+            self.bodies.append(
+                SpawnedBody(
+                    name=f"card_{i}",
+                    kind="card",
+                    prim_path=p,
+                    radius_m=0.052,
+                    height_m=0.0012,
+                    material_key=f"card_{i % n_tex}",
+                    mesh_url=_asset_url(card_obj),
+                    texture_url=_asset_url(tex_p),
+                    z_offset=0.0,
+                )
+            )
 
         # 4. Red card deck
         if self.cfg.include_deck:
             p = "/World/Objects/card_deck"
-            self._spawn_rigid_mesh(p, Path(self.poker_manifest["deck_mesh"]), 0.095, "card_deck", use_sdf=False)
-            self.bodies.append(SpawnedBody("card_deck", "deck", p, 0.055, 0.018))
+            deck_obj = Path(self.poker_manifest["deck_mesh"])
+            self._spawn_rigid_mesh(p, deck_obj, 0.095, "card_deck", collision_approx="convexHull")
+            self.bodies.append(
+                SpawnedBody(
+                    name="card_deck",
+                    kind="deck",
+                    prim_path=p,
+                    radius_m=0.055,
+                    height_m=0.018,
+                    material_key="card_deck",
+                    mesh_url=_asset_url(deck_obj),
+                    texture_url=_asset_url(Path(self.poker_manifest["deck_back_tex"])) if "deck_back_tex" in self.poker_manifest else None,
+                    z_offset=0.0,
+                )
+            )
 
         # 4b. 4 real 3D laminated ArUco marker cards (interactable rigid bodies at mat corners)
         aruco_obj = Path(self.poker_manifest["aruco_mesh"])
-        for i in range(len(self.poker_manifest.get("aruco_textures", []))):
+        aruco_texs = self.poker_manifest.get("aruco_textures", [])
+        for i, atex in enumerate(aruco_texs):
             p = f"/World/Objects/aruco_{i}"
-            self._spawn_rigid_mesh(p, aruco_obj, 0.004, f"aruco_{i}", use_sdf=False)
-            self.bodies.append(SpawnedBody(f"aruco_{i}", "aruco", p, 0.048, 0.0012))
+            self._spawn_rigid_mesh(p, aruco_obj, 0.004, f"aruco_{i}", collision_approx="convexHull")
+            self.bodies.append(
+                SpawnedBody(
+                    name=f"aruco_{i}",
+                    kind="aruco",
+                    prim_path=p,
+                    radius_m=0.048,
+                    height_m=0.0012,
+                    material_key=f"aruco_{i}",
+                    mesh_url=_asset_url(aruco_obj),
+                    texture_url=_asset_url(Path(atex)),
+                    z_offset=0.0,
+                )
+            )
 
         # 5. Interactive poker chip stacks (red, blue, white)
         chip_obj = Path(self.poker_manifest["chip_mesh"])
+        chip_texs = self.poker_manifest.get("chip_textures", {})
         chip_colors = ["chip_red", "chip_blue", "chip_white"]
         for s_idx in range(self.cfg.num_chip_stacks):
             col_key = chip_colors[s_idx % len(chip_colors)]
             for c_idx in range(self.cfg.chips_per_stack):
                 p = f"/World/Objects/chip_{s_idx}_{c_idx}"
-                self._spawn_rigid_mesh(p, chip_obj, 0.0115, col_key, use_sdf=False)
-                self.bodies.append(SpawnedBody(f"chip_{s_idx}_{c_idx}", "chip", p, 0.021, 0.0033))
+                self._spawn_rigid_mesh(p, chip_obj, 0.0115, col_key, collision_approx="convexHull")
+                self.bodies.append(
+                    SpawnedBody(
+                        name=f"chip_{s_idx}_{c_idx}",
+                        kind="chip",
+                        prim_path=p,
+                        radius_m=0.021,
+                        height_m=0.0033,
+                        material_key=col_key,
+                        mesh_url=_asset_url(chip_obj),
+                        texture_url=_asset_url(Path(chip_texs[col_key])) if col_key in chip_texs else None,
+                        z_offset=0.0,
+                    )
+                )
 
     def _setup_cameras(self) -> None:
         from isaacsim.sensors.camera import Camera
         from pxr import Gf, UsdGeom
 
-        # 1. Overhead boom camera (use camera_axes="usd" for OpenGL -Z forward convention)
         oc = self.cfg.overhead_cam
+        lc = self.cfg.left_cam
+        rc = self.cfg.right_cam
         live_mode = self.aa_op == 3
-        aux_res = (480, 360) if live_mode else (oc.width, oc.height)
+        aux_res = (400, 300) if live_mode else (480, 360)
         hero_res = (960, 540) if live_mode else (800, 480)
-        self.overhead_cam = Camera(
-            prim_path="/World/Cameras/OverheadCam",
-            resolution=aux_res,
-        )
-        self.overhead_cam.initialize()
-        self.overhead_cam.set_world_pose(
-            position=np.array(oc.pos),
-            orientation=np.array(_look_at_quat_xyzw(oc.pos, oc.target)),
-            camera_axes="usd",
-        )
-        self.overhead_cam.set_focal_length(oc.focal_length_mm / 10.0)
+
+        def _make_fixed_cam(prim_path: str, spec, res: tuple[int, int]) -> Any:
+            cam = Camera(prim_path=prim_path, resolution=res)
+            cam.initialize()
+            cam.set_world_pose(
+                position=np.array(spec.pos, dtype=np.float64),
+                orientation=np.array(_look_at_quat_xyzw(spec.pos, spec.target), dtype=np.float64),
+                camera_axes="usd",
+            )
+            cam.set_focal_length(spec.focal_length_mm / 10.0)
+            if hasattr(cam, "set_horizontal_aperture"):
+                cam.set_horizontal_aperture(spec.horizontal_aperture_mm / 10.0)
+            if hasattr(cam, "add_distance_to_image_plane_to_frame"):
+                cam.add_distance_to_image_plane_to_frame()
+            return cam
+
+        # 1. Official 3-camera competition rig: Left Side + Right Side + Robotiq Wrist
+        self.left_cam = _make_fixed_cam("/World/Cameras/LeftCam", lc, aux_res)
+        self.right_cam = _make_fixed_cam("/World/Cameras/RightCam", rc, aux_res)
+        # Legacy top-down boom camera (used for goal-image rendering & overhead diagnostic view)
+        self.overhead_cam = _make_fixed_cam("/World/Cameras/OverheadCam", oc, aux_res)
 
         # 2. Interactive 3D Third-Person Orbit Viewport Camera
         eye, target = self.cfg.hero_views[self.hero_view]
-        self.hero_cam = Camera(
-            prim_path="/World/Cameras/HeroCam",
-            resolution=hero_res,
-        )
+        self.hero_cam = Camera(prim_path="/World/Cameras/HeroCam", resolution=hero_res)
         self.hero_cam.initialize()
         self.hero_cam.set_world_pose(
-            position=np.array(eye),
-            orientation=np.array(_look_at_quat_xyzw(eye, target)),
+            position=np.array(eye, dtype=np.float64),
+            orientation=np.array(_look_at_quat_xyzw(eye, target), dtype=np.float64),
             camera_axes="usd",
         )
         self.hero_cam.set_focal_length(2.2)
@@ -656,6 +902,16 @@ class TabletopSimEnv:
 
         self.wrist_cam = Camera(prim_path=wrist_cam_path, resolution=aux_res)
         self.wrist_cam.initialize()
+        if hasattr(self.wrist_cam, "add_distance_to_image_plane_to_frame"):
+            self.wrist_cam.add_distance_to_image_plane_to_frame()
+
+        self._cam_map: dict[str, Any] = {
+            "left": self.left_cam,
+            "right": self.right_cam,
+            "wrist": self.wrist_cam,
+            "overhead": self.overhead_cam,
+            "hero": self.hero_cam,
+        }
 
     def _find_prim_by_suffix(self, root_path: str, suffix: str) -> str | None:
         root = self.stage.GetPrimAtPath(root_path)
@@ -667,21 +923,458 @@ class TabletopSimEnv:
                 return p
         return None
 
-    def _set_body_pose(self, prim_path: str, xyz: tuple[float, float, float], yaw: float) -> None:
-        from pxr import Gf, UsdGeom
+    def _set_body_pose(
+        self,
+        prim_path: str,
+        xyz: tuple[float, float, float],
+        yaw: float = 0.0,
+        quat_wxyz: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        from pxr import Gf, UsdGeom, UsdPhysics
+
+        if quat_wxyz is None:
+            q_w, q_x, q_y, q_z = math.cos(yaw * 0.5), 0.0, 0.0, math.sin(yaw * 0.5)
+        else:
+            q_w, q_x, q_y, q_z = [float(v) for v in quat_wxyz]
+
+        # Push directly into live PhysX/Fabric via SingleRigidPrim when initialized
+        rp = getattr(self, "_rigid_prims", {}).get(prim_path)
+        if rp is not None:
+            rp.set_world_pose(
+                position=np.array(xyz, dtype=np.float64),
+                orientation=np.array([q_w, q_x, q_y, q_z], dtype=np.float64),
+            )
+            if "fixture_plate" not in prim_path and hasattr(rp, "set_linear_velocity"):
+                try:
+                    rp.set_linear_velocity(np.zeros(3, dtype=np.float64))
+                    rp.set_angular_velocity(np.zeros(3, dtype=np.float64))
+                except Exception:
+                    pass
+            return
 
         prim = self.stage.GetPrimAtPath(prim_path)
         xf = UsdGeom.Xformable(prim)
         ta = prim.GetAttribute("xformOp:translate")
         oa = prim.GetAttribute("xformOp:orient")
-        q_w, q_z = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
         if ta and oa:
             ta.Set(Gf.Vec3f(*xyz) if str(ta.GetTypeName()) == "float3" else Gf.Vec3d(*xyz))
-            oa.Set(Gf.Quatf(q_w, 0.0, 0.0, q_z) if str(oa.GetTypeName()) == "quatf" else Gf.Quatd(q_w, 0.0, 0.0, q_z))
+            oa.Set(
+                Gf.Quatf(q_w, q_x, q_y, q_z)
+                if str(oa.GetTypeName()) == "quatf"
+                else Gf.Quatd(q_w, q_x, q_y, q_z)
+            )
+        else:
+            xf.ClearXformOpOrder()
+            xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*xyz))
+            xf.AddOrientOp(UsdGeom.XformOp.PrecisionFloat).Set(Gf.Quatf(q_w, q_x, q_y, q_z))
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            rb = UsdPhysics.RigidBodyAPI(prim)
+            if rb.GetVelocityAttr():
+                rb.GetVelocityAttr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+            if rb.GetAngularVelocityAttr():
+                rb.GetAngularVelocityAttr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+
+    def get_prim_world_pose_xyzw(self, prim_or_path: Any) -> tuple[np.ndarray, np.ndarray]:
+        """Return live PhysX/Fabric `(pos_xyz, quat_xyzw)` in world frame."""
+        key = prim_or_path if isinstance(prim_or_path, str) else str(prim_or_path.GetPath())
+        wrapper = getattr(self, "_rigid_prims", {}).get(key) or getattr(self, "_link_xforms", {}).get(key)
+        if wrapper is not None:
+            pos_w, quat_wxyz = wrapper.get_world_pose()
+            pos = np.asarray(pos_w, dtype=np.float64).reshape(3)
+            qw = np.asarray(quat_wxyz, dtype=np.float64).reshape(4)
+            quat = np.array([qw[1], qw[2], qw[3], qw[0]], dtype=np.float64)
+            n = float(np.linalg.norm(quat))
+            if n > 1e-12:
+                quat /= n
+                if quat[3] < 0.0:
+                    quat = -quat
+            else:
+                quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+            return pos, quat
+
+        from pxr import UsdGeom
+
+        prim = self.stage.GetPrimAtPath(prim_or_path) if isinstance(prim_or_path, str) else prim_or_path
+        if prim is None or not prim.IsValid():
+            return np.zeros(3, dtype=np.float64), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        xf_mat = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(0.0)
+        trans = xf_mat.ExtractTranslation()
+        rot_q = xf_mat.ExtractRotationQuat()
+        im = rot_q.GetImaginary()
+        pos = np.array([float(trans[0]), float(trans[1]), float(trans[2])], dtype=np.float64)
+        quat = np.array([float(im[0]), float(im[1]), float(im[2]), float(rot_q.GetReal())], dtype=np.float64)
+        n = float(np.linalg.norm(quat))
+        if n > 1e-12:
+            quat /= n
+            if quat[3] < 0.0:
+                quat = -quat
+        else:
+            quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        return pos, quat
+
+    def get_prim_linear_velocity(self, prim_path: str) -> np.ndarray:
+        rp = getattr(self, "_rigid_prims", {}).get(prim_path)
+        if rp is not None and hasattr(rp, "get_linear_velocity"):
+            try:
+                v = rp.get_linear_velocity()
+                if v is not None:
+                    return np.asarray(v, dtype=np.float64).reshape(3)
+            except Exception:
+                pass
+        from pxr import UsdPhysics
+
+        prim = self.stage.GetPrimAtPath(prim_path)
+        if prim is None or not prim.IsValid() or not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            return np.zeros(3, dtype=np.float64)
+        v = UsdPhysics.RigidBodyAPI(prim).GetVelocityAttr().Get()
+        if v is None:
+            return np.zeros(3, dtype=np.float64)
+        return np.array([float(v[0]), float(v[1]), float(v[2])], dtype=np.float64)
+
+    def set_body_material(self, body_name: str, material_key: str) -> None:
+        """Bind a PBR material from `self.materials` onto an interactive body."""
+        mat = self.materials.get(material_key)
+        if mat is None:
             return
-        xf.ClearXformOpOrder()
-        xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*xyz))
-        xf.AddOrientOp(UsdGeom.XformOp.PrecisionFloat).Set(Gf.Quatf(q_w, 0.0, 0.0, q_z))
+        for b in self.bodies:
+            if b.name == body_name:
+                prim = self.stage.GetPrimAtPath(b.prim_path)
+                if prim.IsValid():
+                    _bind_material(prim, mat)
+                    b.material_key = material_key
+                return
+
+    def set_camera_extrinsics_cv(self, cam_name: str, pos_xyz: np.ndarray, rot_world_cam_cv: np.ndarray) -> None:
+        """Set a fixed camera's world pose from OpenCV optical extrinsics (`+X right, +Y down, +Z forward`)."""
+        from brain.types import rot_to_quat_xyzw
+
+        cam = self._cam_map.get(cam_name)
+        if cam is None:
+            return
+        R_usd = np.asarray(rot_world_cam_cv, dtype=np.float64) @ _USD_TO_CV_CAM
+        q_xyzw = rot_to_quat_xyzw(R_usd)
+        q_wxyz = np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=np.float64)
+        cam.set_world_pose(
+            position=np.asarray(pos_xyz, dtype=np.float64),
+            orientation=q_wxyz,
+            camera_axes="usd",
+        )
+
+    def apply_arm_command(
+        self,
+        q_target: np.ndarray,
+        q_dot_target: np.ndarray | None = None,
+        gripper_norm: float | None = None,
+        *,
+        tau_target: np.ndarray | None = None,
+        mode: str = "velocity",
+        step_sim: bool = True,
+        render: bool = False,
+    ) -> None:
+        """Apply zero-cheat PhysX joint command directly to the UR12e + Robotiq 2F-140 articulation."""
+        from isaacsim.core.utils.types import ArticulationAction
+
+        q_arr = np.asarray(q_target, dtype=np.float64).reshape(6)
+        with self.sim_lock:
+            self.arm_targets = q_arr.copy()
+            if gripper_norm is not None:
+                self.gripper_target = float(np.clip(gripper_norm, 0.0, 1.0))
+
+            n_dofs = self.robot.num_dof
+            pos = np.zeros(n_dofs, dtype=np.float64)
+            cur = self.robot.get_joint_positions()
+            if cur is not None and len(cur) == n_dofs:
+                pos[:] = cur
+            vel = np.zeros(n_dofs, dtype=np.float64)
+            eff = np.zeros(n_dofs, dtype=np.float64)
+
+            for k, idx in enumerate(self.arm_dof_indices):
+                pos[idx] = q_arr[k]
+                if q_dot_target is not None:
+                    vel[idx] = float(q_dot_target[k])
+                if tau_target is not None:
+                    eff[idx] = float(tau_target[k])
+
+            g_rad = self.cfg.robot.gripper_open_rad + self.gripper_target * (
+                self.cfg.robot.gripper_closed_rad - self.cfg.robot.gripper_open_rad
+            )
+            for idx, sign in getattr(self, "gripper_dof_signs", []):
+                pos[idx] = sign * g_rad
+
+            if mode == "torque" and tau_target is not None:
+                if getattr(self, "_drive_mode", "position") != "torque":
+                    kp = self._default_kps.copy()
+                    kd = self._default_kds.copy()
+                    for idx in self.arm_dof_indices:
+                        kp[idx] = 0.0
+                        kd[idx] = 0.0
+                    self.robot.get_articulation_controller().set_gains(kps=kp, kds=kd)
+                    self._drive_mode = "torque"
+                # Arm uses pure torque efforts; 2F-140 fingers keep PD position drives
+                self.robot.apply_action(
+                    ArticulationAction(joint_positions=pos, joint_efforts=eff)
+                )
+            else:
+                if getattr(self, "_drive_mode", "position") != "position":
+                    self.robot.get_articulation_controller().set_gains(
+                        kps=self._default_kps, kds=self._default_kds
+                    )
+                    self._drive_mode = "position"
+                # Feedforward velocity + position PD: tau = kp*(q_cmd - q) + kd*(q_dot_cmd - q_dot)
+                # (Eliminates velocity-damping drag while keeping zero gravity sag & crisp finger stroke!)
+                if q_dot_target is not None:
+                    self.robot.apply_action(
+                        ArticulationAction(joint_positions=pos, joint_velocities=vel)
+                    )
+                else:
+                    self.robot.apply_action(ArticulationAction(joint_positions=pos))
+
+            if step_sim and not self.paused:
+                t0 = time.perf_counter()
+                self.world.step(render=bool(render))
+                self.last_step_ms = (time.perf_counter() - t0) * 1000.0
+                self._sim_time += float(self.cfg.physics.sim_dt)
+                self.step_count += 1
+
+    def render_rtx_frame(self) -> None:
+        """Force a single RTX render pass without advancing physics if supported, else one step(render=True)."""
+        with self.sim_lock:
+            if hasattr(self.world, "render"):
+                self.world.render()
+            else:
+                self.world.step(render=True)
+
+    def render_rgbd(self, cam_name: str, *, force_render: bool = False) -> dict[str, Any] | None:
+        """Capture genuine RTX RGB `(H,W,3) uint8` + metric optical-axis depth `(H,W) float32` + exact K & T_world_cam_cv."""
+        from brain.types import quat_xyzw_to_rot
+
+        cam = self._cam_map.get(cam_name)
+        if cam is None:
+            return None
+        with self.sim_lock:
+            if force_render:
+                self.render_rtx_frame()
+            rgba = cam.get_rgba()
+            if rgba is None or rgba.size == 0:
+                self.render_rtx_frame()
+                rgba = cam.get_rgba()
+            if rgba is None or rgba.size == 0:
+                return None
+            rgb = np.asarray(rgba[:, :, :3], dtype=np.uint8).copy()
+            if self.use_isp and cam_name != "hero":
+                rgb = apply_isp(rgb, cam_name, self.rng)
+
+            depth_m = None
+            if hasattr(cam, "get_depth"):
+                d = cam.get_depth()
+                if d is not None and np.asarray(d).size > 0:
+                    depth_m = np.asarray(d, dtype=np.float32).squeeze().copy()
+            if depth_m is None and hasattr(cam, "get_current_frame"):
+                fr = cam.get_current_frame()
+                if isinstance(fr, dict) and "distance_to_image_plane" in fr and fr["distance_to_image_plane"] is not None:
+                    depth_m = np.asarray(fr["distance_to_image_plane"], dtype=np.float32).squeeze().copy()
+            if depth_m is not None:
+                depth_m = np.nan_to_num(depth_m, nan=4.0, posinf=4.0, neginf=0.0).astype(np.float32)
+
+            # Exact intrinsics K from Isaac Sim Camera
+            h, w = rgb.shape[:2]
+            if hasattr(cam, "get_intrinsics_matrix"):
+                K = np.asarray(cam.get_intrinsics_matrix(), dtype=np.float64).reshape(3, 3)
+            else:
+                fx = (18.0 / 20.955) * w
+                K = np.array([[fx, 0.0, w * 0.5], [0.0, fx, h * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+            # Exact world extrinsics converted USD -> OpenCV optical convention (+X right, +Y down, +Z forward)
+            pos_usd, q_wxyz_usd = cam.get_world_pose(camera_axes="usd")
+            q_xyzw_usd = np.array([q_wxyz_usd[1], q_wxyz_usd[2], q_wxyz_usd[3], q_wxyz_usd[0]], dtype=np.float64)
+            R_world_cam_cv = quat_xyzw_to_rot(q_xyzw_usd) @ _USD_TO_CV_CAM
+
+        return {
+            "camera_name": cam_name,
+            "timestamp": float(self._sim_time),
+            "rgb": rgb,
+            "depth_m": depth_m,
+            "K": K,
+            "width": int(w),
+            "height": int(h),
+            "pos_world": np.asarray(pos_usd, dtype=np.float64).reshape(3),
+            "rot_world_cam_cv": R_world_cam_cv,
+        }
+
+    def render_goal_scene_rgb(
+        self,
+        task_spec: Any,
+        *,
+        rand_cfg: Any | None = None,
+    ) -> np.ndarray:
+        """Render a genuine RTX finished-scene RGB picture with target fasteners seated in their target slots."""
+        from pxr import UsdGeom
+
+        from brain.runtime.domain_randomizer import compute_seated_object_pose
+        from brain.types import FIXTURE_SLOTS, PoseSE3
+
+        with self.sim_lock:
+            fix_body = next((b for b in self.bodies if b.kind == "fixture"), None)
+            if fix_body is None:
+                out = self.render_rgbd("overhead", force_render=True)
+                return out["rgb"] if out is not None else np.zeros((240, 320, 3), dtype=np.uint8)
+
+            f_prim_pos, f_quat = self.get_prim_world_pose_xyzw(fix_body.prim_path)
+            f_pose_prim = PoseSE3(pos=f_prim_pos, quat_xyzw=f_quat)
+            f_com_pos = f_prim_pos + f_pose_prim.rot_matrix() @ np.array([0.0, 0.0, 0.5 * fix_body.height_m])
+            fixture_pose = PoseSE3(pos=f_com_pos, quat_xyzw=f_quat)
+
+            # Save robot visibility & original target fastener transforms
+            robot_prim = self.stage.GetPrimAtPath("/World/UR12e")
+            robot_img = UsdGeom.Imageable(robot_prim)
+            prev_robot_vis = robot_img.GetVisibilityAttr().Get()
+            saved_poses: list[tuple[str, np.ndarray, np.ndarray]] = []
+
+            try:
+                robot_img.MakeInvisible()
+                body_by_name = {b.name: b for b in self.bodies}
+                tray_count = 0
+                for obj_name, slot_name in task_spec.slot_assignments:
+                    if slot_name not in FIXTURE_SLOTS or obj_name not in body_by_name:
+                        continue
+                    b = body_by_name[obj_name]
+                    orig_p, orig_q = self.get_prim_world_pose_xyzw(b.prim_path)
+                    saved_poses.append((b.prim_path, orig_p, orig_q))
+                    seated_com = compute_seated_object_pose(fixture_pose, obj_name, slot_name, tray_index=tray_count)
+                    if slot_name == "tray":
+                        tray_count += 1
+                    prim_p = seated_com.pos - seated_com.rot_matrix() @ np.array([0.0, 0.0, 0.5 * b.height_m])
+                    q = seated_com.quat_xyzw
+                    self._set_body_pose(
+                        b.prim_path,
+                        (float(prim_p[0]), float(prim_p[1]), float(prim_p[2])),
+                        quat_wxyz=(float(q[3]), float(q[0]), float(q[1]), float(q[2])),
+                    )
+
+                self.render_rtx_frame()
+                self.render_rtx_frame()
+                cap = self.render_rgbd("overhead", force_render=False)
+                goal_rgb = cap["rgb"].copy() if cap is not None else np.zeros((240, 320, 3), dtype=np.uint8)
+            finally:
+                for ppath, op, oq in saved_poses:
+                    self._set_body_pose(
+                        ppath,
+                        (float(op[0]), float(op[1]), float(op[2])),
+                        quat_wxyz=(float(oq[3]), float(oq[0]), float(oq[1]), float(oq[2])),
+                    )
+                if prev_robot_vis is not None:
+                    robot_img.GetVisibilityAttr().Set(prev_robot_vis)
+                else:
+                    robot_img.MakeVisible()
+                self.render_rtx_frame()
+            return goal_rgb
+
+    def get_scene_manifest(self) -> dict[str, Any]:
+        """Exact Three.js studio manifest matching `local_studio.html` (driven by Isaac Sim 6.2 PhysX)."""
+        t = self.cfg.table
+        return {
+            "physics_engine": self.physics_engine,
+            "zero_cheat_physics": True,
+            "table": {
+                "size_x": t.size_x,
+                "size_y": t.size_y,
+                "thickness": t.thickness,
+                "height": t.height,
+                "mat_size_x": t.mat_size_x,
+                "mat_size_y": t.mat_size_y,
+                "mat_thickness": t.mat_thickness,
+                "pedestal_pos": list(t.pedestal_pos),
+                "pedestal_radius": t.pedestal_radius,
+            },
+            "left_cam": {
+                "pos": list(self.cfg.left_cam.pos),
+                "target": list(self.cfg.left_cam.target),
+                "focal_length_mm": self.cfg.left_cam.focal_length_mm,
+                "horizontal_aperture_mm": self.cfg.left_cam.horizontal_aperture_mm,
+            },
+            "right_cam": {
+                "pos": list(self.cfg.right_cam.pos),
+                "target": list(self.cfg.right_cam.target),
+                "focal_length_mm": self.cfg.right_cam.focal_length_mm,
+                "horizontal_aperture_mm": self.cfg.right_cam.horizontal_aperture_mm,
+            },
+            "overhead_cam": {
+                "pos": list(self.cfg.overhead_cam.pos),
+                "target": list(self.cfg.overhead_cam.target),
+                "focal_length_mm": self.cfg.overhead_cam.focal_length_mm,
+                "horizontal_aperture_mm": self.cfg.overhead_cam.horizontal_aperture_mm,
+            },
+            "presets": {
+                "home": list(self.cfg.robot.home_joints),
+                "ready": list(self.cfg.robot.ready_joints),
+                "inspect": list(self.cfg.robot.inspect_joints),
+                "low_grasp": list(self.cfg.robot.low_grasp_joints),
+            },
+            "textures": {
+                "felt_mat": "/assets/generated/textures/texas_holdem_mat.png",
+                "felt_mat_n": "/assets/generated/textures/texas_holdem_mat_n.png",
+                "plywood": "/assets/generated/textures/plywood_table.png",
+                "plywood_n": "/assets/generated/textures/plywood_table_n.png",
+                "envmap": "/assets/generated/textures/makerspace_envmap.png",
+            },
+            "robot_visuals": self.urdf_visuals,
+            "bodies": [
+                {
+                    "name": b.name,
+                    "kind": b.kind,
+                    "mesh_url": b.mesh_url,
+                    "material_key": b.material_key,
+                    "texture_url": b.texture_url,
+                    "z_offset": b.z_offset,
+                }
+                for b in self.bodies
+            ],
+        }
+
+    def get_state_packet(self) -> dict[str, Any]:
+        """Compact ~10 KB JSON PhysX pose packet streamed at 60 Hz to `local_studio.html`."""
+        with self.sim_lock:
+            links: dict[str, list[float]] = {}
+            for lname, prim in self.link_name_to_prim.items():
+                pos, quat = self.get_prim_world_pose_xyzw(prim)
+                links[lname] = [
+                    round(float(pos[0]), 5), round(float(pos[1]), 5), round(float(pos[2]), 5),
+                    round(float(quat[0]), 5), round(float(quat[1]), 5), round(float(quat[2]), 5), round(float(quat[3]), 5),
+                ]
+
+            wprim = self.link_name_to_prim.get("wrist_camera_optical_frame") or self.link_name_to_prim.get("tool0")
+            if wprim is not None:
+                wpos, wquat = self.get_prim_world_pose_xyzw(wprim)
+            else:
+                wpos, wquat = np.array([0.0, 0.0, 0.4]), np.array([0.0, 0.0, 0.0, 1.0])
+
+            bodies_poses: list[list[float]] = []
+            for b in self.bodies:
+                pos, quat = self.get_prim_world_pose_xyzw(b.prim_path)
+                bodies_poses.append([
+                    round(float(pos[0]), 5), round(float(pos[1]), 5), round(float(pos[2]), 5),
+                    round(float(quat[0]), 5), round(float(quat[1]), 5), round(float(quat[2]), 5), round(float(quat[3]), 5),
+                ])
+
+            cur = self.robot.get_joint_positions()
+            arm_q = [round(float(cur[i]), 4) for i in self.arm_dof_indices] if cur is not None else [0.0] * 6
+            return {
+                "physics_engine": self.physics_engine,
+                "zero_cheat_physics": True,
+                "step": self.step_count,
+                "step_ms": round(self.last_step_ms, 2),
+                "paused": self.paused,
+                "num_objects": len(self.bodies),
+                "arm_joints": arm_q,
+                "arm_targets": [round(float(v), 4) for v in self.arm_targets],
+                "gripper_norm": round(self.gripper_target, 3),
+                "wrist_cam": [
+                    round(float(wpos[0]), 5), round(float(wpos[1]), 5), round(float(wpos[2]), 5),
+                    round(float(wquat[0]), 5), round(float(wquat[1]), 5), round(float(wquat[2]), 5), round(float(wquat[3]), 5),
+                ],
+                "links": links,
+                "bodies": bodies_poses,
+            }
 
     def reset(self, seed: int | None = None) -> dict[str, Any]:
         """Reset robot to ready pose and randomly scatter fasteners, fixture, cards, and chips on the green mat."""
@@ -761,11 +1454,13 @@ class TabletopSimEnv:
         self.gripper_target = 0.0
         self._apply_robot_targets(teleport=True)
 
-        # Settle physics for a few ticks so fasteners, chips, and cards rest naturally on the felt
-        for _ in range(12):
+        # Settle physics + warm up all 5 Replicator/RTX camera render products so Frame 0 RGB-D is ready!
+        for _ in range(18):
             self.world.step(render=False)
-        self.world.step(render=True)
+        for _ in range(4):
+            self.world.step(render=True)
         self.step_count = 0
+        self._sim_time = 0.0
         return self.get_telemetry()
 
     def _apply_robot_targets(self, teleport: bool = False) -> None:
@@ -786,6 +1481,7 @@ class TabletopSimEnv:
 
         if teleport:
             self.robot.set_joint_positions(pos)
+            self.robot.set_joint_velocities(np.zeros(n_dofs, dtype=np.float64))
         self.robot.apply_action(ArticulationAction(joint_positions=pos))
 
     def set_targets(self, arm_joints: list[float] | None = None, gripper_norm: float | None = None) -> None:
@@ -837,10 +1533,15 @@ class TabletopSimEnv:
         return self.get_telemetry()
 
     def render_cameras(self, include_aux: bool = True) -> dict[str, np.ndarray]:
-        """Return uint8 RGB frames for `hero` and optionally `overhead` + `wrist` cameras."""
+        """Return uint8 RGB frames for `hero` and optionally `left`, `right`, `wrist`, `overhead` cameras."""
         cams = [("hero", self.hero_cam)]
         if include_aux:
-            cams.extend([("overhead", self.overhead_cam), ("wrist", self.wrist_cam)])
+            cams.extend([
+                ("left", self.left_cam),
+                ("right", self.right_cam),
+                ("wrist", self.wrist_cam),
+                ("overhead", self.overhead_cam),
+            ])
         frames = {}
         for name, cam in cams:
             rgba = cam.get_rgba()

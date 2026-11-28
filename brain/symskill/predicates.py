@@ -691,6 +691,24 @@ class PredicateEvaluator:
         for o in manip_objs:
             if o.name == held_name:
                 continue
+            # Generalized 3D resting-posture predicates (enables SymSkill reorientation planning for unknown tasks!)
+            R_o = quat_to_rotmat(o.quat_xyzw)
+            if o.obj_type == "nut":
+                if abs(float(R_o[2, 2])) < 0.45:
+                    atoms.add(("OnEdge", o.name))
+                else:
+                    atoms.add(("FlatResting", o.name))
+            elif o.obj_type == "bolt":
+                # Body +X points toward hex head: R_o[2, 0] < -0.55 => standing/leaning head-down (needs lay-flat/flip)
+                if float(R_o[2, 0]) < -0.55:
+                    atoms.add(("StandingInverted", o.name))
+                elif abs(float(R_o[2, 0])) < 0.35:
+                    atoms.add(("FlatResting", o.name))
+            elif o.obj_type == "washer":
+                if abs(float(R_o[2, 2])) >= 0.70:
+                    atoms.add(("FlatResting", o.name))
+                else:
+                    atoms.add(("OnEdge", o.name))
             # Competition fixture slot predicates: SeatedInHole, SeatedInHexPocket, InTray
             for sl in slot_objs:
                 if sl.obj_type == "hole" and self._is_seated_in_hole(o, sl):

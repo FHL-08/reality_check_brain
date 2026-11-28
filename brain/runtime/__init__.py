@@ -12,6 +12,7 @@ from brain.runtime.domain_randomizer import (
     render_goal_scene,
     sample_domain_randomization,
 )
+from brain.runtime.isaac_adapter import IsaacCameraProvider, IsaacSimAdapter
 from brain.runtime.sim_adapter import PyBulletSimAdapter
 
 __all__ = [
@@ -20,6 +21,8 @@ __all__ = [
     "AutonomousPipeline",
     "CompetitionTaskSpec",
     "DomainRandConfig",
+    "IsaacCameraProvider",
+    "IsaacSimAdapter",
     "PipelineConfig",
     "PyBulletSimAdapter",
     "apply_domain_randomization",

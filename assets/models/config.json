@@ -1,0 +1,14 @@
+{
+  "policy": "RealityCheckPolicy",
+  "schema_version": 3,
+  "sca_weights": "ur12e_sca_viability.safetensors",
+  "model_config": {
+    "n_joints": 6,
+    "d_model": 64,
+    "nhead": 2,
+    "dim_feedforward": 128,
+    "num_layers": 4
+  },
+  "gamma_thr": 1.6,
+  "num_tensors": 59
+}

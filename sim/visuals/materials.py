@@ -38,6 +38,8 @@ def create_pbr_material(
         tex.CreateIdAttr("UsdUVTexture")
         tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(albedo_tex))
         tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
+        tex.CreateInput("wrapS", Sdf.ValueTypeNames.Token).Set("repeat")
+        tex.CreateInput("wrapT", Sdf.ValueTypeNames.Token).Set("repeat")
         tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(st_reader.ConnectableAPI(), "result")
         shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(tex.ConnectableAPI(), "rgb")
     else:
@@ -105,6 +107,25 @@ def build_material_library(stage, poker_manifest: dict) -> dict[str, object]:
         stage, "/World/Looks/AluminumFixture",
         diffuse_rgb=(0.76, 0.78, 0.80), roughness=0.28, metallic=0.90,
     )
+
+    # Matte 3D-printed PLA / PETG materials (competition domain randomization & real-hardware parity)
+    pla_palette = {
+        "pla_orange": (0.91, 0.41, 0.12),
+        "pla_blue": (0.16, 0.42, 0.82),
+        "pla_white": (0.93, 0.93, 0.91),
+        "pla_grey": (0.50, 0.52, 0.55),
+        "pla_yellow": (0.92, 0.78, 0.14),
+        "pla_teal": (0.14, 0.65, 0.64),
+        "pla_red": (0.82, 0.18, 0.18),
+        "pla_green": (0.18, 0.64, 0.34),
+        "pla_black": (0.16, 0.17, 0.19),
+    }
+    for pname, rgb in pla_palette.items():
+        camel = "".join(tok.capitalize() for tok in pname.split("_"))
+        mats[pname] = create_pbr_material(
+            stage, f"/World/Looks/{camel}",
+            diffuse_rgb=rgb, roughness=0.58, metallic=0.0, clearcoat=0.05, clearcoat_roughness=0.35,
+        )
 
     # Poker chips & deck (textured casino edge spots + red lattice deck back)
     chip_tex = poker_manifest.get("chip_textures", {})

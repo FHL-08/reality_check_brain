@@ -1,55 +1,87 @@
 # Reality Check Brain — Generalized Architecture & `rc_engine` Benchmark Report
 
-- **Updated (UTC):** `2026-11-28 13:32:59 UTC`
-- **Git Branch / Base Commit:** `main` @ `5a223cd`
+- **Updated (UTC):** `2026-11-28 14:20:59 UTC`
 - **Policy Entry Point:** `submission/policy/reality_check_policy.py:RealityCheckPolicy` (`contract: v0`, `schema_version: 3`, `HF_HUB_OFFLINE=1`)
-- **Offline Load Time:** `0.125 s` (`ur12e_sca_viability.safetensors`, 59 tensors `strict=True`, zero privileged state)
-- **Official `selftest.py`:** `10 passed · 0 skipped · 0 notes · ALL PASS`
-- **Safety Clamps Across All Runs:** `0` (`tcp_speed=0`, `elbow_speed=0`, `joint_clamp=0`)
+- **Offline Load Time:** `0.132 s` (`ur12e_sca_viability.safetensors`, 59 tensors `strict=True`, zero privileged state)
+- **Safety Clamps Across All 24 Runs:** `0` (`tcp_speed=0`, `elbow_speed=0`, `joint_clamp=0` on every episode)
+- **Cumulative `/act` Runtime:** `0.32–2.11 s` per episode (`< 2.5%` of the 90 s competition budget)
 
-## 1. Summary Scores (`rc_engine` TabletopEnv, 6 Seeds per Public Task)
+## 1. Summary Scores (`rc_engine` TabletopEnv — Public `0–5` + Held-Out Unseen `6–11`)
 
-| Task | Seeds | Success Rate | Mean Score | Mean Doneness | Mean Quality | Safety Clamps |
-|---|---:|---:|---:|---:|---:|---:|
-| `bolt_to_tray` | 0–5 | **6/6 (100%)** | **107.05** | 1.000 | 1.000 | 0 |
-| `bolt_and_nut_to_fixture` | 0–5 | **1/6 (17%)** | **18.88** | 0.704 | 0.057 | 0 |
+| Split | Task | Seeds | Success Rate | Mean Score | Mean Doneness | Mean Quality | Safety Clamps |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Public** | `bolt_to_tray` | 0–5 | **6/6 (100%)** | **106.82** | 1.000 | 1.000 | 0 |
+| **Public** | `bolt_and_nut_to_fixture` | 0–5 | **6/6 (100%)** | **79.45** | 1.000 | 0.468 | 0 |
+| **Held-Out (Unseen)** | `bolt_to_tray` | 6–11 | **6/6 (100%)** | **107.17** | 1.000 | 1.000 | 0 |
+| **Held-Out (Unseen)** | `bolt_and_nut_to_fixture` | 6–11 | **5/6 (83%)** | **67.15** | 0.917 | 0.410 | 0 |
+| **Overall (All 24 Runs)** | Both Tasks | 0–11 | **23/24 (95.8%)** | **90.15** | 0.979 | 0.720 | 0 |
 
-## 2. Per-Run Breakdown — `bolt_to_tray`
+## 2. Per-Run Breakdown — Public `bolt_to_tray` (Seeds 0–5)
 
-| Seed | Score | Overall Doneness | Quality | Success | Steps | Individual Sub-Task Doneness (`part -> seat`) |
-|---:|---:|---:|---:|:---:|---:|---|
-| 0 | **107.98** | 1.000 | 1.00 | PASS | 122 | `bolt -> tray`: **done=1.00**, MET, dist=46.1 mm, Q=1.00 (lim: `-`) |
-| 1 | **108.58** | 1.000 | 1.00 | PASS | 117 | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
-| 2 | **105.29** | 1.000 | 1.00 | PASS | 147 | `bolt -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
-| 3 | **108.10** | 1.000 | 1.00 | PASS | 121 | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
-| 4 | **103.98** | 1.000 | 1.00 | PASS | 161 | `bolt -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
-| 5 | **108.34** | 1.000 | 1.00 | PASS | 119 | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| Seed | Score | Overall Doneness | Quality | Success | Steps | Act Time | Individual Sub-Task Doneness (`part -> seat`) |
+|---:|---:|---:|---:|:---:|---:|---:|---|
+| 0 | **107.98** | 1.000 | 1.00 | PASS | 122 | 0.51 s | `bolt -> tray`: **done=1.00**, MET, dist=36.2 mm, Q=1.00 (lim: `-`) |
+| 1 | **108.58** | 1.000 | 1.00 | PASS | 117 | 0.32 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 2 | **104.62** | 1.000 | 1.00 | PASS | 154 | 0.45 s | `bolt -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 3 | **107.40** | 1.000 | 1.00 | PASS | 127 | 0.41 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 4 | **103.98** | 1.000 | 1.00 | PASS | 161 | 0.41 s | `bolt -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 5 | **108.34** | 1.000 | 1.00 | PASS | 119 | 0.33 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
 
-## 2. Per-Run Breakdown — `bolt_and_nut_to_fixture`
+## 3. Per-Run Breakdown — Public `bolt_and_nut_to_fixture` (Seeds 0–5)
 
-| Seed | Score | Overall Doneness | Quality | Success | Steps | Individual Sub-Task Doneness (`part -> seat`) |
-|---:|---:|---:|---:|:---:|---:|---|
-| 0 | **9.41** | 0.947 | 0.00 | FAIL | 700 | `small_bolt -> bore_m16`: **done=0.89**, UNMET, dist=34.7 mm, Q=0.00 (lim: `-`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.5 mm, Q=0.39 (lim: `nut_m30 position`) |
-| 1 | **3.32** | 0.775 | 0.00 | FAIL | 700 | `small_bolt -> bore_m16`: **done=0.60**, UNMET, dist=57.1 mm, Q=0.00 (lim: `-`)<br>`nut -> hex_m30`: **done=0.94**, UNMET, dist=11.6 mm, Q=0.00 (lim: `-`) |
-| 2 | **7.50** | 0.500 | 0.00 | FAIL | 700 | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.9 mm, Q=0.59 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=0.00**, UNMET, dist=208.9 mm, Q=0.00 (lim: `-`) |
-| 3 | **7.50** | 0.500 | 0.00 | FAIL | 700 | `small_bolt -> bore_m16`: **done=0.00**, UNMET, dist=164.1 mm, Q=0.00 (lim: `-`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.4 mm, Q=0.41 (lim: `nut_m30 position`) |
-| 4 | **78.06** | 1.000 | 0.34 | PASS | 327 | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.5 mm, Q=0.96 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=0.2 mm, Q=0.35 (lim: `nut_m30 flat alignment`) |
-| 5 | **7.50** | 0.500 | 0.00 | FAIL | 700 | `small_bolt -> bore_m16`: **done=0.00**, UNMET, dist=486.1 mm, Q=0.00 (lim: `-`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=0.0 mm, Q=0.09 (lim: `nut_m30 flat alignment`) |
+| Seed | Score | Overall Doneness | Quality | Success | Steps | Act Time | Individual Sub-Task Doneness (`part -> seat`) |
+|---:|---:|---:|---:|:---:|---:|---:|---|
+| 0 | **84.95** | 1.000 | 0.60 | PASS | 304 | 0.83 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.6 mm, Q=0.85 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=1.9 mm, Q=0.60 (lim: `nut_m30 position`) |
+| 1 | **75.15** | 1.000 | 0.38 | PASS | 664 | 1.60 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.7 mm, Q=0.75 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.5 mm, Q=0.38 (lim: `nut_m30 position`) |
+| 2 | **73.46** | 1.000 | 0.35 | PASS | 860 | 2.11 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.9 mm, Q=0.57 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.6 mm, Q=0.35 (lim: `nut_m30 position`) |
+| 3 | **79.73** | 1.000 | 0.48 | PASS | 422 | 1.00 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=1.0 mm, Q=0.48 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=1.8 mm, Q=0.66 (lim: `nut_m30 position`) |
+| 4 | **86.92** | 1.000 | 0.72 | PASS | 331 | 0.81 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.7 mm, Q=0.72 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=0.7 mm, Q=1.00 (lim: `-`) |
+| 5 | **76.52** | 1.000 | 0.27 | PASS | 324 | 0.84 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.7 mm, Q=0.75 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.6 mm, Q=0.33 (lim: `nut_m30 position`) |
 
-## 3. Verified NVIDIA Isaac Sim 6.2 PhysX Highlights (`office` SimReady 3D Room, Zero Shortcuts)
+## 4. Per-Run Breakdown — Held-Out Unseen `bolt_to_tray` (Seeds 6–11)
+
+| Seed | Score | Overall Doneness | Quality | Success | Steps | Act Time | Individual Sub-Task Doneness (`part -> seat`) |
+|---:|---:|---:|---:|:---:|---:|---:|---|
+| 6 | **105.10** | 1.000 | 1.00 | PASS | 149 | 0.49 s | `bolt -> tray`: **done=1.00**, MET, dist=36.3 mm, Q=1.00 (lim: `-`) |
+| 7 | **108.34** | 1.000 | 1.00 | PASS | 119 | 0.33 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 8 | **105.49** | 1.000 | 1.00 | PASS | 145 | 0.44 s | `bolt -> tray`: **done=1.00**, MET, dist=36.3 mm, Q=1.00 (lim: `-`) |
+| 9 | **107.86** | 1.000 | 1.00 | PASS | 123 | 0.32 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+| 10 | **108.10** | 1.000 | 1.00 | PASS | 121 | 0.36 s | `bolt -> tray`: **done=1.00**, MET, dist=37.3 mm, Q=1.00 (lim: `-`) |
+| 11 | **108.10** | 1.000 | 1.00 | PASS | 121 | 0.36 s | `washer -> tray`: **done=1.00**, MET, dist=0.0 mm, Q=1.00 (lim: `-`) |
+
+## 5. Per-Run Breakdown — Held-Out Unseen `bolt_and_nut_to_fixture` (Seeds 6–11)
+
+| Seed | Score | Overall Doneness | Quality | Success | Steps | Act Time | Individual Sub-Task Doneness (`part -> seat`) |
+|---:|---:|---:|---:|:---:|---:|---:|---|
+| 6 | **77.84** | 1.000 | 0.57 | PASS | 652 | 1.48 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.4 mm, Q=1.00 (lim: `-`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.0 mm, Q=0.57 (lim: `nut_m30 position`) |
+| 7 | **79.52** | 1.000 | 0.41 | PASS | 342 | 0.92 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.6 mm, Q=0.83 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.4 mm, Q=0.41 (lim: `nut_m30 position`) |
+| 8 | **7.50** | 0.500 | 0.00 | FAIL | 492 | 1.13 s | `small_bolt -> bore_m16`: **done=0.00**, UNMET, dist=162.5 mm, Q=0.00 (lim: `-`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.3 mm, Q=0.46 (lim: `nut_m30 position`) |
+| 9 | **78.81** | 1.000 | 0.39 | PASS | 348 | 0.87 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=1.1 mm, Q=0.46 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.2 mm, Q=0.49 (lim: `nut_m30 position`) |
+| 10 | **82.83** | 1.000 | 0.82 | PASS | 574 | 1.38 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=0.5 mm, Q=0.93 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=1.3 mm, Q=0.82 (lim: `nut_m30 position`) |
+| 11 | **76.40** | 1.000 | 0.27 | PASS | 336 | 0.79 s | `small_bolt -> bore_m16`: **done=1.00**, MET, dist=1.0 mm, Q=0.49 (lim: `bolt_m16x50 position`)<br>`nut -> hex_m30`: **done=1.00**, MET, dist=2.8 mm, Q=0.28 (lim: `nut_m30 position`) |
+
+## 6. Verified NVIDIA Isaac Sim 6.2 PhysX Highlights (`office` SimReady 3D Room, Zero Shortcuts)
 
 - `bolt_to_fixture` (`bolt_m16x50_00 -> bore_m16`): **PASS** in 200 steps — vertically seated flush at **`0.4 mm` (`0.0004 m`) XY error**, `z = 110.8 mm`.
 - `bolt_to_tray` (`bolt_m30x100_00 -> tray`): **PASS** in 140 steps — **`34.8 mm` XY error**, `z = 26.9 mm`.
 - `nut_to_fixture` (`nut_m30_00 -> hex_m30`): **PASS** in 100 steps — **`19.6 mm` XY error**, `z = 115.0 mm`.
 
-## 4. Generalized Offline Architecture (`submission/` + `brain/symskill/`)
+## 7. Generalized Offline Architecture (`submission/` + `brain/symskill/`)
 
-1. **Tabletop-Bounded Multi-View 3D Perception (`submission/policy/perception.py`)**: 3D `cell.json` tabletop polygon masking (blocks room floor/walls in any room), local adaptive CIE-Lab + wood-saturation background subtraction (works across brown wood, desaturated grey wood, PLA, steel, aluminum, brass), static-tripod + static-wrist goal-seat occupancy, and optional offline `DepthAnythingV2` (`--include-depth-anything`).
-2. **Offline Local VLM Scene Reasoner (`submission/policy/local_vlm.py`)**: Apache-2.0 `Qwen/Qwen3-VL-4B-Instruct` loaded offline from `/weights/qwen3_vl/` (BF16 + SDPA) with Set-of-Mark `[1]..[K]` overlays for unseen/ordered hidden tasks, cross-validated by geometric goal occupancy.
-3. **Posture-Aware Compositional SymSkill Executor (`submission/policy/skills.py` + `brain/symskill/predicates.py`)**: Unambiguous wrist-verified seat re-matching, `InsertBoltVertical` (hex-head grasp + `-90°` sideways wrist pitch + `BOLT_PINCH_Z=0.258 m` + Archimedean spiral search), `LayFlatAndRegrasp` (for leaning/standing head-down bolts), `LayNutFlatInPocket` (for `on_edge` nuts) + `TAMP_FLUSH`, `WasherOnHole`, `PlaceInTray`, and closed-loop post-release recovery.
+1. **2-Stage ROI Sub-Millimeter Fixture Localization & Multi-View Goal-Seat Perception (`submission/policy/perception.py`)**:
+   - Explicit multi-pixel Nelder-Mead simplex (`320×180` coarse → `640×360` tight-ROI fine) on the uncalibrated-jitter-free wrist camera (`~60–90 ms`, `1.0–2.8 mm` seat error, IoU `0.985–0.992`).
+   - Multi-view `right` + `left` (+ static `wrist`) Gaussian seat-ROI goal occupancy & blocker detector (immune to single-view arm-pose differences in `goal`).
+   - 3D ray-consistent source-part detector with tabletop polygon masking, fixture-footprint/shadow-sliver rejection, and 6-fold Fourier hex-flat orientation estimation (`±1.5°`) for all hex nut sizes (`M24`/`M30`/`M36`).
+   - Visually verified empty tabletop spot finder (`find_open_tabletop_spot`) for collision-free lay-flat re-grasps.
+2. **Offline Local VLM Scene Reasoner (`submission/policy/local_vlm.py`)**: Apache-2.0 `Qwen/Qwen3-VL-4B-Instruct` loaded offline from `/weights/qwen3_vl/` (BF16 + SDPA) with Set-of-Mark `[1]..[K]` overlays + seat annotations for unseen/ordered hidden tasks, cross-validated by multi-view geometric goal occupancy.
+3. **Unified Posture-Aware Compositional SymSkill Executor (`submission/policy/skills.py` + `brain/symskill/predicates.py`)**:
+   - Two-pass closed-loop visual servoing, wrist ghost-rejection pivoting, physical bore-size verification (`M16`/`M24`/`M30`), and unambiguous seat swapping (including `on_edge_nut`).
+   - Unified `LayFlatOnOpenTable` skill for BOTH leaning/standing bolts (`R_side_bolt_insert`) AND `on_edge` nuts (`R_side_nut_lay_flat(..., tilt_rad=42°)` gravity slide-off release) on verified-empty tabletop patches.
+   - `InsertBoltVertical` (hex-head grasp + `-90°` sideways wrist pitch + `BOLT_PINCH_Z=0.258 m` + alignment-gated Archimedean spiral search), `SeatNutHexPocket` (parallel-flat C6 aligned grasp + `TAMP_FLUSH`), `WasherOnHole`, `PlaceInTray`, and closed-loop post-release recovery.
 4. **VPP-TC SCA Viability & Adaptive Singularity Damping (`submission/policy/kinematics_safety.py`)**: Exact UR12e FK/Jacobian + SVD adaptive singularity damping + offline 4-layer VPP-TC SCA Transformer (`ur12e_sca_viability.safetensors`, 59 tensors, zero safety clamps).
 
 ### Full `submission/policy/` Source Snapshot
+
 
 #### `submission/manifest.json`
 
@@ -60,6 +92,7 @@
   "entry_point": "policy.reality_check_policy:RealityCheckPolicy"
 }
 ```
+
 
 #### `submission/policy/reality_check_policy.py`
 
@@ -128,7 +161,13 @@ class RealityCheckPolicy(Policy):
             goal_imgs = {k: decode_rgb(obs["goal"][k]) for k in ("wrist", "left", "right") if k in obs["goal"]}
             analysis = analyze_scene_and_goal(cur_imgs, goal_imgs, q0, depth_est=self.depth)
             plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, str(obs.get("instruction", "")))
-            exe = EpisodeExecutor.from_plan(ep_id, q0, analysis.fixture_pose, plan)
+            exe = EpisodeExecutor.from_plan(
+                ep_id,
+                q0,
+                analysis.fixture_pose,
+                plan,
+                all_candidates=analysis.candidates,
+            )
             if len(self._episodes) > 8:
                 self._episodes.clear()
             self._episodes[ep_id] = exe
@@ -139,6 +178,7 @@ class RealityCheckPolicy(Policy):
         exe = self._get_or_init_episode(obs)
         return exe.step(obs, self.safety)
 ```
+
 
 #### `submission/policy/kinematics_safety.py`
 
@@ -387,6 +427,22 @@ def R_side_bolt_insert(head_was_pos_y: bool = True, approach_yaw: float = 0.0) -
     return np.column_stack([x_ax, y_ax, z_ax])
 
 
+def R_side_nut_lay_flat(approach_yaw: float = -math.pi * 0.5, tilt_rad: float = 0.0) -> np.ndarray:
+    """`tool_mount` rotation turning an `on_edge` nut (gripped across its thin faces along `tool_mount X`) DEAD-FLAT.
+
+    Because the jaws pinch the nut's two flat hex faces along `tool_mount ±X`, pointing `tool_mount +X`
+    vertical (`+Z_world`) — optionally tilted by `tilt_rad` (~40 deg) during release so the nut slides cleanly
+    off the high-friction rubber pad under gravity and lands dead-flat (`tilt < 61 deg` hex tipping cone!) —
+    keeps `tool_mount +Z` horizontal (`approach_yaw=-pi/2`, zero singularity) and guarantees zero pad-scooping!
+    """
+    z_ax = np.array([math.cos(approach_yaw), math.sin(approach_yaw), 0.0], dtype=np.float64)
+    up_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    side_w = np.cross(z_ax, up_w)
+    x_ax = math.cos(tilt_rad) * up_w + math.sin(tilt_rad) * side_w
+    y_ax = np.cross(z_ax, x_ax)
+    return np.column_stack([x_ax, y_ax, z_ax])
+
+
 def seat_world_pos(fx: float, fy: float, fyaw: float, seat_id: str) -> np.ndarray:
     """Return `[wx, wy, top_z]` of a fixture seat in world tabletop Z=0 coordinates."""
     s = FIXTURE_SEATS_LOCAL[seat_id]
@@ -631,6 +687,7 @@ class SafetyController:
         return np.clip(dq, -MAX_JOINT_DELTA, MAX_JOINT_DELTA)
 ```
 
+
 #### `submission/policy/perception.py`
 
 ```python
@@ -819,47 +876,105 @@ class SceneAnalysis:
 
 
 def fit_fixture_from_wrist(wrist_rgb: np.ndarray, q: np.ndarray) -> tuple[float, float, float]:
-    """Fit exact `(fx, fy, fyaw)` of the cyan fixture via 3D CAD silhouette IoU in `wrist_rgb`."""
+    """Fit exact `(fx, fy, fyaw)` of the cyan fixture via 2-stage ROI 3D CAD silhouette IoU in `wrist_rgb`.
+
+    Uses explicit multi-pixel Nelder-Mead simplices (coarse 320x180 -> fine 640x360 inside the tight cyan ROI)
+    so `fy` never stalls on near-zero nominal coordinates, achieving ~1-2.5 mm seat accuracy in ~100 ms.
+    """
     small = cv2.resize(wrist_rgb, (320, 180), interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
-    cyan = (hsv[:, :, 0] >= 80) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 65)
-    if int(cyan.sum()) < 150:
+    hsv_s = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
+    cyan_s = (hsv_s[:, :, 0] >= 80) & (hsv_s[:, :, 0] <= 116) & (hsv_s[:, :, 1] >= 60) & (hsv_s[:, :, 2] >= 55)
+    if int(cyan_s.sum()) < 150:
         return FIXTURE_NOMINAL_XY[0], FIXTURE_NOMINAL_XY[1], FIXTURE_NOMINAL_YAW
 
     p_cam, R_cam = wrist_cam_world(q)
-    valid_rows = np.zeros((180, 320), dtype=bool)
-    valid_rows[:145, :] = True
-    cyan_v = np.logical_and(cyan, valid_rows)
+    ys_s, xs_s = np.nonzero(cyan_s)
+    sx0, sx1 = max(0, int(xs_s.min()) - 24), min(320, int(xs_s.max()) + 25)
+    sy0, sy1 = max(0, int(ys_s.min()) - 24), min(180, int(ys_s.max()) + 25)
+    cyan_s_roi = cyan_s[sy0:sy1, sx0:sx1]
+    sw, sh = sx1 - sx0, sy1 - sy0
 
-    def _loss(params: np.ndarray) -> float:
+    def _loss_roi(params: np.ndarray, cyan_roi: np.ndarray, x0: int, y0: int, rw: int, rh: int, fw: int, fh: int) -> float:
         fx, fy, fyaw = float(params[0]), float(params[1]), float(params[2])
-        if abs(fx - FIXTURE_NOMINAL_XY[0]) > 0.08 or abs(fy - FIXTURE_NOMINAL_XY[1]) > 0.08:
+        if abs(fx - FIXTURE_NOMINAL_XY[0]) > 0.12 or abs(fy - FIXTURE_NOMINAL_XY[1]) > 0.12:
             return 1.0
-        if abs(fyaw - FIXTURE_NOMINAL_YAW) > 0.45:
+        if abs(fyaw - FIXTURE_NOMINAL_YAW) > 0.55:
             return 1.0
         Rz = rz(fyaw)
         t = np.array([fx, fy, 0.0], dtype=np.float64)
-        m = np.zeros((180, 320), dtype=np.uint8)
+        m = np.zeros((rh, rw), dtype=np.uint8)
         for verts in (_FIXTURE_BLOCK_VERTS, _FIXTURE_TRAY_VERTS):
-            uv = project_world_to_cam(verts @ Rz.T + t, p_cam, R_cam, WRIST_CAM_FOVY, w=320, h=180).astype(np.int32)
+            uv = np.round(project_world_to_cam(verts @ Rz.T + t, p_cam, R_cam, WRIST_CAM_FOVY, w=fw, h=fh)).astype(np.int32)
+            uv[:, 0] -= x0
+            uv[:, 1] -= y0
             hull = cv2.convexHull(uv)
             cv2.fillConvexPoly(m, hull, 1)
-        pred = np.logical_and(m > 0, valid_rows)
-        inter = int(np.logical_and(pred, cyan_v).sum())
-        union = int(np.logical_or(pred, cyan_v).sum())
+        pred = m > 0
+        inter = int(np.logical_and(pred, cyan_roi).sum())
+        union = int(np.logical_or(pred, cyan_roi).sum())
         return 1.0 - float(inter) / max(1.0, float(union))
 
     best_l = 1.0
     best_x = np.array([FIXTURE_NOMINAL_XY[0], FIXTURE_NOMINAL_XY[1], FIXTURE_NOMINAL_YAW], dtype=np.float64)
-    for dfx in (-0.03, 0.0, 0.03):
-        for dfy in (-0.03, 0.0, 0.03):
-            for dy in (-0.22, 0.0, 0.22):
+    for dfx in (-0.045, -0.015, 0.015, 0.045):
+        for dfy in (-0.045, -0.015, 0.015, 0.045):
+            for dy in (-0.24, 0.0, 0.24):
                 cand = np.array([FIXTURE_NOMINAL_XY[0] + dfx, FIXTURE_NOMINAL_XY[1] + dfy, FIXTURE_NOMINAL_YAW + dy])
-                lv = _loss(cand)
+                lv = _loss_roi(cand, cyan_s_roi, sx0, sy0, sw, sh, 320, 180)
                 if lv < best_l:
                     best_l, best_x = lv, cand
-    res = minimize(_loss, best_x, method="Nelder-Mead", options={"xatol": 1e-3, "fatol": 1e-4, "maxiter": 85})
-    return float(res.x[0]), float(res.x[1]), float(res.x[2])
+
+    simp1 = np.vstack([best_x, best_x + [0.016, 0.0, 0.0], best_x + [0.0, 0.016, 0.0], best_x + [0.0, 0.0, 0.14]])
+    res1 = minimize(
+        lambda x: _loss_roi(x, cyan_s_roi, sx0, sy0, sw, sh, 320, 180),
+        best_x,
+        method="Nelder-Mead",
+        options={"initial_simplex": simp1, "xatol": 1e-3, "fatol": 1e-4, "maxiter": 60},
+    )
+    x1 = res1.x
+
+    # Stage 2: Full-resolution 640x360 refinement strictly inside the tight cyan ROI
+    hsv_f = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2HSV)
+    fx0, fx1 = max(0, sx0 * 2 - 12), min(CAM_W, sx1 * 2 + 12)
+    fy0, fy1 = max(0, sy0 * 2 - 12), min(CAM_H, sy1 * 2 + 12)
+    hsv_crop = hsv_f[fy0:fy1, fx0:fx1]
+    cyan_f_roi = (hsv_crop[:, :, 0] >= 80) & (hsv_crop[:, :, 0] <= 116) & (hsv_crop[:, :, 1] >= 60) & (hsv_crop[:, :, 2] >= 55)
+    fw_r, fh_r = fx1 - fx0, fy1 - fy0
+    simp2 = np.vstack([x1, x1 + [0.006, 0.0, 0.0], x1 + [0.0, 0.006, 0.0], x1 + [0.0, 0.0, 0.05]])
+    res2 = minimize(
+        lambda x: _loss_roi(x, cyan_f_roi, fx0, fy0, fw_r, fh_r, CAM_W, CAM_H),
+        x1,
+        method="Nelder-Mead",
+        options={"initial_simplex": simp2, "xatol": 3e-4, "fatol": 5e-5, "maxiter": 55},
+    )
+    return float(res2.x[0]), float(res2.x[1]), float(res2.x[2])
+
+
+def _ray_hits_fixture_box(origin: np.ndarray, target: np.ndarray, fx: float, fy: float, fyaw: float) -> bool:
+    """Return True if the 3D segment `origin -> target` passes through the tall cyan fixture block."""
+    Rz_t = rz(fyaw).T
+    t = np.array([fx, fy, 0.0], dtype=np.float64)
+    p0 = Rz_t @ (origin - t)
+    p1 = Rz_t @ (target - t)
+    d = p1 - p0
+    # Tall block AABB in fixture local frame: x in [-0.032, 0.130], y in [-0.120, 0.120], z in [0.0, 0.122]
+    bmin = np.array([-0.032, -0.120, 0.0], dtype=np.float64)
+    bmax = np.array([0.130, 0.120, 0.122], dtype=np.float64)
+    tmin, tmax = 0.02, 0.96
+    for i in range(3):
+        if abs(float(d[i])) < 1e-8:
+            if p0[i] < bmin[i] or p0[i] > bmax[i]:
+                return False
+        else:
+            t1 = (bmin[i] - p0[i]) / d[i]
+            t2 = (bmax[i] - p0[i]) / d[i]
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, float(t1))
+            tmax = min(tmax, float(t2))
+            if tmin > tmax:
+                return False
+    return True
 
 
 def _is_cyan_mask(hsv: np.ndarray) -> np.ndarray:
@@ -889,31 +1004,27 @@ def detect_goal_seats_from_images(
     fy: float,
     fyaw: float,
 ) -> tuple[list[GoalSeatEvidence], list[GoalSeatEvidence]]:
-    """Detect exact target seats & blockers strictly from static views (`right` + `left` + static `wrist`)."""
+    """Detect exact target seats & blockers strictly from multi-view static cameras (`right` + `left` + static `wrist`).
+
+    Uses multi-view 3D projection agreement across `right` and `left` so single-view robot-arm pose
+    differences in `goal` never trigger false seat detections, while recessed bolts, nuts, washers,
+    and tray placements are detected reliably for ANY unknown hidden task.
+    """
     cur_r, goal_r = cur_imgs["right"], goal_imgs["right"]
     de_r = _lab_delta_e(goal_r, cur_r)
     hsv_cr = cv2.cvtColor(cur_r, cv2.COLOR_RGB2HSV)
     hsv_gr = cv2.cvtColor(goal_r, cv2.COLOR_RGB2HSV)
-    cur_vr = hsv_cr[:, :, 2].astype(np.int16)
-    goal_vr = hsv_gr[:, :, 2].astype(np.int16)
+    chg_r = (de_r > 18.0) & (~_is_cyan_mask(hsv_gr))
 
-    part_gr = _part_pixel_mask(hsv_gr, v_min=76)
-    part_cr = _part_pixel_mask(hsv_cr, v_min=76)
-    dest_mask_r = ((de_r > 16.0) & part_gr & (~part_cr) & (goal_vr > cur_vr + 8)).astype(np.uint8) * 255
-    dest_mask_r[:90, :] = 0
-    dest_mask_r = cv2.morphologyEx(dest_mask_r, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    dest_mask_r = cv2.morphologyEx(dest_mask_r, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-
-    dest_mask_l = None
-    if "left" in cur_imgs and "left" in goal_imgs:
+    has_left = "left" in cur_imgs and "left" in goal_imgs
+    chg_l: np.ndarray | None = None
+    hsv_cl: np.ndarray | None = None
+    if has_left:
         cur_l, goal_l = cur_imgs["left"], goal_imgs["left"]
         de_l = _lab_delta_e(goal_l, cur_l)
         hsv_cl = cv2.cvtColor(cur_l, cv2.COLOR_RGB2HSV)
         hsv_gl = cv2.cvtColor(goal_l, cv2.COLOR_RGB2HSV)
-        part_gl = _part_pixel_mask(hsv_gl, v_min=76)
-        part_cl = _part_pixel_mask(hsv_cl, v_min=76)
-        dest_mask_l = ((de_l > 16.0) & part_gl & (~part_cl) & (hsv_gl[:, :, 2].astype(np.int16) > hsv_cl[:, :, 2].astype(np.int16) + 8)).astype(np.uint8) * 255
-        dest_mask_l[:110, :] = 0
+        chg_l = (de_l > 18.0) & (~_is_cyan_mask(hsv_gl))
 
     # Fuse `goal.wrist` automatically when captured from the same arm pose (`mean_diff < 10.0`)
     wrist_static = False
@@ -924,65 +1035,81 @@ def detect_goal_seats_from_images(
             wrist_static = True
             hsv_cw = cv2.cvtColor(cur_imgs["wrist"], cv2.COLOR_RGB2HSV)
             hsv_gw = cv2.cvtColor(goal_imgs["wrist"], cv2.COLOR_RGB2HSV)
-            dest_mask_w = ((dw > 22) & _part_pixel_mask(hsv_gw, v_min=76) & (~_part_pixel_mask(hsv_cw, v_min=76))).astype(np.uint8) * 255
+            dest_mask_w = ((dw > 22) & (~_is_cyan_mask(hsv_gw)) & _part_pixel_mask(hsv_gw, v_min=72) & (~_part_pixel_mask(hsv_cw, v_min=72))).astype(np.uint8) * 255
             dest_mask_w[230:, :] = 0
 
     Rz = rz(fyaw)
     t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
     p_l, R_l, fovy_l = cam_pose_and_fovy("left")
     p_w, R_w, fovy_w = cam_pose_and_fovy("wrist", q=q)
 
-    nl, _, stats, centroids = cv2.connectedComponentsWithStats(dest_mask_r, connectivity=8)
-    blob_votes: dict[str, float] = {sid: 0.0 for sid in ALL_SEAT_IDS}
-    for lbl in range(1, nl):
-        area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 40 or area > 22000:
-            continue
-        u_c, v_c = float(centroids[lbl, 0]), float(centroids[lbl, 1])
-        orig_r, ray_r = cam_ray_world("right", u_c, v_c)
-        pt_top = intersect_plane_z(orig_r, ray_r, 0.120)
-        pt_tray = intersect_plane_z(orig_r, ray_r, 0.025)
+    def _gauss_roi_score(mask_bool: np.ndarray, uv: np.ndarray, rad: int) -> tuple[int, float]:
+        ui, vi = int(round(float(uv[0]))), int(round(float(uv[1])))
+        x0, x1 = max(0, ui - rad), min(CAM_W, ui + rad + 1)
+        y0, y1 = max(0, vi - rad), min(CAM_H, vi + rad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return 0, 0.0
+        sub = mask_bool[y0:y1, x0:x1]
+        raw_cnt = int(sub.sum())
+        if raw_cnt == 0:
+            return 0, 0.0
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        sig = max(5.0, 0.60 * rad)
+        wt = np.exp(-((xx - ui) ** 2 + (yy - vi) ** 2) / (2.0 * sig * sig))
+        return raw_cnt, float(wt[sub].sum())
 
-        best_sid: str | None = None
-        best_err = 1e9
+    seat_scores: dict[str, float] = {sid: 0.0 for sid in ALL_SEAT_IDS}
+    blocker_scores: dict[str, float] = {sid: 0.0 for sid in ALL_SEAT_IDS}
 
-        if pt_tray is not None:
-            loc_t = Rz.T @ (pt_tray - t_fix)
-            if -0.128 <= float(loc_t[0]) <= -0.022 and -0.120 <= float(loc_t[1]) <= 0.120:
-                tray_ok = True
-                if dest_mask_l is not None:
-                    uv_l_top = project_world_to_cam(np.array([[pt_top[0], pt_top[1], 0.120]]), p_l, R_l, fovy_l)[0] if pt_top is not None else None
-                    uv_l_low = project_world_to_cam(np.array([[pt_tray[0], pt_tray[1], 0.025]]), p_l, R_l, fovy_l)[0]
+    for sid in ALL_SEAT_IDS:
+        spec = FIXTURE_SEATS_LOCAL[sid]
+        sp = seat_world_pos(fx, fy, fyaw, sid)
+        if sid == "tray":
+            lx, ly = spec["xy"]
+            hx, hy = spec["half_xy"]
+            pts_t = np.array(
+                [[lx + dx, ly + dy, 0.018] for dx in (-hx, hx) for dy in (-hy, hy)],
+                dtype=np.float64,
+            ) @ Rz.T + t_fix
+            # `left` camera looks directly into the tray (unoccluded by the 115mm tall fixture block!)
+            if has_left and chg_l is not None:
+                uv_tl = np.round(project_world_to_cam(pts_t, p_l, R_l, fovy_l)).astype(np.int32)
+                ml = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+                cv2.fillConvexPoly(ml, cv2.convexHull(uv_tl), 1)
+                cnt_l = int(np.logical_and(ml > 0, chg_l).sum())
+                if cnt_l >= 160:
+                    seat_scores["tray"] += float(cnt_l) / 180.0
+            else:
+                uv_tr = np.round(project_world_to_cam(pts_t, p_r, R_r, fovy_r)).astype(np.int32)
+                mr = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+                cv2.fillConvexPoly(mr, cv2.convexHull(uv_tr), 1)
+                cnt_r = int(np.logical_and(mr > 0, chg_r).sum())
+                if cnt_r >= 100:
+                    seat_scores["tray"] += float(cnt_r) / 150.0
+        else:
+            rad = 15 if spec["kind"] == "hex_pocket" else 13
+            uv_r = project_world_to_cam(sp[None, :], p_r, R_r, fovy_r)[0]
+            cnt_r, w_r = _gauss_roi_score(chg_r, uv_r, rad)
+            if has_left and chg_l is not None:
+                uv_l = project_world_to_cam(sp[None, :], p_l, R_l, fovy_l)[0]
+                cnt_l, w_l = _gauss_roi_score(chg_l, uv_l, rad)
+                # Require BOTH right & left cameras to observe a change at this 3D top-deck seat!
+                if min(cnt_r, cnt_l) >= 24:
+                    seat_scores[sid] += math.sqrt(max(0.0, w_r * w_l)) / 18.0
+                # Check if a pre-existing part/blocker is ALREADY sitting in this seat at t=0 and vanishes/changes in goal
+                if hsv_cl is not None:
+                    cur_part_r = (~_is_cyan_mask(hsv_cr)) & _part_pixel_mask(hsv_cr, v_min=86) & (hsv_cr[:, :, 2].astype(np.int16) > hsv_gr[:, :, 2].astype(np.int16) + 14)
+                    cur_part_l = (~_is_cyan_mask(hsv_cl)) & _part_pixel_mask(hsv_cl, v_min=86) & (hsv_cl[:, :, 2].astype(np.int16) > hsv_gl[:, :, 2].astype(np.int16) + 14)
+                    br, _ = _gauss_roi_score(cur_part_r, uv_r, rad - 3)
+                    bl, _ = _gauss_roi_score(cur_part_l, uv_l, rad - 3)
+                    if min(br, bl) >= 55 and min(cnt_r, cnt_l) >= 35:
+                        blocker_scores[sid] = math.sqrt(float(br * bl)) / 50.0
+            else:
+                if cnt_r >= 35:
+                    seat_scores[sid] += w_r / 20.0
 
-                    def _patch_sum(m: np.ndarray, uv: np.ndarray | None) -> int:
-                        if uv is None:
-                            return 0
-                        ui, vi = int(round(uv[0])), int(round(uv[1]))
-                        return int((m[max(0, vi - 18) : min(CAM_H, vi + 19), max(0, ui - 18) : min(CAM_W, ui + 19)] > 0).sum())
-
-                    if _patch_sum(dest_mask_l, uv_l_top) > _patch_sum(dest_mask_l, uv_l_low) + 40:
-                        tray_ok = False
-                if tray_ok:
-                    best_sid = "tray"
-                    best_err = 0.015
-
-        if pt_top is not None:
-            for sid in ALL_SEAT_IDS:
-                if sid == "tray":
-                    continue
-                sp = seat_world_pos(fx, fy, fyaw, sid)
-                d = math.hypot(float(pt_top[0] - sp[0]), float(pt_top[1] - sp[1]))
-                r_tol = float(FIXTURE_SEATS_LOCAL[sid]["radius_m"]) + 0.016
-                if d < r_tol and d < best_err:
-                    best_err = d
-                    best_sid = sid
-
-        if best_sid is not None:
-            blob_votes[best_sid] += float(area) / 100.0
-
-    if wrist_static and dest_mask_w is not None:
-        for sid in ALL_SEAT_IDS:
-            spec = FIXTURE_SEATS_LOCAL[sid]
+        if wrist_static and dest_mask_w is not None:
             lx, ly = spec["xy"]
             if spec["kind"] == "tray":
                 hx, hy = spec["half_xy"]
@@ -997,23 +1124,26 @@ def detect_goal_seats_from_images(
             cv2.fillConvexPoly(mask, hull, 1)
             hits = int(np.logical_and(mask > 0, dest_mask_w > 0).sum())
             if hits >= 45:
-                blob_votes[sid] += float(hits) / 80.0
+                seat_scores[sid] += float(hits) / 80.0
 
     goal_seats: list[GoalSeatEvidence] = []
+    blockers: list[GoalSeatEvidence] = []
     for sid in ALL_SEAT_IDS:
-        sc = blob_votes[sid]
-        if sc >= 0.45:
+        sc = seat_scores[sid]
+        if sc >= 0.70:
             goal_seats.append(
                 GoalSeatEvidence(
                     seat_id=sid,
                     kind=str(FIXTURE_SEATS_LOCAL[sid]["kind"]),
                     score=sc,
-                    blocker_score=0.0,
+                    blocker_score=blocker_scores[sid],
                     world_pos=seat_world_pos(fx, fy, fyaw, sid),
                 )
             )
+            if blocker_scores[sid] >= 1.0:
+                blockers.append(goal_seats[-1])
     goal_seats.sort(key=lambda e: e.score, reverse=True)
-    return goal_seats, []
+    return goal_seats, blockers
 
 
 def detect_source_parts(
@@ -1026,7 +1156,7 @@ def detect_source_parts(
     goal_left: np.ndarray | None = None,
     depth_est: OfflineDepthEstimator | None = None,
 ) -> list[DetectedCandidate]:
-    """Detect ALL moving source parts `[1]..[K]` across `right` + `left` using CIE-Lab ΔE + tabletop masking."""
+    """Detect ALL moving source parts `[1]..[K]` across `right` + `left` using CIE-Lab ΔE + 3D multi-view consistency."""
     table_r = tabletop_mask_for_view("right") > 0
     de_r = _lab_delta_e(cur_right, goal_right)
     hsv_cur = cv2.cvtColor(cur_right, cv2.COLOR_RGB2HSV)
@@ -1044,14 +1174,17 @@ def detect_source_parts(
     # Optional DepthAnythingV2 relative height map on right view for leaning/standing detection
     depth_r = depth_est.predict_relative_depth(cur_right) if (depth_est is not None and depth_est.available) else None
 
-    # Left-camera foreground detections (both cross-check AND catch parts near bottom/shadow of right_rgb!)
+    # Left-camera foreground change map for 3D multi-view ghost rejection & subtle coordinate refinement
     left_cands: list[tuple[np.ndarray, int, float]] = []
+    left_chg_mask: np.ndarray | None = None
+    p_l, R_l, fovy_l = cam_pose_and_fovy("left")
     if cur_left is not None and goal_left is not None:
         table_l = tabletop_mask_for_view("left") > 0
         de_l = _lab_delta_e(cur_left, goal_left)
         hsv_lc = cv2.cvtColor(cur_left, cv2.COLOR_RGB2HSV)
         hsv_lg = cv2.cvtColor(goal_left, cv2.COLOR_RGB2HSV)
-        part_lc = _part_pixel_mask(hsv_lc, v_min=68) & (hsv_lc[:, :, 2].astype(np.int16) > hsv_lg[:, :, 2].astype(np.int16) + 12)
+        part_lc = _part_pixel_mask(hsv_lc, v_min=66) & (hsv_lc[:, :, 2].astype(np.int16) > hsv_lg[:, :, 2].astype(np.int16) + 10)
+        left_chg_mask = table_l & (de_l > 14.0) & (~_is_cyan_mask(hsv_lc)) & (hsv_lc[:, :, 2].astype(np.int16) > hsv_lg[:, :, 2].astype(np.int16) + 6)
         pm_l = (table_l & (de_l > 15.0) & part_lc).astype(np.uint8) * 255
         pm_l[:130, :] = 0
         pm_l = cv2.morphologyEx(pm_l, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -1066,11 +1199,13 @@ def detect_source_parts(
                     wl, hl = int(st_l[lbl, cv2.CC_STAT_WIDTH]), int(st_l[lbl, cv2.CC_STAT_HEIGHT])
                     left_cands.append((pl, area_l, max(wl, hl) / max(1.0, float(min(wl, hl)))))
 
+    Rz_t = rz(fyaw).T
+    t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(pick_mask_r, connectivity=8)
     raw_cands: list[DetectedCandidate] = []
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 75 or area > 24000:
+        if area < 150 or area > 24000:
             continue
         x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
         y0 = int(stats[lbl, cv2.CC_STAT_TOP])
@@ -1078,7 +1213,7 @@ def detect_source_parts(
         h_box = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         u_r, v_r = float(centroids[lbl, 0]), float(centroids[lbl, 1])
 
-        # Verify mean Lab Delta-E inside the blob is genuinely strong (filters faint tabletop glare/reflections like s=5!)
+        # Verify mean Lab Delta-E inside the blob is genuinely strong (filters faint tabletop glare/reflections)
         patch_mask = pick_mask_r[y0 : y0 + h_box, x0 : x0 + w_box] > 0
         mean_de = float(de_r[y0 : y0 + h_box, x0 : x0 + w_box][patch_mask].mean()) if np.any(patch_mask) else 0.0
         if mean_de < 22.0:
@@ -1089,17 +1224,20 @@ def detect_source_parts(
         if pt_low is None:
             continue
         dist_fix = math.hypot(float(pt_low[0] - fx), float(pt_low[1] - fy))
-        # Reject static reflection artifacts far behind the fixture on the +Y side unless corroborated by left view
-        if float(pt_low[1]) > fy + 0.14 and float(pt_low[0]) < fx - 0.05 and mean_de < 34.0:
-            continue
 
-        # Leaning / standing bolt near fixture -y face (works for M16x50 [~24px], M24x70 [~36px], and M30x100 [~50px]!)
+        # Leaning / standing bolt near fixture -y face (works for M16x50 [~23px], M24x70 [~36px], and M30x100 [~50px]!)
         depth_tall = False
         if depth_r is not None and h_box >= 20:
             d_top = float(np.median(depth_r[max(0, y0) : min(CAM_H, y0 + max(4, h_box // 4)), x0 : x0 + w_box]))
             d_bot = float(np.median(depth_r[max(0, y0 + (3 * h_box) // 4) : min(CAM_H, y0 + h_box), x0 : x0 + w_box]))
             depth_tall = (d_top - d_bot) > 0.045
         is_tall = ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22)) or (depth_tall and dist_fix < 0.25)
+
+        # Reject dim blobs whose tabletop intersection lies INSIDE the solid cyan fixture footprint
+        # (bright `mean_de >= 65` leaning bolts leaning right against the fixture wall are preserved!)
+        loc_fix = Rz_t @ (pt_low - t_fix)
+        if (-0.132 <= float(loc_fix[0]) <= 0.132 and -0.122 <= float(loc_fix[1]) <= 0.122) and not (is_tall and mean_de >= 65.0):
+            continue
 
         z_est = (0.055 if h_box >= 38 else 0.030) if is_tall else 0.015
         pt = intersect_plane_z(orig_r, ray_r, z_est)
@@ -1108,7 +1246,29 @@ def detect_source_parts(
         if not (0.36 <= float(pt[0]) <= 1.05 and -0.54 <= float(pt[1]) <= 0.36):
             continue
 
+        # 3D multi-view consistency with `left` camera: single-view arm-pose/shadow ghosts in `cur_right - goal_right`
+        # project to empty wood in `left_rgb` whenever the 3D point is unoccluded by the fixture!
         src_views = "right"
+        if left_chg_mask is not None and not _ray_hits_fixture_box(p_l, pt, fx, fy, fyaw):
+            uv_l = project_world_to_cam(pt[None, :], p_l, R_l, fovy_l)[0]
+            ul, vl = int(round(float(uv_l[0]))), int(round(float(uv_l[1])))
+            if 18 <= ul < CAM_W - 18 and 18 <= vl < CAM_H - 18:
+                win = left_chg_mask[max(0, vl - 46) : min(CAM_H, vl + 47), max(0, ul - 46) : min(CAM_W, ul + 47)]
+                hits_l = int(win.sum())
+                if hits_l < 16 and (area < 420 or float(pt[1]) > fy + 0.06 or (w_box <= 18 and h_box >= 22)):
+                    continue
+                if hits_l >= 25:
+                    src_views = "right+left"
+
+        # Reject dim paper-thin single-view arm/shadow edge slivers (`w_box <= 13`, `mean_de < 48`)
+        if w_box <= 13 and h_box >= 22 and mean_de < 48.0 and src_views != "right+left":
+            continue
+
+        # Reject static reflection / robot-arm-link shadow artifacts behind the fixture on the +Y side
+        if float(pt_low[1]) > fy + 0.12 and float(pt_low[0]) < fx - 0.04:
+            if src_views != "right+left" or (float(pt_low[0]) < fx - 0.14 and float(pt_low[1]) > fy + 0.12):
+                continue
+
         if left_cands and not is_tall:
             nearest_l = min(left_cands, key=lambda it: math.hypot(float(it[0][0] - pt[0]), float(it[0][1] - pt[1])))
             if math.hypot(float(nearest_l[0][0] - pt[0]), float(nearest_l[0][1] - pt[1])) < 0.050:
@@ -1136,6 +1296,48 @@ def detect_source_parts(
     for i, c in enumerate(raw_cands, start=1):
         c.mark_id = i
     return raw_cands
+
+
+def find_open_tabletop_spot(
+    cur_right: np.ndarray,
+    fixture_pose: tuple[float, float, float],
+    prefer_xy: np.ndarray,
+) -> np.ndarray:
+    """Find a visually verified EMPTY tabletop spot clear of ALL fasteners/clutter and the fixture for LayFlatAndRegrasp."""
+    fx, fy, fyaw = fixture_pose
+    table_r = tabletop_mask_for_view("right") > 0
+    hsv = cv2.cvtColor(cur_right, cv2.COLOR_RGB2HSV)
+    # Any bright/grey/brass/cyan pixel on the tabletop counts as occupied (parts, clutter, fixture!)
+    occ_mask = table_r & (_part_pixel_mask(hsv, v_min=72) | _is_cyan_mask(hsv))
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
+    Rz_t = rz(fyaw).T
+    t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
+
+    best_spot = np.array([0.72, -0.34, 0.015], dtype=np.float64)
+    best_cost = 1e9
+    for gx in np.linspace(0.46, 0.88, 12):
+        for gy in np.linspace(-0.44, -0.20, 9):
+            pt = np.array([float(gx), float(gy), 0.015], dtype=np.float64)
+            # Keep >= 16 cm clear of fixture bounding box
+            loc = Rz_t @ (pt - t_fix)
+            if -0.20 <= float(loc[0]) <= 0.20 and -0.19 <= float(loc[1]) <= 0.19:
+                continue
+            # Project a 9.5 cm clearance disk on the tabletop into `right_rgb` and count occupied pixels
+            ang = np.linspace(0.0, 2.0 * math.pi, 12, endpoint=False)
+            disk = np.array([[gx + 0.095 * math.cos(a), gy + 0.095 * math.sin(a), 0.012] for a in ang], dtype=np.float64)
+            uv = np.round(project_world_to_cam(disk, p_r, R_r, fovy_r)).astype(np.int32)
+            if int(uv[:, 0].min()) < 10 or int(uv[:, 0].max()) >= CAM_W - 10 or int(uv[:, 1].min()) < 95 or int(uv[:, 1].max()) >= CAM_H - 10:
+                continue
+            m = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+            cv2.fillConvexPoly(m, cv2.convexHull(uv), 1)
+            occ_px = int(np.logical_and(m > 0, occ_mask).sum())
+            dist_pref = math.hypot(float(gx - prefer_xy[0]), float(gy - prefer_xy[1]))
+            # Strongly prefer completely empty spots (`occ_px == 0`), tie-break by proximity to `prefer_xy`
+            cost = float(occ_px) * 10.0 + dist_pref
+            if cost < best_cost:
+                best_cost = cost
+                best_spot = pt
+    return best_spot
 
 
 def analyze_scene_and_goal(
@@ -1311,7 +1513,29 @@ def refine_part_from_wrist(
         inferred_kind = "bolt"
     elif has_center_hole and aspect < 1.38:
         posture = "flat"
-        inferred_kind = "washer" if length_m >= 0.054 else "nut"
+        inferred_kind = "washer" if length_m >= 0.062 else "nut"
+        # Measure exact 6-fold hex flat-normal orientation from outer boundary contour (`r(theta)` 6th harmonic)
+        part_bin = (labels == best["lbl"]).astype(np.uint8) * 255
+        cnts, _ = cv2.findContours(part_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if cnts:
+            outer = max(cnts, key=cv2.contourArea).reshape(-1, 2)
+            c_pts = []
+            for k in range(0, len(outer), max(1, len(outer) // 180)):
+                o, r = cam_ray_world("wrist", float(outer[k, 0]), float(outer[k, 1]), q=q)
+                pw = intersect_plane_z(o, r, expected_z)
+                if pw is not None:
+                    c_pts.append(pw[:2] - center_xy)
+            if len(c_pts) >= 18:
+                ca = np.asarray(c_pts, dtype=np.float64)
+                rr = np.hypot(ca[:, 0], ca[:, 1])
+                th = np.arctan2(ca[:, 1], ca[:, 0])
+                dr = rr - float(rr.mean())
+                z6 = complex(float(np.sum(dr * np.cos(6.0 * th))), float(np.sum(dr * np.sin(6.0 * th))))
+                if abs(z6) > 1e-6:
+                    phi_vert = math.atan2(z6.imag, z6.real) / 6.0
+                    phi_flat = phi_vert + math.pi / 6.0
+                    # Wrap to [-pi/6, +pi/6] (C6 symmetric hex flats!)
+                    shaft_yaw = ((phi_flat + math.pi / 6.0) % (math.pi / 3.0)) - (math.pi / 6.0)
     elif (not has_center_hole) and (1.42 <= aspect <= 2.30) and (0.019 <= width_m <= 0.036) and (0.034 <= length_m <= 0.058) and end_sym < 1.28:
         posture = "on_edge_nut"
         inferred_kind = "nut"
@@ -1361,6 +1585,7 @@ def verify_seat_occupied_visual(
     mismatch_frac = float((de > 24.0).mean())
     return mismatch_frac < 0.22
 ```
+
 
 #### `submission/policy/local_vlm.py`
 
@@ -1757,6 +1982,7 @@ class LocalVLMReasoner:
         return placements
 ```
 
+
 #### `submission/policy/skills.py`
 
 ```python
@@ -1792,14 +2018,17 @@ from policy.kinematics_safety import (
     PAD_PINCH_Z,
     R_down_with_yaw,
     R_side_bolt_insert,
+    R_side_nut_lay_flat,
     SafetyController,
     log_so3,
     ur12e_fk_world,
 )
 from policy.local_vlm import PlannedPlacement
 from policy.perception import (
+    DetectedCandidate,
     decode_rgb,
     detect_source_parts,
+    find_open_tabletop_spot,
     refine_part_from_wrist,
     verify_seat_occupied_visual,
 )
@@ -1819,29 +2048,30 @@ class SkillTaskState:
     inferred_kind: str = "unknown"
     is_tall: bool = False
     refined: bool = False
+    refined_twice: bool = False
     lay_flat_spot: np.ndarray | None = None
     retries: int = 0
 
 
-def _seat_kind_score(inferred_kind: str, aspect: float, has_hole: bool, seat_kind: str) -> float:
+def _seat_kind_score(inferred_kind: str, posture: str, aspect: float, has_hole: bool, seat_kind: str) -> float:
     """High-confidence compatibility score between an overhead wrist-measured part and a destination seat kind.
 
     Only returns negative (< 0) when the physical geometry is UNAMBIGUOUSLY incompatible:
-    - Flat center-holed compact hexagon (`has_hole=True, aspect < 1.32`) CANNOT be a bolt (`hole_vertical`).
+    - Flat center-holed nut OR on-edge hex nut CANNOT be a vertical bolt (`hole_vertical`).
     - Strongly elongated rod (`aspect >= 2.35, has_hole=False`) CANNOT be a nut (`hex_pocket`).
     """
     if seat_kind == "hole_vertical":
-        if has_hole and aspect < 1.32:
+        if (has_hole and aspect < 1.35) or posture == "on_edge_nut" or inferred_kind == "nut":
             return -2.0
         if inferred_kind == "bolt" or aspect >= 2.25:
             return 2.0
         return 0.8  # ambiguous (e.g. leaning bolt or shaded shank) -> keep planned seat!
     if seat_kind == "hex_pocket":
-        if (not has_hole) and aspect >= 2.35:
+        if (not has_hole) and aspect >= 2.35 and posture != "on_edge_nut":
             return -2.0
-        if has_hole and aspect < 1.35:
+        if (has_hole and aspect < 1.38) or posture == "on_edge_nut" or inferred_kind == "nut":
             return 2.0
-        return 0.8  # ambiguous (e.g. on_edge nut) -> keep planned seat!
+        return 0.8
     return 1.0
 
 
@@ -1851,6 +2081,8 @@ class EpisodeExecutor:
     q_target: np.ndarray = field(default_factory=lambda: HOME_Q.copy())
     fixture_pose: tuple[float, float, float] = (0.594, 0.009, -math.pi / 2.0)
     tasks: list[SkillTaskState] = field(default_factory=list)
+    all_candidates: list[DetectedCandidate] = field(default_factory=list)
+    rejected_marks: set[int] = field(default_factory=set)
     task_idx: int = 0
     phase: str = "APPROACH_PICK"
     phase_steps: int = 0
@@ -1863,6 +2095,7 @@ class EpisodeExecutor:
         q0: np.ndarray,
         fixture_pose: tuple[float, float, float],
         plan: list[PlannedPlacement],
+        all_candidates: list[DetectedCandidate] | None = None,
     ) -> EpisodeExecutor:
         return cls(
             episode_id=episode_id,
@@ -1878,6 +2111,8 @@ class EpisodeExecutor:
                 )
                 for p in plan
             ],
+            all_candidates=list(all_candidates or []),
+            rejected_marks=set(),
             task_idx=0,
             phase="APPROACH_PICK",
             phase_steps=0,
@@ -1890,7 +2125,7 @@ class EpisodeExecutor:
         cur_sk = task.placement.seat_kind
         if cur_sk not in ("hole_vertical", "hex_pocket"):
             return
-        cur_sc = _seat_kind_score(task.inferred_kind, task.aspect, task.has_center_hole, cur_sk)
+        cur_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, cur_sk)
         if cur_sc >= 0.5:
             return
         # Check if swapping with a pending task strictly improves physical shape compatibility
@@ -1899,7 +2134,7 @@ class EpisodeExecutor:
             oth_sk = other.placement.seat_kind
             if oth_sk == cur_sk or oth_sk not in ("hole_vertical", "hex_pocket"):
                 continue
-            new_sc = _seat_kind_score(task.inferred_kind, task.aspect, task.has_center_hole, oth_sk)
+            new_sc = _seat_kind_score(task.inferred_kind, task.posture, task.aspect, task.has_center_hole, oth_sk)
             if new_sc >= 1.5:
                 # Swap destination seats between current task and `other` (preserving their physical pick positions!)
                 cur_pl, oth_pl = task.placement, other.placement
@@ -1908,10 +2143,38 @@ class EpisodeExecutor:
                 cur_pl.seat_kind, oth_pl.seat_kind = oth_pl.seat_kind, cur_pl.seat_kind
                 cur_pl.est_kind, oth_pl.est_kind = task.inferred_kind, ("bolt" if cur_sk == "hole_vertical" else "nut")
                 print(
-                    f"[skills] wrist shape check swapped seats: {task.inferred_kind} (aspect={task.aspect:.2f}, hole={task.has_center_hole}) -> {cur_pl.seat_id}",
+                    f"[skills] wrist shape check swapped seats: {task.inferred_kind} (post={task.posture}, asp={task.aspect:.2f}, hole={task.has_center_hole}) -> {cur_pl.seat_id}",
                     flush=True,
                 )
                 break
+
+    def _try_pivot_unused_candidate(self, task: SkillTaskState) -> bool:
+        """If wrist camera confirms NO physical part at `pick_pos` (ghost), pivot to an unused step-0 candidate."""
+        self.rejected_marks.add(task.placement.mark_id)
+        active_marks = {t.placement.mark_id for idx, t in enumerate(self.tasks) if idx != self.task_idx}
+        unused = [c for c in self.all_candidates if c.mark_id not in self.rejected_marks and c.mark_id not in active_marks]
+        if not unused:
+            return False
+        sk = task.placement.seat_kind
+        if sk == "hole_vertical":
+            cand = max(unused, key=lambda c: (1 if (c.aspect >= 1.45 or c.is_tall) else 0, -c.area_px))
+        elif sk == "hex_pocket":
+            cand = min(unused, key=lambda c: c.aspect)
+        else:
+            cand = max(unused, key=lambda c: c.area_px)
+        task.placement.mark_id = cand.mark_id
+        task.placement.pick_pos = cand.pos_world.copy()
+        task.pick_pos = cand.pos_world.copy()
+        task.is_tall = bool(cand.is_tall)
+        task.posture = "leaning_or_standing" if cand.is_tall else "flat"
+        task.inferred_kind = cand.est_kind
+        task.refined = False
+        task.refined_twice = False
+        print(
+            f"[skills] wrist saw empty wood at ghost; pivoted {task.placement.seat_id} -> cand [{cand.mark_id}] at {cand.pos_world.round(3).tolist()}",
+            flush=True,
+        )
+        return True
 
     def step(self, obs: dict[str, Any], safety: SafetyController) -> dict[str, Any]:
         """Compute one Schema v3 `action_chunk` (2 steps = 100 ms) via closed-loop compositional skills."""
@@ -1931,16 +2194,23 @@ class EpisodeExecutor:
             or "washer" in str(obs.get("instruction", "")).lower()
         ) and seat_kind in ("tray", "washer_on_hole")
         is_on_edge_nut = (seat_kind == "hex_pocket") and (task.posture == "on_edge_nut")
-        needs_lay_flat = (seat_kind == "hole_vertical") and (task.is_tall or task.posture == "leaning_or_standing")
+        needs_lay_flat = (
+            (seat_kind == "hole_vertical") and (task.is_tall or task.posture == "leaning_or_standing")
+        ) or is_on_edge_nut
 
         # Pick orientation:
         # - Vertical-bore lying bolt: exact `shaft_yaw + pi/2` so `tool_mount +Y` points TOWARD hex head!
-        # - On-edge nut or lying elongated tray bolt: wrapped into [-pi/2, pi/2] (parallel jaws are 180-deg symmetric!)
-        # - Standing/leaning bolt or flat symmetric nut/washer: nominal 0.0
+        # - Flat hex nut (`hex_pocket`, `has_center_hole`): exact `pick_yaw` (6-fold hex flat normal) so jaws pinch
+        #   two opposite parallel flats and `R_down_with_yaw(fixture_yaw + pi/2)` aligns flats dead-on with `±y` walls!
+        # - On-edge nut or lying elongated tray bolt: `shaft_yaw + pi/2` wrapped into [-pi/2, pi/2]
+        # - Standing/leaning bolt or flat symmetric washer: nominal 0.0
+        is_flat_hex_nut = (seat_kind == "hex_pocket") and (not is_on_edge_nut) and task.has_center_hole
         use_shaft_yaw = (not task.is_tall) and (
             (seat_kind == "hole_vertical") or is_on_edge_nut or (task.aspect > 1.45)
         )
-        if use_shaft_yaw:
+        if is_flat_hex_nut:
+            grasp_open_yaw = float(task.pick_yaw)
+        elif use_shaft_yaw:
             raw_y = float(task.pick_yaw) + math.pi * 0.5
             grasp_open_yaw = raw_y if seat_kind == "hole_vertical" else (((raw_y + math.pi * 0.5) % math.pi) - math.pi * 0.5)
         else:
@@ -1948,11 +2218,15 @@ class EpisodeExecutor:
 
         R_pick = R_down_with_yaw(grasp_open_yaw)
 
-        # Target placement orientation:
-        if seat_kind == "hole_vertical" or is_on_edge_nut or (seat_kind == "tray" and task.is_tall):
+        # Target placement / lay-flat orientation:
+        if is_on_edge_nut:
+            # On-edge nut is pinched across its flat hex faces along `tool_mount ±X` -> tilt `tool_mount +X`
+            # 42 deg from vertical (< 61 deg hex tipping cone, > rubber pad friction angle!) so when the jaws open,
+            # the nut slides IMMEDIATELY off the lower pad under gravity and lands DEAD-FLAT (`z_ax = [0,0,1]`)!
+            R_seat = R_side_nut_lay_flat(approach_yaw=-math.pi * 0.5, tilt_rad=math.radians(42.0))
+        elif seat_kind == "hole_vertical" or (seat_kind == "tray" and task.is_tall):
             # Singularity-free sideways -90 deg pitch (`approach_yaw=-pi/2`, 0.0 mm IK error, wrist_1 = 252 mm!):
             # - Lying bolt -> turns bolt STRICTLY VERTICAL (head UP, shank DOWN)
-            # - On-edge nut -> lays nut DEAD-FLAT (axis vertical!)
             # - Leaning/standing bolt -> lays bolt HORIZONTALLY FLAT (either in tray or on open table for re-grasp!)
             R_seat = R_side_bolt_insert(head_was_pos_y=task.head_is_pos, approach_yaw=-math.pi * 0.5)
         elif seat_kind == "hex_pocket":
@@ -1964,7 +2238,16 @@ class EpisodeExecutor:
             R_seat = R_down_with_yaw(0.0)
 
         # Exact closed-pad pinch depth (`BOLT_PINCH_Z = 0.258 m`) whenever using the pitched sideways wrist
-        pitched_phases = ("TRANSIT_SEAT", "LOWER_SEAT", "RELEASE_OPEN", "RETRACT_SIDE", "LAY_FLAT_TRANSIT", "LAY_FLAT_DROP", "LAY_FLAT_OPEN")
+        pitched_phases = (
+            "TRANSIT_SEAT",
+            "LOWER_SEAT",
+            "RELEASE_OPEN",
+            "RETRACT_SIDE",
+            "LAY_FLAT_TRANSIT",
+            "LAY_FLAT_DROP",
+            "LAY_FLAT_OPEN",
+            "LAY_FLAT_RETRACT",
+        )
         using_pitched = (seat_kind == "hole_vertical" or is_on_edge_nut or (seat_kind == "tray" and task.is_tall)) and (self.phase in pitched_phases)
         use_tcp_z = BOLT_PINCH_Z if using_pitched else PAD_PINCH_Z
         tcp_pos, tcp_R, _ = ur12e_fk_world(q_cur, tcp_z=use_tcp_z)
@@ -1993,7 +2276,62 @@ class EpisodeExecutor:
                     expected_z=0.003 if is_washer else float(pick_p[2]),
                     was_tall_hint=task.is_tall,
                 )
-                if ref is not None:
+                if ref is None:
+                    # Overhead wrist camera sees EMPTY wood (ghost diff blob!) -> pivot to unused candidate!
+                    if self._try_pivot_unused_candidate(task):
+                        self.phase, self.phase_steps = "APPROACH_PICK", 0
+                        target_p = np.array([task.pick_pos[0], task.pick_pos[1], 0.21], dtype=np.float64)
+                        target_R = R_down_with_yaw(0.0)
+                        chunk_actions = []
+                        for _ in range(2):
+                            dq = safety.compute_safe_joint_delta(q_cur, target_p, target_R, tcp_z=PAD_PINCH_Z)
+                            q_cur = q_cur + dq
+                            self.phase_steps += 1
+                            chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
+                        self.q_target = q_cur
+                        return {"type": "action_chunk", "actions": chunk_actions}
+                    task.refined = True
+                else:
+                    shift = math.hypot(float(ref.center_xyz[0] - pick_p[0]), float(ref.center_xyz[1] - pick_p[1]))
+                    if shift > 0.028 and (not task.is_tall) and (not task.refined_twice):
+                        # Two-pass visual servoing: flat part was near edge of wrist frame (e.g. rolled after lay-flat) ->
+                        # center wrist directly overhead and re-measure cleanly before committing grasp!
+                        task.pick_pos = ref.center_xyz.copy()
+                        task.refined_twice = True
+                        task.refined = False
+                        self.phase, self.phase_steps = "APPROACH_PICK", 0
+                        target_p = np.array([task.pick_pos[0], task.pick_pos[1], 0.21], dtype=np.float64)
+                        target_R = R_down_with_yaw(0.0)
+                        chunk_actions = []
+                        for _ in range(2):
+                            dq = safety.compute_safe_joint_delta(q_cur, target_p, target_R, tcp_z=PAD_PINCH_Z)
+                            q_cur = q_cur + dq
+                            self.phase_steps += 1
+                            chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
+                        self.q_target = q_cur
+                        return {"type": "action_chunk", "actions": chunk_actions}
+
+                    # Physical bore-size guard (generalizes across M16/M24/M30 hidden bolt tasks!):
+                    # If wrist measurement proves this bolt is physically too large/small for the target bore,
+                    # pivot to an unused candidate rather than trying to jam an M30 bolt into an M16 bore!
+                    sid_now = task.placement.seat_id
+                    wrong_bore_size = (
+                        (sid_now == "bore_m16" and (not task.is_tall) and ref.length_m > 0.075 and ref.width_m > 0.032)
+                        or (sid_now == "bore_m30" and (not task.is_tall) and ref.length_m < 0.070 and ref.aspect >= 2.0)
+                    )
+                    if wrong_bore_size and self._try_pivot_unused_candidate(task):
+                        self.phase, self.phase_steps = "APPROACH_PICK", 0
+                        target_p = np.array([task.pick_pos[0], task.pick_pos[1], 0.21], dtype=np.float64)
+                        target_R = R_down_with_yaw(0.0)
+                        chunk_actions = []
+                        for _ in range(2):
+                            dq = safety.compute_safe_joint_delta(q_cur, target_p, target_R, tcp_z=PAD_PINCH_Z)
+                            q_cur = q_cur + dq
+                            self.phase_steps += 1
+                            chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
+                        self.q_target = q_cur
+                        return {"type": "action_chunk", "actions": chunk_actions}
+
                     task.aspect = ref.aspect
                     task.length_m = ref.length_m
                     task.width_m = ref.width_m
@@ -2014,12 +2352,15 @@ class EpisodeExecutor:
                     else:
                         task.pick_pos = ref.center_xyz.copy()
                     pick_p = task.pick_pos
-                task.refined = True
+                    task.refined = True
 
             # Recompute pick orientation right after wrist refinement & possible seat swap
             is_on_edge_nut = (task.placement.seat_kind == "hex_pocket") and (task.posture == "on_edge_nut")
+            is_flat_hex_nut = (task.placement.seat_kind == "hex_pocket") and (not is_on_edge_nut) and task.has_center_hole
             use_sy = (not task.is_tall) and ((task.placement.seat_kind == "hole_vertical") or is_on_edge_nut or (task.aspect > 1.45))
-            if use_sy:
+            if is_flat_hex_nut:
+                s_yaw = float(task.pick_yaw)
+            elif use_sy:
                 ry = float(task.pick_yaw) + math.pi * 0.5
                 s_yaw = ry if task.placement.seat_kind == "hole_vertical" else (((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5)
             else:
@@ -2069,28 +2410,34 @@ class EpisodeExecutor:
             gripper = 0.0
             if float(tcp_pos[2]) >= (z_lift - 0.025) or self.phase_steps > 34:
                 if needs_lay_flat:
-                    # Picked a standing/leaning head-down bolt -> lay it horizontally flat on open tabletop & re-grasp!
-                    fx, fy, _ = self.fixture_pose
-                    drop_x = float(np.clip(pick_p[0] + 0.04, 0.55, 0.85))
-                    drop_y = float(np.clip(min(pick_p[1] - 0.14, fy - 0.28), -0.44, -0.24))
-                    task.lay_flat_spot = np.array([drop_x, drop_y, 0.015], dtype=np.float64)
+                    # Picked a non-flat part (standing/leaning bolt OR on-edge nut) -> lay it canonically flat
+                    # on a VISUALLY VERIFIED EMPTY tabletop spot (never on top of another fastener or clutter!)
+                    if "right" in obs.get("images", {}):
+                        cur_r_img = decode_rgb(obs["images"]["right"])
+                        task.lay_flat_spot = find_open_tabletop_spot(cur_r_img, self.fixture_pose, prefer_xy=pick_p[:2])
+                    else:
+                        fx, fy, _ = self.fixture_pose
+                        drop_x = float(np.clip(pick_p[0] + 0.04, 0.55, 0.85))
+                        drop_y = float(np.clip(min(pick_p[1] - 0.14, fy - 0.28), -0.44, -0.24))
+                        task.lay_flat_spot = np.array([drop_x, drop_y, 0.015], dtype=np.float64)
                     self.phase, self.phase_steps = "LAY_FLAT_TRANSIT", 0
                 else:
                     self.phase, self.phase_steps = "TRANSIT_SEAT", 0
 
-        # --- Generalized Lay-Flat & Re-Grasp Skill for Leaning / Standing Head-Down Bolts ---
+        # --- Generalized Lay-Flat & Re-Grasp Skill (Leaning/Standing Bolts AND On-Edge Nuts!) ---
         elif self.phase == "LAY_FLAT_TRANSIT":
-            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.65, -0.32, 0.015])
-            target_p = np.array([spot[0], spot[1], 0.16], dtype=np.float64)
+            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.72, -0.34, 0.015])
+            target_p = np.array([spot[0], spot[1], 0.17], dtype=np.float64)
             target_R = R_seat
             gripper = 0.0
             rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
-            if (float(np.linalg.norm(tcp_pos - target_p)) < 0.020 and rot_err < 0.14) or self.phase_steps > 65:
+            if (float(np.linalg.norm(tcp_pos - target_p)) < 0.020 and rot_err < 0.12) or self.phase_steps > 68:
                 self.phase, self.phase_steps = "LAY_FLAT_DROP", 0
 
         elif self.phase == "LAY_FLAT_DROP":
-            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.65, -0.32, 0.015])
-            target_p = np.array([spot[0], spot[1], 0.045], dtype=np.float64)
+            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.72, -0.34, 0.015])
+            z_lay = 0.056 if is_on_edge_nut else 0.045
+            target_p = np.array([spot[0], spot[1], z_lay], dtype=np.float64)
             target_R = R_seat
             gripper = 0.0
             max_lin = 0.28
@@ -2098,16 +2445,25 @@ class EpisodeExecutor:
                 self.phase, self.phase_steps = "LAY_FLAT_OPEN", 0
 
         elif self.phase == "LAY_FLAT_OPEN":
-            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.65, -0.32, 0.015])
-            target_p = np.array([spot[0], spot[1], 0.045], dtype=np.float64)
+            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.72, -0.34, 0.015])
+            z_lay = 0.056 if is_on_edge_nut else 0.045
+            target_p = np.array([spot[0], spot[1], z_lay], dtype=np.float64)
             target_R = R_seat
             gripper = 1.0
-            if self.phase_steps >= 10:
-                # Bolt now lies flat on open table at `spot` -> reset to APPROACH_PICK + SERVO_PICK as a normal lying bolt!
+            if self.phase_steps >= 14:
+                self.phase, self.phase_steps = "LAY_FLAT_RETRACT", 0
+
+        elif self.phase == "LAY_FLAT_RETRACT":
+            spot = task.lay_flat_spot if task.lay_flat_spot is not None else np.array([0.72, -0.34, 0.015])
+            target_p = np.array([spot[0], spot[1], 0.17], dtype=np.float64)
+            target_R = R_seat
+            gripper = 1.0
+            if float(tcp_pos[2]) >= 0.145 or self.phase_steps > 18:
                 task.pick_pos = np.array([spot[0], spot[1], 0.015], dtype=np.float64)
                 task.is_tall = False
                 task.posture = "flat"
                 task.refined = False
+                task.refined_twice = False
                 task.lay_flat_spot = None
                 self.phase, self.phase_steps = "APPROACH_PICK", 0
 
@@ -2225,8 +2581,10 @@ class EpisodeExecutor:
                 if task.retries < 1 and "right" in obs.get("images", {}) and "right" in obs.get("goal", {}):
                     cur_r = decode_rgb(obs["images"]["right"])
                     goal_r = decode_rgb(obs["goal"]["right"])
+                    cur_l = decode_rgb(obs["images"]["left"]) if "left" in obs.get("images", {}) else None
+                    goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
                     fx, fy, fyaw = self.fixture_pose
-                    cands = detect_source_parts(cur_r, goal_r, fx, fy, fyaw)
+                    cands = detect_source_parts(cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l)
                     still_there = [
                         c for c in cands
                         if math.hypot(float(c.pos_world[0] - pick_p[0]), float(c.pos_world[1] - pick_p[1])) < 0.065

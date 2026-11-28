@@ -10,6 +10,7 @@ before running `xacro` (or pure-Python xacro expansion).
 """
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -175,6 +176,112 @@ def _run_xacro_without_ros(xacro_in: Path, urdf_out: Path, pkg_map: dict[str, Pa
     # the 2F-140 finger joints are synchronized directly in TabletopSimEnv._apply_robot_targets().
     xml_text = re.sub(r"<mimic\b[^>]*/>", "", xml_text)
     urdf_out.write_text(xml_text)
+
+
+def assemble_official_ur12e_urdf(robot_dir: Path | None = None) -> Path:
+    """Assemble the official Reality Check UR12e + Bracket_G336_M3 + Robotiq 2F-140 URDF.
+
+    Matches `contestant_pack/reality-check-practice/engine/rc_engine/embodiment.py`:
+    - `tool_mount` clocked by `TOOL_MOUNT_YAW = 7*pi/8` about `tool0 +z`
+    - `GRIPPER_SPACER_M = 0.0244` m coupling boss between `tool0` and Robotiq 2F-140 base
+    - Real `assets/official/wrist_mount/Bracket_G336_M3.stl` visual bracket
+    - Exact Orbbec Gemini 335Lg wrist camera frame at `(0.0140, 0.1103, 0.0649)` in `tool_mount`,
+      tilted 22.5 deg in toward the 2F-140 fingers (`xyaxes=(-1, 0, 0, 0, 0.92388, 0.38268)`).
+    """
+    base = robot_dir or ROBOT_DIR
+    ur_repo = base / "ur_description"
+    robotiq_repo = base / "ros2_robotiq_gripper"
+    _clone_if_missing(UR_REPO, ur_repo)
+    _clone_if_missing(ROBOTIQ_REPO, robotiq_repo)
+
+    ur_pkg = ur_repo
+    robotiq_pkg = robotiq_repo / "robotiq_description"
+    baked_bracket = Path("/workspace/baked_official/wrist_mount/Bracket_G336_M3.stl")
+    bracket_stl = baked_bracket if baked_bracket.exists() else (base.parent / "official" / "wrist_mount" / "Bracket_G336_M3.stl").resolve()
+    if not bracket_stl.exists():
+        bracket_stl = (base / "robotiq_wrist_camera.obj").resolve()
+
+    pkg_map = {
+        "ur_description": ur_pkg,
+        "robotiq_description": robotiq_pkg,
+    }
+
+    tool_mount_yaw = 7.0 * math.pi / 8.0
+    spacer_m = 0.0244
+    bracket_scale = "0.001 0.001 0.001" if bracket_stl.suffix.lower() == ".stl" else "1 1 1"
+    bracket_z = -0.0064 if bracket_stl.suffix.lower() == ".stl" else 0.0
+
+    top_xacro_path = base / "ur12e_official_2f140.urdf.xacro"
+    top_xacro = f"""<?xml version="1.0"?>
+<robot xmlns:xacro="http://wiki.ros.org/xacro" name="ur12e_official_2f140">
+  <xacro:include filename="{ur_pkg}/urdf/ur_macro.xacro"/>
+  <xacro:include filename="{robotiq_pkg}/urdf/robotiq_2f_140_macro.urdf.xacro"/>
+
+  <link name="world"/>
+
+  <xacro:ur_robot
+    name="ur12e"
+    tf_prefix=""
+    parent="world"
+    joint_limits_parameters_file="{ur_pkg}/config/ur12e/joint_limits.yaml"
+    kinematics_parameters_file="{ur_pkg}/config/ur12e/default_kinematics.yaml"
+    physical_parameters_file="{ur_pkg}/config/ur12e/physical_parameters.yaml"
+    visual_parameters_file="{ur_pkg}/config/ur12e/visual_parameters.yaml"
+    safety_limits="false"
+    safety_pos_margin="0.15"
+    safety_k_position="20"
+    force_abs_paths="false"
+  >
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:ur_robot>
+
+  <!-- Official tool_mount clocked Rz(7*pi/8) about tool0 +z (embodiment.py) -->
+  <link name="tool_mount">
+    <inertial>
+      <origin xyz="0 0.02 0.012" rpy="0 0 0"/>
+      <mass value="0.22"/>
+      <inertia ixx="0.00015" ixy="0" ixz="0" iyy="0.00015" iyz="0" izz="0.00020"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 {bracket_z:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="{bracket_stl}" scale="{bracket_scale}"/>
+      </geometry>
+      <material name="bracket_dark">
+        <color rgba="0.15 0.15 0.17 1.0"/>
+      </material>
+    </visual>
+  </link>
+
+  <joint name="tool0_to_tool_mount" type="fixed">
+    <parent link="tool0"/>
+    <child link="tool_mount"/>
+    <origin xyz="0 0 0" rpy="0 0 {tool_mount_yaw:.10f}"/>
+  </joint>
+
+  <!-- Official Orbbec Gemini 335Lg wrist camera optical frame (USD/OpenGL -Z forward) -->
+  <link name="wrist_camera_optical_frame"/>
+  <joint name="wrist_camera_optical_joint" type="fixed">
+    <parent link="tool_mount"/>
+    <child link="wrist_camera_optical_frame"/>
+    <origin xyz="0.0140 0.1103 0.0649" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Official Robotiq 2F-140 mounted at z = 0.0244 m along tool_mount +z -->
+  <xacro:robotiq_gripper
+    name="robotiq_2f_140"
+    prefix=""
+    parent="tool_mount"
+    include_ros2_control="false"
+  >
+    <origin xyz="0 0 {spacer_m:.6f}" rpy="0 0 0"/>
+  </xacro:robotiq_gripper>
+</robot>
+"""
+    top_xacro_path.write_text(top_xacro)
+    urdf_out = base / "ur12e_official_2f140.urdf"
+    _run_xacro_without_ros(top_xacro_path, urdf_out, pkg_map)
+    return urdf_out
 
 
 def convert_urdf_to_usd(urdf_path: Path, usd_out: Path) -> Path:

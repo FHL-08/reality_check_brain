@@ -1040,16 +1040,95 @@ def build_app(
     return app
 
 
+def build_remote_isaac_proxy_app(remote_url: str) -> FastAPI:
+    """Instant-boot local static Three.js studio (<150 ms) proxying /api/* & /ws to Modal Isaac Sim 6.2 PhysX."""
+    import httpx
+    import websockets
+    from fastapi.responses import Response
+
+    base = remote_url.rstrip("/")
+    ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
+
+    app = FastAPI(title="Reality Check Brain — Instant Studio (Isaac Sim 6.2 PhysX Remote)")
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    if VENDOR_DIR.exists():
+        app.mount(
+            "/vendor",
+            CachedStaticFiles(directory=str(VENDOR_DIR), cache_control="public, max-age=31536000, immutable"),
+            name="vendor",
+        )
+    app.mount(
+        "/assets",
+        CachedStaticFiles(directory=str(ASSETS_DIR), cache_control="public, max-age=86400"),
+        name="assets",
+    )
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index():
+        return HTMLResponse(HTML_PATH.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/api/{path:path}", methods=["GET", "POST"])
+    async def proxy_api(path: str, req: Request):
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            if req.method == "GET":
+                r = await client.get(f"{base}/api/{path}", params=dict(req.query_params))
+            else:
+                body = await req.body()
+                r = await client.post(
+                    f"{base}/api/{path}",
+                    content=body,
+                    headers={"Content-Type": req.headers.get("content-type", "application/json")},
+                )
+        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"))
+
+    @app.get("/frame/{cam}.jpg")
+    async def proxy_frame(cam: str):
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(f"{base}/frame/{cam}.jpg")
+        return Response(content=r.content, status_code=r.status_code, media_type="image/jpeg")
+
+    @app.websocket("/ws")
+    async def proxy_ws(ws: WebSocket):
+        await ws.accept()
+        try:
+            async with websockets.connect(f"{ws_base}/ws", max_size=4 * 1024 * 1024) as upstream:
+                async def _down():
+                    async for msg in upstream:
+                        await ws.send_text(msg if isinstance(msg, str) else msg.decode("utf-8"))
+
+                async def _up():
+                    while True:
+                        msg = await ws.receive_text()
+                        await upstream.send(msg)
+
+                await asyncio.gather(_down(), _up())
+        except (WebSocketDisconnect, Exception):
+            pass
+
+    return app
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8030)
+    parser.add_argument("--remote-isaac", default=None, help="Proxy /api/* & /ws to live Modal Isaac Sim 6.2 PhysX URL")
     parser.add_argument("--no-pipeline", action="store_true", help="Disable autonomous brain loops")
     parser.add_argument("--perception-mode", choices=("multicam", "sim_debug"), default="multicam")
     parser.add_argument("--vlm-backend", default=None, help="VLM backend override (hf_local, openai_compat, modal_endpoint, local_parser)")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
+    if args.remote_isaac:
+        app = build_remote_isaac_proxy_app(args.remote_isaac)
+        boot_s = time.perf_counter() - t0
+        print(
+            f"LOCAL_STUDIO_ISAAC_PROXY_READY http://{args.host}:{args.port}/ -> {args.remote_isaac} (boot={boot_s:.2f}s)",
+            flush=True,
+        )
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+        return
+
     twin = LocalPhysicsTwin()
     app = build_app(
         twin,

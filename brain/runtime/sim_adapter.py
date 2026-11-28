@@ -17,7 +17,11 @@ import time
 from typing import Any
 
 import numpy as np
-import pybullet as p
+
+try:
+    import pybullet as p
+except ImportError:  # Allows importing helpers inside Isaac Sim 6.2 without PyBullet installed
+    p = None  # type: ignore[assignment]
 
 from brain.types import (
     FIXTURE_EXTENTS,

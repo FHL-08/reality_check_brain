@@ -19,7 +19,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-import pybullet as p
+
+try:
+    import pybullet as p
+except ImportError:  # Optional inside Isaac Sim 6.2 containers
+    p = None  # type: ignore[assignment]
 
 from brain.types import (
     FIXTURE_EXTENTS,
@@ -373,11 +377,62 @@ def apply_domain_randomization(
         for _ in range(20):
             p.stepSimulation(physicsClientId=twin.cid)
 
+    def _apply_to_isaac_env() -> None:
+        fix_meta = next((b for b in twin.bodies if b.kind == "fixture"), None)
+        if fix_meta is not None:
+            if hasattr(twin, "set_body_material"):
+                twin.set_body_material(fix_meta.name, rand_cfg.fixture_material)
+            else:
+                fix_meta.material_key = rand_cfg.fixture_material
+            # USD mesh origin is at min_z=0 (bottom of fixture plate rests on mat_z)
+            twin._set_body_pose(fix_meta.prim_path, (fx, fy, mat_z), fyaw)
+
+        rng = np.random.default_rng(rand_cfg.seed + 7919)
+        t = twin.cfg.table
+        hx = t.mat_size_x * 0.5 - 0.055
+        hy = t.mat_size_y * 0.5 - 0.065
+        c_f, s_f = math.cos(-fyaw), math.sin(-fyaw)
+
+        for b in twin.bodies:
+            if b.name in rand_cfg.part_materials:
+                mat_key = rand_cfg.part_materials[b.name][0]
+                if hasattr(twin, "set_body_material"):
+                    twin.set_body_material(b.name, mat_key)
+                else:
+                    b.material_key = mat_key
+            if b.kind in ("fixture", "aruco"):
+                continue
+            pos, _ = twin.get_prim_world_pose_xyzw(b.prim_path)
+            dx, dy = float(pos[0]) - fx, float(pos[1]) - fy
+            lx = c_f * dx - s_f * dy
+            ly = s_f * dx + c_f * dy
+            if abs(lx) < (FIXTURE_EXTENTS[0] * 0.5 + b.radius_m + 0.022) and abs(ly) < (
+                FIXTURE_EXTENTS[1] * 0.5 + b.radius_m + 0.022
+            ):
+                for _ in range(60):
+                    nx = float(rng.uniform(-hx, hx))
+                    ny = float(rng.uniform(-hy, hy))
+                    ndx, ndy = nx - fx, ny - fy
+                    nlx = c_f * ndx - s_f * ndy
+                    nly = s_f * ndx + c_f * ndy
+                    if abs(nlx) >= (FIXTURE_EXTENTS[0] * 0.5 + b.radius_m + 0.028) or abs(nly) >= (
+                        FIXTURE_EXTENTS[1] * 0.5 + b.radius_m + 0.028
+                    ):
+                        nz = mat_z + 0.004
+                        twin._set_body_pose(b.prim_path, (nx, ny, nz), float(rng.uniform(-math.pi, math.pi)))
+                        break
+
+        for _ in range(15):
+            twin.world.step(render=False)
+        twin.world.step(render=True)
+
+    is_isaac = str(getattr(twin, "physics_engine", "")).startswith("isaac_sim")
+    apply_fn = _apply_to_isaac_env if is_isaac else _apply_to_twin
     if lock is not None:
         with lock:
-            _apply_to_twin()
+            apply_fn()
     else:
-        _apply_to_twin()
+        apply_fn()
 
     # Record active randomization on twin for studio manifest/state packets
     twin.active_randomization = rand_cfg
@@ -561,10 +616,12 @@ def render_goal_scene(
 ) -> np.ndarray:
     """Render a genuine RGB picture `(H, W, 3) uint8` of the finished competition scene.
 
-    Uses an isolated headless `PyBulletCameraSim` (never mutating `twin` physics!) matching the
-    exact randomized fixture pose, materials/PLA colors, lighting, and overhead camera pose, with
-    each target fastener in `task_spec.slot_assignments` physically seated in its target slot.
+    Uses Isaac Sim RTX natively when `twin` is `TabletopSimEnv`, or an isolated headless
+    `PyBulletCameraSim` for local PyBullet tests (zero ground-truth labels leaked).
     """
+    if str(getattr(twin, "physics_engine", "")).startswith("isaac_sim") and hasattr(twin, "render_goal_scene_rgb"):
+        return twin.render_goal_scene_rgb(task_spec, rand_cfg=rand_cfg)
+
     from brain.perception.calibration import MultiCameraRig
     from brain.perception.camera_sim import PyBulletCameraSim
 

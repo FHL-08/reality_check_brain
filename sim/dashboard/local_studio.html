@@ -447,7 +447,7 @@
   <header>
     <h1>
       Reality Check Brain — UR12e + Robotiq 2F-140 Twin
-      <span class="badge">Local 60 FPS WebGL + 240Hz Physics</span>
+      <span class="badge" id="engineBadge">60 FPS WebGL Twin</span>
     </h1>
     <div class="stats">
       <span>Render: <strong id="renderFps">--</strong> FPS</span>
@@ -1527,6 +1527,17 @@ function updatePipelineHUD(pipe) {
 const qWristFlip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
 function applyStatePacket(s) {
   if (!s) return;
+  const engBadge = document.getElementById("engineBadge");
+  if (engBadge && s.physics_engine) {
+    if (String(s.physics_engine).startsWith("isaac_sim")) {
+      engBadge.textContent = "Isaac Sim 6.2 PhysX · Zero-Cheat";
+      engBadge.style.background = "rgba(56, 189, 248, 0.18)";
+      engBadge.style.color = "#38bdf8";
+      engBadge.style.borderColor = "rgba(56, 189, 248, 0.55)";
+    } else {
+      engBadge.textContent = "Local PyBullet Twin";
+    }
+  }
   document.getElementById("stepMs").textContent = s.step_ms?.toFixed(1) ?? "--";
   document.getElementById("objCount").textContent = s.num_objects ?? "--";
   if (s.pipeline) {
