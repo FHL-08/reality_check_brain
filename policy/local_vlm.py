@@ -123,12 +123,17 @@ def _goal_change_contours(
     return cnts[:max_regions]
 
 
-def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 9) -> bool:
-    """True if most projected seat points sit on cyan fixture pixels."""
+def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 34) -> bool:
+    """True if projected seat points sit on/around the cyan fixture body.
+
+    Uses `r=34` px so high-res overhead `goal.wrist` bore holes (35 mm ≈ 45 px) and seated metallic
+    fasteners (60 mm ≈ 65 px) still detect their surrounding cyan fixture deck instead of falsely
+    stripping all seat labels!
+    """
     if not uvs:
         return False
     cyan = _is_cyan_mask(cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
-    hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.15)
+    hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.08)
     return hits * 2 >= len(uvs)
 
 
@@ -202,7 +207,7 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 _PART_KINDS = ("bolt", "nut", "washer")
-_DEST_RE = re.compile(r"\b(?:hole|bore|pocket|tray|table|fixture|slot|seat|shank)\b")
+_DEST_RE = re.compile(r"\b(?:holes?|bores?|pockets?|trays?|tables?|fixtures?|slots?|seats?|shanks?|through\s+it|into\s+it|onto\s+it|in\s+it|on\s+it)\b")
 _SEQ_SPLIT_RE = re.compile(
     r"\s*(?:[.;]|,?\s*\b(?:and\s+then|then|after\s+that|afterwards|next|finally|lastly|followed\s+by)\b)\s*"
 )
@@ -229,11 +234,17 @@ def _split_instruction_clauses(instruction: str) -> list[str]:
 
 
 def _size_from_text(text: str, target_type: str | None) -> str | None:
-    if re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter)\b", text):
+    has_small = bool(re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter)\b", text))
+    has_large = bool(re.search(r"\b(?:large|larger|largest|big|bigger|biggest|long|longer)\b", text))
+    has_med = bool(re.search(r"\b(?:medium|middle|mid-sized)\b", text))
+    # Never force a single size when one clause names multiple sizes (e.g. "the smaller bolt and the larger bolt")!
+    if int(has_small) + int(has_large) + int(has_med) > 1:
+        return None
+    if has_small:
         return "small"
-    if re.search(r"\b(?:large|larger|largest|big|bigger|biggest|long|longer)\b", text):
+    if has_large:
         return "large"
-    if re.search(r"\b(?:medium|middle|mid-sized)\b", text):
+    if has_med:
         return "medium"
     mm = re.search(r"\bm(16|24|30|36)\b", text)
     if mm:
@@ -264,15 +275,15 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     kind = first.group(1) if first else None
     ttype: str | None = None
     if kind == "washer":
-        if re.search(r"\b(?:hole|bore)\b", c):
+        if re.search(r"\b(?:holes?|bores?)\b", c):
             ttype = "washer_on_bore"
-        elif re.search(r"\b(?:bolt|shank)\b", c[first.end():] if first else c):
+        elif re.search(r"\b(?:bolts?|shanks?)\b", c[first.end():] if first else c):
             ttype = "washer_on_bolt"
         elif "tray" in c:
             ttype = "tray"
-    elif re.search(r"\b(?:hex\s+pocket|pocket|hexagonal)\b", c):
+    elif re.search(r"\b(?:hex\s+pockets?|pockets?|hexagonal)\b", c):
         ttype = "hex_pocket"
-    elif re.search(r"\b(?:hole|bore)\b", c):
+    elif re.search(r"\b(?:holes?|bores?)\b", c) or (kind == "bolt" and re.search(r"\b(?:through\s+it|into\s+it)\b", c)):
         ttype = "bore"
     elif "tray" in c:
         ttype = "tray"
@@ -426,15 +437,15 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
         wsid = "bore_m30" if any(k in seg for k in ("largest", "big", "m30")) else ("bore_m24" if any(k in seg for k in ("medium", "m24")) else "bore_m16")
         mentions.append((m_wh.start(), wsid, "washer_on_hole"))
 
-    has_pocket_word = bool(re.search(r"\b(?:pocket|hex|hexagonal)\b", inst_dest))
-    has_bore_word = bool(re.search(r"\b(?:hole|bore)\b", inst_dest))
+    has_pocket_word = bool(re.search(r"\b(?:pockets?|hex|hexagonal)\b", inst_dest))
+    has_bore_word = bool(re.search(r"\b(?:holes?|bores?)\b", inst_dest))
     patterns: list[tuple[str, str, str]] = [
-        (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m36", "hex_pocket"),
-        (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m24", "hex_pocket"),
-        (r"\b(?:m30|medium)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m30", "hex_pocket"),
-        (r"\b(?:smaller|shorter|small|m16)\s+(?:of\s+the\s+two\s+)?(?:bolt|hole|bore)\b", "bore_m16", "hole_vertical"),
-        (r"\b(?:m24|medium|middle)\s+(?:bolt|hole|bore)\b", "bore_m24", "hole_vertical"),
-        (r"\b(?:m30|larger|longer|big|biggest|largest)\s+(?:bolt|hole|bore)\b", "bore_m30", "hole_vertical"),
+        (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m36", "hex_pocket"),
+        (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m24", "hex_pocket"),
+        (r"\b(?:m30|medium)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m30", "hex_pocket"),
+        (r"\b(?:smaller|shorter|small|m16)\s+(?:of\s+the\s+two\s+)?(?:bolts?|holes?|bores?)\b", "bore_m16", "hole_vertical"),
+        (r"\b(?:m24|medium|middle)\s+(?:bolts?|holes?|bores?)\b", "bore_m24", "hole_vertical"),
+        (r"\b(?:m30|larger|longer|big|biggest|largest)\s+(?:bolts?|holes?|bores?)\b", "bore_m30", "hole_vertical"),
         (r"\btray\b", "tray", "tray"),
     ]
     seen_pairs: set[tuple[str, str]] = {(s, k) for _, s, k in mentions}
@@ -453,12 +464,12 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
 
     # Generic single-mention fallbacks ONLY if no sized mention of that kind already matched
     if not any(k == "hex_pocket" for _, _, k in mentions):
-        m = re.search(r"\b(?:hex\s+pocket|hexagonal\s+pocket|pocket)\b", inst_dest)
+        m = re.search(r"\b(?:hex\s+pockets?|hexagonal\s+pockets?|pockets?)\b", inst_dest)
         if m:
             mentions.append((m.start(), "hex_m30", "hex_pocket"))
     if not any(k == "hole_vertical" for _, _, k in mentions):
         if (not has_wh) or ("bolt" in inst_dest):
-            m = re.search(r"\b(?:insert\s+the\s+bolt|bolt\s+through|round\s+hole|hole|bore)\b", inst_dest)
+            m = re.search(r"\b(?:insert\s+the\s+bolt|bolt\s+through|round\s+holes?|holes?|bores?)\b", inst_dest)
             if m:
                 # If washer_on_hole already picked a bore (e.g. bore_m30), share that bore for the bolt!
                 wh_sid = next((s for _, s, k in mentions if k == "washer_on_hole"), "bore_m16")
@@ -1176,13 +1187,19 @@ class LocalVLMReasoner:
                 )
                 print(f"[local_vlm] CV completeness added missing {ek}->{sid} ({ikind}) from mark [{best_c.mark_id}]", flush=True)
 
-            # Only add high-confidence 3D CV filled seats missed by VLM when instruction is vague (`not inst_seats`),
-            # avoiding spurious decoy goal additions when instruction already named exact target seats!
-            if not inst_seats:
+            # Add high-confidence 3D CV filled seats missed by VLM when instruction is vague (`not inst_seats`)
+            # OR explicitly multi-part/plural ("both nuts", "each bolt", "two washers", "holes", "pockets")!
+            wants_multi_seats = bool(re.search(r"\b(?:both|each|two|three|all|every|holes|bores|pockets|bolts|nuts|washers)\b", inst_low))
+            if (not inst_seats) or wants_multi_seats:
+                allowed_kinds = {k for _, k in inst_seats} if inst_seats else None
                 for ev in analysis.goal_seats:
                     if not rem_cands:
                         break
                     ev_out_kind = ev.kind if ev.kind == "washer_on_bolt" else ("tray" if ev.seat_id == "table_target" else ev.kind)
+                    if allowed_kinds and ev_out_kind not in allowed_kinds and not (ev_out_kind == "hole_vertical" and "washer_on_hole" in allowed_kinds):
+                        continue
+                    if ev_out_kind == "hole_vertical" and allowed_kinds == {"washer_on_hole"}:
+                        ev_out_kind = "washer_on_hole"
                     if ev.score >= 1.5 and (ev.seat_id, ev_out_kind) not in covered_pairs:
                         if ev.seat_id == "table_target" and ev_out_kind != "washer_on_bolt" and covered_pairs:
                             continue

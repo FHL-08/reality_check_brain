@@ -1421,8 +1421,10 @@ class SymSkillEpisodeExecutor:
                             self._replan_from_current_stage()
                             return self._emit_safe_chunk(q_cur, np.array([pb.pos[0], pb.pos[1], 0.16]), R_down_with_yaw(0.0), 1.0, safety, PAD_PINCH_Z, 0.40, False, False)
 
-                        # Set grasp point: head_grasp for vertical bore insertion, center for everything else!
-                        pb.pos = ref.head_grasp_xyz.copy() if (sname == "PickFlatBoltHead" and ref.aspect > 1.35) else ref.center_xyz.copy()
+                        # Set grasp point: head_grasp for vertical bore insertion, center-of-mass for tray & everything else
+                        # (picking at center-of-mass before PlaceFlatBoltInTray guarantees the bolt drops centered inside the tray!)
+                        next_is_tray = (self.op_idx + 1 < len(self.plan)) and (self.plan[self.op_idx + 1].schema.name == "PlaceFlatBoltInTray")
+                        pb.pos = ref.head_grasp_xyz.copy() if (sname == "PickFlatBoltHead" and (not next_is_tray) and ref.aspect > 1.35) else ref.center_xyz.copy()
 
                 ref_p, ref_R, goal_R, att_off, safe_side_yaw = self._compute_ref_frame_and_goal_R(op)
                 target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
