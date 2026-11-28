@@ -150,23 +150,38 @@ class LocalVLMReasoner:
             return
 
         t0 = time.perf_counter()
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        try:
+            from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-        self.processor = AutoProcessor.from_pretrained(str(self.model_dir), local_files_only=True)
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            str(self.model_dir),
-            local_files_only=True,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            device_map="auto" if torch.cuda.is_available() else "cpu",
-        )
-        self.model.eval()
-        self.is_neural_vlm = True
-        print(
-            f"[local_vlm] loaded offline VLM from {self.model_dir} in {time.perf_counter() - t0:.2f}s (sdpa, {dtype})",
-            flush=True,
-        )
+            dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+            self.processor = AutoProcessor.from_pretrained(str(self.model_dir), local_files_only=True)
+            try:
+                self.model = AutoModelForImageTextToText.from_pretrained(
+                    str(self.model_dir),
+                    local_files_only=True,
+                    dtype=dtype,
+                    attn_implementation="sdpa",
+                    device_map="auto" if torch.cuda.is_available() else "cpu",
+                )
+            except TypeError:
+                self.model = AutoModelForImageTextToText.from_pretrained(
+                    str(self.model_dir),
+                    local_files_only=True,
+                    torch_dtype=dtype,
+                    attn_implementation="sdpa",
+                    device_map="auto" if torch.cuda.is_available() else "cpu",
+                )
+            self.model.eval()
+            self.is_neural_vlm = True
+            print(
+                f"[local_vlm] loaded offline VLM from {self.model_dir} in {time.perf_counter() - t0:.2f}s (sdpa, {dtype})",
+                flush=True,
+            )
+        except Exception as exc:
+            self.model = None
+            self.processor = None
+            self.is_neural_vlm = False
+            print(f"[local_vlm] offline VLM load fallback ({exc}); using multi-view geometric goal composer", flush=True)
 
     def _query_neural_vlm(
         self,
@@ -276,13 +291,27 @@ class LocalVLMReasoner:
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         if vlm_steps:
             used_marks: set[int] = set()
+            used_seats: set[str] = set()
+            cv_by_score = {e.seat_id: e.score for e in analysis.goal_seats}
             for step in vlm_steps:
                 mk = step["part_mark"]
                 sid = step["seat"]
                 if mk in used_marks or mk not in cand_by_mark:
                     continue
+                # Cross-validate VLM seat choice against high-confidence multi-view CV goal occupancy:
+                # if VLM picked a seat with zero CV evidence while a seat of the SAME kind is strongly filled, snap to CV seat!
+                req_kind = FIXTURE_SEATS_LOCAL[sid]["kind"]
+                if cv_by_score.get(sid, 0.0) < 0.70:
+                    better_cv = next(
+                        (e.seat_id for e in analysis.goal_seats if e.seat_id not in used_seats and e.kind == req_kind and e.score >= 1.5),
+                        None,
+                    )
+                    if better_cv is not None:
+                        print(f"[local_vlm] CV cross-check snapped {sid} -> {better_cv}", flush=True)
+                        sid = better_cv
                 c = cand_by_mark[mk]
                 used_marks.add(mk)
+                used_seats.add(sid)
                 sid_kind = FIXTURE_SEATS_LOCAL[sid]["kind"]
                 est_k = step["kind"] if step["kind"] in ("bolt", "nut", "washer") else c.est_kind
                 if est_k == "washer" and sid_kind == "hole_vertical":
@@ -299,6 +328,28 @@ class LocalVLMReasoner:
                         fixture_yaw=fyaw,
                     )
                 )
+            # If VLM missed a strongly CV-confirmed filled seat of an uncovered kind and unused candidates exist, append it
+            covered_kinds = {p.seat_kind for p in placements if not p.is_blocker_clear}
+            rem_cands = [c for c in analysis.candidates if c.mark_id not in used_marks]
+            for ev in analysis.goal_seats:
+                if not rem_cands:
+                    break
+                if ev.score >= 2.0 and ev.seat_id not in used_seats and ev.kind not in covered_kinds:
+                    chosen = rem_cands.pop(0)
+                    used_seats.add(ev.seat_id)
+                    covered_kinds.add(ev.kind)
+                    placements.append(
+                        PlannedPlacement(
+                            mark_id=chosen.mark_id,
+                            pick_pos=chosen.pos_world.copy(),
+                            is_tall=chosen.is_tall,
+                            est_kind="bolt" if ev.kind == "hole_vertical" else ("nut" if ev.kind == "hex_pocket" else chosen.est_kind),
+                            seat_id=ev.seat_id,
+                            seat_pos=seat_world_pos(fx, fy, fyaw, ev.seat_id),
+                            seat_kind=ev.kind,
+                            fixture_yaw=fyaw,
+                        )
+                    )
             if placements:
                 return placements
 
