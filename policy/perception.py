@@ -163,6 +163,7 @@ class DetectedCandidate:
     est_kind: str  # "bolt" | "nut_or_washer" | "unknown"
     dist_to_fixture: float
     source_views: str = "right"
+    from_seat_id: str | None = None  # non-None when part starts seated inside a fixture seat (unseat/move task!)
 
 
 @dataclass
@@ -450,6 +451,50 @@ def detect_goal_seats_from_images(
             if blocker_scores[sid] >= 1.0:
                 blockers.append(goal_seats[-1])
     goal_seats.sort(key=lambda e: e.score, reverse=True)
+
+    # Generalized fallback for non-fixture tabletop destinations (e.g. hidden tasks placing a part onto a table zone):
+    # If NO fixture seat changed strongly (`max score < 1.0`), find the strongest 3D-consistent new object on tabletop!
+    if (not goal_seats or goal_seats[0].score < 1.0) and has_left and chg_l is not None:
+        table_r = tabletop_mask_for_view("right") > 0
+        part_gr = (~_is_cyan_mask(hsv_gr)) & _part_pixel_mask(hsv_gr, v_min=78) & (hsv_gr[:, :, 2].astype(np.int16) > hsv_cr[:, :, 2].astype(np.int16) + 14)
+        dest_tbl = (table_r & chg_r & part_gr).astype(np.uint8) * 255
+        dest_tbl[:95, :] = 0
+        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        nl_d, _, st_d, cen_d = cv2.connectedComponentsWithStats(dest_tbl, connectivity=8)
+        Rz_t = Rz.T
+        best_custom: tuple[float, np.ndarray] | None = None
+        for lbl in range(1, nl_d):
+            area = int(st_d[lbl, cv2.CC_STAT_AREA])
+            if area < 180 or area > 20000:
+                continue
+            o_r, r_r = cam_ray_world("right", float(cen_d[lbl, 0]), float(cen_d[lbl, 1]))
+            pt = intersect_plane_z(o_r, r_r, 0.015)
+            if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.52 <= float(pt[1]) <= 0.34):
+                continue
+            loc = Rz_t @ (pt - t_fix)
+            if -0.135 <= float(loc[0]) <= 0.135 and -0.125 <= float(loc[1]) <= 0.125:
+                continue
+            uv_l = project_world_to_cam(pt[None, :], p_l, R_l, fovy_l)[0]
+            ul, vl = int(round(float(uv_l[0]))), int(round(float(uv_l[1])))
+            if 10 <= ul < CAM_W - 10 and 10 <= vl < CAM_H - 10:
+                hl = int(chg_l[max(0, vl - 42) : min(CAM_H, vl + 43), max(0, ul - 42) : min(CAM_W, ul + 43)].sum())
+                if hl >= 35:
+                    sc = float(area) / 200.0
+                    if best_custom is None or sc > best_custom[0]:
+                        best_custom = (sc, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64))
+        if best_custom is not None:
+            goal_seats.append(
+                GoalSeatEvidence(
+                    seat_id="table_target",
+                    kind="tray",
+                    score=best_custom[0],
+                    blocker_score=0.0,
+                    world_pos=best_custom[1],
+                )
+            )
+            goal_seats.sort(key=lambda e: e.score, reverse=True)
+
     return goal_seats, blockers
 
 
@@ -600,6 +645,62 @@ def detect_source_parts(
         )
 
     raw_cands.sort(key=lambda c: (c.bbox_right[0], c.bbox_right[1]))
+
+    # Also detect source parts that START seated inside a fixture seat (bore_*, hex_*, or tray) and vanish in `goal`!
+    # Enables hidden unseat / relocate / swap tasks without interfering with tabletop source detection.
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
+    cur_part_r = (~_is_cyan_mask(hsv_cur)) & _part_pixel_mask(hsv_cur, v_min=82) & (cur_v > goal_v + 14) & (de_r > 18.0)
+    cur_part_l = None
+    if cur_left is not None and goal_left is not None:
+        hsv_lc2 = cv2.cvtColor(cur_left, cv2.COLOR_RGB2HSV)
+        hsv_lg2 = cv2.cvtColor(goal_left, cv2.COLOR_RGB2HSV)
+        de_l2 = _lab_delta_e(cur_left, goal_left)
+        cur_part_l = (
+            (~_is_cyan_mask(hsv_lc2))
+            & _part_pixel_mask(hsv_lc2, v_min=74)
+            & (hsv_lc2[:, :, 2].astype(np.int16) > hsv_lg2[:, :, 2].astype(np.int16) + 12)
+            & (de_l2 > 18.0)
+        )
+
+    for sid in ALL_SEAT_IDS:
+        spec = FIXTURE_SEATS_LOCAL[sid]
+        sp = seat_world_pos(fx, fy, fyaw, sid)
+        uv_r = project_world_to_cam(sp[None, :], p_r, R_r, fovy_r)[0]
+        ur, vr = int(round(float(uv_r[0]))), int(round(float(uv_r[1])))
+        if not (12 <= ur < CAM_W - 12 and 12 <= vr < CAM_H - 12):
+            continue
+        rad = 26 if sid == "tray" else 13
+        hits_r = int(cur_part_r[max(0, vr - rad) : min(CAM_H, vr + rad + 1), max(0, ur - rad) : min(CAM_W, ur + rad + 1)].sum())
+        if cur_part_l is not None:
+            uv_l = project_world_to_cam(sp[None, :], p_l, R_l, fovy_l)[0]
+            ul, vl = int(round(float(uv_l[0]))), int(round(float(uv_l[1])))
+            hits_l = int(cur_part_l[max(0, vl - rad) : min(CAM_H, vl + rad + 1), max(0, ul - rad) : min(CAM_W, ul + rad + 1)].sum()) if (0 <= ul < CAM_W and 0 <= vl < CAM_H) else 0
+            # For tray, left camera has the unoccluded view; for top-deck seats, require BOTH right and left agreement
+            occupied_then_gone = (hits_l >= 140) if sid == "tray" else (min(hits_r, hits_l) >= 35)
+        else:
+            occupied_then_gone = hits_r >= (110 if sid == "tray" else 45)
+        if not occupied_then_gone:
+            continue
+        # Avoid duplicate if already detected close by
+        if any(math.hypot(float(c.pos_world[0] - sp[0]), float(c.pos_world[1] - sp[1])) < 0.05 for c in raw_cands):
+            continue
+        z_pick_seat = 0.016 if sid == "tray" else float(spec["top_z"])
+        est_k = "bolt" if spec["kind"] == "hole_vertical" else ("nut_or_washer" if spec["kind"] == "hex_pocket" else "unknown")
+        raw_cands.append(
+            DetectedCandidate(
+                mark_id=0,
+                pos_world=np.array([float(sp[0]), float(sp[1]), z_pick_seat], dtype=np.float64),
+                bbox_right=(max(0, ur - rad), max(0, vr - rad), 2 * rad, 2 * rad),
+                area_px=max(hits_r, 200),
+                aspect=1.1,
+                is_tall=False,
+                est_kind=est_k,
+                dist_to_fixture=0.0,
+                source_views="right+left",
+                from_seat_id=sid,
+            )
+        )
+
     for i, c in enumerate(raw_cands, start=1):
         c.mark_id = i
     return raw_cands
@@ -620,14 +721,20 @@ def find_open_tabletop_spot(
     Rz_t = rz(fyaw).T
     t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
 
-    best_spot = np.array([0.72, -0.34, 0.015], dtype=np.float64)
+    best_spot = np.array([0.80, -0.38, 0.015], dtype=np.float64)
     best_cost = 1e9
-    for gx in np.linspace(0.46, 0.88, 12):
-        for gy in np.linspace(-0.44, -0.20, 9):
+    for gx in np.linspace(0.44, 0.85, 12):
+        for gy in np.linspace(-0.44, -0.28, 6):
             pt = np.array([float(gx), float(gy), 0.015], dtype=np.float64)
-            # Keep >= 16 cm clear of fixture bounding box
-            loc = Rz_t @ (pt - t_fix)
-            if -0.20 <= float(loc[0]) <= 0.20 and -0.19 <= float(loc[1]) <= 0.19:
+            # Keep BOTH the drop spot AND the sideways wrist/forearm (+0.34 m along +Y during `approach_yaw=-pi/2`!)
+            # >= 25 cm from fixture center (11.5 cm half-width + 8 cm wrist radius + 5.5 cm V_eca buffer -> 0.0 mm err!).
+            wrist_Clear_ok = True
+            for dy_chk in (0.0, 0.12, 0.24, 0.34):
+                loc = Rz_t @ (np.array([float(gx), float(gy) + dy_chk, 0.015], dtype=np.float64) - t_fix)
+                if -0.22 <= float(loc[0]) <= 0.25 and -0.25 <= float(loc[1]) <= 0.25:
+                    wrist_Clear_ok = False
+                    break
+            if not wrist_Clear_ok:
                 continue
             # Project a 9.5 cm clearance disk on the tabletop into `right_rgb` and count occupied pixels
             ang = np.linspace(0.0, 2.0 * math.pi, 12, endpoint=False)

@@ -57,6 +57,7 @@ class RealityCheckPolicy(Policy):
         ep_id = str(obs["episode_id"])
         step = int(obs["step"])
         if ep_id not in self._episodes or step == 0:
+            self.safety.reset_episode()
             q0 = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
             cur_imgs = {k: decode_rgb(obs["images"][k]) for k in ("wrist", "left", "right") if k in obs["images"]}
             goal_imgs = {k: decode_rgb(obs["goal"][k]) for k in ("wrist", "left", "right") if k in obs["goal"]}
@@ -75,6 +76,10 @@ class RealityCheckPolicy(Policy):
         return self._episodes[ep_id]
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas)."""
-        exe = self._get_or_init_episode(obs)
-        return exe.step(obs, self.safety)
+        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas) with defensive fault guard."""
+        try:
+            exe = self._get_or_init_episode(obs)
+            return exe.step(obs, self.safety)
+        except Exception as exc:
+            print(f"[policy] defensive guard caught exception ({exc}); holding safe pose", flush=True)
+            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
