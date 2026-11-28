@@ -20,6 +20,7 @@ Composes all four architectural pillars locally inside the judged container (zer
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import numpy as np
@@ -30,13 +31,45 @@ from policy.kinematics_safety import (
     SafetyController,
     resolve_weights_dir,
 )
-from policy.local_vlm import LocalVLMReasoner
+from policy.foundation_vision import OfflineDINOv2Diff, OfflineSAM2Segmenter
+from policy.local_vlm import LocalVLMReasoner, _detect_instruction_seat_order, _wants_standing_bolt_goal
 from policy.perception import OfflineDepthEstimator, analyze_scene_and_goal, decode_rgb, fit_fixture_from_wrist
 from policy.skills import EpisodeExecutor
 from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
 
 # Re-export helpers used by diagnostics / scripts
 _fit_fixture_from_wrist = fit_fixture_from_wrist
+
+_ORDER_WORDS = re.compile(r"\b(then|first|after|before|finally)\b")
+
+
+def _order_plan(plan: list[Any], instruction: str) -> list[Any]:
+    """Order VLM/geometric plan steps (Zeus INSTRUCTION_ORDER + BOLT_FIRST, upgraded for multi-bore & washer+bolt stacks).
+
+    - Blocker clears ALWAYS come first.
+    - If an explicit order word (`first/then/after/before/finally`) is present, follow exact chronological
+      `(seat_id, seat_kind)` order from `_detect_instruction_seat_order(instruction)` (falling back to `seat_kind`).
+    - Otherwise (unordered tasks), keep `washer_on_hole` before `hole_vertical`, and `hole_vertical` before `hex_pocket`!
+    """
+    if len(plan) <= 1:
+        return plan
+    if _ORDER_WORDS.search(instruction.lower()):
+        said_pairs = _detect_instruction_seat_order(instruction)
+        said_kinds = [k for _, k in said_pairs]
+
+        def _ord_key(p: Any) -> int:
+            if p.is_blocker_clear:
+                return -1
+            pair = (p.seat_id, p.seat_kind)
+            if pair in said_pairs:
+                return said_pairs.index(pair)
+            if p.seat_kind in said_kinds:
+                return said_kinds.index(p.seat_kind)
+            return len(said_pairs)
+
+        return sorted(plan, key=_ord_key)
+    prio = {"washer_on_hole": 0, "washer_on_bolt": 0, "hole_vertical": 1, "hex_pocket": 2, "tray": 3}
+    return sorted(plan, key=lambda p: -1 if p.is_blocker_clear else prio.get(p.seat_kind, 4))
 
 
 class RealityCheckPolicy(Policy):
@@ -46,15 +79,19 @@ class RealityCheckPolicy(Policy):
         self.safety = SafetyController()
         self.vlm = LocalVLMReasoner()
         self.depth = OfflineDepthEstimator()
+        self.dino = OfflineDINOv2Diff()
+        self.sam2 = OfflineSAM2Segmenter()
         self.symskill = SymSkillLibraryRuntime()
         self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "1").strip().lower() in ("1", "true", "yes")
         self._episodes: dict[str, Any] = {}
 
     def load(self) -> None:
-        """Load offline SCA/ECA viability weights + SymSkill LPV-DS library + Qwen3-VL & DepthAnythingV2 from `/weights`."""
+        """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-30B-A3B + SAM 2.1 + DINOv2 + DepthAnythingV2."""
         wdir = resolve_weights_dir()
         self.safety.load(wdir)
         self.depth.load(wdir)
+        self.dino.load(wdir)
+        self.sam2.load(wdir)
         self.vlm.load(wdir)
         if self.use_symskill:
             self.symskill.load(wdir)
@@ -67,8 +104,17 @@ class RealityCheckPolicy(Policy):
             q0 = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
             cur_imgs = {k: decode_rgb(obs["images"][k]) for k in ("wrist", "left", "right") if k in obs["images"]}
             goal_imgs = {k: decode_rgb(obs["goal"][k]) for k in ("wrist", "left", "right") if k in obs["goal"]}
-            analysis = analyze_scene_and_goal(cur_imgs, goal_imgs, q0, depth_est=self.depth)
-            plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, str(obs.get("instruction", "")))
+            analysis = analyze_scene_and_goal(cur_imgs, goal_imgs, q0, depth_est=self.depth, dino_diff=self.dino)
+            inst_str = str(obs.get("instruction", ""))
+            plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, inst_str)
+            # Zeus STANDING_ASKED + STANDING_TRAY_ONLY fused with 3-camera goal-image tray standing evidence:
+            tray_ev = next((e for e in analysis.goal_seats if e.seat_id == "tray"), None)
+            goal_tray_standing = bool(tray_ev is not None and tray_ev.goal_pose == "standing")
+            allow_standing = _wants_standing_bolt_goal(inst_str) or goal_tray_standing
+            for p in plan:
+                if (not allow_standing) or p.seat_kind != "tray":
+                    p.goal_pose = "default"
+            plan = _order_plan(plan, inst_str)
             if self.use_symskill and self.symskill.available:
                 exe: Any = SymSkillEpisodeExecutor(
                     ep_id,
@@ -76,6 +122,7 @@ class RealityCheckPolicy(Policy):
                     analysis,
                     plan,
                     self.symskill,
+                    sam2_seg=self.sam2,
                 )
             else:
                 exe = EpisodeExecutor.from_plan(
