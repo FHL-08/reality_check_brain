@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from policy.kinematics_safety import CAM_H, CAM_W, FIXTURE_NOMINAL_XY, FIXTURE_NOMINAL_YAW, seat_world_pos
+from policy.kinematics_safety import (
+    CAM_H,
+    CAM_W,
+    FIXTURE_NOMINAL_XY,
+    FIXTURE_NOMINAL_YAW,
+    seat_world_pos,
+)
 from policy.local_vlm import (
     LocalVLMReasoner,
     _clause_expectations,
@@ -180,3 +186,45 @@ def test_truncated_reply_is_salvaged() -> None:
     text = '{"steps": [{"clause": 1, "kind": "bolt", "part_mark": 1, "target_type": "bore"}, {"clause": 2, "kind": "nut", "par'
     parsed = _extract_json_object(text)
     assert parsed == {"steps": [{"clause": 1, "kind": "bolt", "part_mark": 1, "target_type": "bore"}]}
+
+
+def test_clause_expectations_ignore_source_and_multi_part_clauses() -> None:
+    assert _clause_expectations("move the bolt from the small bore into the tray") == {"kind": "bolt", "target_type": "tray"}
+    assert _clause_expectations("take the nut out of the hex pocket and put it in the tray")["target_type"] == "tray"
+    assert "kind" not in _clause_expectations("put the bolt and the nut in the tray")
+
+
+def test_after_that_keeps_forward_order() -> None:
+    assert _split_instruction_clauses("Insert the bolt; after that, seat the nut in the pocket") == [
+        "insert the bolt",
+        "seat the nut in the pocket",
+    ]
+    assert _split_instruction_clauses("Seat the nut in the pocket after inserting the bolt into the hole") == [
+        "inserting the bolt into the hole",
+        "seat the nut in the pocket",
+    ]
+
+
+def test_mixed_tray_load_keeps_both_parts() -> None:
+    reply = {
+        "steps": [
+            {"clause": 1, "kind": "bolt", "part_mark": 1, "target_type": "tray"},
+            {"clause": 1, "kind": "nut", "part_mark": 2, "target_type": "tray"},
+        ]
+    }
+    plan = _reasoner(reply).plan_episode(_imgs(0), _imgs(1), _analysis(), "Put the bolt and the nut in the tray.")
+    assert [(p.mark_id, p.est_kind, p.seat_id) for p in plan] == [(1, "bolt", "tray"), (2, "nut", "tray")]
+
+
+def test_goal_labels_survive_partial_cv_detection() -> None:
+    a = _analysis()
+    a.candidates[1] = _cand(2, "bolt", 2.4, 0.018, 0.05, 0.72)
+    a.goal_seats = [GoalSeatEvidence("bore_m16", "hole_vertical", 2.0, 0.0, seat_world_pos(FX, FY, FYAW, "bore_m16"))]
+    reply = {
+        "steps": [
+            {"clause": 1, "kind": "bolt", "part_mark": 1, "target_type": "bore", "goal_seat": "B30"},
+            {"clause": 1, "kind": "bolt", "part_mark": 2, "target_type": "bore", "goal_seat": "B16"},
+        ]
+    }
+    plan = _reasoner(reply).plan_episode(_imgs(0), _imgs(1), a, "Make the scene look like the goal images.")
+    assert [(p.mark_id, p.seat_id) for p in plan] == [(1, "bore_m30"), (2, "bore_m16")]

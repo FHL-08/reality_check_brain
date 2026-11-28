@@ -227,9 +227,12 @@ def _size_from_text(text: str, target_type: str | None) -> str | None:
 def _clause_expectations(clause: str) -> dict[str, str]:
     """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
     c = _strip_negated_clauses(clause.lower())
+    c = re.sub(r"\b(?:from|out\s+of|off(?:\s+of)?)\b.*?(?=\b(?:into|onto|to|in|on|over|inside|through)\b|$)", " ", c)
     exp: dict[str, str] = {}
     first = re.search(r"\b(bolt|nut|washer)s?\b", c)
-    if first:
+    prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
+    moving = set(re.findall(r"\b(bolt|nut|washer)s?\b", c[: prep.start()] if prep else c))
+    if first and len(moving) <= 1:
         exp["kind"] = first.group(1)
     kind = exp.get("kind")
     ttype: str | None = None
@@ -353,7 +356,7 @@ def _reorder_clauses_chronological(inst: str) -> str:
     if m:
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     # Pattern: "<B> after <A>" (when `after` is NOT at the start of the sentence)
-    m = re.match(r"^\s*(.+?)\s+after\s+(.+)$", inst)
+    m = re.match(r"^\s*(.+?)\s+after\s+(?!(?:that|this|which)\b)(.+)$", inst)
     if m and not m.group(1).strip().startswith(("first", "after")):
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     return inst
@@ -716,6 +719,7 @@ class LocalVLMReasoner:
         used_seat_pairs: set[tuple[str, str]],
         instruction_low: str,
         pref_seat: str | None = None,
+        reserved_seats: frozenset[str] = frozenset(),
     ) -> tuple[str, np.ndarray, str]:
         """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats.
 
@@ -763,6 +767,9 @@ class LocalVLMReasoner:
                 hit = next((e for e in matches if e.seat_id == pref_seat), None)
                 if hit is not None:
                     return hit.seat_id, hit.world_pos.copy(), out_kind
+                if cv_kind != "tray" and all(e.seat_id in reserved_seats for e in matches):
+                    # Every CV-detected seat of this kind is labelled for another step; trust this step's goal label.
+                    return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
             if len(matches) >= 2 and cv_kind in ("hole_vertical", "hex_pocket"):
                 pref_map = {
                     ("hole_vertical", "small"): "bore_m16",
@@ -950,7 +957,8 @@ class LocalVLMReasoner:
         if vlm_steps:
             used_marks: set[int] = set()
             used_seat_pairs: set[tuple[str, str]] = set()
-            for step in vlm_steps:
+            vlm_seats = [SHORT_TO_SEAT.get(st.get("goal_seat") or "") for st in vlm_steps]
+            for si, step in enumerate(vlm_steps):
                 mk = step["part_mark"]
                 if mk in used_marks or mk not in cand_by_mark:
                     continue
@@ -964,7 +972,8 @@ class LocalVLMReasoner:
                     analysis,
                     used_seat_pairs,
                     inst_low,
-                    pref_seat=SHORT_TO_SEAT.get(step.get("goal_seat") or ""),
+                    pref_seat=vlm_seats[si],
+                    reserved_seats=frozenset(x for j, x in enumerate(vlm_seats) if x and j != si),
                 )
                 used_marks.add(mk)
                 used_seat_pairs.add((sid, out_kind))
