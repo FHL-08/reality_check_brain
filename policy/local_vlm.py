@@ -229,11 +229,16 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
     c = _strip_negated_clauses(clause.lower())
     c = re.sub(r"\b(?:from|out\s+of|off(?:\s+of)?)\s+(?:the\s+)?(?:[\w-]+\s+){0,3}?(?:tray|table|bore|hole|pocket|fixture|seat|slot)s?\b", " ", c)
+    c = re.sub(
+        r"\b(?:near(?:est)?|next\s+to|beside|by|closest\s+to)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
+        r"(?:bolt|nut|washer|tray|table|bore|hole|pocket|fixture|robot|base)s?\b",
+        " ",
+        c,
+    )
     exp: dict[str, str] = {}
     first = re.search(r"\b(bolt|nut|washer)s?\b", c)
-    movers = re.sub(r"\b(?:near(?:est)?|next\s+to|beside|by|closest\s+to)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?(?:bolt|nut|washer)s?\b", " ", c)
-    prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", movers)
-    moving = set(re.findall(r"\b(bolt|nut|washer)s?\b", movers[: prep.start()] if prep else movers))
+    prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
+    moving = set(re.findall(r"\b(bolt|nut|washer)s?\b", c[: prep.start()] if prep else c))
     if first and len(moving) <= 1:
         exp["kind"] = first.group(1)
     kind = first.group(1) if first else None

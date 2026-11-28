@@ -264,3 +264,10 @@ def test_washer_label_not_blocked_by_bolt_reservation() -> None:
     }
     plan = _reasoner(reply).plan_episode(_imgs(0), _imgs(1), a, "Make the scene look like the goal images.")
     assert {(p.mark_id, p.seat_id) for p in plan} == {(2, "bore_m16"), (1, "bore_m16")}
+
+
+def test_clause_expectations_ignore_landmarks() -> None:
+    assert _clause_expectations("move the bolt from the table beside the bore into the tray") == {
+        "kind": "bolt", "target_type": "tray"}
+    assert _clause_expectations("near the bolt, pick up the washer and put it in the tray") == {
+        "kind": "washer", "target_type": "tray"}
