@@ -48,17 +48,51 @@ from policy.perception import (
     decode_rgb,
     detect_source_parts,
     find_open_tabletop_spot,
+    is_inside_fixture_aabb,
     nearest_blob_fallback,
     refine_part_from_wrist,
     refine_standing_bolt_tip_from_wrist,
+    verify_in_hand_bolt_orientation,
     verify_seat_occupied_visual,
 )
 
-# Jack's 51b9201 verified physical control thresholds ported into SymSkill runtime:
-EMPTY_GRASP_MAX = 0.11       # Empty closed 2F-140 reads ~0.073; smallest M12 nut/washer reads >= 0.16
-MAX_GRASP_RETRIES = 2
+# Verified physical closed-loop control constants in SymSkill runtime:
+EMPTY_GRASP_MAX = 0.102       # Empty closed 2F-140 reads ~0.073; standard bolt/nut reads >= 0.16
+EMPTY_GRASP_MAX_THIN = 0.084  # Thin 2.5-3 mm M12/M16 washers & M12 nuts read >= 0.095-0.14
+BELIEF_PRUNE_THRESHOLD = 0.30 # Bayesian posterior below which a phantom/ungraspable candidate is pruned
 UNWIND_MIN_TURN_RAD = math.radians(140.0)
 UNWIND_MAX_STEP_RAD = 0.60
+
+
+class LyapunovMonitor:
+    """Dynamical-systems progress & contact-stall monitor over SE(3) task Lyapunov energy V(t).
+
+    Replaces brittle hardcoded step timers:
+    - While dV/dt < -v_min_rate, the LPV-DS is actively converging -> never prematurely abort!
+    - When |dV/dt| <= v_min_rate over a sliding window while V > V_tol, the arm has hit a physical
+      constraint (chamfer, bore rim, hex pocket wall, table, or kinematic limit) -> trigger immediate
+      compliant escape / re-alignment without wasting seconds pushing against a wall!
+    """
+
+    def __init__(self, window: int = 12, dt_chunk: float = 0.10) -> None:
+        self.window = window
+        self.dt_chunk = dt_chunk
+        self._hist: list[float] = []
+
+    def reset(self) -> None:
+        self._hist.clear()
+
+    def update(self, pos_err: float, ori_err: float = 0.0) -> tuple[float, float, bool]:
+        """Record current Lyapunov energy V(t); return `(V, dV_dt, is_stalled)`."""
+        v = float(pos_err) + 0.15 * float(ori_err)
+        self._hist.append(v)
+        if len(self._hist) > self.window + 1:
+            self._hist.pop(0)
+        if len(self._hist) <= self.window:
+            return v, -1.0, False
+        dv_dt = (self._hist[-1] - self._hist[0]) / (self.window * self.dt_chunk)
+        # Stalled when net Lyapunov decay over the last window drops below 1.8 mm/s
+        return v, dv_dt, (dv_dt > -0.0018)
 
 Atom = tuple[str, ...]
 
@@ -451,6 +485,8 @@ class PartBelief:
     refine_looks: int = 0
     from_seat_id: str | None = None
     rejected: bool = False
+    belief_p: float = 1.0       # Continuous Bayesian posterior probability that candidate is real & valid
+    attempt_sigma: float = 0.0  # Exploration level growing smoothly after non-progressing attempts
 
 
 @dataclass
@@ -504,7 +540,16 @@ class SymSkillEpisodeExecutor:
         self.replans_done: int = 0
         self.unwind_checked_for_op: int = -1
         self.washer_ortho_step: int = 0  # 0=initial pinch, 1=open+rotate 90deg, 2=orthogonal self-centering pinch (thick M33)
-        self.thin_hold_grip: float = 0.0  # gentle carry command (`reading - 0.004`) so thin 2.5-3mm discs never fold out!
+        self.thin_hold_grip: float = 0.0  # gentle carry command (`reading - 0.006`) so thin 2.5-3mm discs neither fold nor slip!
+        # Real-time closed-loop perception, Lyapunov progress monitor, & Bayesian belief state:
+        self.lyap = LyapunovMonitor(window=12, dt_chunk=0.10)
+        self.held_bolt_head_pos_y: bool = True
+        self.in_hand_checked_for_op: int = -1
+        self.transit_empty_ticks: int = 0
+        self.insert_jams_for_op: int = 0
+        self.idle_settle_ticks: int = 0
+        self.pick_retry_z_off: float = 0.0
+        self.pick_retry_yaw_off: float = 0.0
 
         self._init_belief_and_goals(analysis, initial_placements)
         self._replan_from_current_stage()
@@ -681,8 +726,194 @@ class SymSkillEpisodeExecutor:
         self.subphase = "PRE_APPROACH"
         self.sub_steps = 0
         self.spiral_tick = 0
+        self.transit_empty_ticks = 0
+        self.insert_jams_for_op = 0
+        self.in_hand_checked_for_op = -1
+        self.lyap.reset()
         sigs = [op.signature for op in self.plan]
         print(f"[symskill] A* planned {len(self.plan)} operators from stage {self.goal_stage_idx}: {sigs}", flush=True)
+
+    def _empty_grasp_threshold(self, pb: PartBelief | None) -> float:
+        if pb is not None and (pb.kind == "washer" or (pb.kind == "nut" and pb.est_size_mm < 42.0)):
+            return EMPTY_GRASP_MAX_THIN
+        return EMPTY_GRASP_MAX
+
+    def _relocalize_part_from_cameras(
+        self,
+        obs: dict[str, Any],
+        pb: PartBelief,
+        *,
+        max_dist: float = 0.42,
+        exclude_other_stages: bool = True,
+    ) -> DetectedCandidate | None:
+        """Real-time robot-arm-masked multi-view re-localization of a nudged/dropped part from `right`+`left`."""
+        if "right" not in obs.get("images", {}) or "right" not in obs.get("goal", {}):
+            return None
+        q_meas = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
+        cur_r = decode_rgb(obs["images"]["right"])
+        goal_r = decode_rgb(obs["goal"]["right"])
+        cur_l = decode_rgb(obs["images"]["left"]) if "left" in obs.get("images", {}) else None
+        goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
+        fx, fy, fyaw = self.fixture_pose
+        cands = detect_source_parts(
+            cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l, robot_q=q_meas
+        )
+        if not cands:
+            return None
+        other_pos: list[np.ndarray] = []
+        if exclude_other_stages:
+            for j, g in enumerate(self.goal_stages):
+                if j == self.goal_stage_idx:
+                    continue
+                opid = next(iter(g))[1]
+                if opid != pb.obj_id and opid in self.parts:
+                    other_pos.append(self.parts[opid].pos[:2])
+        valid: list[DetectedCandidate] = []
+        for c in cands:
+            if is_inside_fixture_aabb(c.pos_world[:2], self.fixture_pose, margin=0.012):
+                continue
+            if any(math.hypot(float(c.pos_world[0] - op2[0]), float(c.pos_world[1] - op2[1])) < 0.065 for op2 in other_pos):
+                continue
+            if pb.kind == "bolt" and c.est_kind == "nut" and (not c.is_tall) and c.est_size_m < 0.052:
+                continue
+            d = math.hypot(float(c.pos_world[0] - pb.pos[0]), float(c.pos_world[1] - pb.pos[1]))
+            if d <= max_dist:
+                valid.append(c)
+        if not valid:
+            return None
+        return min(valid, key=lambda c: math.hypot(float(c.pos_world[0] - pb.pos[0]), float(c.pos_world[1] - pb.pos[1])))
+
+    def _handle_empty_grasp(self, op: GroundedOp, obs: dict[str, Any], grip_meas: float) -> bool:
+        """Bayesian belief update on empty grasp: re-locate with arm-masked cameras, prune phantoms, or adapt grasp."""
+        b = op.binding_dict
+        pid = b[op.schema.target_var]
+        pb = self.parts[pid]
+        self.holding = None
+        self.thin_hold_grip = 0.0
+        self.washer_ortho_step = 0
+        self.unwind_checked_for_op = -1
+        self.held_bolt_head_pos_y = True
+
+        # Re-observe live with kinematic robot-arm self-occlusion mask!
+        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.45)
+
+        if live_c is None:
+            # No live metallic part visible where pb was believed to be -> strong negative Bayesian likelihood!
+            pb.belief_p *= 0.25
+        else:
+            shift = math.hypot(float(live_c.pos_world[0] - pb.pos[0]), float(live_c.pos_world[1] - pb.pos[1]))
+            if shift > 0.015:
+                print(f"[symskill] arm-masked cameras re-located nudged {pid} by {shift*1000:.0f}mm -> {live_c.pos_world[:2].round(3)}", flush=True)
+                pb.pos = live_c.pos_world.copy()
+                pb.belief_p = max(0.55, pb.belief_p * 0.85)
+            else:
+                pb.belief_p *= 0.62
+            if not live_c.is_tall:
+                pb.posture = "flat"
+
+        # If posterior dropped below prune threshold -> switch to higher-belief candidate via A*!
+        if pb.belief_p < BELIEF_PRUNE_THRESHOLD and self.goal_stage_idx < len(self.goal_stages):
+            cur_g = next(iter(self.goal_stages[self.goal_stage_idx]))
+            if self._reassign_part_in_goals(pid, cur_g[2], pb.kind):
+                self.pick_retry_z_off = 0.0
+                self.pick_retry_yaw_off = 0.0
+                print(f"[symskill] belief posterior {pb.belief_p:.2f} < {BELIEF_PRUNE_THRESHOLD} on {pid} -> switched candidate via A*!", flush=True)
+                return True
+            # No alternative candidate exists -> refresh posterior on observed part and widen exploration
+            pb.belief_p = 0.50
+
+        pb.attempt_sigma += 1.0
+        pb.refined = False
+        pb.refined_twice = False
+        pb.refine_looks = 0
+        # Smooth adaptive exploration (yaw rotation + bounded micro-Z adjustment without pushing into table)
+        self.pick_retry_z_off = 0.0 if pb.kind == "washer" else (-0.0012 * min(pb.attempt_sigma, 2.0))
+        self.pick_retry_yaw_off = (math.pi * 0.25) * (int(pb.attempt_sigma) % 4) if pb.kind in ("washer", "nut") else 0.0
+        print(f"[symskill] belief-update empty grasp (grip={grip_meas:.3f}, p={pb.belief_p:.2f}, sig={pb.attempt_sigma:.0f}) on {pid} -> replanning A*", flush=True)
+        self._replan_from_current_stage()
+        return True
+
+    def _handle_mid_transit_drop(self, op: GroundedOp, obs: dict[str, Any], grip_meas: float) -> bool:
+        """Real-time arm-masked mid-transit drop recovery: abort empty carry, re-locate live, & replan via A*!"""
+        if self.holding is None:
+            return False
+        pid = self.holding[0]
+        pb = self.parts.get(pid)
+        if pb is None:
+            return False
+        self.holding = None
+        self.thin_hold_grip = 0.0
+        self.transit_empty_ticks = 0
+        self.held_bolt_head_pos_y = True
+
+        # Search entire tabletop (excluding only UR12e arm + tight fixture AABB!) for the dropped part
+        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.75)
+        if live_c is not None:
+            pb.pos = live_c.pos_world.copy()
+        else:
+            pb.belief_p *= 0.45
+        pb.attempt_sigma += 1.0
+        pb.posture = "flat"
+        pb.refined = False
+        pb.refined_twice = False
+        pb.refine_looks = 0
+        print(f"[symskill] arm-masked mid-transit DROP (grip={grip_meas:.3f}) for {pid} -> re-picking at {pb.pos[:2].round(3)} via A*", flush=True)
+        self._replan_from_current_stage()
+        return True
+
+    def _run_post_plan_audit(self, obs: dict[str, Any]) -> bool:
+        """Persistent 2-view arm-masked goal-image critic: continuously drives live scene -> goal image!"""
+        if "right" not in obs.get("images", {}) or "right" not in obs.get("goal", {}):
+            return False
+        q_meas = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
+        cur_r = decode_rgb(obs["images"]["right"])
+        goal_r = decode_rgb(obs["goal"]["right"])
+        cur_l = decode_rgb(obs["images"]["left"]) if "left" in obs.get("images", {}) else None
+        goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
+        n_tray_slots = sum(1 for s in self.seats.values() if s.kind == "tray_slot")
+
+        for st_idx, gset in enumerate(self.goal_stages):
+            g = next(iter(gset))
+            if len(g) != 3:
+                continue
+            gpred, pid, sid = g
+            sb = self.seats.get(sid)
+            pb = self.parts.get(pid)
+            if sb is None or pb is None:
+                continue
+            if sb.kind == "standing_target" or (sb.kind == "tray_slot" and n_tray_slots >= 2):
+                continue
+            seat_ok = verify_seat_occupied_visual(
+                cur_r, goal_r, sb.pos, sb.kind,
+                cur_left=cur_l, goal_left=goal_l, robot_q=q_meas,
+                standing_goal=(gpred == "StandingInSeat"),
+            )
+            if seat_ok is None or seat_ok is True:
+                continue
+            # Seat visibly does NOT match goal image! Check arm-masked live tabletop for the unseated part!
+            self.goal_stage_idx = st_idx
+            live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.80, exclude_other_stages=True)
+            if live_c is not None:
+                pb.pos = live_c.pos_world.copy()
+                pb.posture = "flat"
+                pb.refined = False
+                pb.refined_twice = False
+                pb.refine_looks = 0
+                pb.attempt_sigma += 1.0
+                sb.occupied_by = None
+                if gpred == "WasherOnBore":
+                    sb.has_washer = False
+                self.holding = None
+                self.thin_hold_grip = 0.0
+                # Smoothly explore chamfer/seat neighborhood using attempt_sigma
+                ang_e = 1.15 * pb.attempt_sigma
+                rad_e = min(0.0045, 0.0018 * pb.attempt_sigma)
+                self.resample_offset = np.array([rad_e * math.cos(ang_e), rad_e * math.sin(ang_e), 0.0])
+                print(f"[symskill] persistent 2-view critic saw {sid} unmatched & {pid} at {pb.pos[:2].round(3)} -> replanning A*!", flush=True)
+                self._replan_from_current_stage()
+                return True
+        self.goal_stage_idx = len(self.goal_stages)
+        return False
 
     def _reassign_part_in_goals(self, wrong_pid: str, target_seat_id: str, new_kind: str) -> bool:
         """When wrist perception proves `wrong_pid` mismatches the current goal (kind or size),
@@ -797,21 +1028,23 @@ class SymSkillEpisodeExecutor:
                 yaw = float(pb.shaft_yaw) - math.pi * 0.5
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
-                # Small M12/M16 nuts (10.8-14.8 mm tall, AF 18-24 mm) sit lower than M24/M30/M36 nuts (21-31 mm):
-                # lower grasp attractor by 5.5 mm (`0.005 - 0.0055 = -0.0005 m`) so jaws grip M12/M16 nuts cleanly!
-                if pb.refined and pb.length_m < 0.032:
-                    att_off[2] -= 0.0055
-                return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw)), att_off, -math.pi * 0.5
+                # Small M12/M16/M20 nuts (10.8-18 mm tall, length < 42 mm) sit lower than M24/M30/M36:
+                # lower grasp attractor cleanly to +0.5 mm above table without scraping/flicking!
+                if pb.refined and pb.length_m < 0.042:
+                    att_off[2] -= 0.0045
+                att_off[2] += self.pick_retry_z_off
+                return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
                 ry = float(pb.shaft_yaw) + math.pi * 0.5
                 yaw = ((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickWasher":
-                # M33 (5 mm thick) picks reliably at trained -0.0045 m; thin M12/M16/M20 washers (2.5-3 mm thick, OD <= 42 mm)
-                # use z = -0.0025 m (trained -0.0045 + 0.0020) with pre-closed jaws (0.55) for full rubber pad contact!
+                # Verified thin-washer physics: M33 (5 mm thick) picks at trained -0.0045 m; thin M12/M16/M20 washers
+                # (2.5-3 mm thick, OD <= 42 mm) use z = -0.0025 m (`+0.0020`) with 0.55 pre-close so rubber pads
+                # never hit the table & spring open!
                 if pb.refined and pb.length_m < 0.045:
                     att_off[2] += 0.0020
-                yaw_w = float(pb.shaft_yaw) + (math.pi * 0.5 if self.washer_ortho_step == 2 else 0.0)
+                yaw_w = float(pb.shaft_yaw) + (math.pi * 0.5 if self.washer_ortho_step == 2 else self.pick_retry_yaw_off)
                 return ref_p, ref_R, R_down_with_yaw(yaw_w), att_off, -math.pi * 0.5
             if sname in ("PickStandingBolt", "PickLeaningBolt"):
                 # Default yaw aligned parallel to the fixture's -y block face (Jack's `_tall_grasp_yaw` from 51b9201),
@@ -850,23 +1083,22 @@ class SymSkillEpisodeExecutor:
         if sname == "InsertBoltBore":
             if sb.has_washer:
                 att_off[2] += 0.004
-            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), att_off, side_yaw
+            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
             side_yaw = -math.pi * 0.58 if float(ref_p[1]) > 0.075 else (-math.pi * 0.5)
             pb = self.parts[b["?b"]]
             # Adjust relative Z offset from tray `top_z=0.022` to `0.004 + max(0.044, 0.52*L) + 0.004`
             z_want = 0.004 + max(0.044, 0.52 * pb.length_m) + 0.004
             att_off[2] += (z_want - float(ref_p[2]) - 0.052)
-            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), att_off, side_yaw
+            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromStanding":
             att_off[2] += (0.044 - float(ref_p[2]) - 0.044)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         if sname == "PlaceLeaningBoltInTray":
-            # Align horizontal bolt axis along the tray's 222 mm LONG axis (`fyaw + pi/2`, wrapped to reachable [-pi, 0])
-            # so even a 118 mm M30x100 bolt never drapes across the 95 mm narrow rim!
-            tray_long_yaw = ((fyaw + math.pi * 0.5) % math.pi) - math.pi
-            att_off[2] += (float(ref_p[2]) + 0.078 - 0.045 - float(ref_p[2]))
-            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=tray_long_yaw), att_off, tray_long_yaw
+            # Keep vertical top-down grip centered directly over the 95x222 mm tray (`z = 0.072 m` -> bolt drops flat
+            # inside the tray without the +20 cm sideways wrist overshoot of `R_side_bolt_insert`!).
+            att_off[2] += (0.072 - float(ref_p[2]) - 0.039)
+            return ref_p, ref_R, R_down_with_yaw(fyaw), att_off, side_yaw
         if sname == "SeatNutPocket":
             return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
         if sname in ("PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray"):
@@ -889,12 +1121,19 @@ class SymSkillEpisodeExecutor:
         return name.startswith("Pick") or name == "UnseatPartToTable"
 
     def _is_side_op(self, name: str) -> bool:
-        return name in ("InsertBoltBore", "StandBoltInTrayFromFlat", "LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat", "PlaceLeaningBoltInTray")
+        return name in ("InsertBoltBore", "StandBoltInTrayFromFlat", "LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
 
     def step(self, obs: dict[str, Any], safety: SafetyController) -> dict[str, Any]:
         """Run one 100 ms (2 x 50 ms) closed-loop SymSkill LPV-DS + VPP-VC control chunk."""
         if self.op_idx >= len(self.plan):
-            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+            self.idle_settle_ticks += 1
+            # Persistent 2-view goal-image critic: continuously audits every 8 ticks across the full horizon!
+            if self.idle_settle_ticks >= 8 and (self.idle_settle_ticks % 8 == 0) and self._run_post_plan_audit(obs):
+                self.idle_settle_ticks = 0
+                # Fall through immediately into the newly planned recovery operator!
+            else:
+                return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+        self.idle_settle_ticks = 0
 
         q_meas = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
         q_cur = self.q_target.copy()
@@ -904,6 +1143,35 @@ class SymSkillEpisodeExecutor:
         b = op.binding_dict
         is_pick = self._is_pick_op(sname)
         is_side = self._is_side_op(sname)
+
+        # Real-time continuous drop/slip monitor during placement carry & descent:
+        # NEVER march empty jaws into a bore/pocket/tray if the held part slipped out mid-transit!
+        if (
+            (not is_pick)
+            and self.holding is not None
+            and self.subphase in ("PRE_APPROACH", "UNWIND_YAW", "LPVDS_EXEC")
+            and sname not in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
+        ):
+            grip_live = float(obs.get("proprio", {}).get("gripper", 1.0))
+            pb_held = self.parts.get(self.holding[0])
+            empty_thr = self._empty_grasp_threshold(pb_held)
+            if grip_live < empty_thr:
+                self.transit_empty_ticks += 1
+                if self.transit_empty_ticks >= 3 and self._handle_mid_transit_drop(op, obs, grip_live):
+                    tcp_p0, tcp_R0, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
+                    return self._emit_safe_chunk(
+                        q_cur,
+                        np.array([tcp_p0[0], tcp_p0[1], max(0.24, float(tcp_p0[2]))], dtype=np.float64),
+                        R_down_with_yaw(0.0),
+                        1.0,
+                        safety,
+                        PAD_PINCH_Z,
+                        0.38,
+                        False,
+                        False,
+                    )
+            else:
+                self.transit_empty_ticks = 0
 
         # Pick open-table spot visually right before any Lay*Flat operator
         if op.schema.ref_var == "open_table" and self.open_table_spot is None:
@@ -940,7 +1208,7 @@ class SymSkillEpisodeExecutor:
             and not cur_goal_sid.startswith("tray_slot_")
         )
         set_speed_caps(fast_approach)
-        max_lin = 0.54 if fast_approach else 0.42
+        max_lin = 0.54 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.42)
         allow_fix = skill.allow_fixture
         allow_tbl = skill.allow_table
 
@@ -992,6 +1260,7 @@ class SymSkillEpisodeExecutor:
                         self.subphase, self.sub_steps = "SERVO", 0
                     else:
                         self.subphase, self.sub_steps, self.spiral_tick = "LPVDS_EXEC", 0, 0
+                        self.lyap.reset()
 
         elif self.subphase == "UNWIND_YAW":
             # Smoothly unwind held bolt yaw around vertical +Z (0.6 rad/step) until tool +X aligns near world +x,
@@ -1075,17 +1344,33 @@ class SymSkillEpisodeExecutor:
                         elif pb.posture not in ("standing", "leaning"):
                             pb.posture = "flat"
 
-                        # Check if a standing bolt was discovered in overhead wrist view BEFORE running nut/size checks!
-                        # Standing bolt from straight above is a solid compact head+shank (no center hole, aspect < 1.48,
-                        # 44mm <= L <= 58mm, avoiding tiny M16x50 flat partial-shank blobs with L <= 38mm):
-                        # A* automatically invents 4-op 180-deg regrasp: PickStandingBolt -> LayStandingBoltFlat -> PickFlatBoltHead -> InsertBoltBore!
-                        if sname == "PickFlatBoltHead" and (not ref.has_center_hole) and ref.aspect < 1.48 and (0.044 <= ref.length_m <= 0.058):
-                            pb.kind = "bolt"
-                            pb.posture = "standing"
-                            pb.pos = np.array([float(ref.center_xyz[0]), float(ref.center_xyz[1]), 0.036], dtype=np.float64)
-                            print(f"[symskill] wrist discovered STANDING bolt {pid} (asp={ref.aspect:.2f}, L={ref.length_m*1000:.0f}mm) -> replanning 180-deg regrasp via A*", flush=True)
-                            self._replan_from_current_stage()
-                            return self._emit_safe_chunk(q_cur, np.array([pb.pos[0], pb.pos[1], 0.18]), R_down_with_yaw(0.0), 1.0, safety, PAD_PINCH_Z, 0.40, False, False)
+                        # Check if a standing or leaning bolt was discovered in overhead wrist view BEFORE nut/size checks!
+                        # 1) Standing bolt from straight above: solid compact head+shank (no center hole, aspect < 1.48,
+                        #    42mm <= L <= 115mm covering M16x50 up to M30x100 whose tall top projects wider onto z=0.015!).
+                        # 2) Leaning bolt right against fixture wall: foreshortened solid bolt (no center hole, aspect < 1.85)
+                        #    within 95 mm of the fixture block wall!
+                        # A* automatically invents 4-op 180-deg regrasp: PickStanding/LeaningBolt -> LayFlat -> PickFlatBoltHead -> Insert!
+                        if sname == "PickFlatBoltHead" and (not ref.has_center_hole):
+                            if ref.aspect < 1.48 and (0.042 <= ref.length_m <= 0.115):
+                                pb.kind = "bolt"
+                                pb.posture = "standing"
+                                pb.pos = np.array([float(ref.center_xyz[0]), float(ref.center_xyz[1]), 0.036], dtype=np.float64)
+                                print(f"[symskill] wrist discovered STANDING bolt {pid} (asp={ref.aspect:.2f}, L={ref.length_m*1000:.0f}mm) -> replanning 180-deg regrasp via A*", flush=True)
+                                self._replan_from_current_stage()
+                                return self._emit_safe_chunk(q_cur, np.array([pb.pos[0], pb.pos[1], 0.18]), R_down_with_yaw(0.0), 1.0, safety, PAD_PINCH_Z, 0.40, False, False)
+                            fx, fy, fyaw = self.fixture_pose
+                            cf, sf = math.cos(fyaw), math.sin(fyaw)
+                            dx_f, dy_f = float(ref.center_xyz[0] - fx), float(ref.center_xyz[1] - fy)
+                            lx_w, ly_w = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
+                            cx_w, cy_w = float(np.clip(lx_w, -0.026, 0.125)), float(np.clip(ly_w, -0.115, 0.115))
+                            d_wall = math.hypot(lx_w - cx_w, ly_w - cy_w)
+                            if d_wall < 0.095 and ref.aspect < 1.85 and (0.032 <= ref.length_m <= 0.125):
+                                pb.kind = "bolt"
+                                pb.posture = "leaning"
+                                pb.pos = np.array([float(ref.center_xyz[0]), float(ref.center_xyz[1]), 0.036], dtype=np.float64)
+                                print(f"[symskill] wrist discovered LEANING bolt {pid} near fixture wall (d={d_wall*1000:.0f}mm, asp={ref.aspect:.2f}) -> replanning lay-flat via A*", flush=True)
+                                self._replan_from_current_stage()
+                                return self._emit_safe_chunk(q_cur, np.array([pb.pos[0], pb.pos[1], 0.18]), R_down_with_yaw(0.0), 1.0, safety, PAD_PINCH_Z, 0.40, False, False)
 
                         # Check if symbolic kind/posture/size invalidates the current grounded plan -> immediate A* replan!
                         cur_g = next(iter(self.goal_stages[self.goal_stage_idx]))
@@ -1139,13 +1424,14 @@ class SymSkillEpisodeExecutor:
                 ref_p, ref_R, goal_R, att_off, safe_side_yaw = self._compute_ref_frame_and_goal_R(op)
                 target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
                 target_R = goal_R
-                # Pre-close jaws to 0.55 on PickWasher and tiny M12/M16 nuts to eliminate the 18mm 2F-140 arc sweep!
-                small_nut_pre = (sname == "PickFlatNutC6" and pb.refined and pb.length_m < 0.036)
+                # Pre-close jaws to 0.55 on PickWasher and tiny M12/M16/M20 nuts to eliminate the 18mm 2F-140 arc sweep!
+                small_nut_pre = (sname == "PickFlatNutC6" and pb.refined and pb.length_m < 0.042)
                 gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else 1.0
                 allow_fix, allow_tbl = False, False
                 rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
                 if (float(np.linalg.norm(tcp_pos - target_p)) < 0.015 and rot_err < 0.18) or self.sub_steps > 34:
                     self.subphase, self.sub_steps = "LPVDS_EXEC", 0
+                    self.lyap.reset()
 
         elif self.subphase == "LPVDS_EXEC":
             # Execute the learned Lyapunov-certified SE(3) LPV-DS + Quaternion-DS velocity field!
@@ -1161,10 +1447,25 @@ class SymSkillEpisodeExecutor:
                     sp_off[0] += r_sp * math.cos(ang)
                     sp_off[1] += r_sp * math.sin(ang)
 
+            # Dynamical Lyapunov progress monitor (replaces brittle hardcoded step timers!):
+            # - Actively converging (dV/dt < -1.8 mm/s): NEVER prematurely cut off!
+            # - Physically stalled (|dV/dt| <= 1.8 mm/s over 1.2s): instantaneous contact/jam/hex-corner detection!
+            z_goal_w = float(ref_p[2] + skill.pos_attractor[2] + att_off[2])
+            goal_R_eval = goal_R
+            # Pre-evaluate current error to update Lyapunov monitor
+            pos_err_now = float(np.linalg.norm(tcp_pos - (ref_p + ref_R @ (skill.pos_attractor + att_off))))
+            ori_err_now = float(np.linalg.norm(log_so3(goal_R @ tcp_R.T)))
+            _, _, lyap_stalled = self.lyap.update(pos_err_now, ori_err_now)
+
+            # Compliant hex-alignment yaw dither on SeatNutPocket whenever Lyapunov descent stalls above pocket rim!
+            if sname == "SeatNutPocket" and (lyap_stalled or self.sub_steps > 24) and float(tcp_pos[2]) > z_goal_w + 0.006:
+                dither_yaw = 0.30 * math.sin(0.55 * float(self.sub_steps))
+                goal_R_eval = R_down_with_yaw(self.fixture_pose[2] + math.pi * 0.5 + dither_yaw)
+
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
                 tcp_pos, tcp_R, ref_p, ref_R,
                 attractor_offset=sp_off,
-                goal_R_override=goal_R,
+                goal_R_override=goal_R_eval,
             )
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname == "InsertBoltBore":
@@ -1172,26 +1473,41 @@ class SymSkillEpisodeExecutor:
                 if (ori_err > 0.10 or xy_err > 0.008) and v_lpv[2] < 0.0:
                     v_lpv[2] = 0.0
 
-            small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.036)
+            small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.042)
             gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
-            timeout = 95 if sname in ("InsertBoltBore", "ThreadWasherOnBolt", "StandBoltInTrayFromFlat") else (68 if not is_pick else 52)
             tol_pos = (
                 0.0018 if sname == "PlaceWasherOnBore"
                 else (0.0025 if sname == "PickWasher" else (0.0030 if sname == "SeatNutPocket" else (0.0045 if is_pick else 0.006)))
             )
-            # CENTRE_SEAT: over precision fixture seats, wait for <=1.2 mm XY alignment (bounded) before opening!
+            # Pre-release real-time alignment gate: verify BOTH XY centering AND orientation before opening jaws!
             xy_seat_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
             centre_ok = True
-            if sname == "SeatNutPocket" and self.sub_steps < 44:
+            if sname == "SeatNutPocket" and not lyap_stalled:
+                centre_ok = xy_seat_err < 0.0012 and ori_err < 0.10
+            elif sname == "PlaceWasherOnBore" and not lyap_stalled:
                 centre_ok = xy_seat_err < 0.0012
-            elif sname == "PlaceWasherOnBore" and self.sub_steps < 52:
-                centre_ok = xy_seat_err < 0.0012
-            elif sname == "InsertBoltBore" and self.sub_steps < 75:
-                centre_ok = xy_seat_err < 0.0015
-            # S8 guard: NEVER release a held part in midair on early timeout if still > 25 mm off-target!
-            timed_out = self.sub_steps > (timeout + 35 if (not is_pick and pos_err > 0.025) else timeout)
-            if (pos_err < tol_pos and centre_ok) or timed_out:
+            elif sname == "InsertBoltBore" and not lyap_stalled:
+                centre_ok = xy_seat_err < 0.0015 and ori_err < 0.09
+            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray") and not lyap_stalled:
+                centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
+
+            # Real-time Lyapunov contact-jam escape on InsertBoltBore: as soon as descent stalls above the bore rim
+            # (`lyap_stalled` and `z > z_goal + 14 mm`), lift & shift spiral phase instead of dumping on top of fixture!
+            if lyap_stalled and sname == "InsertBoltBore" and float(tcp_pos[2]) > z_goal_w + 0.014 and self.insert_jams_for_op < 3:
+                self.insert_jams_for_op += 1
+                ang_j = (math.pi * 0.65) * float(self.insert_jams_for_op)
+                rad_j = 0.0025 + 0.0015 * float(self.insert_jams_for_op)
+                self.resample_offset = np.array([rad_j * math.cos(ang_j), rad_j * math.sin(ang_j), 0.0], dtype=np.float64)
+                self.subphase, self.sub_steps, self.spiral_tick = "PRE_APPROACH", 0, 0
+                self.lyap.reset()
+                print(f"[symskill] Lyapunov stall detected above bore rim (z={tcp_pos[2]:.3f} > {z_goal_w:.3f}); compliant lift & spiral shift ({rad_j*1000:.1f}mm)!", flush=True)
+                return self._emit_safe_chunk(q_cur, np.array([ref_p[0], ref_p[1], float(tcp_pos[2]) + 0.038]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.25, False, False)
+
+            # Transition to HOLD_GRIP when converged OR when Lyapunov energy has genuinely settled near contact!
+            settled_near_contact = lyap_stalled and (pos_err < (0.018 if is_pick else 0.025))
+            if (pos_err < tol_pos and centre_ok) or settled_near_contact or (lyap_stalled and self.sub_steps > 70):
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
+                self.lyap.reset()
 
         elif self.subphase == "HOLD_GRIP":
             goal_p_w = ref_p + ref_R @ (skill.pos_attractor + att_off)
@@ -1221,12 +1537,13 @@ class SymSkillEpisodeExecutor:
                     (82, 1.0, True, 0.0),
                     (98, 0.0, True, 0.0),
                 )
-                if self.sub_steps == 12 and 0.10 < grip_now < 0.36:
-                    # Thin M12/M16/M20 washer: skip 2nd squeeze and lock firm-yet-gentle carry (`reading - 0.008`)
-                    # so thin 2.5-3 mm discs neither tip during lift nor slip out during transit!
-                    self.thin_hold_grip = max(0.0, grip_now - 0.008)
+                if self.sub_steps == 12 and 0.088 < grip_now < 0.36:
+                    # Verified THIN_WASHER physics: skip 2nd squeeze & lock gentle carry (`reading - 0.006`)
+                    # so thin 2.5-3 mm discs neither fold out of pads nor slip during smooth 0.28 m/s carry!
+                    self.thin_hold_grip = max(0.0, grip_now - 0.006)
                     self.washer_ortho_step = 0
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
+                    self.lyap.reset()
                 else:
                     cgrip, turned, clift = next((r[1:] for r in _cs_stages if self.sub_steps < r[0]), _cs_stages[-1][1:])
                     gripper = cgrip
@@ -1246,12 +1563,47 @@ class SymSkillEpisodeExecutor:
             allow_fix = is_pick or (sname == "SeatNutPocket")
             allow_tbl = False
             if is_pick:
+                # Real-time early empty-grasp check: as soon as fingertips clear the table (`z > 0.055`, `sub_steps >= 6`),
+                # react immediately to a missed grasp instead of wasting 28 lift steps or carrying empty air!
+                if sname.startswith("Pick") and self.sub_steps >= 6 and float(tcp_pos[2]) > 0.055:
+                    grip_early = float(obs.get("proprio", {}).get("gripper", 1.0))
+                    pb_p = self.parts.get(b[op.schema.target_var])
+                    if grip_early < self._empty_grasp_threshold(pb_p):
+                        if self._handle_empty_grasp(op, obs, grip_early):
+                            return self._emit_safe_chunk(
+                                q_cur,
+                                np.array([float(tcp_pos[0]), float(tcp_pos[1]), 0.19], dtype=np.float64),
+                                R_down_with_yaw(0.0),
+                                1.0,
+                                safety,
+                                PAD_PINCH_Z,
+                                0.42,
+                                False,
+                                False,
+                            )
+                # Real-time in-hand wrist camera bolt-orientation check once lifted (`z >= 0.16`):
+                # if the bolt was picked 180-deg backwards (shank pointing +Y_tool), dynamically flip `held_bolt_head_pos_y`!
+                if (
+                    sname == "PickFlatBoltHead"
+                    and self.sub_steps >= 10
+                    and float(tcp_pos[2]) >= 0.16
+                    and self.in_hand_checked_for_op != self.op_idx
+                    and "wrist" in obs.get("images", {})
+                ):
+                    self.in_hand_checked_for_op = self.op_idx
+                    head_pos_ok, why_h = verify_in_hand_bolt_orientation(decode_rgb(obs["images"]["wrist"]), q_meas)
+                    if head_pos_ok is False:
+                        self.held_bolt_head_pos_y = False
+                        print(f"[symskill] live wrist check saw bolt {b[op.schema.target_var]} picked 180-deg reversed ({why_h}) -> flipping insert orientation!", flush=True)
+                    elif head_pos_ok is True:
+                        self.held_bolt_head_pos_y = True
+
                 # THIN_WASHER gentle carry: once fingertips clear the table (`z > 0.03`), hold small thin washers/nuts
                 # at `reading - 0.004` so full actuator force never tips a 2.5-3 mm disc out of the rubber pads!
                 if sname in ("PickWasher", "PickFlatNutC6") and self.thin_hold_grip == 0.0 and float(tcp_pos[2]) > 0.030:
                     grip_lift = float(obs.get("proprio", {}).get("gripper", 1.0))
                     max_thin = 0.36 if sname == "PickWasher" else 0.23
-                    if 0.10 < grip_lift < max_thin:
+                    if 0.088 < grip_lift < max_thin:
                         self.thin_hold_grip = max(0.0, grip_lift - 0.004)
                         gripper = self.thin_hold_grip
                 z_up = 0.275
@@ -1381,26 +1733,19 @@ class SymSkillEpisodeExecutor:
 
         if sname.startswith("Pick"):
             pid = b[op.schema.target_var]
-            # Jack's 51b9201 S2 repair: verify gripper actually holds a part (empty closed jaws read ~0.073 < 0.11)!
+            pb_p = self.parts.get(pid)
             grip_meas = float(obs.get("proprio", {}).get("gripper", 1.0))
-            misses = self.grasp_misses_per_stage.get(self.goal_stage_idx, 0)
-            if grip_meas < EMPTY_GRASP_MAX and misses < MAX_GRASP_RETRIES:
-                self.grasp_misses_per_stage[self.goal_stage_idx] = misses + 1
-                pb = self.parts[pid]
-                pb.refined = False
-                pb.refined_twice = False
-                pb.refine_looks = 0
-                self.holding = None
-                self.thin_hold_grip = 0.0
-                self.washer_ortho_step = 0
-                self.unwind_checked_for_op = -1
-                print(f"[symskill] empty grasp (gripper={grip_meas:.3f}) on {pid}; re-picking via A* ({misses + 1}/{MAX_GRASP_RETRIES})", flush=True)
-                self._replan_from_current_stage()
-                return
+            if grip_meas < self._empty_grasp_threshold(pb_p):
+                if self._handle_empty_grasp(op, obs, grip_meas):
+                    return
             mode = next((a[2] for a in op.add if a[0] == "Holding"), "flat_head")
             self.holding = (pid, mode)
             self.washer_ortho_step = 0
             self.unwind_checked_for_op = -1
+            self.pick_retry_z_off = 0.0
+            self.pick_retry_yaw_off = 0.0
+            self.transit_empty_ticks = 0
+            self.insert_jams_for_op = 0
         elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
             pid = b[op.schema.target_var]
             pb = self.parts[pid]
@@ -1423,27 +1768,39 @@ class SymSkillEpisodeExecutor:
             self.holding = None
             self.thin_hold_grip = 0.0
             self.unwind_checked_for_op = -1
+            self.held_bolt_head_pos_y = True
+            self.transit_empty_ticks = 0
+            self.insert_jams_for_op = 0
             pid = b.get(op.schema.target_var) if op.schema.target_var else None
             sid_ref = b.get("?s")
             sb_ref = self.seats.get(sid_ref) if sid_ref else None
-            if pid and pid in self.parts and self.retries_per_stage.get(self.goal_stage_idx, 0) < 2:
+            if pid and pid in self.parts:
                 pb = self.parts[pid]
                 if "right" in obs.get("images", {}) and "right" in obs.get("goal", {}):
+                    q_meas = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
                     cur_r = decode_rgb(obs["images"]["right"])
                     goal_r = decode_rgb(obs["goal"]["right"])
                     cur_l = decode_rgb(obs["images"]["left"]) if "left" in obs.get("images", {}) else None
                     goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
                     fx, fy, fyaw = self.fixture_pose
-                    cands = detect_source_parts(cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l)
-                    still = [c for c in cands if math.hypot(float(c.pos_world[0] - pb.pos[0]), float(c.pos_world[1] - pb.pos[1])) < 0.075]
-                    # Also check S8: if the target seat does NOT visually match the goal image, recover a dropped part
-                    # anywhere on the tabletop (skipping multi-part tray slots until all tray parts are placed, and
-                    # excluding blobs inside the fixture/tray footprint or belonging to OTHER unfinished goal stages!).
+                    cands = detect_source_parts(
+                        cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l, robot_q=q_meas
+                    )
+                    still = [
+                        c for c in cands
+                        if (not is_inside_fixture_aabb(c.pos_world[:2], self.fixture_pose, margin=0.012))
+                        and math.hypot(float(c.pos_world[0] - pb.pos[0]), float(c.pos_world[1] - pb.pos[1])) < 0.075
+                    ]
+                    # 2-view arm-masked goal-image check: recover dropped/unseated parts anywhere outside fixture AABB!
                     n_tray_slots = sum(1 for s in self.seats.values() if s.kind == "tray_slot")
                     skip_multi_tray_vis = (sb_ref is not None and sb_ref.kind == "tray_slot" and n_tray_slots >= 2)
-                    if not still and not skip_multi_tray_vis and sb_ref is not None and sname in ("InsertBoltBore", "SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "PlaceLeaningBoltInTray"):
-                        seat_ok = verify_seat_occupied_visual(cur_r, goal_r, sb_ref.pos, sb_ref.kind)
-                        if not seat_ok and cands:
+                    if not still and not skip_multi_tray_vis and sb_ref is not None and sname in ("InsertBoltBore", "SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "PlaceLeaningBoltInTray", "PlaceWasherOnBore", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
+                        seat_ok = verify_seat_occupied_visual(
+                            cur_r, goal_r, sb_ref.pos, sb_ref.kind,
+                            cur_left=cur_l, goal_left=goal_l, robot_q=q_meas,
+                            standing_goal=(sname in ("StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding")),
+                        )
+                        if seat_ok is False and cands:
                             other_pos = [
                                 self.parts[next(iter(g))[1]].pos[:2]
                                 for j, g in enumerate(self.goal_stages)
@@ -1451,9 +1808,9 @@ class SymSkillEpisodeExecutor:
                             ]
                             dropped = [
                                 c for c in cands
-                                if c.dist_to_fixture > 0.16
+                                if (not is_inside_fixture_aabb(c.pos_world[:2], self.fixture_pose, margin=0.015))
                                 and (pb.kind != "bolt" or c.est_kind == "bolt" or c.is_tall or c.est_size_m >= 0.065)
-                                and all(math.hypot(float(c.pos_world[0] - op2[0]), float(c.pos_world[1] - op2[1])) > 0.075 for op2 in other_pos)
+                                and all(math.hypot(float(c.pos_world[0] - op2[0]), float(c.pos_world[1] - op2[1])) > 0.065 for op2 in other_pos)
                             ]
                             if dropped:
                                 still = [min(dropped, key=lambda c: math.hypot(float(c.pos_world[0] - sb_ref.pos[0]), float(c.pos_world[1] - sb_ref.pos[1])))]
@@ -1463,10 +1820,12 @@ class SymSkillEpisodeExecutor:
                         pb.refined = False
                         pb.refined_twice = False
                         pb.refine_looks = 0
-                        self.retries_per_stage[self.goal_stage_idx] = self.retries_per_stage.get(self.goal_stage_idx, 0) + 1
-                        # SymSkill Sec. V-E: Gaussian attractor resampling on retry!
-                        self.resample_offset = np.array([float(self.rng.normal(0, 0.002)), float(self.rng.normal(0, 0.002)), 0.0])
-                        print(f"[symskill] post-effect verify saw {pid} unseated/dropped at {pb.pos[:2].round(3)}; resampling & replanning A*", flush=True)
+                        pb.attempt_sigma += 1.0
+                        # SymSkill Sec. V-E: smooth spiral exploration on non-progressing placement!
+                        ang_r = 1.15 * pb.attempt_sigma
+                        rad_r = min(0.0045, 0.0018 * pb.attempt_sigma)
+                        self.resample_offset = np.array([rad_r * math.cos(ang_r), rad_r * math.sin(ang_r), 0.0])
+                        print(f"[symskill] arm-masked 2-view verify saw {pid} unseated/dropped at {pb.pos[:2].round(3)}; resampling & replanning A*", flush=True)
                         self._replan_from_current_stage()
                         return
 

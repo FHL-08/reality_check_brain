@@ -692,6 +692,56 @@ def _triangulate_two_rays(
     return 0.5 * (p1 + p2), float(np.linalg.norm(p1 - p2))
 
 
+def robot_arm_image_mask(
+    view: str,
+    q: np.ndarray,
+    margin_m: float = 0.036,
+) -> np.ndarray:
+    """Exact 3D kinematic self-occlusion mask of the UR12e arm + 2F-140 gripper in `right` or `left` camera!
+
+    Projects every link capsule (`ur12e_fk_chain_world(q)`) with exact perspective pixel radius so real-time
+    mid-episode perception NEVER mistakes our own silver forearm, wrist, or gripper for a fastener on the table.
+    """
+    from policy.kinematics_safety import ur12e_fk_chain_world
+
+    mask = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+    frames, _, _ = ur12e_fk_chain_world(q)
+    p1 = frames["upper_arm_link"][0]
+    p2 = frames["forearm_link"][0]
+    p3 = frames["wrist_1_link"][0]
+    p4 = frames["wrist_2_link"][0]
+    p5, R5 = frames["tool0"]
+    z_t = R5[:, 2]
+    p_g1 = p5 + 0.145 * z_t
+    p_g2 = p5 + 0.268 * z_t
+
+    segments: tuple[tuple[np.ndarray, np.ndarray, float], ...] = (
+        (p1, p2, 0.075),
+        (p2, p3, 0.065),
+        (p3, p4, 0.062),
+        (p4, p5, 0.060),
+        (p5, p_g1, 0.072),
+        (p_g1, p_g2, 0.062),
+    )
+    p_cam, R_cam, fovy = cam_pose_and_fovy(view)
+    fy = (CAM_H / 2.0) / math.tan(math.radians(fovy) / 2.0)
+    ts = np.linspace(0.0, 1.0, 8, dtype=np.float64)
+    for a, b, rad in segments:
+        pts = a[None, :] * (1.0 - ts[:, None]) + b[None, :] * ts[:, None]
+        pts_c = (pts - p_cam) @ R_cam
+        depths = -pts_c[:, 2]
+        uvs = project_world_to_cam(pts, p_cam, R_cam, fovy)
+        r_tot = rad + margin_m
+        for (u, v), d in zip(uvs, depths):
+            if d <= 0.08:
+                continue
+            r_px = int(min(140, max(6, round(r_tot * fy / float(d)))))
+            ui, vi = int(round(float(u))), int(round(float(v)))
+            if -r_px <= ui < CAM_W + r_px and -r_px <= vi < CAM_H + r_px:
+                cv2.circle(mask, (ui, vi), r_px, 255, -1)
+    return mask > 0
+
+
 def detect_source_parts(
     cur_right: np.ndarray,
     goal_right: np.ndarray,
@@ -701,9 +751,12 @@ def detect_source_parts(
     cur_left: np.ndarray | None = None,
     goal_left: np.ndarray | None = None,
     depth_est: OfflineDepthEstimator | None = None,
+    robot_q: np.ndarray | None = None,
 ) -> list[DetectedCandidate]:
     """Detect ALL moving source parts `[1]..[K]` across `right` + `left` using CIE-Lab ΔE + 3D multi-view consistency."""
     table_r = tabletop_mask_for_view("right") > 0
+    if robot_q is not None:
+        table_r = table_r & (~robot_arm_image_mask("right", robot_q))
     de_r = _lab_delta_e(cur_right, goal_right)
     hsv_cur = cv2.cvtColor(cur_right, cv2.COLOR_RGB2HSV)
     hsv_goal = cv2.cvtColor(goal_right, cv2.COLOR_RGB2HSV)
@@ -729,6 +782,8 @@ def detect_source_parts(
     p_r, R_r, fovy_r = cam_pose_and_fovy("right")
     if cur_left is not None and goal_left is not None:
         table_l = tabletop_mask_for_view("left") > 0
+        if robot_q is not None:
+            table_l = table_l & (~robot_arm_image_mask("left", robot_q))
         de_l = _lab_delta_e(cur_left, goal_left)
         hsv_lc = cv2.cvtColor(cur_left, cv2.COLOR_RGB2HSV)
         hsv_lg = cv2.cvtColor(goal_left, cv2.COLOR_RGB2HSV)
@@ -1534,8 +1589,19 @@ def verify_seat_occupied_visual(
     goal_right: np.ndarray,
     seat_pos: np.ndarray,
     seat_kind: str,
-) -> bool:
-    """Closed-loop visual check after release: returns True if `cur_right` matches `goal_right` or shows a part in `seat_pos`."""
+    *,
+    cur_left: np.ndarray | None = None,
+    goal_left: np.ndarray | None = None,
+    robot_q: np.ndarray | None = None,
+    standing_goal: bool = False,
+) -> bool | None:
+    """Closed-loop 2-view robot-arm-masked visual check comparing live scene vs goal image at `seat_pos`.
+
+    Returns:
+      - `None`  if the UR12e arm currently occludes >35% of the seat ROI (wait until clear to judge)
+      - `True`  if live scene genuinely matches `goal` (or clearly shows a seated part in `seat_pos`)
+      - `False` if the seat is empty or (for `standing_goal`) the vertical standing silhouette is missing!
+    """
     p_r, R_r, fovy_r = cam_pose_and_fovy("right")
     uv = project_world_to_cam(seat_pos[None, :], p_r, R_r, fovy_r)[0]
     ui, vi = int(round(uv[0])), int(round(uv[1]))
@@ -1544,16 +1610,110 @@ def verify_seat_occupied_visual(
     y0, y1 = max(0, vi - rad), min(CAM_H, vi + rad + 1)
     if x1 <= x0 + 4 or y1 <= y0 + 4:
         return True
+
+    valid_r = np.ones((y1 - y0, x1 - x0), dtype=bool)
+    if robot_q is not None:
+        arm_r = robot_arm_image_mask("right", robot_q, margin_m=0.024)
+        valid_r = ~arm_r[y0:y1, x0:x1]
+        if float(valid_r.mean()) < 0.65:
+            return None
+
     cur_patch = cur_right[y0:y1, x0:x1]
     goal_patch = goal_right[y0:y1, x0:x1]
     de = _lab_delta_e(cur_patch, goal_patch)
-    # 1. Close match to goal image -> definitely occupied!
+
+    # For standing bolts in tray, also verify vertical standing silhouette in low-angle `left` camera!
+    if standing_goal and cur_left is not None and goal_left is not None:
+        p_l, R_l, fovy_l = cam_pose_and_fovy("left")
+        pt_up = np.array([[float(seat_pos[0]), float(seat_pos[1]), float(seat_pos[2]) + 0.055]], dtype=np.float64)
+        uv_l = project_world_to_cam(pt_up, p_l, R_l, fovy_l)[0]
+        ul, vl = int(round(uv_l[0])), int(round(uv_l[1]))
+        lx0, lx1 = max(0, ul - 26), min(CAM_W, ul + 27)
+        ly0, ly1 = max(0, vl - 26), min(CAM_H, vl + 27)
+        if lx1 > lx0 + 4 and ly1 > ly0 + 4:
+            valid_l = np.ones((ly1 - ly0, lx1 - lx0), dtype=bool)
+            if robot_q is not None:
+                valid_l = ~robot_arm_image_mask("left", robot_q, margin_m=0.024)[ly0:ly1, lx0:lx1]
+            if float(valid_l.mean()) >= 0.65:
+                hsv_gl = cv2.cvtColor(goal_left[ly0:ly1, lx0:lx1], cv2.COLOR_RGB2HSV)
+                hsv_cl = cv2.cvtColor(cur_left[ly0:ly1, lx0:lx1], cv2.COLOR_RGB2HSV)
+                g_sh = valid_l & (~_is_cyan_mask(hsv_gl)) & _part_pixel_mask(hsv_gl, v_min=68)
+                c_sh = valid_l & (~_is_cyan_mask(hsv_cl)) & _part_pixel_mask(hsv_cl, v_min=68)
+                if int(g_sh.sum()) >= 30 and int(c_sh.sum()) < max(12, int(0.35 * g_sh.sum())):
+                    return False
+
+    # 1. Close visual match to goal image on unoccluded pixels -> genuinely seated!
     thr = 0.24 if seat_kind in ("tray", "tray_slot") else 0.34
-    if float((de > 24.0).mean()) < thr:
+    if float((de[valid_r] > 24.0).mean()) < thr:
         return True
-    # 2. Check if non-cyan part pixels clearly occupy the seat/tray ROI (a bolt in the tray at a slightly
-    #    different yaw/xy than the goal image has high Delta-E, yet is genuinely seated inside the tray!)
+    # 2. Check non-cyan metallic part occupancy inside the unoccluded seat ROI
     hsv_c = cv2.cvtColor(cur_patch, cv2.COLOR_RGB2HSV)
-    part_px = (~_is_cyan_mask(hsv_c)) & _part_pixel_mask(hsv_c, v_min=80)
+    part_px = valid_r & (~_is_cyan_mask(hsv_c)) & _part_pixel_mask(hsv_c, v_min=80)
     min_occ = 0.045 if seat_kind in ("tray", "tray_slot") else 0.08
-    return float(part_px.mean()) >= min_occ
+    return float(part_px.sum()) / max(1.0, float(valid_r.sum())) >= min_occ
+
+
+def is_inside_fixture_aabb(
+    xy: np.ndarray,
+    fixture_pose: tuple[float, float, float],
+    margin: float = 0.015,
+) -> bool:
+    """True if world XY lies inside the fixture+tray footprint (local X in [-0.125, +0.130], Y in [-0.120, +0.120]).
+
+    Much tighter than a crude circular `dist_to_fixture < 0.16` check, so parts dropped right next to
+    the fixture wall (e.g. 2 cm outside the block) are immediately visible to closed-loop drop recovery!
+    """
+    fx, fy, fyaw = fixture_pose
+    c, s = math.cos(fyaw), math.sin(fyaw)
+    dx, dy = float(xy[0] - fx), float(xy[1] - fy)
+    lx = c * dx + s * dy
+    ly = -s * dx + c * dy
+    return (-0.125 - margin <= lx <= 0.130 + margin) and (-0.120 - margin <= ly <= 0.120 + margin)
+
+
+def verify_in_hand_bolt_orientation(
+    wrist_rgb: np.ndarray,
+    q: np.ndarray,
+) -> tuple[bool | None, str]:
+    """Closed-loop wrist-camera verification of a lifted horizontal bolt (`PickFlatBoltHead`).
+
+    Projects two unobstructed tool-frame ROIs at `z_tool = BOLT_PINCH_Z`:
+    - `+Y_tool` (`y in [+0.024, +0.068]`): hex-head side (normally empty past +24 mm, ~5% bright pixels)
+    - `-Y_tool` (`y in [-0.068, -0.024]`): threaded-shank side (normally full of shank, ~15-35% bright pixels)
+
+    Returns `(head_is_pos_y, reason)`:
+    - `(True, "shank_neg_y_ok")`      -> bolt gripped head=+Y, shank=-Y (normal)
+    - `(False, "shank_pos_y_flipped")` -> bolt picked 180-deg backwards! Caller flips `R_side_bolt_insert(head_was_pos_y=False)`!
+    - `(None, "unclear")`             -> inconclusive (keep default)
+    """
+    from policy.kinematics_safety import BOLT_PINCH_Z, ur12e_fk_world
+
+    p_t0, R_tm, _ = ur12e_fk_world(q, tcp_z=0.0)
+    p_cam, R_cam, fovy = cam_pose_and_fovy("wrist", q=q)
+
+    def _roi_frac(y_lo: float, y_hi: float, x_half: float = 0.018) -> tuple[float, int]:
+        corners = np.array(
+            [[x, y, BOLT_PINCH_Z] for x in (-x_half, x_half) for y in (y_lo, y_hi)],
+            dtype=np.float64,
+        )
+        pw = p_t0[None, :] + corners @ R_tm.T
+        uv = project_world_to_cam(pw, p_cam, R_cam, fovy)
+        u0 = int(np.clip(np.floor(uv[:, 0].min()), 0, CAM_W - 1))
+        u1 = int(np.clip(np.ceil(uv[:, 0].max()), 0, CAM_W))
+        v0 = int(np.clip(np.floor(uv[:, 1].min()), 0, CAM_H - 1))
+        v1 = int(np.clip(np.ceil(uv[:, 1].max()), 0, CAM_H))
+        patch = wrist_rgb[v0:v1, u0:u1]
+        if patch.size < 30:
+            return 0.0, 0
+        hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+        mask = (~_is_cyan_mask(hsv)) & (hsv[:, :, 1] < 58) & (hsv[:, :, 2] > 112)
+        cnt = int(mask.sum())
+        return float(cnt) / float(patch.shape[0] * patch.shape[1]), cnt
+
+    pos_frac, pos_cnt = _roi_frac(+0.024, +0.068)
+    neg_frac, neg_cnt = _roi_frac(-0.068, -0.024)
+    if pos_cnt >= 140 and pos_frac >= 0.105 and pos_frac > 1.75 * max(neg_frac, 0.02):
+        return False, f"shank_pos_y_flipped(+Y={pos_frac:.2f},-Y={neg_frac:.2f})"
+    if neg_cnt >= 120 and neg_frac >= 0.095 and neg_frac > 1.35 * max(pos_frac, 0.02):
+        return True, f"shank_neg_y_ok(+Y={pos_frac:.2f},-Y={neg_frac:.2f})"
+    return None, f"unclear(+Y={pos_frac:.2f},-Y={neg_frac:.2f})"

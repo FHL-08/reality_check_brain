@@ -86,12 +86,14 @@ class RealityCheckPolicy(Policy):
         self._episodes: dict[str, Any] = {}
 
     def load(self) -> None:
-        """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-30B-A3B + SAM 2.1 + DINOv2 + DepthAnythingV2."""
+        """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-8B + DepthAnythingV2 (opt-in SAM2/DINOv2)."""
         wdir = resolve_weights_dir()
         self.safety.load(wdir)
         self.depth.load(wdir)
-        self.dino.load(wdir)
-        self.sam2.load(wdir)
+        if os.environ.get("RC_ENABLE_DINOV2", "0").strip().lower() in ("1", "true", "yes"):
+            self.dino.load(wdir)
+        if os.environ.get("RC_ENABLE_SAM2", "0").strip().lower() in ("1", "true", "yes"):
+            self.sam2.load(wdir)
         self.vlm.load(wdir)
         if self.use_symskill:
             self.symskill.load(wdir)
