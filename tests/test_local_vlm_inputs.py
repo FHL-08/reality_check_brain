@@ -134,14 +134,28 @@ def test_all_three_goal_views_are_sent_and_labelled() -> None:
     assert proc.messages[0]["role"] == "system"
 
 
+def _changed_px(out: np.ndarray, goal: np.ndarray) -> tuple[int, int]:
+    magenta = (out[:, :, 0] == 255) & (out[:, :, 1] == 0) & (out[:, :, 2] == 255)
+    return int(magenta.sum()), int((np.abs(out.astype(int) - goal.astype(int)).sum(axis=2) > 0).sum())
+
+
 def test_goal_view_marks_changes_and_seats() -> None:
+    goal = np.zeros((CAM_H, CAM_W, 3), dtype=np.uint8)
+    goal[:] = (60, 200, 210)  # cyan fixture everywhere, so projected seat labels are accepted
+    cur = goal.copy()
+    goal[150:200, 250:300] = 230
+    n_mag, n_all = _changed_px(np.asarray(render_goal_view(goal, "right", (FX, FY, FYAW), cur_img=cur)), goal)
+    assert n_mag > 50
+    assert n_all > n_mag + 50
+
+
+def test_goal_view_skips_labels_off_fixture_and_large_changes() -> None:
     goal = np.full((CAM_H, CAM_W, 3), 90, dtype=np.uint8)
     cur = goal.copy()
-    goal[150:230, 250:330] = 230
-    out = np.asarray(render_goal_view(goal, "right", (FX, FY, FYAW), cur_img=cur))
-    magenta = (out[:, :, 0] == 255) & (out[:, :, 1] == 0) & (out[:, :, 2] == 255)
-    assert magenta.sum() > 50
-    assert (np.abs(out.astype(int) - goal.astype(int)).sum(axis=2) > 0).sum() > magenta.sum()
+    goal[40:340, 40:600] = 230  # arm-sized change: not a part
+    n_mag, n_all = _changed_px(np.asarray(render_goal_view(goal, "right", (FX, FY, FYAW), cur_img=cur)), goal)
+    assert n_mag == 0
+    assert n_all == 0
 
 
 def test_swapped_marks_in_compound_instruction_are_rebound() -> None:

@@ -39,6 +39,7 @@ from policy.kinematics_safety import (
 from policy.perception import (
     DetectedCandidate,
     SceneAnalysis,
+    _is_cyan_mask,
     _lab_delta_e,
     tabletop_mask_for_view,
 )
@@ -115,9 +116,20 @@ def _goal_change_contours(
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cnts = [c for c in cnts if cv2.contourArea(c) >= 80.0]
+    # Part-sized regions only: large blobs are the arm, people or lighting, not a moved fastener.
+    max_area = 0.03 * w * h
+    cnts = [c for c in cnts if 80.0 <= cv2.contourArea(c) <= max_area]
     cnts.sort(key=cv2.contourArea, reverse=True)
     return cnts[:max_regions]
+
+
+def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 9) -> bool:
+    """True if most projected seat points sit on cyan fixture pixels."""
+    if not uvs:
+        return False
+    cyan = _is_cyan_mask(cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
+    hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.15)
+    return hits * 2 >= len(uvs)
 
 
 def render_goal_view(
@@ -140,13 +152,20 @@ def render_goal_view(
     pts_w = np.array([seat_world_pos(fx, fy, fyaw, sid) for sid in ALL_SEAT_IDS], dtype=np.float64)
     in_front = (-((pts_w - p_cam) @ R_cam)[:, 2]) > 0.05
     uvs = project_world_to_cam(pts_w, p_cam, R_cam, fovy, w=w, h=h)
-    for sid, (u, v), ok in zip(ALL_SEAT_IDS, uvs, in_front):
-        ui, vi = round(float(u)), round(float(v))
-        if ok and 10 <= ui < w - 10 and 10 <= vi < h - 10:
-            short = SEAT_SHORT.get(sid, sid)
-            cv2.circle(img, (ui, vi), 4, (255, 70, 70), -1)
-            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 3, cv2.LINE_AA)
-            cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (20, 20, 20), 1, cv2.LINE_AA)
+    visible = [
+        (sid, round(float(u)), round(float(v)))
+        for sid, (u, v), ok in zip(ALL_SEAT_IDS, uvs, in_front)
+        if ok and 10 <= round(float(u)) < w - 10 and 10 <= round(float(v)) < h - 10
+    ]
+    if not _labels_on_fixture(goal_img, [(u, v) for _, u, v in visible]):
+        # The camera pose behind this frame is not the assumed one; wrong labels are worse than none.
+        print(f"[local_vlm] goal.{view}: projected seats miss the cyan fixture, skipping seat labels", flush=True)
+        visible = []
+    for sid, ui, vi in visible:
+        short = SEAT_SHORT.get(sid, sid)
+        cv2.circle(img, (ui, vi), 4, (255, 70, 70), -1)
+        cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.putText(img, short, (ui + 5, vi - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (20, 20, 20), 1, cv2.LINE_AA)
     return Image.fromarray(img, mode="RGB")
 
 
@@ -513,7 +532,7 @@ class LocalVLMReasoner:
                 continue
             _add(
                 f"Image {len(images) + 1} - GOAL scene (desired final state), {_GOAL_VIEW_DESC[view]}. "
-                f"Fixture seats are labelled ({SEAT_LEGEND}); magenta outlines mark what changed vs. the current scene.",
+                f"Fixture seats are labelled ({SEAT_LEGEND}); magenta outlines are hints of what changed vs. the current scene (they can include the arm or people; trust the parts).",
                 render_goal_view(goal_imgs[view], view, analysis.fixture_pose, cur_imgs.get(view), HOME_Q),
             )
         n_goal = len(images) - 1
