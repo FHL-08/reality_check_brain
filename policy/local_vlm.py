@@ -979,7 +979,10 @@ class LocalVLMReasoner:
                     used_seat_pairs,
                     inst_low,
                     pref_seat=vlm_seats[si],
-                    reserved_seats=frozenset(x for j, x in enumerate(vlm_seats) if x and j != si),
+                    reserved_seats=frozenset(
+                        x for j, x in enumerate(vlm_seats)
+                        if x and j != si and vlm_steps[j]["target_type"] == step["target_type"]
+                    ),
                 )
                 used_marks.add(mk)
                 used_seat_pairs.add((sid, out_kind))

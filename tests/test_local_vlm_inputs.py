@@ -246,3 +246,21 @@ def test_after_that_as_determiner_reverses() -> None:
         "insert the bolt",
         "seat the nut in the pocket",
     ]
+
+
+def test_washer_label_not_blocked_by_bolt_reservation() -> None:
+    a = _analysis()
+    a.candidates[1] = _cand(2, "washer", 1.0, 0.004, 0.05, 0.72)
+    b16 = seat_world_pos(FX, FY, FYAW, "bore_m16")
+    a.goal_seats = [
+        GoalSeatEvidence("bore_m16", "hole_vertical", 2.0, 0.0, b16),
+        GoalSeatEvidence("bore_m16", "washer_on_hole", 2.0, 0.0, b16),
+    ]
+    reply = {
+        "steps": [
+            {"clause": 1, "kind": "washer", "part_mark": 2, "target_type": "washer_on_bore", "goal_seat": "B24"},
+            {"clause": 1, "kind": "bolt", "part_mark": 1, "target_type": "bore", "goal_seat": "B16"},
+        ]
+    }
+    plan = _reasoner(reply).plan_episode(_imgs(0), _imgs(1), a, "Make the scene look like the goal images.")
+    assert {(p.mark_id, p.seat_id) for p in plan} == {(2, "bore_m16"), (1, "bore_m16")}
