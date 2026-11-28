@@ -285,3 +285,10 @@ def test_clause_expectations_ignore_landmarks() -> None:
         "kind": "bolt", "target_type": "tray"}
     assert _clause_expectations("near the bolt, pick up the washer and put it in the tray") == {
         "kind": "washer", "target_type": "tray"}
+
+
+def test_clause_expectations_landmark_edge_cases() -> None:
+    assert _clause_expectations("start by placing the washer over the small bore") == {
+        "kind": "washer", "target_type": "washer_on_bore", "size": "small"}
+    assert _clause_expectations("place the washer over the nearest bore to the bolt") == {
+        "kind": "washer", "target_type": "washer_on_bore"}

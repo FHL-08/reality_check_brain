@@ -249,7 +249,7 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     c = _strip_negated_clauses(clause.lower())
     c = re.sub(r"\b(?:from|out\s+of|off(?:\s+of)?)\s+(?:the\s+)?(?:[\w-]+\s+){0,3}?(?:tray|table|bore|hole|pocket|fixture|seat|slot)s?\b", " ", c)
     c = re.sub(
-        r"\b(?:near(?:est)?|next\s+to|beside|by|closest\s+to)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
+        r"\b(?:(?:near(?:est)?|closest)\s+(?:to\s+)?the|(?:next|nearest|closest)\s+to|beside|by\s+the)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
         r"(?:bolt|nut|washer|tray|table|bore|hole|pocket|fixture|robot|base)s?\b",
         " ",
         c,
