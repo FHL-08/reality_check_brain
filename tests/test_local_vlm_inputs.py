@@ -228,3 +228,10 @@ def test_goal_labels_survive_partial_cv_detection() -> None:
     }
     plan = _reasoner(reply).plan_episode(_imgs(0), _imgs(1), a, "Make the scene look like the goal images.")
     assert [(p.mark_id, p.seat_id) for p in plan] == [(1, "bore_m30"), (2, "bore_m16")]
+
+
+def test_clause_expectations_source_first_and_referent_parts() -> None:
+    assert _clause_expectations("from the tray, place the washer over the small bore") == {
+        "kind": "washer", "target_type": "washer_on_bore", "size": "small"}
+    assert _clause_expectations("place the washer next to the bolt over the small bore") == {
+        "kind": "washer", "target_type": "washer_on_bore", "size": "small"}
