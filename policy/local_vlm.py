@@ -198,6 +198,7 @@ def _split_instruction_clauses(instruction: str) -> list[str]:
     out: list[str] = []
     for part in _SEQ_SPLIT_RE.split(inst):
         part = re.sub(r"^(?:first(?:ly)?|and|then|,)\s+", "", part.strip(" ,")).strip(" ,")
+        part = re.sub(r"\s+and$", "", part)
         if not part:
             continue
         sub = [x.strip(" ,") for x in re.split(r",?\s+\band\b\s+", part) if x.strip(" ,")]
@@ -357,8 +358,12 @@ def _reorder_clauses_chronological(inst: str) -> str:
     if m:
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     # Pattern: "<B> after <A>" (when `after` is NOT at the start of the sentence)
-    m = re.match(r"^\s*(.+?)\s+after\s+(?!(?:that|this|which)\b)(.+)$", inst)
-    if m and not m.group(1).strip().startswith(("first", "after")):
+    m = re.match(r"^\s*(.+?)\s+after\s+(.+)$", inst)
+    forward_seq = m is not None and (
+        re.match(r"(?:that|this)\b\s*[,;]?\s*$|(?:that|this)\s*[,;]", m.group(2)) is not None
+        or (re.match(r"(?:that|this)\b", m.group(2)) is not None and re.search(r"(?:[,;.]|\band)\s*$", m.group(1)) is not None)
+    )
+    if m and not forward_seq and not m.group(1).strip().startswith(("first", "after")):
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     return inst
 

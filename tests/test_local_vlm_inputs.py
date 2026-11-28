@@ -235,3 +235,14 @@ def test_clause_expectations_source_first_and_referent_parts() -> None:
         "kind": "washer", "target_type": "washer_on_bore", "size": "small"}
     assert _clause_expectations("place the washer next to the bolt over the small bore") == {
         "kind": "washer", "target_type": "washer_on_bore", "size": "small"}
+
+
+def test_after_that_as_determiner_reverses() -> None:
+    assert _split_instruction_clauses("Seat the nut in the pocket after that bolt goes in the hole") == [
+        "that bolt goes in the hole",
+        "seat the nut in the pocket",
+    ]
+    assert _split_instruction_clauses("Insert the bolt and after that seat the nut in the pocket") == [
+        "insert the bolt",
+        "seat the nut in the pocket",
+    ]
