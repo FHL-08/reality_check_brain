@@ -65,34 +65,36 @@ UNWIND_MAX_STEP_RAD = 0.60
 
 
 class LyapunovMonitor:
-    """Dynamical-systems progress & contact-stall monitor over SE(3) task Lyapunov energy V(t).
+    """Measured-state dynamical progress & physical impedance-stall monitor over SE(3) task energy V(t).
 
-    Replaces brittle hardcoded step timers:
-    - While dV/dt < -v_min_rate, the LPV-DS is actively converging -> never prematurely abort!
-    - When |dV/dt| <= v_min_rate over a sliding window while V > V_tol, the arm has hit a physical
-      constraint (chamfer, bore rim, hex pocket wall, table, or kinematic limit) -> trigger immediate
-      compliant escape / re-alignment without wasting seconds pushing against a wall!
+    Distinguishes three physical regimes WITHOUT hardcoded step cutoffs:
+    1. Actively converging (`meas_disp > 2 mm` over window): keep executing smoothly!
+    2. Physically jammed against contact (`meas_disp < 2 mm` AND command-vs-measured lag `> 6 mm`):
+       instantaneous contact/rim-jam detection -> compliant lift + spiral escape or hex-yaw dither!
+    3. Genuinely settled at equilibrium (`meas_disp < 1.5 mm` AND `pos_err` within seat tolerance):
+       clean transition to HOLD_GRIP (never opens early 25 mm above a seat!).
     """
 
-    def __init__(self, window: int = 12, dt_chunk: float = 0.10) -> None:
+    def __init__(self, window: int = 14, dt_chunk: float = 0.10) -> None:
         self.window = window
         self.dt_chunk = dt_chunk
-        self._hist: list[float] = []
+        self._p_hist: list[np.ndarray] = []
 
     def reset(self) -> None:
-        self._hist.clear()
+        self._p_hist.clear()
 
-    def update(self, pos_err: float, ori_err: float = 0.0) -> tuple[float, float, bool]:
-        """Record current Lyapunov energy V(t); return `(V, dV_dt, is_stalled)`."""
-        v = float(pos_err) + 0.15 * float(ori_err)
-        self._hist.append(v)
-        if len(self._hist) > self.window + 1:
-            self._hist.pop(0)
-        if len(self._hist) <= self.window:
-            return v, -1.0, False
-        dv_dt = (self._hist[-1] - self._hist[0]) / (self.window * self.dt_chunk)
-        # Stalled when net Lyapunov decay over the last window drops below 1.8 mm/s
-        return v, dv_dt, (dv_dt > -0.0018)
+    def update(self, tcp_meas: np.ndarray, tcp_cmd: np.ndarray) -> tuple[float, float, bool, bool]:
+        """Record measured & commanded TCP poses; return `(meas_disp_m, track_lag_m, is_settled, is_jammed)`."""
+        self._p_hist.append(tcp_meas.copy())
+        if len(self._p_hist) > self.window + 1:
+            self._p_hist.pop(0)
+        track_lag = float(np.linalg.norm(tcp_cmd - tcp_meas))
+        if len(self._p_hist) <= self.window:
+            return 1.0, track_lag, False, False
+        meas_disp = float(np.linalg.norm(self._p_hist[-1] - self._p_hist[0]))
+        is_settled = meas_disp < 0.0015
+        is_jammed = (meas_disp < 0.0022) and (track_lag > 0.0065)
+        return meas_disp, track_lag, is_settled, is_jammed
 
 Atom = tuple[str, ...]
 
@@ -756,7 +758,8 @@ class SymSkillEpisodeExecutor:
         goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
         fx, fy, fyaw = self.fixture_pose
         cands = detect_source_parts(
-            cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l, robot_q=q_meas
+            cur_r, goal_r, fx, fy, fyaw,
+            cur_left=cur_l, goal_left=goal_l, robot_q=q_meas, exclude_fixture_3d=True,
         )
         if not cands:
             return None
@@ -1029,9 +1032,9 @@ class SymSkillEpisodeExecutor:
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
                 # Small M12/M16/M20 nuts (10.8-18 mm tall, length < 42 mm) sit lower than M24/M30/M36:
-                # lower grasp attractor cleanly to +0.5 mm above table without scraping/flicking!
+                # lower grasp attractor to -0.0022 m (matching verified thin washer -0.0025 m) with 0.55 pre-close!
                 if pb.refined and pb.length_m < 0.042:
-                    att_off[2] -= 0.0045
+                    att_off[2] -= 0.0072
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
@@ -1447,19 +1450,15 @@ class SymSkillEpisodeExecutor:
                     sp_off[0] += r_sp * math.cos(ang)
                     sp_off[1] += r_sp * math.sin(ang)
 
-            # Dynamical Lyapunov progress monitor (replaces brittle hardcoded step timers!):
-            # - Actively converging (dV/dt < -1.8 mm/s): NEVER prematurely cut off!
-            # - Physically stalled (|dV/dt| <= 1.8 mm/s over 1.2s): instantaneous contact/jam/hex-corner detection!
+            # Measured-state Lyapunov & impedance-contact monitor (using actual `q_meas` vs commanded `tcp_pos`!):
             z_goal_w = float(ref_p[2] + skill.pos_attractor[2] + att_off[2])
             goal_R_eval = goal_R
-            # Pre-evaluate current error to update Lyapunov monitor
-            pos_err_now = float(np.linalg.norm(tcp_pos - (ref_p + ref_R @ (skill.pos_attractor + att_off))))
-            ori_err_now = float(np.linalg.norm(log_so3(goal_R @ tcp_R.T)))
-            _, _, lyap_stalled = self.lyap.update(pos_err_now, ori_err_now)
+            tcp_meas, _, _ = ur12e_fk_world(q_meas, tcp_z=use_tcp_z)
+            _, _, lyap_settled, lyap_jammed = self.lyap.update(tcp_meas, tcp_pos)
 
-            # Compliant hex-alignment yaw dither on SeatNutPocket whenever Lyapunov descent stalls above pocket rim!
-            if sname == "SeatNutPocket" and (lyap_stalled or self.sub_steps > 24) and float(tcp_pos[2]) > z_goal_w + 0.006:
-                dither_yaw = 0.30 * math.sin(0.55 * float(self.sub_steps))
+            # Compliant hex-alignment yaw dither on SeatNutPocket whenever physical contact stalls descent above pocket rim!
+            if sname == "SeatNutPocket" and (lyap_jammed or (lyap_settled and self.sub_steps > 26)) and float(tcp_meas[2]) > z_goal_w + 0.005:
+                dither_yaw = 0.28 * math.sin(0.55 * float(self.sub_steps))
                 goal_R_eval = R_down_with_yaw(self.fixture_pose[2] + math.pi * 0.5 + dither_yaw)
 
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
@@ -1482,30 +1481,36 @@ class SymSkillEpisodeExecutor:
             # Pre-release real-time alignment gate: verify BOTH XY centering AND orientation before opening jaws!
             xy_seat_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
             centre_ok = True
-            if sname == "SeatNutPocket" and not lyap_stalled:
+            if sname == "SeatNutPocket" and self.sub_steps < 50:
                 centre_ok = xy_seat_err < 0.0012 and ori_err < 0.10
-            elif sname == "PlaceWasherOnBore" and not lyap_stalled:
+            elif sname == "PlaceWasherOnBore" and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.0012
-            elif sname == "InsertBoltBore" and not lyap_stalled:
+            elif sname == "InsertBoltBore" and self.sub_steps < 80:
                 centre_ok = xy_seat_err < 0.0015 and ori_err < 0.09
-            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray") and not lyap_stalled:
+            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
-            # Real-time Lyapunov contact-jam escape on InsertBoltBore: as soon as descent stalls above the bore rim
-            # (`lyap_stalled` and `z > z_goal + 14 mm`), lift & shift spiral phase instead of dumping on top of fixture!
-            if lyap_stalled and sname == "InsertBoltBore" and float(tcp_pos[2]) > z_goal_w + 0.014 and self.insert_jams_for_op < 3:
+            # True impedance contact-jam escape on InsertBoltBore: ONLY when actually near the fixture top
+            # (`tcp_meas[2] < ref_p[2] + 0.095`) AND physically jammed (`lyap_jammed`) above bore bottom!
+            if (
+                lyap_jammed
+                and sname == "InsertBoltBore"
+                and (z_goal_w + 0.014 < float(tcp_meas[2]) < float(ref_p[2]) + 0.095)
+                and self.insert_jams_for_op < 3
+            ):
                 self.insert_jams_for_op += 1
                 ang_j = (math.pi * 0.65) * float(self.insert_jams_for_op)
                 rad_j = 0.0025 + 0.0015 * float(self.insert_jams_for_op)
                 self.resample_offset = np.array([rad_j * math.cos(ang_j), rad_j * math.sin(ang_j), 0.0], dtype=np.float64)
                 self.subphase, self.sub_steps, self.spiral_tick = "PRE_APPROACH", 0, 0
                 self.lyap.reset()
-                print(f"[symskill] Lyapunov stall detected above bore rim (z={tcp_pos[2]:.3f} > {z_goal_w:.3f}); compliant lift & spiral shift ({rad_j*1000:.1f}mm)!", flush=True)
-                return self._emit_safe_chunk(q_cur, np.array([ref_p[0], ref_p[1], float(tcp_pos[2]) + 0.038]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.25, False, False)
+                print(f"[symskill] impedance contact-jam at bore rim (z={tcp_meas[2]:.3f} > {z_goal_w:.3f}); compliant lift & spiral ({rad_j*1000:.1f}mm)!", flush=True)
+                return self._emit_safe_chunk(q_cur, np.array([ref_p[0], ref_p[1], float(tcp_meas[2]) + 0.038]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.25, False, False)
 
-            # Transition to HOLD_GRIP when converged OR when Lyapunov energy has genuinely settled near contact!
-            settled_near_contact = lyap_stalled and (pos_err < (0.018 if is_pick else 0.025))
-            if (pos_err < tol_pos and centre_ok) or settled_near_contact or (lyap_stalled and self.sub_steps > 70):
+            # Transition to HOLD_GRIP ONLY when truly converged OR physically settled right at the seat (< 5 mm)!
+            settled_at_seat = lyap_settled and (pos_err < max(tol_pos * 1.6, 0.0050))
+            stalled_safety = lyap_settled and self.sub_steps > (105 if sname in ("InsertBoltBore", "ThreadWasherOnBolt") else 72)
+            if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety:
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
                 self.lyap.reset()
 
@@ -1784,7 +1789,8 @@ class SymSkillEpisodeExecutor:
                     goal_l = decode_rgb(obs["goal"]["left"]) if "left" in obs.get("goal", {}) else None
                     fx, fy, fyaw = self.fixture_pose
                     cands = detect_source_parts(
-                        cur_r, goal_r, fx, fy, fyaw, cur_left=cur_l, goal_left=goal_l, robot_q=q_meas
+                        cur_r, goal_r, fx, fy, fyaw,
+                        cur_left=cur_l, goal_left=goal_l, robot_q=q_meas, exclude_fixture_3d=True,
                     )
                     still = [
                         c for c in cands

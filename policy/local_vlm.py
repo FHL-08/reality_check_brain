@@ -426,6 +426,8 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
         wsid = "bore_m30" if any(k in seg for k in ("largest", "big", "m30")) else ("bore_m24" if any(k in seg for k in ("medium", "m24")) else "bore_m16")
         mentions.append((m_wh.start(), wsid, "washer_on_hole"))
 
+    has_pocket_word = bool(re.search(r"\b(?:pocket|hex|hexagonal)\b", inst_dest))
+    has_bore_word = bool(re.search(r"\b(?:hole|bore)\b", inst_dest))
     patterns: list[tuple[str, str, str]] = [
         (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m36", "hex_pocket"),
         (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nut|pocket)\b", "hex_m24", "hex_pocket"),
@@ -438,6 +440,10 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
     seen_pairs: set[tuple[str, str]] = {(s, k) for _, s, k in mentions}
     has_wh = any(k == "washer_on_hole" for _, _, k in mentions)
     for pat, sid, kind in patterns:
+        if kind == "hex_pocket" and not has_pocket_word:
+            continue
+        if kind == "hole_vertical" and not has_bore_word:
+            continue
         if has_wh and kind == "hole_vertical" and "bolt" not in inst_dest:
             continue
         m = re.search(pat, inst_dest)

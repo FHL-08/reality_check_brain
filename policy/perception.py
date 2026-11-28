@@ -695,33 +695,34 @@ def _triangulate_two_rays(
 def robot_arm_image_mask(
     view: str,
     q: np.ndarray,
-    margin_m: float = 0.036,
+    margin_m: float = 0.052,
 ) -> np.ndarray:
-    """Exact 3D kinematic self-occlusion mask of the UR12e arm + 2F-140 gripper in `right` or `left` camera!
-
-    Projects every link capsule (`ur12e_fk_chain_world(q)`) with exact perspective pixel radius so real-time
-    mid-episode perception NEVER mistakes our own silver forearm, wrist, or gripper for a fastener on the table.
-    """
-    from policy.kinematics_safety import ur12e_fk_chain_world
+    """Exact 3D kinematic self-occlusion mask of the UR12e arm + wrist camera bracket + 2F-140 gripper."""
+    from policy.kinematics_safety import WRIST_CAM_POS, ur12e_fk_chain_world
 
     mask = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
     frames, _, _ = ur12e_fk_chain_world(q)
+    p0 = frames["base_link_inertia"][0]
     p1 = frames["upper_arm_link"][0]
     p2 = frames["forearm_link"][0]
     p3 = frames["wrist_1_link"][0]
     p4 = frames["wrist_2_link"][0]
     p5, R5 = frames["tool0"]
+    _, R_grip = frames["gripper_link"]
     z_t = R5[:, 2]
     p_g1 = p5 + 0.145 * z_t
-    p_g2 = p5 + 0.268 * z_t
+    p_g2 = p5 + 0.275 * z_t
+    p_wcam = p5 + R_grip @ WRIST_CAM_POS
 
     segments: tuple[tuple[np.ndarray, np.ndarray, float], ...] = (
-        (p1, p2, 0.075),
-        (p2, p3, 0.065),
-        (p3, p4, 0.062),
-        (p4, p5, 0.060),
-        (p5, p_g1, 0.072),
-        (p_g1, p_g2, 0.062),
+        (p0, p1, 0.095),
+        (p1, p2, 0.080),
+        (p2, p3, 0.070),
+        (p3, p4, 0.068),
+        (p4, p5, 0.065),
+        (p5, p_wcam, 0.055),
+        (p5, p_g1, 0.075),
+        (p_g1, p_g2, 0.068),
     )
     p_cam, R_cam, fovy = cam_pose_and_fovy(view)
     fy = (CAM_H / 2.0) / math.tan(math.radians(fovy) / 2.0)
@@ -735,10 +736,39 @@ def robot_arm_image_mask(
         for (u, v), d in zip(uvs, depths):
             if d <= 0.08:
                 continue
-            r_px = int(min(140, max(6, round(r_tot * fy / float(d)))))
+            r_px = int(min(160, max(6, round(r_tot * fy / float(d)))))
             ui, vi = int(round(float(u))), int(round(float(v)))
             if -r_px <= ui < CAM_W + r_px and -r_px <= vi < CAM_H + r_px:
                 cv2.circle(mask, (ui, vi), r_px, 255, -1)
+    return mask > 0
+
+
+def fixture_3d_image_mask(
+    view: str,
+    fixture_pose: tuple[float, float, float],
+    z_top: float = 0.185,
+) -> np.ndarray:
+    """Exact 3D projective silhouette mask of the fixture + seated-parts volume (`z in [0, z_top]`).
+
+    Prevents newly seated bolts/nuts/washers on top of the fixture (`z=0.115..0.175`) from projecting
+    onto the tabletop plane `z=0.015` behind the fixture and being mistaken for dropped tabletop parts!
+    """
+    fx, fy, fyaw = fixture_pose
+    c, s = math.cos(fyaw), math.sin(fyaw)
+    corners = []
+    for lx in (-0.128, 0.136):
+        for ly in (-0.126, 0.126):
+            for lz in (0.0, z_top):
+                wx = fx + c * lx - s * ly
+                wy = fy + s * lx + c * ly
+                corners.append([wx, wy, lz])
+    pts_w = np.asarray(corners, dtype=np.float64)
+    p_cam, R_cam, fovy = cam_pose_and_fovy(view)
+    uv = project_world_to_cam(pts_w, p_cam, R_cam, fovy)
+    hull = cv2.convexHull(np.round(uv).astype(np.int32).reshape(-1, 1, 2))
+    mask = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+    mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
     return mask > 0
 
 
@@ -752,11 +782,14 @@ def detect_source_parts(
     goal_left: np.ndarray | None = None,
     depth_est: OfflineDepthEstimator | None = None,
     robot_q: np.ndarray | None = None,
+    exclude_fixture_3d: bool = False,
 ) -> list[DetectedCandidate]:
     """Detect ALL moving source parts `[1]..[K]` across `right` + `left` using CIE-Lab ΔE + 3D multi-view consistency."""
     table_r = tabletop_mask_for_view("right") > 0
     if robot_q is not None:
         table_r = table_r & (~robot_arm_image_mask("right", robot_q))
+    if exclude_fixture_3d:
+        table_r = table_r & (~fixture_3d_image_mask("right", (fx, fy, fyaw)))
     de_r = _lab_delta_e(cur_right, goal_right)
     hsv_cur = cv2.cvtColor(cur_right, cv2.COLOR_RGB2HSV)
     hsv_goal = cv2.cvtColor(goal_right, cv2.COLOR_RGB2HSV)
@@ -784,6 +817,8 @@ def detect_source_parts(
         table_l = tabletop_mask_for_view("left") > 0
         if robot_q is not None:
             table_l = table_l & (~robot_arm_image_mask("left", robot_q))
+        if exclude_fixture_3d:
+            table_l = table_l & (~fixture_3d_image_mask("left", (fx, fy, fyaw)))
         de_l = _lab_delta_e(cur_left, goal_left)
         hsv_lc = cv2.cvtColor(cur_left, cv2.COLOR_RGB2HSV)
         hsv_lg = cv2.cvtColor(goal_left, cv2.COLOR_RGB2HSV)
