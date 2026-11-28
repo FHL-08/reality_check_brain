@@ -15,6 +15,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+policy = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "transformers>=4.50",
+    "accelerate>=1.0",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.28",
+    "mujoco>=3.2",
+]
 modal = [
     "modal>=1.0",
 ]

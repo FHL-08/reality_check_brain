@@ -1,1008 +1,480 @@
 {
-  "policy": "submission/policy/reality_check_policy.py:RealityCheckPolicy",
-  "offline_load_seconds": 0.132,
-  "public_0_5": {
-    "bolt_to_tray": {
-      "passes": 6,
-      "total": 6,
-      "pass_rate": 1.0,
-      "mean_score": 106.82,
-      "mean_doneness": 1.0,
-      "mean_quality": 1.0,
-      "runs": [
-        {
-          "seed": 0,
-          "success": true,
-          "steps": 122,
-          "score": 107.98,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 215.9,
-          "total_act_s": 0.51,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 36.157110754374834,
-              "momentum_kg_m_s": 12.169717847603248,
-              "power_w": 63.13285465592086
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.03621,
-              "distance_mm": 36.21,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 1,
-          "success": true,
-          "steps": 117,
-          "score": 108.58,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 60.1,
-          "total_act_s": 0.32,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 21.895502460674543,
-              "momentum_kg_m_s": 6.1441615597388015,
-              "power_w": 52.98491964904963
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 2,
-          "success": true,
-          "steps": 154,
-          "score": 104.62,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 80.8,
-          "total_act_s": 0.45,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 34.78760009502592,
-              "momentum_kg_m_s": 6.2632130066547,
-              "power_w": 54.111029601861574
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 3,
-          "success": true,
-          "steps": 127,
-          "score": 107.4,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 70.3,
-          "total_act_s": 0.41,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 22.118779200561562,
-              "momentum_kg_m_s": 6.1650795643231175,
-              "power_w": 53.422466424170715
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 4,
-          "success": true,
-          "steps": 161,
-          "score": 103.98,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 64.0,
-          "total_act_s": 0.41,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 24.653873045599273,
-              "momentum_kg_m_s": 6.234836896597669,
-              "power_w": 55.13171412856396
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 5,
-          "success": true,
-          "steps": 119,
-          "score": 108.34,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 61.5,
-          "total_act_s": 0.33,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 18.62657963608327,
-              "momentum_kg_m_s": 6.045731660306555,
-              "power_w": 53.133150505478696
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        }
-      ]
-    },
-    "bolt_and_nut_to_fixture": {
-      "passes": 6,
-      "total": 6,
-      "pass_rate": 1.0,
-      "mean_score": 79.45,
-      "mean_doneness": 1.0,
-      "mean_quality": 0.4684,
-      "runs": [
-        {
-          "seed": 0,
-          "success": true,
-          "steps": 304,
-          "score": 84.95,
-          "doneness": 1.0,
-          "quality": 0.6025,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 61.3,
-          "total_act_s": 0.83,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 62.48038524841841,
-              "momentum_kg_m_s": 10.377097824685487,
-              "power_w": 113.28188994054888
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00059,
-              "distance_mm": 0.59,
-              "quality": 0.851,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00192,
-              "distance_mm": 1.92,
-              "quality": 0.6038,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 1,
-          "success": true,
-          "steps": 664,
-          "score": 75.15,
-          "doneness": 1.0,
-          "quality": 0.3802,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 63.1,
-          "total_act_s": 1.6,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 74.98746800960149,
-              "momentum_kg_m_s": 11.572100273750902,
-              "power_w": 142.81913031693227
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0007,
-              "distance_mm": 0.7,
-              "quality": 0.7499,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0025,
-              "distance_mm": 2.5,
-              "quality": 0.3802,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 2,
-          "success": true,
-          "steps": 860,
-          "score": 73.46,
-          "doneness": 1.0,
-          "quality": 0.3525,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 72.4,
-          "total_act_s": 2.11,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 277.25605849765117,
-              "momentum_kg_m_s": 9.73473683444157,
-              "power_w": 266.46818024521366
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00092,
-              "distance_mm": 0.92,
-              "quality": 0.5667,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00257,
-              "distance_mm": 2.57,
-              "quality": 0.3525,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 3,
-          "success": true,
-          "steps": 422,
-          "score": 79.73,
-          "doneness": 1.0,
-          "quality": 0.4848,
-          "quality_limit": "bolt_m16x50 position",
-          "step0_ms": 66.4,
-          "total_act_s": 1.0,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 61.036136273222986,
-              "momentum_kg_m_s": 11.807734937886542,
-              "power_w": 195.48703359294743
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00101,
-              "distance_mm": 1.01,
-              "quality": 0.4849,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00178,
-              "distance_mm": 1.78,
-              "quality": 0.6551,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 4,
-          "success": true,
-          "steps": 331,
-          "score": 86.92,
-          "doneness": 1.0,
-          "quality": 0.7174,
-          "quality_limit": "bolt_m16x50 position",
-          "step0_ms": 67.7,
-          "total_act_s": 0.81,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 48.33052824833105,
-              "momentum_kg_m_s": 11.521510492934668,
-              "power_w": 114.6912361714327
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00074,
-              "distance_mm": 0.74,
-              "quality": 0.7175,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00074,
-              "distance_mm": 0.74,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 5,
-          "success": true,
-          "steps": 324,
-          "score": 76.52,
-          "doneness": 1.0,
-          "quality": 0.2731,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 71.2,
-          "total_act_s": 0.84,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 46.21639067112918,
-              "momentum_kg_m_s": 11.825523961269491,
-              "power_w": 124.94802308567819
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0007,
-              "distance_mm": 0.7,
-              "quality": 0.7507,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00265,
-              "distance_mm": 2.65,
-              "quality": 0.3256,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        }
-      ]
-    }
+  "no_vlm_24": {
+    "load_s": 1.53,
+    "rows": [
+      {
+        "task": "bolt_to_tray",
+        "seed": 0,
+        "success": true,
+        "score": 98.65,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 233,
+        "act_s": 0.91,
+        "fmax_n": 110.7,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 1,
+        "success": true,
+        "score": 106.1,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 139,
+        "act_s": 0.37,
+        "fmax_n": 21.9,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 2,
+        "success": true,
+        "score": 102.78,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 175,
+        "act_s": 0.44,
+        "fmax_n": 32.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 3,
+        "success": true,
+        "score": 105.1,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 149,
+        "act_s": 0.42,
+        "fmax_n": 22.2,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 4,
+        "success": true,
+        "score": 101.82,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 187,
+        "act_s": 0.45,
+        "fmax_n": 24.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 5,
+        "success": true,
+        "score": 105.89,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 141,
+        "act_s": 0.36,
+        "fmax_n": 21.8,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 6,
+        "success": true,
+        "score": 103.28,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 169,
+        "act_s": 0.44,
+        "fmax_n": 41.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 7,
+        "success": true,
+        "score": 106.1,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 139,
+        "act_s": 0.38,
+        "fmax_n": 22.0,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 8,
+        "success": true,
+        "score": 103.62,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 165,
+        "act_s": 0.43,
+        "fmax_n": 40.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 9,
+        "success": true,
+        "score": 105.49,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 145,
+        "act_s": 0.38,
+        "fmax_n": 20.8,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 10,
+        "success": true,
+        "score": 98.65,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 233,
+        "act_s": 0.67,
+        "fmax_n": 41.9,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 11,
+        "success": true,
+        "score": 93.07,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 343,
+        "act_s": 0.77,
+        "fmax_n": 45.9,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 0,
+        "success": true,
+        "score": 90.3,
+        "doneness": 1.0,
+        "quality": 0.901,
+        "steps": 356,
+        "act_s": 0.96,
+        "fmax_n": 60.8,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 1,
+        "success": true,
+        "score": 76.31,
+        "doneness": 1.0,
+        "quality": 0.477,
+        "steps": 678,
+        "act_s": 1.57,
+        "fmax_n": 60.7,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 2,
+        "success": true,
+        "score": 74.02,
+        "doneness": 1.0,
+        "quality": 0.256,
+        "steps": 572,
+        "act_s": 1.33,
+        "fmax_n": 55.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 3,
+        "success": true,
+        "score": 80.42,
+        "doneness": 1.0,
+        "quality": 0.581,
+        "steps": 490,
+        "act_s": 1.16,
+        "fmax_n": 26.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 4,
+        "success": true,
+        "score": 88.91,
+        "doneness": 1.0,
+        "quality": 0.897,
+        "steps": 394,
+        "act_s": 1.06,
+        "fmax_n": 36.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 5,
+        "success": true,
+        "score": 87.34,
+        "doneness": 1.0,
+        "quality": 0.808,
+        "steps": 383,
+        "act_s": 0.96,
+        "fmax_n": 26.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 6,
+        "success": false,
+        "score": 1.03,
+        "doneness": 0.241,
+        "quality": 0.0,
+        "steps": 1200,
+        "act_s": 0.56,
+        "fmax_n": 43.3,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 7,
+        "success": true,
+        "score": 80.48,
+        "doneness": 1.0,
+        "quality": 0.492,
+        "steps": 388,
+        "act_s": 1.0,
+        "fmax_n": 48.2,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 8,
+        "success": true,
+        "score": 79.08,
+        "doneness": 1.0,
+        "quality": 0.541,
+        "steps": 530,
+        "act_s": 1.31,
+        "fmax_n": 46.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 9,
+        "success": true,
+        "score": 84.26,
+        "doneness": 1.0,
+        "quality": 0.677,
+        "steps": 394,
+        "act_s": 0.88,
+        "fmax_n": 39.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 10,
+        "success": true,
+        "score": 77.75,
+        "doneness": 1.0,
+        "quality": 0.504,
+        "steps": 584,
+        "act_s": 1.34,
+        "fmax_n": 62.7,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 11,
+        "success": false,
+        "score": 9.44,
+        "doneness": 0.952,
+        "quality": 0.0,
+        "steps": 1200,
+        "act_s": 0.94,
+        "fmax_n": 49.6,
+        "clamps": 0,
+        "pstop": null
+      }
+    ]
   },
-  "heldout_6_11": {
-    "bolt_to_tray": {
-      "passes": 6,
-      "total": 6,
-      "pass_rate": 1.0,
-      "mean_score": 107.17,
-      "mean_doneness": 1.0,
-      "mean_quality": 1.0,
-      "runs": [
-        {
-          "seed": 6,
-          "success": true,
-          "steps": 149,
-          "score": 105.1,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 62.5,
-          "total_act_s": 0.49,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 42.38206696471012,
-              "momentum_kg_m_s": 6.156533602278257,
-              "power_w": 51.50209297417241
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.03632,
-              "distance_mm": 36.32,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 7,
-          "success": true,
-          "steps": 119,
-          "score": 108.34,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 59.9,
-          "total_act_s": 0.33,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 22.743514883703217,
-              "momentum_kg_m_s": 6.052190755903625,
-              "power_w": 51.04394510667928
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 8,
-          "success": true,
-          "steps": 145,
-          "score": 105.49,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 60.6,
-          "total_act_s": 0.44,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 41.363675423885766,
-              "momentum_kg_m_s": 6.422525925517711,
-              "power_w": 58.33687593289022
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.03632,
-              "distance_mm": 36.32,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 9,
-          "success": true,
-          "steps": 123,
-          "score": 107.86,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 59.3,
-          "total_act_s": 0.32,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 18.746573537248654,
-              "momentum_kg_m_s": 6.1490080721225775,
-              "power_w": 54.287640288984434
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 10,
-          "success": true,
-          "steps": 121,
-          "score": 108.1,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 65.4,
-          "total_act_s": 0.36,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 24.344440311393377,
-              "momentum_kg_m_s": 11.448508198835816,
-              "power_w": 64.54348513680571
-            }
-          },
-          "goals": [
-            {
-              "object": "bolt",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.03731,
-              "distance_mm": 37.31,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        },
-        {
-          "seed": 11,
-          "success": true,
-          "steps": 121,
-          "score": 108.1,
-          "doneness": 1.0,
-          "quality": 1.0,
-          "quality_limit": null,
-          "step0_ms": 63.9,
-          "total_act_s": 0.36,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 21.968437672167582,
-              "momentum_kg_m_s": 6.217010881613123,
-              "power_w": 54.888322329228615
-            }
-          },
-          "goals": [
-            {
-              "object": "washer",
-              "target": "tray",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0,
-              "distance_mm": 0.0,
-              "quality": 1.0,
-              "quality_limit": null
-            }
-          ]
-        }
-      ]
-    },
-    "bolt_and_nut_to_fixture": {
-      "passes": 5,
-      "total": 6,
-      "pass_rate": 0.8333,
-      "mean_score": 67.15,
-      "mean_doneness": 0.9167,
-      "mean_quality": 0.41,
-      "runs": [
-        {
-          "seed": 6,
-          "success": true,
-          "steps": 652,
-          "score": 77.84,
-          "doneness": 1.0,
-          "quality": 0.5683,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 59.5,
-          "total_act_s": 1.48,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 65.29883936764078,
-              "momentum_kg_m_s": 12.31262172193218,
-              "power_w": 135.61018626758678
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.0004,
-              "distance_mm": 0.4,
-              "quality": 1.0,
-              "quality_limit": null
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.002,
-              "distance_mm": 2.0,
-              "quality": 0.5697,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 7,
-          "success": true,
-          "steps": 342,
-          "score": 79.52,
-          "doneness": 1.0,
-          "quality": 0.4119,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 61.3,
-          "total_act_s": 0.92,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 58.85476095621939,
-              "momentum_kg_m_s": 9.806157389632912,
-              "power_w": 122.09741732372
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00061,
-              "distance_mm": 0.61,
-              "quality": 0.8281,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00242,
-              "distance_mm": 2.42,
-              "quality": 0.4126,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 8,
-          "success": false,
-          "steps": 492,
-          "score": 7.5,
-          "doneness": 0.5,
-          "quality": 0.0,
-          "quality_limit": null,
-          "step0_ms": 60.4,
-          "total_act_s": 1.13,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 106.18225890768785,
-              "momentum_kg_m_s": 11.422715322134703,
-              "power_w": 76.45661414087215
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 0.0,
-              "met": false,
-              "distance_m": 0.16252,
-              "distance_mm": 162.52,
-              "quality": 0.0,
-              "quality_limit": null
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00229,
-              "distance_mm": 2.29,
-              "quality": 0.4609,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 9,
-          "success": true,
-          "steps": 348,
-          "score": 78.81,
-          "doneness": 1.0,
-          "quality": 0.3854,
-          "quality_limit": "bolt_m16x50 position",
-          "step0_ms": 63.3,
-          "total_act_s": 0.87,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 55.82269525570739,
-              "momentum_kg_m_s": 8.20709146645262,
-              "power_w": 121.03245071752644
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00105,
-              "distance_mm": 1.05,
-              "quality": 0.4606,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00222,
-              "distance_mm": 2.22,
-              "quality": 0.4869,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 10,
-          "success": true,
-          "steps": 574,
-          "score": 82.83,
-          "doneness": 1.0,
-          "quality": 0.8206,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 68.9,
-          "total_act_s": 1.38,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 199.7860697871194,
-              "momentum_kg_m_s": 9.16359719396492,
-              "power_w": 230.15326751319444
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00048,
-              "distance_mm": 0.48,
-              "quality": 0.9308,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00134,
-              "distance_mm": 1.34,
-              "quality": 0.8218,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        },
-        {
-          "seed": 11,
-          "success": true,
-          "steps": 336,
-          "score": 76.4,
-          "doneness": 1.0,
-          "quality": 0.2738,
-          "quality_limit": "nut_m30 position",
-          "step0_ms": 61.2,
-          "total_act_s": 0.79,
-          "safety_clamps": {
-            "speed_scaled": {
-              "tcp_speed": 0,
-              "elbow_speed": 0,
-              "joint_clamp": 0
-            },
-            "safety_peaks": {
-              "tcp_force_n": 52.59059705664392,
-              "momentum_kg_m_s": 11.887350529335874,
-              "power_w": 118.96735718192863
-            }
-          },
-          "goals": [
-            {
-              "object": "small_bolt",
-              "target": "bore_m16",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00101,
-              "distance_mm": 1.01,
-              "quality": 0.491,
-              "quality_limit": "bolt_m16x50 position"
-            },
-            {
-              "object": "nut",
-              "target": "hex_m30",
-              "doneness": 1.0,
-              "met": true,
-              "distance_m": 0.00276,
-              "distance_mm": 2.76,
-              "quality": 0.2835,
-              "quality_limit": "nut_m30 position"
-            }
-          ]
-        }
-      ]
-    }
+  "with_vlm_12": {
+    "load_s": 1.12,
+    "rows": [
+      {
+        "task": "bolt_to_tray",
+        "seed": 0,
+        "success": true,
+        "score": 98.65,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 233,
+        "act_s": 28.15,
+        "fmax_n": 110.7,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 1,
+        "success": true,
+        "score": 106.1,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 139,
+        "act_s": 32.52,
+        "fmax_n": 21.9,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 2,
+        "success": true,
+        "score": 102.78,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 175,
+        "act_s": 32.57,
+        "fmax_n": 32.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 3,
+        "success": true,
+        "score": 105.1,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 149,
+        "act_s": 27.6,
+        "fmax_n": 22.2,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 4,
+        "success": true,
+        "score": 101.82,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 187,
+        "act_s": 32.53,
+        "fmax_n": 24.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_to_tray",
+        "seed": 5,
+        "success": true,
+        "score": 105.89,
+        "doneness": 1.0,
+        "quality": 1.0,
+        "steps": 141,
+        "act_s": 32.56,
+        "fmax_n": 21.8,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 0,
+        "success": true,
+        "score": 90.3,
+        "doneness": 1.0,
+        "quality": 0.901,
+        "steps": 356,
+        "act_s": 58.18,
+        "fmax_n": 60.8,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 1,
+        "success": true,
+        "score": 76.31,
+        "doneness": 1.0,
+        "quality": 0.477,
+        "steps": 678,
+        "act_s": 58.85,
+        "fmax_n": 60.7,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 2,
+        "success": true,
+        "score": 73.76,
+        "doneness": 1.0,
+        "quality": 0.236,
+        "steps": 564,
+        "act_s": 58.62,
+        "fmax_n": 55.1,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 3,
+        "success": true,
+        "score": 75.96,
+        "doneness": 1.0,
+        "quality": 0.329,
+        "steps": 484,
+        "act_s": 58.41,
+        "fmax_n": 26.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 4,
+        "success": true,
+        "score": 88.91,
+        "doneness": 1.0,
+        "quality": 0.897,
+        "steps": 394,
+        "act_s": 58.17,
+        "fmax_n": 36.4,
+        "clamps": 0,
+        "pstop": null
+      },
+      {
+        "task": "bolt_and_nut_to_fixture",
+        "seed": 5,
+        "success": true,
+        "score": 75.3,
+        "doneness": 1.0,
+        "quality": 0.251,
+        "steps": 392,
+        "act_s": 58.13,
+        "fmax_n": 3.0,
+        "clamps": 0,
+        "pstop": null
+      }
+    ]
   }
 }
