@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 HF_REPO="azarath-faisal/reality-check-brain-weights"
-HF_REV="e24793ca654dcdf438e7cbb9663d5508fd64081e"
+HF_REV="8241484dc63134940610f8f1aa59c95c864ca595"
 WEIGHTS_DIR="${RC_WEIGHTS_DIR:-$REPO_ROOT/out/submission_weights}"
 PACK_ZIP=""
 SKIP_VLM=0

@@ -160,16 +160,20 @@ class DetectedCandidate:
     area_px: int
     aspect: float
     is_tall: bool
-    est_kind: str  # "bolt" | "nut_or_washer" | "unknown"
+    est_kind: str  # "bolt" | "nut_or_washer" | "washer" | "nut" | "unknown"
     dist_to_fixture: float
     source_views: str = "right"
     from_seat_id: str | None = None  # non-None when part starts seated inside a fixture seat (unseat/move task!)
+    est_size_m: float = 0.055  # perspective-corrected physical length/diameter estimate (meters)
+    dist_to_tray: float = 0.35  # 3D distance to tray center (`nearest:<part>:tray`)
+    dist_to_robot: float = 0.70  # 3D distance to robot base (`nearest:<part>:robot`)
+    est_height_m: float = 0.018  # 3D multi-view (left+right) stereo-triangulated top height above tabletop (meters)
 
 
 @dataclass
 class GoalSeatEvidence:
     seat_id: str
-    kind: str  # "tray" | "hole_vertical" | "hex_pocket" | "custom_surface"
+    kind: str  # "tray" | "hole_vertical" | "hex_pocket" | "washer_on_bolt" | "custom_surface"
     score: float
     blocker_score: float
     world_pos: np.ndarray
@@ -204,9 +208,9 @@ def fit_fixture_from_wrist(wrist_rgb: np.ndarray, q: np.ndarray) -> tuple[float,
 
     def _loss_roi(params: np.ndarray, cyan_roi: np.ndarray, x0: int, y0: int, rw: int, rh: int, fw: int, fh: int) -> float:
         fx, fy, fyaw = float(params[0]), float(params[1]), float(params[2])
-        if abs(fx - FIXTURE_NOMINAL_XY[0]) > 0.12 or abs(fy - FIXTURE_NOMINAL_XY[1]) > 0.12:
+        if abs(fx - FIXTURE_NOMINAL_XY[0]) > 0.20 or abs(fy - FIXTURE_NOMINAL_XY[1]) > 0.20:
             return 1.0
-        if abs(fyaw - FIXTURE_NOMINAL_YAW) > 0.55:
+        if abs(fyaw - FIXTURE_NOMINAL_YAW) > 1.15:
             return 1.0
         Rz = rz(fyaw)
         t = np.array([fx, fy, 0.0], dtype=np.float64)
@@ -224,9 +228,9 @@ def fit_fixture_from_wrist(wrist_rgb: np.ndarray, q: np.ndarray) -> tuple[float,
 
     best_l = 1.0
     best_x = np.array([FIXTURE_NOMINAL_XY[0], FIXTURE_NOMINAL_XY[1], FIXTURE_NOMINAL_YAW], dtype=np.float64)
-    for dfx in (-0.045, -0.015, 0.015, 0.045):
-        for dfy in (-0.045, -0.015, 0.015, 0.045):
-            for dy in (-0.24, 0.0, 0.24):
+    for dfx in (-0.06, -0.02, 0.02, 0.06):
+        for dfy in (-0.06, -0.02, 0.02, 0.06):
+            for dy in (-0.72, -0.36, 0.0, 0.36, 0.72):
                 cand = np.array([FIXTURE_NOMINAL_XY[0] + dfx, FIXTURE_NOMINAL_XY[1] + dfy, FIXTURE_NOMINAL_YAW + dy])
                 lv = _loss_roi(cand, cyan_s_roi, sx0, sy0, sw, sh, 320, 180)
                 if lv < best_l:
@@ -290,11 +294,11 @@ def _is_cyan_mask(hsv: np.ndarray) -> np.ndarray:
 
 
 def _part_pixel_mask(hsv: np.ndarray, v_min: int = 74) -> np.ndarray:
-    """Boolean mask for PLA / aluminum / stainless steel / brass fasteners (rejects cyan fixture & dark wood)."""
+    """Boolean mask for grey PLA, steel, and brass fasteners (rejects cyan fixture & warm wood)."""
     is_cyan = _is_cyan_mask(hsv)
-    is_grey_metal = (hsv[:, :, 1] < 72) & (hsv[:, :, 2] > v_min)
+    is_grey_pla = (hsv[:, :, 1] < 72) & (hsv[:, :, 2] > v_min)
     is_brass = (hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 95) & (hsv[:, :, 2] >= 85)
-    return (~is_cyan) & (is_grey_metal | is_brass)
+    return (~is_cyan) & (is_grey_pla | is_brass)
 
 
 def _lab_delta_e(rgb_a: np.ndarray, rgb_b: np.ndarray) -> np.ndarray:
@@ -438,7 +442,7 @@ def detect_goal_seats_from_images(
     blockers: list[GoalSeatEvidence] = []
     for sid in ALL_SEAT_IDS:
         sc = seat_scores[sid]
-        if sc >= 0.70:
+        if sc >= 0.62:
             goal_seats.append(
                 GoalSeatEvidence(
                     seat_id=sid,
@@ -452,24 +456,28 @@ def detect_goal_seats_from_images(
                 blockers.append(goal_seats[-1])
     goal_seats.sort(key=lambda e: e.score, reverse=True)
 
-    # Generalized fallback for non-fixture tabletop destinations (e.g. hidden tasks placing a part onto a table zone):
-    # If NO fixture seat changed strongly (`max score < 1.0`), find the strongest 3D-consistent new object on tabletop!
+    # Generalized detector for non-fixture tabletop destinations (including `washer_on_bolt` on a static standing bolt!):
+    # Triggered when NO fixture seat changed strongly (`max score < 1.0`).
     if (not goal_seats or goal_seats[0].score < 1.0) and has_left and chg_l is not None:
         table_r = tabletop_mask_for_view("right") > 0
-        part_gr = (~_is_cyan_mask(hsv_gr)) & _part_pixel_mask(hsv_gr, v_min=78) & (hsv_gr[:, :, 2].astype(np.int16) > hsv_cr[:, :, 2].astype(np.int16) + 14)
-        dest_tbl = (table_r & chg_r & part_gr).astype(np.uint8) * 255
+        part_gr = (~_is_cyan_mask(hsv_gr)) & _part_pixel_mask(hsv_gr, v_min=58)
+        part_cr = (~_is_cyan_mask(hsv_cr)) & _part_pixel_mask(hsv_cr, v_min=58)
+        # Destination pixels appear in `goal_r` (not merely vanishing source parts where cur_v >> goal_v)
+        not_vanished = hsv_gr[:, :, 2].astype(np.int16) >= hsv_cr[:, :, 2].astype(np.int16) - 10
+        dest_tbl = (table_r & (de_r > 13.0) & part_gr & not_vanished).astype(np.uint8) * 255
         dest_tbl[:95, :] = 0
         dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         nl_d, _, st_d, cen_d = cv2.connectedComponentsWithStats(dest_tbl, connectivity=8)
         Rz_t = Rz.T
-        best_custom: tuple[float, np.ndarray] | None = None
+        best_custom: tuple[float, np.ndarray, str] | None = None
         for lbl in range(1, nl_d):
             area = int(st_d[lbl, cv2.CC_STAT_AREA])
-            if area < 180 or area > 20000:
+            if area < 22 or area > 20000:
                 continue
-            o_r, r_r = cam_ray_world("right", float(cen_d[lbl, 0]), float(cen_d[lbl, 1]))
-            pt = intersect_plane_z(o_r, r_r, 0.015)
+            cu, cv_i = float(cen_d[lbl, 0]), float(cen_d[lbl, 1])
+            o_r, r_r = cam_ray_world("right", cu, cv_i)
+            pt = intersect_plane_z(o_r, r_r, 0.018)
             if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.52 <= float(pt[1]) <= 0.34):
                 continue
             loc = Rz_t @ (pt - t_fix)
@@ -477,17 +485,56 @@ def detect_goal_seats_from_images(
                 continue
             uv_l = project_world_to_cam(pt[None, :], p_l, R_l, fovy_l)[0]
             ul, vl = int(round(float(uv_l[0]))), int(round(float(uv_l[1])))
+            hl = 0
             if 10 <= ul < CAM_W - 10 and 10 <= vl < CAM_H - 10:
-                hl = int(chg_l[max(0, vl - 42) : min(CAM_H, vl + 43), max(0, ul - 42) : min(CAM_W, ul + 43)].sum())
-                if hl >= 35:
-                    sc = float(area) / 200.0
-                    if best_custom is None or sc > best_custom[0]:
-                        best_custom = (sc, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64))
+                hl = int(chg_l[max(0, vl - 48) : min(CAM_H, vl + 49), max(0, ul - 48) : min(CAM_W, ul + 49)].sum())
+            ui_i, vi_i = int(round(cu)), int(round(cv_i))
+            col_mask = (part_cr & part_gr)[max(0, vi_i - 72) : max(0, vi_i - 6), max(0, ui_i - 16) : min(CAM_W, ui_i + 17)]
+            has_standing_shank = bool(col_mask.size > 0 and int(col_mask.any(axis=1).sum()) >= 18)
+            if hl >= 14 or (has_standing_shank and area >= 22):
+                t_kind = "washer_on_bolt" if has_standing_shank else "tray"
+                sc = float(area) / 140.0 + (2.5 if has_standing_shank else 0.0)
+                if best_custom is None or sc > best_custom[0]:
+                    best_custom = (sc, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64), t_kind)
+
+        # Fallback: detect a persistent static standing bolt on tabletop whose base changed in `goal` (`h3` washer-on-bolt!)
+        if best_custom is None or best_custom[2] != "washer_on_bolt":
+            static_parts = (table_r & part_cr & part_gr).astype(np.uint8) * 255
+            static_parts[:85, :] = 0
+            static_parts = cv2.morphologyEx(static_parts, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            static_parts = cv2.morphologyEx(static_parts, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            nl_s, _, st_s, cen_s = cv2.connectedComponentsWithStats(static_parts, connectivity=8)
+            best_sb: tuple[float, np.ndarray] | None = None
+            for lbl in range(1, nl_s):
+                sw, sh = int(st_s[lbl, cv2.CC_STAT_WIDTH]), int(st_s[lbl, cv2.CC_STAT_HEIGHT])
+                sx0, sy0 = int(st_s[lbl, cv2.CC_STAT_LEFT]), int(st_s[lbl, cv2.CC_STAT_TOP])
+                if sh >= 20 and sh > int(1.10 * sw) and 8 <= sw <= 65:
+                    # Base of standing bolt is near bottom of its bounding box (`sy0 + 0.85 * sh`)
+                    bu, bv = float(cen_s[lbl, 0]), float(sy0) + 0.85 * float(sh)
+                    o_r, r_r = cam_ray_world("right", bu, bv)
+                    pt = intersect_plane_z(o_r, r_r, 0.018)
+                    if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.52 <= float(pt[1]) <= 0.34):
+                        continue
+                    loc = Rz_t @ (pt - t_fix)
+                    if -0.135 <= float(loc[0]) <= 0.135 and -0.125 <= float(loc[1]) <= 0.125:
+                        continue
+                    base_de = de_r[max(0, int(bv) - 24) : min(CAM_H, int(bv) + 22), max(0, int(bu) - 26) : min(CAM_W, int(bu) + 27)]
+                    n_r = int((base_de > 12.0).sum())
+                    uv_l = project_world_to_cam(pt[None, :], p_l, R_l, fovy_l)[0]
+                    ul, vl = int(round(float(uv_l[0]))), int(round(float(uv_l[1])))
+                    n_l = int(chg_l[max(0, vl - 40) : min(CAM_H, vl + 41), max(0, ul - 40) : min(CAM_W, ul + 41)].sum()) if (10 <= ul < CAM_W - 10 and 10 <= vl < CAM_H - 10) else 0
+                    if n_r >= 10 or n_l >= 14:
+                        sc_sb = 3.5 + 0.02 * float(n_r + n_l)
+                        if best_sb is None or sc_sb > best_sb[0]:
+                            best_sb = (sc_sb, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64))
+            if best_sb is not None:
+                best_custom = (best_sb[0], best_sb[1], "washer_on_bolt")
+
         if best_custom is not None:
             goal_seats.append(
                 GoalSeatEvidence(
                     seat_id="table_target",
-                    kind="tray",
+                    kind=best_custom[2],
                     score=best_custom[0],
                     blocker_score=0.0,
                     world_pos=best_custom[1],
@@ -496,6 +543,28 @@ def detect_goal_seats_from_images(
             goal_seats.sort(key=lambda e: e.score, reverse=True)
 
     return goal_seats, blockers
+
+
+def _triangulate_two_rays(
+    o1: np.ndarray, d1: np.ndarray, o2: np.ndarray, d2: np.ndarray
+) -> tuple[np.ndarray, float] | None:
+    """Exact closed-form 3D midpoint & separation between two calibrated camera rays `(o1, d1)` and `(o2, d2)`."""
+    u1 = d1 / max(float(np.linalg.norm(d1)), 1e-12)
+    u2 = d2 / max(float(np.linalg.norm(d2)), 1e-12)
+    b = float(np.dot(u1, u2))
+    denom = 1.0 - b * b
+    if denom < 1e-4:
+        return None
+    w0 = o1 - o2
+    d = float(np.dot(u1, w0))
+    e = float(np.dot(u2, w0))
+    s = (b * e - d) / denom
+    t = (e - b * d) / denom
+    if s <= 0.05 or t <= 0.05:
+        return None
+    p1 = o1 + s * u1
+    p2 = o2 + t * u2
+    return 0.5 * (p1 + p2), float(np.linalg.norm(p1 - p2))
 
 
 def detect_source_parts(
@@ -526,10 +595,13 @@ def detect_source_parts(
     # Optional DepthAnythingV2 relative height map on right view for leaning/standing detection
     depth_r = depth_est.predict_relative_depth(cur_right) if (depth_est is not None and depth_est.available) else None
 
-    # Left-camera foreground change map for 3D multi-view ghost rejection & subtle coordinate refinement
-    left_cands: list[tuple[np.ndarray, int, float]] = []
+    # Left-camera foreground change map for 3D multi-view ghost rejection, low-angle physical height, & out-of-right-FOV parts!
+    # Tuple: (pl_z015, area_l, asp_l, sz_l, h_est_l)
+    left_cands: list[tuple[np.ndarray, int, float, float, float]] = []
     left_chg_mask: np.ndarray | None = None
     p_l, R_l, fovy_l = cam_pose_and_fovy("left")
+    fy_l = (CAM_H / 2.0) / math.tan(math.radians(fovy_l) / 2.0)
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
     if cur_left is not None and goal_left is not None:
         table_l = tabletop_mask_for_view("left") > 0
         de_l = _lab_delta_e(cur_left, goal_left)
@@ -541,19 +613,34 @@ def detect_source_parts(
         pm_l[:130, :] = 0
         pm_l = cv2.morphologyEx(pm_l, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         pm_l = cv2.morphologyEx(pm_l, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        nl_l, _, st_l, cen_l = cv2.connectedComponentsWithStats(pm_l, connectivity=8)
+        nl_l, lbl_l, st_l, cen_l = cv2.connectedComponentsWithStats(pm_l, connectivity=8)
         for lbl in range(1, nl_l):
             area_l = int(st_l[lbl, cv2.CC_STAT_AREA])
             if 75 <= area_l <= 24000:
+                xl0, yl0 = int(st_l[lbl, cv2.CC_STAT_LEFT]), int(st_l[lbl, cv2.CC_STAT_TOP])
+                wl, hl = int(st_l[lbl, cv2.CC_STAT_WIDTH]), int(st_l[lbl, cv2.CC_STAT_HEIGHT])
                 ol, rl = cam_ray_world("left", float(cen_l[lbl, 0]), float(cen_l[lbl, 1]))
                 pl = intersect_plane_z(ol, rl, 0.015)
                 if pl is not None and 0.36 <= float(pl[0]) <= 1.05 and -0.54 <= float(pl[1]) <= 0.36:
-                    wl, hl = int(st_l[lbl, cv2.CC_STAT_WIDTH]), int(st_l[lbl, cv2.CC_STAT_HEIGHT])
-                    left_cands.append((pl, area_l, max(wl, hl) / max(1.0, float(min(wl, hl)))))
+                    o1, r1 = cam_ray_world("left", float(xl0), float(yl0 + hl))
+                    o2, r2 = cam_ray_world("left", float(xl0 + wl), float(yl0))
+                    q1, q2 = intersect_plane_z(o1, r1, 0.015), intersect_plane_z(o2, r2, 0.015)
+                    sz_l = float(np.linalg.norm(q2[:2] - q1[:2])) if (q1 is not None and q2 is not None) else 0.055
+                    # Extrinsic-jitter-invariant physical height from low-angle side camera (`left`, z=0.19 m):
+                    # subtracts horizontal footprint foreshortening `D*sin(alpha)` so flat washers (~4-11 mm) cleanly
+                    # separate from flat nuts (~20-29 mm) and standing/on-edge parts (~35-90 mm)!
+                    d_l = float(np.linalg.norm(pl - p_l))
+                    r_h = math.hypot(float(pl[0] - p_l[0]), float(pl[1] - p_l[1]))
+                    sin_a = float(p_l[2]) / max(d_l, 1e-6)
+                    cos_a = r_h / max(d_l, 1e-6)
+                    w_m = float(wl) * d_l / fy_l
+                    h_m = float(hl) * d_l / fy_l
+                    h_est_l = max(0.002, (h_m - min(w_m, 0.065) * sin_a) / max(cos_a, 0.25))
+                    left_cands.append((pl, area_l, max(wl, hl) / max(1.0, float(min(wl, hl))), sz_l, h_est_l))
 
     Rz_t = rz(fyaw).T
     t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
-    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(pick_mask_r, connectivity=8)
+    num_labels, lbl_r, stats, centroids = cv2.connectedComponentsWithStats(pick_mask_r, connectivity=8)
     raw_cands: list[DetectedCandidate] = []
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
@@ -577,13 +664,22 @@ def detect_source_parts(
             continue
         dist_fix = math.hypot(float(pt_low[0] - fx), float(pt_low[1] - fy))
 
-        # Leaning / standing bolt near fixture -y face (works for M16x50 [~23px], M24x70 [~36px], and M30x100 [~50px]!)
+        # Match low-angle `left` camera candidate by tabletop proximity for extrinsic-jitter-invariant physical height!
+        est_height_m = 0.018
+        if left_cands:
+            nearest_lh = min(left_cands, key=lambda it: math.hypot(float(it[0][0] - pt_low[0]), float(it[0][1] - pt_low[1])))
+            if math.hypot(float(nearest_lh[0][0] - pt_low[0]), float(nearest_lh[0][1] - pt_low[1])) < 0.085:
+                est_height_m = float(nearest_lh[4])
+
         depth_tall = False
-        if depth_r is not None and h_box >= 20 and h_box > int(1.05 * w_box):
+        if depth_r is not None and dist_fix < 0.24 and h_box >= 22 and h_box > int(1.10 * w_box):
             d_top = float(np.median(depth_r[max(0, y0) : min(CAM_H, y0 + max(4, h_box // 4)), x0 : x0 + w_box]))
             d_bot = float(np.median(depth_r[max(0, y0 + (3 * h_box) // 4) : min(CAM_H, y0 + h_box), x0 : x0 + w_box]))
-            depth_tall = (d_top - d_bot) > 0.065
-        is_tall = ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22)) or (depth_tall and dist_fix < 0.24)
+            depth_tall = (d_top - d_bot) > 0.075
+        is_tall = (
+            ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22))
+            or (depth_tall and (w_box >= 14))
+        )
 
         # Reject dim blobs whose tabletop intersection lies INSIDE the solid cyan fixture footprint
         # (bright `mean_de >= 65` leaning bolts leaning right against the fixture wall are preserved!)
@@ -628,8 +724,20 @@ def detect_source_parts(
                 pt[2] = z_est
                 src_views = "right+left"
 
+        # Perspective-corrected 3D metric span on tabletop (meters, distance-invariant!)
+        o_c1, r_c1 = cam_ray_world("right", float(x0), float(y0 + h_box))
+        o_c2, r_c2 = cam_ray_world("right", float(x0 + w_box), float(y0))
+        p_c1 = intersect_plane_z(o_c1, r_c1, z_est)
+        p_c2 = intersect_plane_z(o_c2, r_c2, z_est)
+        est_size_m = float(np.linalg.norm(p_c2[:2] - p_c1[:2])) if (p_c1 is not None and p_c2 is not None) else 0.055
+
         aspect = max(w_box, h_box) / max(1.0, float(min(w_box, h_box)))
-        est_kind = "bolt" if (aspect >= 1.55 or is_tall) else "nut_or_washer"
+        if is_tall or aspect >= 1.55:
+            est_kind = "bolt"
+        elif est_height_m <= 0.012:
+            est_kind = "washer"
+        else:
+            est_kind = "nut_or_washer"
         raw_cands.append(
             DetectedCandidate(
                 mark_id=0,
@@ -641,8 +749,43 @@ def detect_source_parts(
                 est_kind=est_kind,
                 dist_to_fixture=dist_fix,
                 source_views=src_views,
+                est_size_m=est_size_m,
+                est_height_m=est_height_m,
             )
         )
+
+    # Multi-view FOV completeness: add genuine `left_cands` parts that lie OUTSIDE `right` camera's FOV
+    # (e.g., front-right edge `y < -0.39, x > 0.78` where `v_r >= 360`) or occluded by the fixture in `right`!
+    for pl, area_l, asp_l, sz_l, h_est_l in left_cands:
+        if area_l < 110:
+            continue
+        loc_l = Rz_t @ (pl - t_fix)
+        if -0.135 <= float(loc_l[0]) <= 0.135 and -0.125 <= float(loc_l[1]) <= 0.125:
+            continue
+        if any(math.hypot(float(c.pos_world[0] - pl[0]), float(c.pos_world[1] - pl[1])) < 0.065 for c in raw_cands):
+            continue
+        uv_r = project_world_to_cam(pl[None, :], p_r, R_r, fovy_r)[0]
+        ur, vr = float(uv_r[0]), float(uv_r[1])
+        out_of_right_fov = (ur < 16 or ur >= CAM_W - 16 or vr < 95 or vr >= CAM_H - 14)
+        occluded_in_right = _ray_hits_fixture_box(p_r, pl, fx, fy, fyaw)
+        if out_of_right_fov or occluded_in_right:
+            ux = int(np.clip(round(ur), 8, CAM_W - 24))
+            vy = int(np.clip(round(vr), 8, CAM_H - 24))
+            raw_cands.append(
+                DetectedCandidate(
+                    mark_id=0,
+                    pos_world=np.array([float(pl[0]), float(pl[1]), 0.015], dtype=np.float64),
+                    bbox_right=(ux, vy, 20, 20),
+                    area_px=area_l,
+                    aspect=asp_l,
+                    is_tall=False,
+                    est_kind="bolt" if asp_l >= 1.65 else ("washer" if h_est_l <= 0.013 else "nut_or_washer"),
+                    dist_to_fixture=math.hypot(float(pl[0] - fx), float(pl[1] - fy)),
+                    source_views="left",
+                    est_size_m=sz_l,
+                    est_height_m=h_est_l,
+                )
+            )
 
     raw_cands.sort(key=lambda c: (c.bbox_right[0], c.bbox_right[1]))
 
@@ -701,8 +844,12 @@ def detect_source_parts(
             )
         )
 
+    # Populate distance-to-tray and distance-to-robot for spatial referents (`nearest:<part>:tray|robot`)
+    tray_w = seat_world_pos(fx, fy, fyaw, "tray")
     for i, c in enumerate(raw_cands, start=1):
         c.mark_id = i
+        c.dist_to_tray = math.hypot(float(c.pos_world[0] - tray_w[0]), float(c.pos_world[1] - tray_w[1]))
+        c.dist_to_robot = math.hypot(float(c.pos_world[0]), float(c.pos_world[1]))
     return raw_cands
 
 
@@ -792,6 +939,7 @@ class WristPartRefinement:
     has_center_hole: bool
     posture: str  # "flat" | "on_edge_nut" | "leaning_or_standing"
     inferred_kind: str  # "bolt" | "nut" | "washer" | "unknown"
+    head_to_center_m: float = 0.035  # exact distance from center_xy to hex-head end (+major)
 
 
 def refine_part_from_wrist(
@@ -812,11 +960,11 @@ def refine_part_from_wrist(
     uv_c = project_world_to_cam(np.array([[float(coarse_xy[0]), float(coarse_xy[1]), expected_z]]), p_cam, R_cam, fovy)[0]
     uc, vc = int(np.clip(round(uv_c[0]), 0, CAM_W - 1)), int(np.clip(round(uv_c[1]), 0, CAM_H - 1))
 
-    # Build local ROI (radius ~140 px around expected part) and background annulus (75..145 px) on valid tabletop
+    # Build local ROI and background annulus on valid tabletop
     yy, xx = np.ogrid[:CAM_H, :CAM_W]
     r2 = (xx - uc) ** 2 + (yy - vc) ** 2
     valid_cam = np.zeros((CAM_H, CAM_W), dtype=bool)
-    valid_cam[:305, :] = True
+    valid_cam[:298, 12 : CAM_W - 12] = True
     valid_cam[225:, :200] = False
     valid_cam[225:, 440:] = False
     valid_tbl = table_mask & valid_cam & (~is_cyan)
@@ -854,7 +1002,10 @@ def refine_part_from_wrist(
     best_dist = 0.13
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 110 or area > 18000:
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        # Real fasteners at z_tcp=0.21 span [180..6500] px and min_dim >= 13 px (rejects tiny glints & giant shadow blobs!)
+        if area < 180 or area > 6500 or min(bw, bh) < 13:
             continue
         u, v = float(centroids[lbl, 0]), float(centroids[lbl, 1])
         orig, ray = cam_ray_world("wrist", u, v, q=q)
@@ -949,8 +1100,46 @@ def refine_part_from_wrist(
                     phi_vert = math.atan2(z6.imag, z6.real) / 6.0
                     phi_flat = phi_vert + math.pi / 6.0
                     # Wrap to [-pi/6, +pi/6] (C6 symmetric hex flats!)
-                    shaft_yaw = ((phi_flat + math.pi / 6.0) % (math.pi / 3.0)) - (math.pi / 6.0)
-    elif (not has_center_hole) and (1.42 <= aspect <= 2.30) and (0.019 <= width_m <= 0.036) and (0.034 <= length_m <= 0.058) and end_sym < 1.28:
+                    base_yaw = ((phi_flat + math.pi / 6.0) % (math.pi / 3.0)) - (math.pi / 6.0)
+                    # Collision-checked grasp axis selection for touching clutter (`clutter.touching: true`):
+                    # Test all 3 C6-equivalent flat-normal grasp axes and pick the one with fewest neighboring pixels!
+                    other_mask = (grey > 0) & (labels != best["lbl"])
+                    if int(other_mask.sum()) >= 20:
+                        cand_yaws = [base_yaw, base_yaw + math.pi / 3.0, base_yaw - math.pi / 3.0]
+                        best_y, best_hits = base_yaw, 10**9
+                        for cyaw in cand_yaws:
+                            # Wrap to [-pi/2, pi/2]
+                            cyaw_w = ((cyaw + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                            hits = 0
+                            for sgn in (-1.0, 1.0):
+                                fp = np.array([[center_xy[0] + sgn * 0.048 * math.cos(cyaw_w), center_xy[1] + sgn * 0.048 * math.sin(cyaw_w), expected_z]], dtype=np.float64)
+                                uv_f = project_world_to_cam(fp, p_cam, R_cam, fovy)[0]
+                                uf, vf = int(round(float(uv_f[0]))), int(round(float(uv_f[1])))
+                                if 0 <= uf < CAM_W and 0 <= vf < CAM_H:
+                                    hits += int(other_mask[max(0, vf - 14) : min(CAM_H, vf + 15), max(0, uf - 14) : min(CAM_W, uf + 15)].sum())
+                            if hits < best_hits:
+                                best_hits, best_y = hits, cyaw_w
+                        shaft_yaw = best_y
+                    else:
+                        shaft_yaw = base_yaw
+        if inferred_kind == "washer":
+            # Collision-checked grasp yaw across 6 symmetric angles for washers next to touching clutter
+            other_mask = (grey > 0) & (labels != best["lbl"])
+            if int(other_mask.sum()) >= 20:
+                best_y, best_hits = 0.0, 10**9
+                for k_ang in range(6):
+                    cyaw_w = -math.pi * 0.5 + k_ang * (math.pi / 6.0)
+                    hits = 0
+                    for sgn in (-1.0, 1.0):
+                        fp = np.array([[center_xy[0] + sgn * 0.048 * math.cos(cyaw_w), center_xy[1] + sgn * 0.048 * math.sin(cyaw_w), expected_z]], dtype=np.float64)
+                        uv_f = project_world_to_cam(fp, p_cam, R_cam, fovy)[0]
+                        uf, vf = int(round(float(uv_f[0]))), int(round(float(uv_f[1])))
+                        if 0 <= uf < CAM_W and 0 <= vf < CAM_H:
+                            hits += int(other_mask[max(0, vf - 14) : min(CAM_H, vf + 15), max(0, uf - 14) : min(CAM_W, uf + 15)].sum())
+                    if hits < best_hits:
+                        best_hits, best_y = hits, cyaw_w
+                shaft_yaw = best_y
+    elif (not has_center_hole) and (1.16 <= aspect <= 2.30) and (0.017 <= width_m <= 0.044) and (0.030 <= length_m <= 0.066) and end_sym < 1.30:
         posture = "on_edge_nut"
         inferred_kind = "nut"
     elif aspect >= 1.85 or (aspect >= 1.45 and end_sym >= 1.25):
@@ -976,7 +1165,76 @@ def refine_part_from_wrist(
         has_center_hole=has_center_hole,
         posture=posture,
         inferred_kind=inferred_kind,
+        head_to_center_m=max(0.020, float(maj_hi)),
     )
+
+
+def refine_standing_bolt_tip_from_wrist(
+    wrist_rgb: np.ndarray,
+    q: np.ndarray,
+    coarse_xy: np.ndarray,
+    expected_tip_z: float = 0.060,
+) -> np.ndarray | None:
+    """Measure the exact XY center of a standing bolt shank directly below the overhead wrist camera.
+
+    Masks out the gripper fingers/held washer at the bottom of the wrist frame, segments the bright
+    standing bolt near `coarse_xy`, and intersects the exact `wrist_cam_world` ray with `z = expected_tip_z`.
+    """
+    table_mask = tabletop_mask_for_view("wrist", q=q) > 0
+    hsv = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    is_cyan = _is_cyan_mask(hsv)
+
+    p_cam, R_cam, fovy = cam_pose_and_fovy("wrist", q=q)
+    uv_c = project_world_to_cam(np.array([[float(coarse_xy[0]), float(coarse_xy[1]), expected_tip_z]]), p_cam, R_cam, fovy)[0]
+    uc, vc = int(np.clip(round(uv_c[0]), 0, CAM_W - 1)), int(np.clip(round(uv_c[1]), 0, CAM_H - 1))
+
+    # Exclude the gripper pads + held washer (`v >= 176` at `z_tcp=0.275`!) and far background (`v < 40`):
+    # The standing bolt directly below the gripper always projects cleanly inside `v in [40, 174]`!
+    valid_cam = np.zeros((CAM_H, CAM_W), dtype=bool)
+    valid_cam[40:174, 70 : CAM_W - 70] = True
+    valid_tbl = table_mask & valid_cam & (~is_cyan)
+
+    yy, xx = np.ogrid[:CAM_H, :CAM_W]
+    r2 = (xx - uc) ** 2 + (yy - vc) ** 2
+    bg_ring = valid_tbl & (r2 >= 60**2) & (r2 <= 145**2) & (hsv[:, :, 2] < 130)
+    if int(bg_ring.sum()) < 150:
+        bg_ring = valid_tbl & (hsv[:, :, 2] < 130)
+    if int(bg_ring.sum()) >= 80:
+        bg_lab = np.median(lab[bg_ring], axis=0)
+        bg_s = float(np.median(hsv[bg_ring, 1]))
+        bg_v = float(np.median(hsv[bg_ring, 2]))
+        de_bg = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+        chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+        is_part = (
+            ((de_bg > 22.0) & (lab[:, :, 0] > bg_lab[0] + 10.0) & (chroma < 14.0))
+            | ((hsv[:, :, 1] < max(12.0, bg_s - 10.0)) & (hsv[:, :, 2] > bg_v + 8.0))
+            | ((hsv[:, :, 1] < 60) & (hsv[:, :, 2] > max(112.0, bg_v + 22.0)))
+        )
+    else:
+        is_part = (hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 105)
+
+    mask = (valid_tbl & is_part).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+    nl, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    best_pt: np.ndarray | None = None
+    best_d = 0.068
+    for lbl in range(1, nl):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 90 or area > 18000:
+            continue
+        u, v = float(cents[lbl, 0]), float(cents[lbl, 1])
+        o, r = cam_ray_world("wrist", u, v, q=q)
+        pt = intersect_plane_z(o, r, expected_tip_z)
+        if pt is None:
+            continue
+        d = math.hypot(float(pt[0] - coarse_xy[0]), float(pt[1] - coarse_xy[1]))
+        if d < best_d:
+            best_d = d
+            best_pt = np.array([float(pt[0]), float(pt[1]), expected_tip_z], dtype=np.float64)
+    return best_pt
 
 
 def verify_seat_occupied_visual(
