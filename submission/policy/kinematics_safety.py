@@ -25,7 +25,6 @@ import torch.nn as nn
 BASE_Z = 0.187  # Robot base height above tabletop z=0 (`cell.json: table_z_in_base = -0.187`)
 CONTROL_DT = 0.05  # 20 Hz control
 MAX_JOINT_DELTA = 0.05  # rad/step hard limit
-ELBOW_LIMIT = math.radians(159.0)  # 1 deg margin inside +/-160 deg limit
 JOINT_LIMIT = 2.0 * math.pi - 0.02
 MAX_TCP_SPEED_MPS = 1.42  # margin inside 1.50 m/s limit
 
@@ -33,6 +32,23 @@ HOME_Q = np.array(
     [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],
     dtype=np.float64,
 )
+
+# Protective stop (contestants/SAFETY.md, always on, checked every 5 ms substep). Brain keeps inside it with margin:
+# - flange (tool0 origin) over 0.6 m/s stops. The engine's servoj lookahead filter plus the PD velocity feed-forward
+#   make the peak substep speed up to 1.36x the step's mean |J dq|/dt (measured over 12k random ramp/stop/reverse
+#   steps in rc_engine), so the mean is capped at 0.50 / 1.36 to hold the peak at <= 0.50 m/s.
+MAX_FLANGE_PEAK_MPS = 0.50
+FLANGE_PEAK_RATIO = 1.36
+# - every UR joint origin inside the base-frame box x [-0.50, 0.95], y [-0.60, 0.45], z >= -0.20, here with 2 cm
+#   margin and in Brain's world frame (base z + BASE_Z); no top plane.
+BOX_MARGIN = 0.02
+BOX_LO = np.array([-0.50, -0.60, -0.20 + BASE_Z]) + BOX_MARGIN
+BOX_HI = np.array([0.95, 0.45, np.inf]) - BOX_MARGIN
+# - J1 within HOME +/- 90 deg and J3 within [-160, -30] deg; 3 deg margin each.
+JOINT_RANGES = {
+    0: (HOME_Q[0] - math.radians(87.0), HOME_Q[0] + math.radians(87.0)),
+    2: (math.radians(-157.0), math.radians(-33.0)),
+}
 
 # Official UR12e DH parameters (base_link_inertia -> tool0)
 _UR12E_D = (0.1807, 0.0, 0.0, 0.17415, 0.11985, 0.11655)
@@ -207,6 +223,25 @@ def ur12e_jacobian_world(q: np.ndarray, tcp_z: float = PAD_PINCH_Z) -> np.ndarra
         dR = Rp @ R0.T
         J[3:, i] = np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]]) / (2.0 * eps)
     return J
+
+
+def ur12e_joint_origins_world(q: np.ndarray) -> np.ndarray:
+    """World positions of the joint origins the safety box checks: shoulder (= upper arm), elbow (forearm),
+    wrist 1, wrist 2 and wrist 3 (= tool0 flange). DH frames 0, 1, 3, 4, 5 coincide with those MuJoCo bodies."""
+    T = np.diag([-1.0, -1.0, 1.0, 1.0])
+    T[2, 3] = BASE_Z
+    out = []
+    for i in range(6):
+        T = T @ _dh_mat(float(q[i]), float(_UR12E_D[i]), float(_UR12E_A[i]), float(_UR12E_ALPHA[i]))
+        if i != 2:  # DH frame 2 is not a body origin (it sits off the wrist-1 axis)
+            out.append(T[:3, 3].copy())
+    return np.array(out)
+
+
+def box_margin(q: np.ndarray) -> float:
+    """Smallest distance (m) of the joint origins inside the margin box; negative when one is outside it."""
+    p = ur12e_joint_origins_world(q)
+    return float(min((p - BOX_LO).min(), (BOX_HI - p).min()))
 
 
 def log_so3(R: np.ndarray) -> np.ndarray:
@@ -480,16 +515,14 @@ class SafetyController:
         dq = np.clip(q_dot * CONTROL_DT, -MAX_JOINT_DELTA, MAX_JOINT_DELTA)
 
         for i in range(6):
-            lim = ELBOW_LIMIT if i == 2 else JOINT_LIMIT
-            q_next = float(q_cur[i] + dq[i])
-            if q_next > lim:
-                dq[i] = lim - float(q_cur[i])
-            elif q_next < -lim:
-                dq[i] = -lim - float(q_cur[i])
+            lo, hi = JOINT_RANGES.get(i, (-JOINT_LIMIT, JOINT_LIMIT))
+            dq[i] = float(np.clip(q_cur[i] + dq[i], lo, hi)) - float(q_cur[i])
 
         v_tcp = float(np.linalg.norm(J[:3, :] @ dq)) / CONTROL_DT
         if v_tcp > MAX_TCP_SPEED_MPS:
             dq = dq * (MAX_TCP_SPEED_MPS / v_tcp)
+
+        dq = self.limit_protective_stop(q_cur, dq)
 
         if self.sca_model is not None:
             with torch.no_grad():
@@ -500,3 +533,21 @@ class SafetyController:
                     dq = dq * 0.25
 
         return np.clip(dq, -MAX_JOINT_DELTA, MAX_JOINT_DELTA)
+
+    def limit_protective_stop(self, q_cur: np.ndarray, dq: np.ndarray) -> np.ndarray:
+        """Scale `dq` so the step stays clear of the engine's protective stop: flange speed, then the joint-origin box."""
+        J_flange = ur12e_jacobian_world(q_cur + dq, tcp_z=0.0)[:3]  # the engine's Jacobian is at the target too
+        v_flange = float(np.linalg.norm(J_flange @ dq)) / CONTROL_DT
+        v_cap = MAX_FLANGE_PEAK_MPS / FLANGE_PEAK_RATIO
+        if v_flange > v_cap:
+            dq = dq * (v_cap / v_flange)
+
+        # Box: never end a step closer to a plane than the margin, or than where it started when already inside it.
+        floor = min(0.0, box_margin(q_cur))
+        if box_margin(q_cur + dq) < floor:
+            lo, hi = 0.0, 1.0
+            for _ in range(8):
+                mid = 0.5 * (lo + hi)
+                lo, hi = (mid, hi) if box_margin(q_cur + mid * dq) >= floor else (lo, mid)
+            dq = dq * lo
+        return dq
