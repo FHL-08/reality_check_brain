@@ -114,7 +114,8 @@ def _detect_instruction_seat_order(instruction: str) -> list[str]:
         (r"\b(?:m24|medium)\s+(?:bolt|hole|bore)", "bore_m24"),
         (r"\b(?:m30|larger|longer|big|biggest)\s+(?:bolt|hole|bore)", "bore_m30"),
         (r"\b(?:round\s+hole|hole|bore)\b", "bore_m16"),
-        (r"\btray\b", "tray"),
+        # "tray" only as a destination ("in/into/to/onto the tray"), not a landmark ("the bolt nearer the tray")
+        (r"\b(?:in|into|to|onto|inside)\s+(?:the\s+)?tray\b", "tray"),
     ]
     seen_kinds: set[str] = set()
     for pat, sid in patterns:

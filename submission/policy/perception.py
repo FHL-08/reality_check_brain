@@ -605,10 +605,29 @@ def detect_source_parts(
     return raw_cands
 
 
+# Fixture footprint half-extents (fixture frame, 0.125 x 0.115 m) plus 5 cm for the wrist links.
+_FIX_KEEP_OUT = (0.175, 0.165)
+
+
+def wrist_hits_fixture(spot: np.ndarray, fixture_pose: tuple[float, float, float],
+                       approach_yaw: float = -math.pi * 0.5) -> bool:
+    """True when the pitched sideways wrist used for lay-flat (tool0 ~0.26 m behind the TCP, opposite the approach
+    direction, wrist links beyond it) would pass over the fixture or a part already seated in it."""
+    fx, fy, fyaw = fixture_pose
+    bx, by = -math.cos(approach_yaw), -math.sin(approach_yaw)
+    c, s = math.cos(-fyaw), math.sin(-fyaw)
+    for d in np.linspace(0.0, 0.36, 13):
+        qx, qy = float(spot[0]) + d * bx - fx, float(spot[1]) + d * by - fy
+        if abs(c * qx - s * qy) <= _FIX_KEEP_OUT[0] and abs(s * qx + c * qy) <= _FIX_KEEP_OUT[1]:
+            return True
+    return False
+
+
 def find_open_tabletop_spot(
     cur_right: np.ndarray,
     fixture_pose: tuple[float, float, float],
     prefer_xy: np.ndarray,
+    avoid_wrist_sweep: bool = False,
 ) -> np.ndarray:
     """Find a visually verified EMPTY tabletop spot clear of ALL fasteners/clutter and the fixture for LayFlatAndRegrasp."""
     fx, fy, fyaw = fixture_pose
@@ -628,6 +647,10 @@ def find_open_tabletop_spot(
             # Keep >= 16 cm clear of fixture bounding box
             loc = Rz_t @ (pt - t_fix)
             if -0.20 <= float(loc[0]) <= 0.20 and -0.19 <= float(loc[1]) <= 0.19:
+                continue
+            # On-edge nut lay-flat goes down to z 0.056 with the pitched wrist ~0.26 m toward +y of the spot: over the
+            # fixture it hits the deck and seated parts, jams the nut in the jaws and drops it beside the pocket
+            if avoid_wrist_sweep and wrist_hits_fixture(pt, fixture_pose):
                 continue
             # Project a 9.5 cm clearance disk on the tabletop into `right_rgb` and count occupied pixels
             ang = np.linspace(0.0, 2.0 * math.pi, 12, endpoint=False)

@@ -426,7 +426,8 @@ class EpisodeExecutor:
                     # on a VISUALLY VERIFIED EMPTY tabletop spot (never on top of another fastener or clutter!)
                     if "right" in obs.get("images", {}):
                         cur_r_img = decode_rgb(obs["images"]["right"])
-                        task.lay_flat_spot = find_open_tabletop_spot(cur_r_img, self.fixture_pose, prefer_xy=pick_p[:2])
+                        task.lay_flat_spot = find_open_tabletop_spot(cur_r_img, self.fixture_pose, prefer_xy=pick_p[:2],
+                                                                  avoid_wrist_sweep=is_on_edge_nut)
                     else:
                         fx, fy, _ = self.fixture_pose
                         drop_x = float(np.clip(pick_p[0] + 0.04, 0.55, 0.85))
