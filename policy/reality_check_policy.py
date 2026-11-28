@@ -47,7 +47,7 @@ class RealityCheckPolicy(Policy):
         self.vlm = LocalVLMReasoner()
         self.depth = OfflineDepthEstimator()
         self.symskill = SymSkillLibraryRuntime()
-        self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "0").strip().lower() in ("1", "true", "yes")
+        self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "1").strip().lower() in ("1", "true", "yes")
         self._episodes: dict[str, Any] = {}
 
     def load(self) -> None:
