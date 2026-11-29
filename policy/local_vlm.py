@@ -1311,7 +1311,7 @@ class LocalVLMReasoner:
         has_neg = bool(
             re.search(
                 r"\b(?:not|neither|nor|except|without|leave|other\s+than|don'?t|never|untouched|stays?\s+put)\b",
-                instruction.lower(),
+                instruction.lower().replace("\u2019", "'").replace("\u2018", "'"),  # curly apostrophes, as the grounder does
             )
         )
         if not instruction or not analysis.candidates:
