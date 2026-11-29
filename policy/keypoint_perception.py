@@ -13,7 +13,7 @@ Architecture:
     * 7..8   : C6 nut flat-normal `(cos 6*phi, sin 6*phi)` relative to camera yaw
     * 9..10  : 2-fold axis `(cos 2*psi, sin 2*psi)` relative to camera yaw
     * 11..14 : 4-state posture logits (bolt: lying/standing/leaning/head_up; nut: flat/on_edge/tilted)
-- Sim-to-Real Domain Detector (`domain_cls.safetensors`, MobileNetV3-small):
+- Astro real-cell detector (`astro_realcell_detector.safetensors`, MobileNetV3-small):
     * Detects real UR12e cell frames (`P(real) > 0.99` across >= 2 cameras) and switches to real-arm mode:
       solves side cameras against the fixture's 16 keypoints, fuses side-view rays with ghost filtering, and
       avoids biased wrist-bracket FK on real hardware.
@@ -423,8 +423,11 @@ class KeypointSceneEstimator:
 
         dnet = None
         dsize = (224, 128)
-        dom_sf = root / "domain_cls.safetensors"
-        dom_cfg = root / "domain.json"
+        dom_sf = root / "astro_realcell_detector.safetensors"
+        dom_cfg = root / "astro_realcell_detector.json"
+        if not (dom_sf.exists() and dom_cfg.exists()):
+            dom_sf = root / "domain_cls.safetensors"
+            dom_cfg = root / "domain.json"
         if dom_sf.exists() and dom_cfg.exists():
             import timm
 
@@ -439,7 +442,7 @@ class KeypointSceneEstimator:
         est._warmup()
         print(
             f"[keypoint_net] loaded {cfg.get('backbone')} safetensors from {root} "
-            f"(domain_cls={'on' if dnet is not None else 'off'}) in {time.perf_counter() - t0:.2f}s",
+            f"(realcell_detector={'on' if dnet is not None else 'off'}) in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
         return est
