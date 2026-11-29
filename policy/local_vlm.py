@@ -274,6 +274,11 @@ def _validate_vlm_steps(
             problems.append(f"Step {step_number}: kind '{kind}' is not supported.")
         elif target_type not in _TARGET_FOR_KIND[kind]:
             problems.append(f"Step {step_number}: target_type '{target_type}' is incompatible with kind '{kind}'.")
+        if step.get("goal_pose") == "standing" and kind != "bolt":
+            problems.append(
+                f"Step {step_number}: only a bolt can be placed standing; "
+                f"use goal_pose 'default' for a {kind}."
+            )
 
         if candidate is not None and _kind_conflict(candidate, kind):
             geom_kind = _candidate_geom_kind(candidate)

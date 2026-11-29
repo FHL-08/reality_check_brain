@@ -208,6 +208,17 @@ def test_validator_reports_missing_sub_instructions() -> None:
     assert "Sub-instruction 3 has no step." in problems
 
 
+def test_validator_rejects_standing_pose_for_non_bolt() -> None:
+    analysis = _analysis(["washer_m33"], [])
+    problems = local_vlm._validate_vlm_steps(
+        [_step(kind="washer", target="washer_on_bore", seat="B24", pose="standing")],
+        analysis,
+        1,
+    )
+
+    assert "Step 1: only a bolt can be placed standing; use goal_pose 'default' for a washer." in problems
+
+
 def test_tray_destinations_may_share_label_and_target() -> None:
     analysis = _analysis(["nut_m24", "nut_m30"], [])
     steps = [
