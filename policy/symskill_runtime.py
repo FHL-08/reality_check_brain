@@ -782,11 +782,12 @@ class SymSkillEpisodeExecutor:
         if exclude_other_stages:
             # Exclude ALL other known tabletop candidates (both other goal stages AND unplanned decoys/clutter!)
             # plus any standing-bolt target on the table so re-localization never steals a decoy or knocks over a target!
+            seated_pids = {sb_s.occupied_by for sb_s in self.seats.values() if sb_s.occupied_by}
             for opid, opb in self.parts.items():
-                if opid != pb.obj_id and (not opb.seated):
+                if opid != pb.obj_id and (opid not in seated_pids):
                     other_pos.append(opb.pos[:2])
             for sb_s in self.seats.values():
-                if sb_s.kind == "standing_bolt":
+                if sb_s.kind == "standing_target":
                     other_pos.append(sb_s.pos[:2])
         valid: list[DetectedCandidate] = []
         for c in cands:
