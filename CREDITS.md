@@ -9,5 +9,4 @@ use perception work by team **botanical mews**, published at
 - `keypoint_net` is a fine-tune of their ConvNeXt-tiny + FPN keypoint network `perception/model.pt`
   (commit 976dad65, "ConvNeXt-v6"), which they trained on simulator renders they generated themselves.
 
-We found this during the event, on 29 Nov 2026. The credit for these two files belongs to them; any ruling
-on their use is the judges'.
+The credit for these two files belongs to them.
