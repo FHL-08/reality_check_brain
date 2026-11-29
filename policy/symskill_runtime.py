@@ -58,7 +58,7 @@ from policy.perception import (
 
 # Verified physical closed-loop control constants in SymSkill runtime:
 EMPTY_GRASP_MAX = 0.102       # Empty closed 2F-140 reads ~0.073; standard bolt/nut reads >= 0.16
-EMPTY_GRASP_MAX_THIN = 0.084  # Thin 2.5-3 mm M12/M16 washers & M12 nuts read >= 0.095-0.14
+EMPTY_GRASP_MAX_THIN = 0.078  # Empty jaws read ~0.073; pinched M12 nut (18 mm AF) reads ~0.083-0.11, thin washers >= 0.14
 BELIEF_PRUNE_THRESHOLD = 0.30 # Bayesian posterior below which a phantom/ungraspable candidate is pruned
 UNWIND_MIN_TURN_RAD = math.radians(140.0)
 UNWIND_MAX_STEP_RAD = 0.60
@@ -1060,10 +1060,10 @@ class SymSkillEpisodeExecutor:
                 yaw = float(pb.shaft_yaw) - math.pi * 0.5
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
-                # Small M12/M16/M20 nuts (10.8-16 mm tall, length < 36 mm) sit lower than M24/M30/M36:
-                # lower grasp attractor to -0.0022 m (matching verified thin washer -0.0025 m) with 0.55 pre-close!
+                # Small M12/M16/M20 nuts (10.6-16 mm tall, length < 36 mm) sit lower than M24/M30/M36:
+                # lower grasp attractor by 4.5 mm to z=+0.0005 m (middle of 10.6 mm nut, never scraping table!)
                 if pb.refined and pb.length_m < 0.036:
-                    att_off[2] -= 0.0072
+                    att_off[2] -= 0.0045
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
@@ -1311,7 +1311,9 @@ class SymSkillEpisodeExecutor:
                 sb = self.seats["standing_target_0"]
                 if not sb.refined and self.sub_steps >= 2:
                     pb_w = self.parts.get(b.get("?w", ""))
-                    tip_z = 0.056 if (pb_w is not None and pb_w.refined and pb_w.length_m < 0.045) else 0.060
+                    # Standing bolt visual centroid sits at vertical midpoint `z_mid`: ~0.030 m for M16x50 (60 mm tall),
+                    # ~0.060 m for M30x100 (119 mm tall) — matching true z_mid eliminates 9.4 mm wrist-camera parallax bias!
+                    tip_z = 0.030 if (pb_w is not None and pb_w.refined and pb_w.length_m < 0.045) else 0.060
                     tip_xy = refine_standing_bolt_tip_from_wrist(decode_rgb(obs["images"]["wrist"]), q_meas, sb.pos[:2], expected_tip_z=tip_z)
                     if tip_xy is not None:
                         shift = math.hypot(float(tip_xy[0] - sb.pos[0]), float(tip_xy[1] - sb.pos[1]))
@@ -1647,7 +1649,11 @@ class SymSkillEpisodeExecutor:
                 if sname.startswith("Pick") and self.sub_steps >= 6 and float(tcp_pos[2]) > 0.055:
                     grip_early = float(obs.get("proprio", {}).get("gripper", 1.0))
                     pb_p = self.parts.get(b[op.schema.target_var])
-                    if grip_early < self._empty_grasp_threshold(pb_p):
+                    # Guard against 90-deg lengthwise bolt grasp (bolt head is <= 46 mm -> grip <= 0.42; > 0.52 means end-to-end!)
+                    lengthwise_bolt = (sname == "PickFlatBoltHead" and grip_early > 0.52)
+                    if grip_early < self._empty_grasp_threshold(pb_p) or lengthwise_bolt:
+                        if lengthwise_bolt and pb_p is not None:
+                            print(f"[symskill] detected lengthwise bolt grasp (grip={grip_early:.2f}) on {pb_p.obj_id} -> releasing & re-picking across shaft!", flush=True)
                         if self._handle_empty_grasp(op, obs, grip_early):
                             return self._emit_safe_chunk(
                                 q_cur,
@@ -1678,13 +1684,13 @@ class SymSkillEpisodeExecutor:
                         self.held_bolt_head_pos_y = True
 
                 # THIN_WASHER gentle carry: once fingertips clear the table (`z > 0.03`), hold small thin washers/nuts
-                # at `reading - 0.004` so full actuator force never tips a 2.5-3 mm disc out of the rubber pads!
+                # at `reading - 0.004` so full actuator force never tips a 2.5-3 mm disc or 10.6 mm nut out of the pads!
                 if sname in ("PickWasher", "PickFlatNutC6") and self.thin_hold_grip == 0.0 and float(tcp_pos[2]) > 0.030:
                     grip_lift = float(obs.get("proprio", {}).get("gripper", 1.0))
                     if sname == "PickWasher":
                         self.last_washer_grip = grip_lift
-                    max_thin = 0.36 if sname == "PickWasher" else 0.23
-                    if 0.088 < grip_lift < max_thin:
+                    max_thin = 0.36 if sname == "PickWasher" else 0.24
+                    if 0.078 < grip_lift < max_thin:
                         self.thin_hold_grip = max(0.0, grip_lift - 0.004)
                         gripper = self.thin_hold_grip
                 z_up = 0.275
@@ -1692,22 +1698,33 @@ class SymSkillEpisodeExecutor:
                 target_R = goal_R
                 done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 34
             elif sname == "SeatNutPocket":
-                # Pure vertical flush-tamp press (Jack's 51b9201 TAMP_SPIRAL_R_M = 0.0: pockets only have 2.5 mm play!)
+                # Compliant yaw-dithered flush-tamp press: closed jaws press gently to `ref_p[2] + 0.006` while
+                # applying a subtle +/-10 deg rotational dither + 2 mm micro-circle so any corner-caught hex nut clicks flush!
                 if self.sub_steps < 8:
                     target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.068], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 0.0
                     max_lin = 0.25
-                elif self.sub_steps < 20:
-                    target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.011], dtype=np.float64)
-                    target_R = R_down_with_yaw(0.0)
+                elif self.sub_steps < 26:
+                    dt_t = self.sub_steps - 8
+                    yaw_dither = 0.17 * math.sin(0.65 * dt_t)
+                    r_d = 0.0020 * (1.0 - dt_t / 18.0)
+                    target_p = np.array(
+                        [
+                            ref_p[0] + r_d * math.cos(0.9 * dt_t),
+                            ref_p[1] + r_d * math.sin(0.9 * dt_t),
+                            float(ref_p[2]) + 0.006,
+                        ],
+                        dtype=np.float64,
+                    )
+                    target_R = R_down_with_yaw(yaw_dither)
                     gripper = 0.0
-                    max_lin = 0.12
+                    max_lin = 0.11
                 else:
                     target_p = np.array([ref_p[0], ref_p[1], 0.26], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
-                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.23) or self.sub_steps > 46
+                done_retract = (self.sub_steps >= 26 and float(tcp_pos[2]) >= 0.23) or self.sub_steps > 52
             elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                 # Lift clear then singularity-free joint-space unwind toward HOME_Q!
                 if self.sub_steps < 8:

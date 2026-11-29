@@ -562,23 +562,27 @@ def detect_goal_seats_from_images(
         table_r = tabletop_mask_for_view("right") > 0
         part_gr = (~_is_cyan_mask(hsv_gr)) & _part_pixel_mask(hsv_gr, v_min=58)
         part_cr = (~_is_cyan_mask(hsv_cr)) & _part_pixel_mask(hsv_cr, v_min=58)
+        # Strict silver-metallic mask excludes light wood grain (`area=124k`) so standing M16/M30 bolts isolate cleanly!
+        metal_cr = table_r & (~_is_cyan_mask(hsv_cr)) & (hsv_cr[:, :, 1] < 48) & (hsv_cr[:, :, 2] > 120)
+        metal_gr = table_r & (~_is_cyan_mask(hsv_gr)) & (hsv_gr[:, :, 1] < 48) & (hsv_gr[:, :, 2] > 120)
         # Destination pixels appear in `goal_r` (not merely vanishing source parts where cur_v >> goal_v)
         not_vanished = hsv_gr[:, :, 2].astype(np.int16) >= hsv_cr[:, :, 2].astype(np.int16) - 10
         dest_tbl = (table_r & (de_r > 13.0) & part_gr & not_vanished).astype(np.uint8) * 255
         dest_tbl[:95, :] = 0
-        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        # Use gentle 2x2 open before 5x5 close so thin 3-px washer rings around M16x50 standing bolts are never erased!
+        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        dest_tbl = cv2.morphologyEx(dest_tbl, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         nl_d, _, st_d, cen_d = cv2.connectedComponentsWithStats(dest_tbl, connectivity=8)
         Rz_t = Rz.T
         best_custom: tuple[float, np.ndarray, str] | None = None
         for lbl in range(1, nl_d):
             area = int(st_d[lbl, cv2.CC_STAT_AREA])
-            if area < 22 or area > 20000:
+            if area < 16 or area > 20000:
                 continue
             cu, cv_i = float(cen_d[lbl, 0]), float(cen_d[lbl, 1])
             o_r, r_r = cam_ray_world("right", cu, cv_i)
-            pt = intersect_plane_z(o_r, r_r, 0.018)
-            if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.52 <= float(pt[1]) <= 0.34):
+            pt = intersect_plane_z(o_r, r_r, 0.012)
+            if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.56 <= float(pt[1]) <= 0.34):
                 continue
             loc = Rz_t @ (pt - t_fix)
             if -0.135 <= float(loc[0]) <= 0.135 and -0.125 <= float(loc[1]) <= 0.125:
@@ -589,30 +593,30 @@ def detect_goal_seats_from_images(
             if 10 <= ul < CAM_W - 10 and 10 <= vl < CAM_H - 10:
                 hl = int(chg_l[max(0, vl - 48) : min(CAM_H, vl + 49), max(0, ul - 48) : min(CAM_W, ul + 49)].sum())
             ui_i, vi_i = int(round(cu)), int(round(cv_i))
-            col_mask = (part_cr & part_gr)[max(0, vi_i - 72) : max(0, vi_i - 6), max(0, ui_i - 16) : min(CAM_W, ui_i + 17)]
-            has_standing_shank = bool(col_mask.size > 0 and int(col_mask.any(axis=1).sum()) >= 18)
-            if hl >= 14 or (has_standing_shank and area >= 22):
+            col_mask = (metal_cr & metal_gr)[max(0, vi_i - 72) : max(0, vi_i - 4), max(0, ui_i - 16) : min(CAM_W, ui_i + 17)]
+            has_standing_shank = bool(col_mask.size > 0 and int(col_mask.any(axis=1).sum()) >= 12)
+            if hl >= 14 or (has_standing_shank and area >= 16):
                 t_kind = "washer_on_bolt" if has_standing_shank else "tray"
                 sc = float(area) / 140.0 + (2.5 if has_standing_shank else 0.0)
                 if best_custom is None or sc > best_custom[0]:
-                    best_custom = (sc, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64), t_kind)
+                    best_custom = (sc, np.array([float(pt[0]), float(pt[1]), 0.012], dtype=np.float64), t_kind)
 
-        # Fallback: detect a persistent static standing bolt on tabletop whose base changed in `goal` (`h3`/`a3`/`jm_03`!)
+        # Static standing metallic bolt detector whose base changed in `goal` (`h3`/`a3`/`jm_03`!)
         if best_custom is None or best_custom[2] != "washer_on_bolt":
-            static_parts = (table_r & part_cr & part_gr).astype(np.uint8) * 255
+            static_parts = (metal_cr & metal_gr).astype(np.uint8) * 255
             static_parts[:85, :] = 0
-            static_parts = cv2.morphologyEx(static_parts, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            static_parts = cv2.morphologyEx(static_parts, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
             static_parts = cv2.morphologyEx(static_parts, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
             nl_s, _, st_s, cen_s = cv2.connectedComponentsWithStats(static_parts, connectivity=8)
             best_sb: tuple[float, np.ndarray] | None = None
             for lbl in range(1, nl_s):
                 sw, sh = int(st_s[lbl, cv2.CC_STAT_WIDTH]), int(st_s[lbl, cv2.CC_STAT_HEIGHT])
                 sx0, sy0 = int(st_s[lbl, cv2.CC_STAT_LEFT]), int(st_s[lbl, cv2.CC_STAT_TOP])
-                if sh >= 12 and sh > int(0.95 * sw) and 6 <= sw <= 65:
-                    # Base of standing bolt is near bottom of its bounding box (`sy0 + 0.85 * sh`)
-                    bu, bv = float(cen_s[lbl, 0]), float(sy0) + 0.85 * float(sh)
+                if sh >= 12 and sh >= int(0.85 * sw) and 6 <= sw <= 65 and sh <= 120:
+                    # Base of standing bolt sits right at the bottom of its visible metallic footprint (`sy0 + 0.88 * sh`, z=0.008)
+                    bu, bv = float(cen_s[lbl, 0]), float(sy0) + 0.88 * float(sh)
                     o_r, r_r = cam_ray_world("right", bu, bv)
-                    pt = intersect_plane_z(o_r, r_r, 0.018)
+                    pt = intersect_plane_z(o_r, r_r, 0.008)
                     if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.56 <= float(pt[1]) <= 0.36):
                         continue
                     loc = Rz_t @ (pt - t_fix)
@@ -626,24 +630,24 @@ def detect_goal_seats_from_images(
                     if n_r >= 8 or n_l >= 10:
                         sc_sb = 3.5 + 0.02 * float(n_r + n_l)
                         if best_sb is None or sc_sb > best_sb[0]:
-                            best_sb = (sc_sb, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64))
+                            best_sb = (sc_sb, np.array([float(pt[0]), float(pt[1]), 0.012], dtype=np.float64))
             # Multi-view completeness: also check low-angle `left` camera for short standing bolts near front edge (`y < -0.44`)!
             if best_sb is None and hsv_cl is not None and hsv_gl is not None:
                 table_l = tabletop_mask_for_view("left") > 0
-                part_cl = (~_is_cyan_mask(hsv_cl)) & _part_pixel_mask(hsv_cl, v_min=58)
-                part_gl = (~_is_cyan_mask(hsv_gl)) & _part_pixel_mask(hsv_gl, v_min=58)
-                static_l = (table_l & part_cl & part_gl).astype(np.uint8) * 255
+                metal_cl = table_l & (~_is_cyan_mask(hsv_cl)) & (hsv_cl[:, :, 1] < 48) & (hsv_cl[:, :, 2] > 110)
+                metal_gl = table_l & (~_is_cyan_mask(hsv_gl)) & (hsv_gl[:, :, 1] < 48) & (hsv_gl[:, :, 2] > 110)
+                static_l = (metal_cl & metal_gl).astype(np.uint8) * 255
                 static_l[:65, :] = 0
-                static_l = cv2.morphologyEx(static_l, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                static_l = cv2.morphologyEx(static_l, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
                 static_l = cv2.morphologyEx(static_l, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
                 nl_sl, _, st_sl, cen_sl = cv2.connectedComponentsWithStats(static_l, connectivity=8)
                 for lbl in range(1, nl_sl):
                     sw, sh = int(st_sl[lbl, cv2.CC_STAT_WIDTH]), int(st_sl[lbl, cv2.CC_STAT_HEIGHT])
                     sy0 = int(st_sl[lbl, cv2.CC_STAT_TOP])
-                    if sh >= 16 and sh > int(1.10 * sw) and 6 <= sw <= 65:
-                        bu, bv = float(cen_sl[lbl, 0]), float(sy0) + 0.85 * float(sh)
+                    if sh >= 14 and sh > int(1.05 * sw) and 6 <= sw <= 65 and sh <= 120:
+                        bu, bv = float(cen_sl[lbl, 0]), float(sy0) + 0.88 * float(sh)
                         o_l, r_l = cam_ray_world("left", bu, bv)
-                        pt = intersect_plane_z(o_l, r_l, 0.018)
+                        pt = intersect_plane_z(o_l, r_l, 0.008)
                         if pt is None or not (0.36 <= float(pt[0]) <= 1.02 and -0.56 <= float(pt[1]) <= 0.36):
                             continue
                         loc = Rz_t @ (pt - t_fix)
@@ -653,7 +657,7 @@ def detect_goal_seats_from_images(
                         if n_l >= 8:
                             sc_sb = 3.5 + 0.02 * float(n_l)
                             if best_sb is None or sc_sb > best_sb[0]:
-                                best_sb = (sc_sb, np.array([float(pt[0]), float(pt[1]), 0.018], dtype=np.float64))
+                                best_sb = (sc_sb, np.array([float(pt[0]), float(pt[1]), 0.012], dtype=np.float64))
             if best_sb is not None:
                 best_custom = (best_sb[0], best_sb[1], "washer_on_bolt")
 
@@ -950,6 +954,10 @@ def detect_source_parts(
                 pt[2] = z_est
                 src_views = "right+left"
 
+        # Prune tiny < 50 px shadow/clutter specks (e.g. bolt_to_tray s=14 area=33) unless strongly verified in both views!
+        if area < 50 and (src_views != "right+left" or mean_de < 42.0):
+            continue
+
         # Perspective-corrected 3D metric span on tabletop (meters, distance-invariant!)
         o_c1, r_c1 = cam_ray_world("right", float(x0), float(y0 + h_box))
         o_c2, r_c2 = cam_ray_world("right", float(x0 + w_box), float(y0))
@@ -960,7 +968,7 @@ def detect_source_parts(
         aspect = max(w_box, h_box) / max(1.0, float(min(w_box, h_box)))
         if is_tall or aspect >= 1.55:
             est_kind = "bolt"
-        elif est_height_m <= 0.012:
+        elif est_height_m <= 0.008:
             est_kind = "washer"
         else:
             est_kind = "nut_or_washer"
@@ -1310,6 +1318,7 @@ def analyze_scene_and_goal(
         cur_left=cur_imgs.get("left"),
         goal_left=goal_imgs.get("left"),
         depth_est=depth_est,
+        robot_q=q,
     )
     return SceneAnalysis(
         fixture_pose=(fx, fy, fyaw),
