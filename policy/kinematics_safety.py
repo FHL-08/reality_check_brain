@@ -51,10 +51,10 @@ MAX_ELBOW_SPEED_MPS = 0.42
 
 
 def set_speed_caps(fast_approach: bool) -> None:
-    """Switch speed caps per step: crisp free-space air transit (<= 0.46 m/s flange keeps real peak < 0.50 m/s under 0.60 m/s SafetyBox stop), gentle precision caps near contact."""
+    """Switch speed caps per step: crisp free-space air transit (<= 0.49 m/s flange keeps real peak <= 0.51 m/s under 0.60 m/s SafetyBox stop), gentle precision caps near contact."""
     global MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS
     MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS = (
-        (0.048, 0.46, 0.68, 0.68) if fast_approach else (0.044, 0.29, 0.42, 0.42)
+        (0.049, 0.49, 0.70, 0.70) if fast_approach else (0.044, 0.29, 0.42, 0.42)
     )
 # SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22-35 mm safety margin:
 # real stops: bottom >= -0.20, left <= +0.45, right >= -0.60, back >= -0.50, front <= +0.95

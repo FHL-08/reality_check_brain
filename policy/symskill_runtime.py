@@ -1565,19 +1565,20 @@ class SymSkillEpisodeExecutor:
             att_off[2] += (0.044 - float(ref_p[2]) - 0.044)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         if sname == "PlaceLeaningBoltInTray":
-            # Dedicated learned `place_leaning_bolt_tray` LPV-DS (attractor z_rel=+22mm learned in safetensors!):
-            # center along the 222 mm tray long axis (`|ly| <= 8 mm`) and pitch 26 deg along `±y_local` via `R_tray_lay_bolt`
-            # so even a 119 mm leaning M30x100 bolt lies flat dead-center inside the tray walls with zero lip overhang!
+            # Dedicated learned `place_leaning_bolt_tray` LPV-DS:
+            # center along the 222 mm tray long axis (`|ly| <= 8 mm`), pitch 26 deg along `±y_local` via `R_tray_lay_bolt`,
+            # and add +8 mm clearance (`z_rel = +30 mm`) so heavy 119 mm M30x100 bolts never press into the tray floor (>150N)!
             cf, sf = math.cos(fyaw), math.sin(fyaw)
             dx_t, dy_t = float(ref_p[0] - fx), float(ref_p[1] - fy)
             lx_t, ly_t = cf * dx_t + sf * dy_t, -sf * dx_t + cf * dy_t
             ly_clamped = float(np.clip(ly_t, -0.008, 0.008))
             ref_p[0] = fx + cf * lx_t - sf * ly_clamped
             ref_p[1] = fy + sf * lx_t + cf * ly_clamped
+            att_off[2] += 0.008
             return ref_p, ref_R, R_tray_lay_bolt(fyaw, ref_p, tilt_deg=26.0), att_off, side_yaw
         if sname == "SeatNutPocket":
             # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492),
-            # plus exact C6 (60-deg) shortest-rotation hex symmetry relative to current wrist yaw (teacher-distilled)!
+            # plus exact C6 (60-deg) shortest-rotation hex symmetry relative to current wrist yaw!
             r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
             if r_norm > 1e-4:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
@@ -1588,7 +1589,10 @@ class SymSkillEpisodeExecutor:
                 base_y = fyaw + math.pi * 0.5
                 best_y = base_y
                 best_d = 1e9
-                for k in range(6):
+                # Use C2 bore-clearing hex symmetry (k in {0, 3}: fyaw +/- pi/2) so opening jaws ALWAYS point
+                # perpendicular to the fixture's bore-to-pocket line (never brushing an adjacent seated bolt!)
+                # while still eliminating >90 deg wrist rotations!
+                for k in (0, 3):
                     cy = base_y + k * (math.pi / 3.0)
                     diff = abs(((cy - cur_yaw + math.pi) % (2.0 * math.pi)) - math.pi)
                     if diff < best_d:
@@ -1908,6 +1912,13 @@ class SymSkillEpisodeExecutor:
                 if not pb.refined and self.sub_steps >= 2 + 4 * pb.refine_looks:
                     w_rgb = decode_rgb(obs["images"]["wrist"])
                     exp_z = 0.003 if pb.kind == "washer" else (0.036 if pb.posture in ("standing", "leaning") else 0.015)
+                    if pb.kind == "nut" and pb.posture == "flat" and pb.kp_part_id:
+                        from policy.keypoint_perception import PARTS
+
+                        d_n = PARTS.get(pb.kp_part_id)
+                        if d_n is not None and d_n["kind"] == "nut":
+                            # Exact upper-face centroid height removes wrist-camera +110 mm Y parallax bias (~0.8-1.0 mm)!
+                            exp_z = 0.72 * float(d_n["thickness"])
                     allow_small = (pb.kind == "washer") or (pb.est_size_mm < 42.0) or (sname == "PickWasher")
                     planned_k = "washer" if (pb.kind == "washer" or sname == "PickWasher") else ("nut" if (pb.kind == "nut" or sname in ("PickFlatNutC6", "PickOnEdgeNut")) else "bolt")
                     ref_kw = dict(
