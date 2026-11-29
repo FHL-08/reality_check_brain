@@ -204,6 +204,11 @@ def test_bolt_and_screw_through_object_clauses_are_bores() -> None:
     for clause in ("insert the bolt through the washer", "feed that screw down through the ring"):
         assert local_vlm._clause_expectations(clause) == {"kind": "bolt", "target_type": "bore"}
 
+    assert local_vlm._clause_expectations("rest the flat ring over the smaller screw's bore") == {
+        "target_type": "bore",
+        "size": "small",
+    }
+
     instruction = "Put the washer over the M24 hole, then insert the bolt through the washer."
     clauses = local_vlm._split_instruction_clauses(instruction)
     assert local_vlm._vlm_incomplete([{"clause": 1}], clauses)

@@ -323,12 +323,13 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     c = _clean_clause_text(clause)
     exp: dict[str, str] = {}
     first = _PART_KIND_RE.search(c)
-    kind = first.group(1).rstrip("s") if first else None
-    if kind == "screw":
-        kind = "bolt"
+    first_kind = first.group(1).rstrip("s") if first else None
+    if first_kind == "screw":
+        first_kind = "bolt"
     prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
     moving = _part_kinds_in(c[: prep.start()] if prep else c)
-    if first and len(moving) <= 1:
+    kind = first_kind if first_kind in moving else None
+    if first and kind is not None and len(moving) <= 1:
         exp["kind"] = kind
     ttype: str | None = None
     if kind == "washer":
