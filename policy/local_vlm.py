@@ -246,6 +246,16 @@ _SIZE_OF_SHORT = {"16": "small", "24": "medium", "30": "large"}
 _SIZE_OF_HEX = {"24": "small", "30": "medium", "36": "large"}
 
 
+_KP_EXACT_SEAT: dict[str, str] = {
+    "bolt_m16x50": "B16",
+    "bolt_m24x70": "B24",
+    "bolt_m30x100": "B30",
+    "nut_m24": "H24",
+    "nut_m30": "H30",
+    "nut_m36": "H36",
+}
+
+
 def _validate_vlm_steps(
     steps: list[dict[str, Any]] | None,
     analysis: SceneAnalysis,
@@ -306,6 +316,15 @@ def _validate_vlm_steps(
                         f"Step {step_number}: goal_seat '{seat_label}' is incompatible with "
                         f"target_type '{target_type}'."
                     )
+                # Physical KeypointNet part-to-seat size compatibility check (never put nut_m24 in H30/H36 or bolt_m16 in B30!):
+                if candidate is not None and target_type in ("bore", "hex_pocket"):
+                    kp_id = getattr(candidate, "kp_part_id", None)
+                    req_seat = _KP_EXACT_SEAT.get(kp_id or "")
+                    if req_seat is not None and seat_label != req_seat:
+                        problems.append(
+                            f"Step {step_number}: mark [{mark}] is {kp_id} which only fits {req_seat}, "
+                            f"NOT {seat_label}. Re-check both part_mark and goal_seat against the goal images."
+                        )
                 if seat_label != "T" and target_type not in ("tray", "table"):
                     previous = used_seats.get(seat_label)
                     if previous is not None:
@@ -1045,7 +1064,17 @@ class LocalVLMReasoner:
         n = len(tray_pls)
         if n >= 2:
             if n == 2:
-                y_offs = (-0.056, 0.056)
+                # A bolt (up to 119 mm long) needs to sit near tray center (y=±24 mm -> ends at ±84 mm, well inside ±105 mm tray lip!),
+                # while compact washers/nuts fit cleanly at the opposite end (y=∓68 mm) with zero overhang!
+                k0, k1 = tray_pls[0].est_kind, tray_pls[1].est_kind
+                if k0 == "bolt" and k1 != "bolt":
+                    y_offs = (0.022, -0.068)
+                elif k1 == "bolt" and k0 != "bolt":
+                    y_offs = (-0.068, 0.022)
+                elif k0 == "bolt" and k1 == "bolt":
+                    y_offs = (-0.030, 0.030)
+                else:
+                    y_offs = (-0.056, 0.056)
             elif n == 3:
                 y_offs = (-0.068, 0.0, 0.068)
             else:

@@ -1172,9 +1172,18 @@ class SymSkillEpisodeExecutor:
                 return True
 
         # Otherwise `wrong_pid` is a decoy / ghost -> rebind current stage to best unused tabletop candidate!
-        # NEVER pick a part already assigned to ANY stage (including completed stages!) or already seated in a fixture!
+        # NEVER pick a part already assigned to ANY stage, already seated, or whose KeypointNet `kp_part_id`
+        # has a DIFFERENT physical kind (never put a washer into a hex_pocket or bore)!
         all_assigned_pids = {next(iter(g))[1] for g in self.goal_stages}
         seated_pids = {sb.occupied_by for sb in self.seats.values() if sb.occupied_by is not None}
+        sb_now = self.seats.get(target_seat_id)
+        req_kind: str | None = None
+        if cur_goal[0] in ("WasherOnBore", "WasherOnBolt"):
+            req_kind = "washer"
+        elif sb_now is not None and sb_now.kind == "bore":
+            req_kind = "bolt"
+        elif sb_now is not None and sb_now.kind == "hex_pocket":
+            req_kind = "nut"
         unused = [
             p for pid, p in self.parts.items()
             if (not p.rejected)
@@ -1182,10 +1191,10 @@ class SymSkillEpisodeExecutor:
             and (pid not in seated_pids)
             and (pid not in tried)
             and p.from_seat_id is None
+            and (req_kind is None or (not p.kp_part_id) or p.kp_part_id.startswith(f"{req_kind}_"))
         ]
         if not unused:
             return False
-        sb_now = self.seats.get(target_seat_id)
         exp_mm = sb_now.expected_size_mm if sb_now is not None else 55.0
         best_u = min(unused, key=lambda p: abs(p.est_size_mm - exp_mm))
         if cur_goal[0] in ("WasherOnBore", "WasherOnBolt"):
@@ -1373,7 +1382,7 @@ class SymSkillEpisodeExecutor:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
                 att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
             return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
-        if sname in ("PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray"):
+        if sname in ("PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray"):
             yaw = fyaw if sname == "PlaceFlatBoltInTray" else 0.0
             return ref_p, ref_R, R_down_with_yaw(yaw), att_off, side_yaw
         if sname == "ThreadWasherOnBolt":
@@ -1805,16 +1814,16 @@ class SymSkillEpisodeExecutor:
                         self.bore_search_call += 1
                         return self._emit_safe_chunk(q_cur, np.array([ref_p[0] + ox_s, ref_p[1] + oy_s, z_s]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.16, True, False)
 
-            # Compliant micro-spiral on ThreadWasherOnBolt if washer contacts bolt tip above z_goal_w!
-            if sname == "ThreadWasherOnBolt" and float(tcp_meas[2]) > z_goal_w + 0.003 and (lyap_jammed or self.sub_steps > 28):
-                ang_w = 0.65 * float(self.sub_steps)
-                r_w = 0.0018
+            # Expanding compliant micro-spiral (1.0 -> 3.6 mm) on ThreadWasherOnBolt if washer contacts bolt tip above z_goal_w!
+            if sname == "ThreadWasherOnBolt" and float(tcp_meas[2]) > z_goal_w + 0.003 and (lyap_jammed or self.sub_steps > 22):
+                ang_w = 0.60 * float(self.sub_steps)
+                r_w = min(0.0036, 0.0010 + 0.00010 * max(0.0, float(self.sub_steps - 22)))
                 sp_off[0] += r_w * math.cos(ang_w)
                 sp_off[1] += r_w * math.sin(ang_w)
 
-            # Compliant hex-alignment yaw dither on SeatNutPocket whenever physical contact stalls descent above pocket rim!
-            if sname == "SeatNutPocket" and (lyap_jammed or (lyap_settled and self.sub_steps > 26)) and float(tcp_meas[2]) > z_goal_w + 0.005:
-                dither_yaw = 0.28 * math.sin(0.55 * float(self.sub_steps))
+            # Compliant full-C6 (+/-31.5 deg) hex-alignment yaw sweep on SeatNutPocket whenever physical contact stalls above rim!
+            if sname == "SeatNutPocket" and (lyap_jammed or (lyap_settled and self.sub_steps > 22)) and float(tcp_meas[2]) > z_goal_w + 0.005:
+                dither_yaw = 0.55 * math.sin(0.42 * float(self.sub_steps))
                 goal_R_eval = R_down_with_yaw(self.fixture_pose[2] + math.pi * 0.5 + dither_yaw)
 
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
@@ -1853,7 +1862,7 @@ class SymSkillEpisodeExecutor:
                 centre_ok = xy_seat_err < 0.0025 and z_seat_err < 0.0030
             elif sname in ("InsertBoltBore", "InsertBoltByHead") and self.sub_steps < 80:
                 centre_ok = xy_seat_err < 0.0020 and ori_err < 0.09
-            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
+            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
             # Off-Seat Release Gate: NEVER dump a held part on `stalled_safety` if the measured hand is OFF the seat!
@@ -1862,7 +1871,7 @@ class SymSkillEpisodeExecutor:
             if stalled_safety and (not is_pick) and sname not in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat", "PressBoltHeadFlush", "PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                 # Check if measured hand is genuinely over the seat/tray interior
                 on_seat = xy_seat_err <= 0.012
-                if sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
+                if sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
                     fx, fy, fyaw = self.fixture_pose
                     cf, sf = math.cos(fyaw), math.sin(fyaw)
                     dx_t, dy_t = float(tcp_meas[0] - fx), float(tcp_meas[1] - fy)
@@ -2067,7 +2076,7 @@ class SymSkillEpisodeExecutor:
                     max_lin = 0.25
                 elif self.sub_steps < 28:
                     dt_t = self.sub_steps - 10
-                    yaw_dither = 0.17 * math.sin(0.65 * dt_t)
+                    yaw_dither = 0.50 * math.sin(0.55 * dt_t)
                     r_d = 0.0020 * (1.0 - dt_t / 18.0)
                     target_p = np.array(
                         [
@@ -2361,7 +2370,7 @@ class SymSkillEpisodeExecutor:
                     # 2-view arm-masked goal-image check: recover dropped/unseated parts anywhere outside fixture AABB!
                     n_tray_slots = sum(1 for s in self.seats.values() if s.kind == "tray_slot")
                     skip_multi_tray_vis = (sb_ref is not None and sb_ref.kind == "tray_slot" and n_tray_slots >= 2)
-                    if not still and not skip_multi_tray_vis and sb_ref is not None and sname in ("InsertBoltBore", "InsertBoltByHead", "SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "PlaceLeaningBoltInTray", "PlaceWasherOnBore", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
+                    if not still and not skip_multi_tray_vis and sb_ref is not None and sname in ("InsertBoltBore", "InsertBoltByHead", "SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "PlaceLeaningBoltInTray", "PlaceWasherOnBore", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
                         seat_ok = verify_seat_occupied_visual(
                             cur_r, goal_r, sb_ref.pos, sb_ref.kind,
                             cur_left=cur_l, goal_left=goal_l, robot_q=q_meas,
@@ -2419,7 +2428,7 @@ class SymSkillEpisodeExecutor:
                 sb_b.occupied_by = b[op.schema.target_var]
                 sb_b.needs_head_press_by = b[op.schema.target_var]
                 self.resample_offset = np.zeros(3, dtype=np.float64)
-            elif sname in ("SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding", "PlaceLeaningBoltInTray"):
+            elif sname in ("SeatNutPocket", "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding", "PlaceLeaningBoltInTray"):
                 sb_s = self.seats[b["?s"]]
                 sb_s.occupied_by = b[op.schema.target_var]
                 sb_s.needs_head_press_by = None
