@@ -1302,7 +1302,7 @@ class LocalVLMReasoner:
         instruction: str,
         analysis: SceneAnalysis,
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Run deterministic instruction_referee.parse over KeypointNet-identified candidates (Zeus R1).
+        """Run deterministic instruction_goals.parse (Team Astro's own grounder) over KeypointNet-identified candidates (Zeus R1).
 
         Returns `(ref_steps, has_negation)`. Never overrides Qwen blindly; used to skip redundant verify
         when both agree, provide a 1-line repair hint on non-negated disagreements, and prevent empty-plan
@@ -1314,12 +1314,12 @@ class LocalVLMReasoner:
                 instruction.lower(),
             )
         )
-        # The deterministic referee parser came from another team's public repo; it is removed, so no referee plan.
-        return [], has_neg
+        if not instruction or not analysis.candidates:
+            return [], has_neg
         if not all(getattr(c, "kp_part_id", None) for c in analysis.candidates):
             return [], has_neg
         try:
-            from policy.instruction_referee import ScenePart, parse as _ref_parse
+            from policy.instruction_goals import ScenePart, parse as _ref_parse
 
             fx, fy, fyaw = analysis.fixture_pose
             tray_xy = tuple(seat_world_pos(fx, fy, fyaw, "tray")[:2].tolist())
