@@ -802,8 +802,6 @@ def detect_source_parts(
     part_cur = _part_pixel_mask(hsv_cur, v_min=78) & (cur_v > goal_v + 16)
     pick_mask_r = (table_r & (de_r > 20.0) & part_cur).astype(np.uint8) * 255
     pick_mask_r[:95, :] = 0
-    # Zeus SMALL_LEAN: a small bolt's thread is a 1-px bright/dim pattern; close 3x3 FIRST so open doesn't split it!
-    pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
@@ -1186,7 +1184,7 @@ def find_open_tabletop_spot(
     return best_spot
 
 
-CAM_BAND_PX = 20.0
+CAM_BAND_PX = 24.0
 CAM_BAND_MM = 35.0
 SEAT_FLOOR_RATIO = 0.17
 

@@ -1465,17 +1465,13 @@ class SymSkillEpisodeExecutor:
             # Execute the learned Lyapunov-certified SE(3) LPV-DS + Quaternion-DS velocity field!
             use_lpvds = True
             sp_off = att_off.copy()
-            # Zeus WASHER_STACK: when inserting a bolt through a seated washer (`sb.has_washer`), the washer covers
-            # the bore's 8 mm chamfer leaving only 2.5 mm play — disable spiral & tighten XY gate to 2.5 mm!
-            sb_ins = self.seats.get(b.get("?s", "")) if sname == "InsertBoltBore" else None
-            tight_stack = bool(sb_ins is not None and sb_ins.has_washer and self.stack_held_steps <= 30)
-            sp_scale = 0.0 if tight_stack else 1.0
-            if skill.spiral_amp > 0.0 and sp_scale > 0.0:
+            # LPV-DS spiral naturally tapers linearly with `dz_rem / 0.065` -> 0 mm at the seat/washer face!
+            if skill.spiral_amp > 0.0:
                 self.spiral_tick += 1
                 z_goal_w = float(ref_p[2] + skill.pos_attractor[2] + att_off[2])
                 dz_rem = max(0.0, float(tcp_pos[2]) - z_goal_w)
                 if dz_rem < 0.065:
-                    r_sp = skill.spiral_amp * sp_scale * (dz_rem / 0.065)
+                    r_sp = skill.spiral_amp * (dz_rem / 0.065)
                     ang = 0.68 * self.spiral_tick
                     sp_off[0] += r_sp * math.cos(ang)
                     sp_off[1] += r_sp * math.sin(ang)
@@ -1540,11 +1536,8 @@ class SymSkillEpisodeExecutor:
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname == "InsertBoltBore":
                 xy_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1])))
-                xy_gate = 0.0025 if tight_stack else 0.008
-                if (ori_err > 0.10 or xy_err > xy_gate) and v_lpv[2] < 0.0:
+                if (ori_err > 0.10 or xy_err > 0.008) and v_lpv[2] < 0.0:
                     v_lpv[2] = 0.0
-                    if tight_stack:
-                        self.stack_held_steps += 2
 
             small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.042)
             gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
@@ -1745,10 +1738,9 @@ class SymSkillEpisodeExecutor:
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
-            elif sname == "ThreadWasherOnBolt":
-                # Zeus push_gap: after dropping washer over standing bolt shank, close jaws to exact shank-clearing gap
-                # (`0.19` for M16/M20 washers -> 27 mm gap; `0.31` for M33 -> 42 mm gap) and gently press washer flush
-                # onto the bolt head, then open & retract!
+            elif sname == "ThreadWasherOnBolt" and (self.parts.get(b.get("?w", "")) is not None and self.parts[b["?w"]].attempt_sigma > 0.0):
+                # Zeus push_gap (recovery only!): if a washer hung high on a standing bolt shank on attempt 1,
+                # on retry close jaws to shank-clearing gap (`0.19`/`0.31`) and press down cleanly onto the bolt head!
                 small_w = self.last_washer_grip < 0.36
                 push_g = 0.19 if small_w else 0.31
                 push_z = 0.024 if small_w else 0.035
@@ -1770,7 +1762,7 @@ class SymSkillEpisodeExecutor:
                     gripper = 1.0
                 done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.245) or self.sub_steps > 46
             else:
-                z_ret = 0.275 if sname == "StandBoltInTrayFromStanding" else 0.255
+                z_ret = 0.275 if sname in ("ThreadWasherOnBolt", "StandBoltInTrayFromStanding") else 0.255
                 target_p = np.array([ref_p[0], ref_p[1], z_ret], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0
