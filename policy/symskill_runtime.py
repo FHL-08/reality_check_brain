@@ -41,6 +41,9 @@ from policy.kinematics_safety import (
     resolve_weights_dir,
     rz,
     seat_world_pos,
+    fast_on,
+    set_episode_fast,
+    set_profile_allowed,
     set_speed_caps,
     ur12e_fk_world,
 )
@@ -1963,11 +1966,38 @@ class SymSkillEpisodeExecutor:
     def _is_pick_op(self, name: str) -> bool:
         return name.startswith("Pick") or name == "UnseatPartToTable"
 
+    def _f21_next_insert_R(self, op: GroundedOp) -> np.ndarray | None:
+        """Goal rotation of the next op if it is InsertBoltBore of the bolt held by `op` (no side effects)."""
+        if self.op_idx + 1 >= len(self.plan):
+            return None
+        nxt = self.plan[self.op_idx + 1]
+        if nxt.schema.name != "InsertBoltBore":
+            return None
+        b_n = nxt.binding_dict
+        if b_n.get("?b") != op.binding_dict.get(op.schema.target_var):
+            return None
+        sb_n = self.seats.get(b_n.get(nxt.schema.ref_var, ""))
+        if sb_n is None:
+            return None
+        side_yaw_n = (math.pi * 0.5) if float(sb_n.pos[1]) > 0.095 else (-math.pi * 0.5)
+        return R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw_n)
+
     def _is_side_op(self, name: str) -> bool:
         return name in ("InsertBoltBore", "InsertBoltByHead", "StandBoltInTrayFromFlat", "LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
 
+    def _tray_only_episode(self) -> bool:
+        """True when every goal is a flat InSeat on a tray slot (the only case where the speed-ups are enabled)."""
+        if not self.goal_stages:
+            return False
+        for stage in self.goal_stages:
+            for atom in stage:
+                if atom[0] != "InSeat" or not str(atom[2]).startswith("tray_slot"):
+                    return False
+        return True
+
     def step(self, obs: dict[str, Any], safety: SafetyController) -> dict[str, Any]:
         """Run one 100 ms (2 x 50 ms) closed-loop SymSkill LPV-DS + VPP-VC control chunk."""
+        set_episode_fast(self._tray_only_episode())
         if self.op_idx >= len(self.plan):
             self.idle_settle_ticks += 1
             # Persistent 2-view goal-image critic: continuously audits every 8 ticks across the full horizon!
@@ -2086,7 +2116,7 @@ class SymSkillEpisodeExecutor:
                     or (self.subphase == "SERVO" and self.thin_hold_grip == 0.0)
                     or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
                     or high_air_descent
-                    or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 6 and self.thin_hold_grip == 0.0)
+                    or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= (3 if fast_on("f24") else 6) and self.thin_hold_grip == 0.0)
                     or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 20)
                     or (self.subphase == "POST_RETRACT" and sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat") and self.sub_steps >= 4)
                     or (self.subphase == "POST_RETRACT" and sname == "PressBoltHeadFlush" and self.sub_steps >= 2)
@@ -2094,7 +2124,21 @@ class SymSkillEpisodeExecutor:
                 )
             )
         )
+        if (
+            fast_on("f20")
+            and (not fast_approach)
+            and self.subphase == "PRE_APPROACH"
+            and sname in ("PlaceWasherOnBore", "ThreadWasherOnBolt")
+            and float(tcp_pos[2]) > 0.15
+            and math.hypot(float(tcp_pos[0] - ref_p[0]), float(tcp_pos[1] - ref_p[1])) > 0.06
+        ):
+            # High free-air washer carry at the fast (0.54 m/s flange) caps; slow caps again for the last 6 cm.
+            fast_approach = True
         set_speed_caps(fast_approach)
+        set_profile_allowed(
+            sname.startswith("Pick")
+            or sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray")
+        )
         max_lin = 0.75 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.42)
         allow_fix = skill.allow_fixture
         allow_tbl = skill.allow_table
@@ -2203,7 +2247,10 @@ class SymSkillEpisodeExecutor:
                     allow_tbl = False
                     rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
                     is_lay_pre = sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
-                    pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < (0.030 if is_lay_pre else 0.015)
+                    is_tray_pre = fast_on("f8") and sname in (
+                        "PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "PressBoltHeadFlush"
+                    )
+                    pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < (0.030 if is_lay_pre else (0.025 if is_tray_pre else 0.015))
                     rot_ok = rot_err < (0.22 if is_lay_pre else (0.08 if is_side else 0.16))
                     if (pos_ok and rot_ok) or self.sub_steps > 86:
                         if sname == "ThreadWasherOnBolt" and not self.seats["standing_target_0"].refined:
@@ -2447,7 +2494,7 @@ class SymSkillEpisodeExecutor:
                 srv_ready = (
                     (float(np.linalg.norm(tcp_pos - target_p)) < 0.015 and rot_err < 0.18)
                     if is_delicate_washer
-                    else (pb.refined and xy_srv_err < 0.015 and rot_err < 0.18)
+                    else (pb.refined and xy_srv_err < 0.015 and rot_err < (0.30 if fast_on("f23") else 0.18))
                 )
                 if srv_ready or self.sub_steps > 34:
                     self.subphase, self.sub_steps = "LPVDS_EXEC", 0
@@ -2589,6 +2636,20 @@ class SymSkillEpisodeExecutor:
                 xy_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1])))
                 if (ori_err > 0.10 or xy_err > 0.008) and v_lpv[2] < 0.0:
                     v_lpv[2] = 0.0
+
+            # f23 guard: with the relaxed SERVO yaw gate, never let the fingers reach the last 45 mm above the
+            # part before the grasp yaw has converged (bounded so a stuck yaw can never freeze the pick).
+            if (
+                fast_on("f23")
+                and is_pick
+                and sname != "PickWasher"
+                and (not is_delicate_washer)
+                and ori_err > 0.15
+                and self.sub_steps < 40
+                and float(tcp_pos[2]) < z_goal_w + 0.045
+                and v_lpv[2] < 0.0
+            ):
+                v_lpv[2] = 0.0
 
             edge_nut_pre = (sname == "PickOnEdgeNut")
             if sname in ("PressBoltHeadFlush", "PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
@@ -2802,6 +2863,8 @@ class SymSkillEpisodeExecutor:
                 ):
                     # Opening jaws over the open tray releases the part immediately (saves 8-12 steps/tray op!)
                     eff_hold = 4
+                elif fast_on("f3") and sname in ("InsertBoltBore", "PushToppleOnEdgeNut", "PushToppleStandingBolt", "PushToppleLeaningBolt"):
+                    eff_hold = min(skill.hold_steps, 7)
                 else:
                     # Keep FULL `skill.hold_steps` on ALL picks so 2F-140 closes completely from 140mm -> 16mm without slip!
                     eff_hold = skill.hold_steps
@@ -2893,7 +2956,40 @@ class SymSkillEpisodeExecutor:
                 )
                 target_p = np.array([ref_p[0], ref_p[1], z_up], dtype=np.float64)
                 target_R = goal_R
+                if (
+                    fast_on("f21")
+                    and sname == "PickFlatBoltHead"
+                    and self.in_hand_checked_for_op == self.op_idx
+                    and float(tcp_pos[2]) >= 0.16
+                    and self.thin_hold_grip == 0.0
+                    and float(obs.get("proprio", {}).get("gripper", 1.0)) <= 0.62
+                    and abs(float(q_cur[5])) < 3.0
+                ):
+                    # f21: after the in-hand wrist check, start the pitch to the next InsertBoltBore orientation
+                    # during the last part of the lift (same xy/z target). Only when the turn is small enough that
+                    # the UNWIND_YAW check at the next PRE_APPROACH makes the same decision as without f21.
+                    R_pre = self._f21_next_insert_R(op)
+                    if R_pre is not None and float(np.linalg.norm(log_so3(R_pre @ tcp_R.T))) < math.radians(125.0):
+                        target_R = R_pre
                 done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 26
+                if (
+                    fast_on("f25")
+                    and (not done_retract)
+                    and (not is_delicate_washer)
+                    and sname in ("PickFlatBoltHead", "PickFlatNutC6")
+                    and self.sub_steps >= 8
+                    and float(tcp_pos[2]) >= 0.170
+                    and (sname != "PickFlatBoltHead" or (self.in_hand_checked_for_op == self.op_idx and self.sub_steps >= 14))
+                    and self.op_idx + 1 < len(self.plan)
+                    and self.plan[self.op_idx + 1].schema.name in (
+                        "PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray",
+                        "SeatNutPocket", "LayNutFlat",
+                    )
+                    and not any(sb_r.kind == "bore" and sb_r.occupied_by is not None for sb_r in self.seats.values())
+                ):
+                    # Held flat part is >= 35 mm over the 115 mm block; next PRE_APPROACH target is >= 0.155 m,
+                    # so the straight transit never dips below 0.155 m. Skip the slow tail of the 0.22 m lift.
+                    done_retract = True
             elif sname == "SeatNutPocket":
                 # Minimal-clearance straight lift first (staying at +6 mm gap so fingers clear adjacent bolts!),
                 # then compliant +/-10 deg yaw-dithered flush-tamp press so any corner-caught hex nut clicks flush!
@@ -3098,6 +3194,8 @@ class SymSkillEpisodeExecutor:
                         self._in_fallthrough = False
                 return self._emit_safe_chunk(q_cur, target_p, target_R, gripper, safety, PAD_PINCH_Z, 0.35, False, False)
 
+        # f22: rotation profile in the large-error band for the InsertBoltBore pre-approach pitch only.
+        f22_boost = 0.15 if (fast_on("f22") and sname == "InsertBoltBore" and self.subphase == "PRE_APPROACH" and fast_approach) else 0.0
         # Emit 2-step (100 ms) action chunk via VPP-VC safety QP!
         chunk_actions = []
         for _ in range(2):
@@ -3117,6 +3215,7 @@ class SymSkillEpisodeExecutor:
                     fixture_pose=self.fixture_pose,
                     allow_fixture_contact=allow_fix,
                     allow_table_contact=allow_tbl,
+                    rot_boost_from=f22_boost,
                 )
             q_cur = q_cur + dq
             self.sub_steps += 1

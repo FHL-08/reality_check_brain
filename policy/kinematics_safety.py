@@ -29,6 +29,34 @@ import torch.nn as nn
 # Exact Competition Constants (embodiment.py + cell.json + RULES.md)
 # ---------------------------------------------------------------------------
 
+# Speed-up switches (A/B on Modal via env `RC_FAST`, comma list; "none" turns all off). Default = accepted set.
+# Accepted on Modal (pack 5595b2c): tray-only episodes -11.8 steps, Q 1.000 kept, 0 protective stops.
+RC_FAST_DEFAULT = "f1,f2,f3,f8,f16,f17,f24,f25"  # f4/f5/f6/f11/f13/f14/f27 removed: Zeus BRAIN_FAST_* switches cover them
+_RC_FAST = {f.strip() for f in os.environ.get("RC_FAST", RC_FAST_DEFAULT).split(",") if f.strip()}
+# Speed-ups apply ONLY in episodes whose every goal is a flat tray placement (set per step by the executor).
+# Fixture goals (bore / pocket / washer / standing) keep the exact v15.30 behaviour: the cuts cost bore Q there.
+EPISODE_FAST = False
+
+
+def set_episode_fast(ok: bool) -> None:
+    global EPISODE_FAST
+    EPISODE_FAST = bool(ok)
+
+
+def fast_on(flag: str) -> bool:
+    """True when speed-up `flag` (e.g. "f1") is enabled for the current (tray-only) episode."""
+    return EPISODE_FAST and (flag in _RC_FAST or "all" in _RC_FAST)
+
+
+# Decel profiles (f1/f2) only for the current op when allowed: never on fixture-precision approaches.
+PROFILE_ALLOWED = True
+
+
+def set_profile_allowed(ok: bool) -> None:
+    global PROFILE_ALLOWED
+    PROFILE_ALLOWED = bool(ok)
+
+
 BASE_Z = 0.187  # Robot base height above tabletop z=0 (`cell.json: table_z_in_base = -0.187`)
 CONTROL_DT = 0.05  # 20 Hz control
 MAX_JOINT_DELTA = 0.044  # rad/step (strict margin inside 0.05 rad clamp -> 0 clamps & low PD overshoot)
@@ -1001,6 +1029,7 @@ class SafetyController:
         fixture_pose: tuple[float, float, float] | None = None,
         allow_fixture_contact: bool = False,
         allow_table_contact: bool = False,
+        rot_boost_from: float = 0.0,
     ) -> np.ndarray:
         """Compute one collision-safe 20 Hz joint delta respecting ALL UR12e real-arm & VPP-VC limits."""
         tcp_pos, tcp_R, wrist1_pos = ur12e_fk_world(q_cur, tcp_z=tcp_z)
@@ -1008,6 +1037,13 @@ class SafetyController:
         v_lin = kp_pos * e_pos
         spd = float(np.linalg.norm(v_lin))
         eff_max_lin = min(float(max_lin_vel), MAX_TCP_SPEED_MPS)
+        free_space = MAX_FLANGE_SPEED_MPS >= 0.5 and PROFILE_ALLOWED  # fast free-space caps, non-fixture op
+        if free_space and fast_on("f1") and spd > 1e-9:
+            # Time-optimal decel profile at the SAME caps instead of the slow P-law exponential tail.
+            e_n = float(np.linalg.norm(e_pos))
+            v_prof = max(kp_pos * e_n, min(math.sqrt(2.0 * 2.5 * e_n), 0.8 * e_n / CONTROL_DT))
+            v_lin = v_lin * (v_prof / spd)
+            spd = v_prof
         if spd > eff_max_lin:
             v_lin = v_lin * (eff_max_lin / spd)
         if float(wrist1_pos[2]) < 0.095 and float(v_lin[2]) < 0.0:
@@ -1015,6 +1051,19 @@ class SafetyController:
 
         e_rot = log_so3(target_R_world @ tcp_R.T)
         w_ang = np.clip(kp_rot * e_rot, -max_rot_vel, max_rot_vel)
+        if free_space and fast_on("f2"):
+            r_n = float(np.linalg.norm(e_rot))
+            if r_n > 1e-9:
+                w_prof = min(max_rot_vel, max(kp_rot * r_n, min(math.sqrt(2.0 * 6.0 * r_n), 0.8 * r_n / CONTROL_DT)))
+                w_ang = e_rot * (w_prof / r_n)
+        if rot_boost_from > 0.0:
+            # f22: extra rotation speed only in the large-error band (r > rot_boost_from). The boost term is 0 at
+            # r = rot_boost_from, so the speed is continuous and the final alignment is the plain P-law.
+            r_b = float(np.linalg.norm(e_rot))
+            if r_b > rot_boost_from:
+                w_b = min(max_rot_vel, kp_rot * r_b + math.sqrt(2.0 * 4.0 * (r_b - rot_boost_from)), 0.8 * r_b / CONTROL_DT)
+                if w_b > float(np.linalg.norm(w_ang)):
+                    w_ang = e_rot * (w_b / r_b)
         return self.compute_safe_joint_delta_from_twist(
             q_cur,
             v_lin,
@@ -1158,6 +1207,8 @@ class SafetyController:
         fixture_pose: tuple[float, float, float] | None = None,
     ) -> np.ndarray:
         """Singularity-free joint-space unwind toward `q_goal` through the exact V_jnt + V_box + V_eca + flange filter."""
+        if fast_on("f17") and max_step == 0.042:
+            max_step = MAX_JOINT_DELTA
         dq_nom = np.clip(gain * (q_goal - q_cur), -max_step, max_step)
         q_min = np.array([J1_MIN_RAD, -JOINT_LIMIT, J3_MIN_RAD, -JOINT_LIMIT, -JOINT_LIMIT, -JOINT_LIMIT], dtype=np.float64)
         q_max = np.array([J1_MAX_RAD, JOINT_LIMIT, J3_MAX_RAD, JOINT_LIMIT, JOINT_LIMIT, JOINT_LIMIT], dtype=np.float64)

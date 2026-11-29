@@ -36,6 +36,8 @@ from policy.kinematics_safety import (
     R_down_with_yaw,
     SafetyController,
     cam_pose_and_fovy,
+    fast_on,
+    set_episode_fast,
     project_world_to_cam,
     resolve_weights_dir,
     seat_world_pos,
@@ -329,7 +331,7 @@ class _BlindZoneScanExecutor:
         dist = float(np.linalg.norm(tcp_pos - self.target_p))
         if (dist < 0.028 and self.ticks >= 4) or self.ticks >= 16:
             # Hold 1 zero-delta settle chunk so servo lag clears & wrist camera image has zero motion blur!
-            if self.settle_ticks < 1:
+            if self.settle_ticks < (0 if fast_on("f16") else 1):
                 self.settle_ticks += 1
                 set_speed_caps(False)
                 return {"type": "action_chunk", "actions": [{"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}] * 2}
@@ -437,6 +439,7 @@ class RealityCheckPolicy(Policy):
         ep_id = str(obs["episode_id"])
         step = int(obs["step"])
         if ep_id not in self._episodes or step == 0:
+            set_episode_fast(False)
             self.safety.reset_episode()
             q0 = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
             cur_imgs = {k: decode_rgb(obs["images"][k]) for k in ("wrist", "left", "right") if k in obs["images"]}
