@@ -213,6 +213,8 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
     excluded: set[str] = set()
     placements: list[tuple[int, ScenePart, str, str, str]] = []  # (order key, part, seat, on, pose)
     last_kind: str | None = None
+    has_matching_seats_global = bool(re.search(r"\bmatching seats?\b", t))
+    has_matching_parts_global = bool(re.search(r"\b(?:matching parts?|parts? that fit)\b", t))
     until_swap = bool(re.search(r"\b(?:do not|don't|never)\b[^;]*\buntil\b", t))
     before_swap = bool(re.search(r"^\s*before\b", t)) and not until_swap
     after_swap = bool(re.search(r"^\s*\w+[^;]*\bafter\b(?! that)", t)) and not until_swap and not before_swap
@@ -245,6 +247,26 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
             r"\b(?:over|onto|around|on(?: top of)?|through)\s+(?:it|(?:the|that) (?:standing |m\d+ |small |big |mid )*(?:bolt|washer))\b(?!'s)", clause)]
         only = re.search(r"\bonly\b", clause) and re.search(r"\bnothing else\b", clause)
         used_seats: set[int] = set()
+        # Handle seat-list phrasing: "Fill the small pocket, small bore, large pocket, and large bore ... with their matching parts."
+        if not nps and seats and has_matching_parts_global and not _EXCL_AFTER.search(clause):
+            for s in seats:
+                sw = s.group("seat")
+                if sw not in ("hole", "pocket"):
+                    return []
+                sz = _seat_size(s.group("mods") or "", s.group("post") or "", sw, sc, None)
+                if sz is None:
+                    return []
+                p_kind = "bolt" if sw == "hole" else "nut"
+                pick = [p for p in sc.of(p_kind) if p.size == sz and p.name not in excluded]
+                if len(pick) != 1:
+                    return []
+                p = pick[0]
+                seat_name = f"bore_m{sz}" if sw == "hole" else f"hex_m{sz}"
+                placements.append((key, p, seat_name, "", ""))
+                used_seats.add(s.start())
+                key += 1
+                sc.last[p.kind] = p
+            continue
         for m, kind in nps:
             if any(a <= m.start() < b for a, b in seat_spans):
                 continue  # "the hole for the small bolt": the bolt is a seat modifier, not a moved part
@@ -318,6 +340,22 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
                         placements.append((key, p, s_seat, "", ""))
                         key += 1
                     continue
+                if has_matching_seats_global and definite and not seats:
+                    ok_all = True
+                    for p in got:
+                        if p.kind == "bolt" and p.size in BORES:
+                            placements.append((key, p, f"bore_m{p.size}", "", ""))
+                        elif p.kind == "nut" and p.size in HEXES:
+                            placements.append((key, p, f"hex_m{p.size}", "", ""))
+                        elif p.kind == "washer":
+                            placements.append((key, p, f"bore_m{_washer_bore(p.size)}", "", ""))
+                        else:
+                            ok_all = False
+                            break
+                        key += 1
+                        sc.last[p.kind] = p
+                    if ok_all:
+                        continue
                 if only:
                     continue
                 if not definite:

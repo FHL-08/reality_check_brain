@@ -570,6 +570,28 @@ def _validate_vlm_steps(
                 f"Step {step_number}: instruction asks to stand the bolt upright on its head in the tray; set goal_pose='standing'."
             )
 
+        # Unrequested-tray check: when the instruction explicitly asks for fixture seats (and never mentions a tray/bin/side/standing)
+        # AND the goal image shows nothing in the tray, flag a hallucinated tray step so Qwen repairs it to the fixture seat.
+        if (
+            candidate is not None
+            and (target_type == "tray" or seat_label == "T")
+            and instruction
+            and "T" not in goal_occ_now
+            and re.search(r"\b(?:pocket|hex|bore|hole|fixture|matching\s+seats?|matching\s+parts?)\b", instruction, re.I)
+            and not re.search(
+                r"\b(?:tray|bin|box|container|dish|pan|basket|plate|caddy|holder|side|aside|clear|remove|away|table|mat|floor|surface|stand(?:ing)?|upright|vertical(?:ly)?)\b",
+                instruction,
+                re.I,
+            )
+        ):
+            kp_id = getattr(candidate, "kp_part_id", None) or ""
+            req_seat = _KP_EXACT_SEAT.get(kp_id)
+            seat_hint = f" its matching fixture seat ({req_seat})" if req_seat else " its matching fixture seat"
+            problems.append(
+                f"Step {step_number}: instruction asks for fixture seats (not the tray) and the goal image shows nothing in the tray; "
+                f"move mark [{mark}] ({kp_id or kind}) to{seat_hint}, NOT tray (T)."
+            )
+
         # Physical washer-on-bolt hole clearance check (never try to thread a tiny decoy M12/M16/M20 washer onto an M30 bolt!)
         if candidate is not None and target_type == "washer_on_bolt":
             kp_id = getattr(candidate, "kp_part_id", None) or ""

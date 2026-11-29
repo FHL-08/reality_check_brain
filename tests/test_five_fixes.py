@@ -203,3 +203,90 @@ def test_nearest_press_yaw_avoids_180_degree_flip() -> None:
         assert abs(y - exp_yaw) < 1e-9
         ang = math.degrees(float(np.linalg.norm(ks.log_so3(R_ins.T @ ks.R_down_with_yaw(y)))))
         assert abs(ang - 90.0) < 1e-3
+
+
+def test_reassign_part_never_swaps_kp_seat_fit_nuts() -> None:
+    """Noisy single-view wrist measurement must never swap already-matched KeypointNet nuts."""
+    rt = sr.SymSkillEpisodeExecutor.__new__(sr.SymSkillEpisodeExecutor)
+    rt.tried_parts_per_stage = {}
+    rt.goal_stage_idx = 0
+    rt.replans_done = 0
+    rt.goal_stages = [
+        frozenset({("InSeat", "p1", "hex_m24")}),
+        frozenset({("InSeat", "p2", "hex_m30")}),
+    ]
+    rt.parts = {
+        "p1": SimpleNamespace(
+            kind="nut",
+            posture="on_edge",
+            length_m=0.052,  # noisy measurement closer to M30 flats
+            width_m=0.025,
+            kp_part_id="nut_m24",
+            rejected=False,
+        ),
+        "p2": SimpleNamespace(
+            kind="nut",
+            posture="flat",
+            length_m=0.050,
+            width_m=0.050,
+            kp_part_id="nut_m30",
+            rejected=False,
+        ),
+    }
+    rt.seats = {
+        "hex_m24": SimpleNamespace(seat_id="hex_m24", kind="hex_pocket", expected_size_mm=36.0, occupied_by=None),
+        "hex_m30": SimpleNamespace(seat_id="hex_m30", kind="hex_pocket", expected_size_mm=46.0, occupied_by=None),
+    }
+    swapped = rt._reassign_part_in_goals("p1", "hex_m24", "nut")
+    assert swapped is False
+    assert rt.goal_stages[0] == frozenset({("InSeat", "p1", "hex_m24")})
+    assert rt.goal_stages[1] == frozenset({("InSeat", "p2", "hex_m30")})
+
+
+def test_rt25_four_seats_ordered_phrasings() -> None:
+    """Both rt_25_four_seats phrasings must parse into exact 1->2->3->4 ordered goals."""
+    from policy.instruction_goals import ScenePart, parse
+
+    parts = [
+        ScenePart(name="1", kind="bolt", size=30, xy=(0.60, -0.20)),
+        ScenePart(name="2", kind="nut", size=36, xy=(0.70, -0.20)),
+        ScenePart(name="3", kind="nut", size=24, xy=(0.80, -0.20)),
+        ScenePart(name="4", kind="bolt", size=16, xy=(0.90, -0.20)),
+    ]
+    expected = [
+        ("3", "hex_m24"),
+        ("4", "bore_m16"),
+        ("2", "hex_m36"),
+        ("1", "bore_m30"),
+    ]
+    for inst in (
+        (
+            "First seat the smallest nut. Next insert the shortest bolt. "
+            "Then seat the largest nut. Finally insert the longest bolt. "
+            "Use the matching seats throughout."
+        ),
+        "Fill the small pocket, small bore, large pocket, and large bore in that order with their matching parts.",
+    ):
+        goals = parse(inst, parts, tray_xy=(0.75, 0.25))
+        assert [(g.part, g.seat) for g in goals] == expected
+
+
+def test_validate_flags_hallucinated_tray_on_fixture_only_instruction() -> None:
+    """When instruction only asks for fixture seats and goal tray is empty, reject hallucinated T."""
+    an = _analysis(["nut_m24", "bolt_m16x50"], [])
+    an.candidates[0].kp_part_id = "nut_m24"
+    an.candidates[1].kp_part_id = "bolt_m16x50"
+    inst = "First seat the smallest nut. Then insert the shortest bolt. Use the matching seats throughout."
+    bad_steps = [
+        {"part_mark": 1, "kind": "nut", "target_type": "tray", "size": "any", "goal_pose": "default", "goal_seat": "T", "clause": 1},
+        {"part_mark": 2, "kind": "bolt", "target_type": "bore", "size": "small", "goal_pose": "default", "goal_seat": "B16", "clause": 2},
+    ]
+    probs = local_vlm._validate_vlm_steps(bad_steps, an, 2, instruction=inst, sub_instructions=None)
+    assert any("NOT tray (T)" in p and "H24" in p for p in probs)
+
+    # When instruction mentions tray, tray step must remain valid.
+    tray_inst = "Put the nut in the tray and insert the bolt into its bore."
+    probs_ok = local_vlm._validate_vlm_steps(bad_steps, an, 2, instruction=tray_inst, sub_instructions=None)
+    assert not any("NOT tray (T)" in p for p in probs_ok)
+
+

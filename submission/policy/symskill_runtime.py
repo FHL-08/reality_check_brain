@@ -1433,8 +1433,22 @@ class SymSkillEpisodeExecutor:
             return False
         tried.add(wrong_pid)
         cur_goal = next(iter(self.goal_stages[self.goal_stage_idx]))
-        # Check if `wrong_pid` fits a LATER goal stage -> swap symbolic part IDs across stages (order-preserving!)
         pb = self.parts[wrong_pid]
+        sb_now = self.seats.get(target_seat_id)
+        if sb_now is not None and sb_now.kind == "tray_slot" and pb.kp_part_id:
+            return False
+        _kp_seat_fit = {
+            "bolt_m16x50": "bore_m16",
+            "bolt_m24x70": "bore_m24",
+            "bolt_m30x100": "bore_m30",
+            "nut_m24": "hex_m24",
+            "nut_m30": "hex_m30",
+            "nut_m36": "hex_m36",
+        }
+        if sb_now is not None and pb.kp_part_id and _kp_seat_fit.get(pb.kp_part_id) == sb_now.seat_id:
+            # This part is ALREADY the exact KeypointNet physical match for this bore/pocket; never swap to a wrong size!
+            return False
+        # Check if `wrong_pid` fits a LATER goal stage -> swap symbolic part IDs across stages (order-preserving!)
         for j in range(self.goal_stage_idx + 1, len(self.goal_stages)):
             g_later = next(iter(self.goal_stages[j]))
             if len(g_later) != 3:
@@ -1444,6 +1458,9 @@ class SymSkillEpisodeExecutor:
                 continue
             sb_later = self.seats.get(oth_sid)
             if sb_later is None:
+                continue
+            pb_oth = self.parts.get(oth_pid)
+            if pb_oth is not None and pb_oth.kp_part_id and _kp_seat_fit.get(pb_oth.kp_part_id) == sb_later.seat_id:
                 continue
             # Check kind & size compatibility of `wrong_pid` for `g_later`
             kind_ok = (
@@ -1475,22 +1492,6 @@ class SymSkillEpisodeExecutor:
         # Otherwise `wrong_pid` is a decoy / ghost -> rebind current stage to best unused tabletop candidate!
         # NEVER pick a part already assigned to ANY stage, already seated, or whose KeypointNet `kp_part_id`
         # has a DIFFERENT physical kind (never put a washer into a hex_pocket or bore)!
-        # CRITICAL: when KeypointNet + Qwen already confirmed `pb.kp_part_id` for a tray goal, NEVER rebind
-        # to an unassigned tabletop part (almost certainly a decoy -> instant `decoy in tray` violation!).
-        sb_now = self.seats.get(target_seat_id)
-        if sb_now is not None and sb_now.kind == "tray_slot" and pb.kp_part_id:
-            return False
-        _kp_seat_fit = {
-            "bolt_m16x50": "bore_m16",
-            "bolt_m24x70": "bore_m24",
-            "bolt_m30x100": "bore_m30",
-            "nut_m24": "hex_m24",
-            "nut_m30": "hex_m30",
-            "nut_m36": "hex_m36",
-        }
-        if sb_now is not None and pb.kp_part_id and _kp_seat_fit.get(pb.kp_part_id) == sb_now.seat_id:
-            # This part is ALREADY the exact KeypointNet physical match for this bore/pocket; never swap to a wrong size!
-            return False
         all_assigned_pids = {next(iter(g))[1] for g in self.goal_stages}
         seated_pids = {sb.occupied_by for sb in self.seats.values() if sb.occupied_by is not None}
         req_kind: str | None = None
