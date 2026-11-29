@@ -223,6 +223,36 @@ def test_reconcile_keeps_goal_image_seat_sizes_for_multiple_nuts() -> None:
     assert [step["size"] for step in steps] == ["medium", "large"]
 
 
+def test_shared_clause_size_does_not_override_multiple_vlm_seats() -> None:
+    instruction = "Place the two bolts into the medium bore and the large bore."
+    analysis = _analysis(["bolt_m24x50", "bolt_m30x100"], ["bore_m24"])
+    steps = _reconcile(
+        analysis,
+        instruction,
+        [
+            {
+                "clause": 1,
+                "kind": "bolt",
+                "part_mark": 1,
+                "target_type": "bore",
+                "goal_seat": "B24",
+                "size": "any",
+            },
+            {
+                "clause": 1,
+                "kind": "bolt",
+                "part_mark": 2,
+                "target_type": "bore",
+                "goal_seat": "B30",
+                "size": "any",
+            },
+        ],
+    )
+
+    assert [step["goal_seat"] for step in steps] == ["B24", "B30"]
+    assert [step["size"] for step in steps] == ["medium", "large"]
+
+
 def test_reconcile_preserves_distinct_compound_step_targets() -> None:
     instruction = (
         "Begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore."

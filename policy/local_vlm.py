@@ -773,9 +773,13 @@ class LocalVLMReasoner:
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         used: set[int] = set()
         out: list[dict[str, Any]] = []
+        clause_counts: dict[int, int] = {}
+        for step in steps:
+            clause_id = int(step.get("clause") or 0)
+            clause_counts[clause_id] = clause_counts.get(clause_id, 0) + 1
         for st in steps:
             st = dict(st)
-            clause_id = st.get("clause", 0)
+            clause_id = int(st.get("clause") or 0)
             clause_txt = clauses[clause_id - 1] if 1 <= clause_id <= len(clauses) else inst_low
             exp = _clause_expectations(clause_txt) if clause_txt else {}
             atomic = bool(clause_txt) and _clause_is_atomic(clause_txt)
@@ -796,7 +800,11 @@ class LocalVLMReasoner:
                     exp_type if exp_type in compatible_types else compatible_types[0],
                 )
             st["target_type"] = ttype
-            dest_size = _dest_size(clause_txt, ttype) if clause_txt else None
+            dest_size = (
+                _dest_size(clause_txt, ttype)
+                if clause_txt and clause_counts.get(clause_id, 0) == 1
+                else None
+            )
             if dest_size:
                 st["size"] = dest_size
             seat_lbl = st.get("goal_seat")
