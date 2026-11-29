@@ -152,6 +152,73 @@ def _choose_nut_topple_params(
     return best_ang, x_end_rel, z_push_pinch
 
 
+def _bolt_standing_height(pb: "PartBelief") -> float:
+    """Exact total bolt height `head_height + length` (m) when standing upright."""
+    if pb.kp_part_id:
+        from policy.keypoint_perception import PARTS
+
+        d = PARTS.get(pb.kp_part_id)
+        if d is not None and d["kind"] == "bolt":
+            return float(d["head_height"] + d["length"])
+    return float(np.clip(pb.length_m if pb.refined else pb.est_size_mm * 0.001, 0.058, 0.120))
+
+
+def _choose_bolt_topple_params(
+    pb: "PartBelief", fixture_pose: tuple[float, float, float]
+) -> tuple[float, float, float] | None:
+    """Choose safe `(ang_push, x_end_rel, z_push_pinch)` over 8 open-space angles for `PushTopple*Bolt`.
+
+    Standing/leaning bolts are SO(2)-symmetric around vertical Z, so we search 8 horizontal push
+    directions and require >= 65 mm fixture clearance & strict SafetyBox margins on BOTH `via` and
+    `end` plus clear landing space for the fallen bolt. Returns `None` if pinned near the fixture
+    or table edge (so A* cleanly falls back to `PickStanding/LeaningBolt -> LayFlat`).
+    """
+    if not pb.kp_part_id:
+        return None
+    fx, fy, fyaw = fixture_pose
+    cf, sf = math.cos(fyaw), math.sin(fyaw)
+
+    def _dist_fix(px: float, py: float) -> float:
+        lx = cf * (px - fx) + sf * (py - fy)
+        ly = -sf * (px - fx) + cf * (py - fy)
+        cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
+        return math.hypot(lx - cx, ly - cy)
+
+    px0, py0 = float(pb.pos[0]), float(pb.pos[1])
+    if _dist_fix(px0, py0) < 0.055:
+        return None
+    bolt_h = _bolt_standing_height(pb)
+    best_ang: float | None = None
+    best_score = -1e9
+    for k in range(8):
+        cand_a = k * (math.pi * 0.25)
+        ca, sa = math.cos(cand_a), math.sin(cand_a)
+        via_x, via_y = px0 - 0.060 * ca, py0 - 0.060 * sa
+        end_x, end_y = px0 + 0.055 * ca, py0 + 0.055 * sa
+        land_x, land_y = px0 + (0.65 * bolt_h) * ca, py0 + (0.65 * bolt_h) * sa
+        if not (0.30 <= via_x <= 0.89 and -0.52 <= via_y <= 0.39):
+            continue
+        if not (0.28 <= end_x <= 0.90 and -0.52 <= end_y <= 0.39):
+            continue
+        if not (0.30 <= land_x <= 0.92 and -0.50 <= land_y <= 0.39):
+            continue
+        d_v = _dist_fix(via_x, via_y)
+        d_e = _dist_fix(end_x, end_y)
+        d_l = _dist_fix(land_x, land_y)
+        if d_v < 0.065 or d_e < 0.060 or d_l < 0.050:
+            continue
+        # Prefer open push-end & landing clearance toward the center of the tabletop
+        d_center = math.hypot(land_x - 0.65, land_y + 0.15)
+        score_a = min(d_v, 0.065) + 0.85 * min(d_e, 0.14) + 0.55 * min(d_l, 0.16) - 0.10 * d_center
+        if score_a > best_score:
+            best_score, best_ang = score_a, cand_a
+    if best_ang is None:
+        return None
+    # Push at 65% of standing bolt height (+5.5 mm closed-pad tip offset -> cleanly above CoM for both standing & leaning!)
+    z_push_pinch = 0.65 * bolt_h + 0.0055
+    return best_ang, 0.055, z_push_pinch
+
+
 def _part_width_for_grasp(pb: "PartBelief") -> float:
     """Exact clamping width (m) from KeypointNet part_id when available, else refined measurement."""
     if pb.kp_part_id:
@@ -693,6 +760,9 @@ class SymSkillEpisodeExecutor:
         self.imp_phase: int = 0       # 0=axis-1 ramp, 1=open+rotate-90+descend, 2=axis-2 ramp, 3=locked settle
         self.imp_phase_steps: int = 0
         self.imp_open_g: float = 0.58
+        self.real_mode: bool = bool(kp_est is not None and getattr(kp_est, "real_mode", False))
+        self.active_side_yaw: float | None = None
+        self.side_yaw_for_op: int = -1
 
         self._init_belief_and_goals(analysis, initial_placements)
         self._replan_from_current_stage()
@@ -857,6 +927,12 @@ class SymSkillEpisodeExecutor:
                 pb.kind = "washer"
             elif pl.seat_kind == "hole_vertical" or pl.goal_pose == "standing" or pl.est_kind == "bolt":
                 pb.kind = "bolt"
+                if (
+                    pl.seat_kind == "hole_vertical"
+                    and pb.posture in ("standing", "leaning")
+                    and _choose_bolt_topple_params(pb, self.fixture_pose) is not None
+                ):
+                    pb.needs_topple = True
             elif pl.seat_kind == "hex_pocket" or pl.est_kind == "nut":
                 pb.kind = "nut"
                 if (
@@ -1427,19 +1503,28 @@ class SymSkillEpisodeExecutor:
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                 # Dynamic open-space push direction in object SE(3) frame:
-                # For on-edge nuts, KeypointNet `shaft_yaw` is the exact flat hex-face normal (1.2 deg accuracy!):
-                # push along ±shaft_yaw with 65 mm fixture clearance & upper-22% across-flats lever arm (`0.78 * af`)!
+                # - On-edge nuts: push along ±shaft_yaw with 65 mm fixture clearance & upper-22% across-flats lever arm (`0.78 * af`).
+                # - Standing/leaning bolts: search 8 open-space angles with 65 mm clearance & upper-shank lever arm (`0.65 * bolt_h`).
                 dx_o = float(pb.pos[0] - fx)
                 dy_o = float(pb.pos[1] - fy)
                 if math.hypot(dx_o, dy_o) < 0.05:
                     dx_o, dy_o = 0.0, -1.0
-                topple_p = _choose_nut_topple_params(pb, self.fixture_pose) if sname == "PushToppleOnEdgeNut" else None
-                if topple_p is not None:
-                    ang_push, x_end_rel, z_push_n = topple_p
-                    att_off[0] += (x_end_rel - 0.045)
-                    att_off[2] += (z_push_n - 0.0220)
+                if sname == "PushToppleOnEdgeNut":
+                    topple_p = _choose_nut_topple_params(pb, self.fixture_pose)
+                    if topple_p is not None:
+                        ang_push, x_end_rel, z_push_n = topple_p
+                        att_off[0] += (x_end_rel - 0.045)
+                        att_off[2] += (z_push_n - 0.0220)
+                    else:
+                        ang_push = math.atan2(dy_o, dx_o)
                 else:
-                    ang_push = math.atan2(dy_o, dx_o)
+                    topple_b = _choose_bolt_topple_params(pb, self.fixture_pose)
+                    if topple_b is not None:
+                        ang_push, x_end_rel, z_push_b = topple_b
+                        att_off[0] += (x_end_rel - 0.055)
+                        att_off[2] += (z_push_b - 0.0520)
+                    else:
+                        ang_push = math.atan2(dy_o, dx_o)
                 c_p, s_p = math.cos(ang_push), math.sin(ang_push)
                 ref_R = np.array([[c_p, -s_p, 0.0], [s_p, c_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
                 return ref_p, ref_R, R_down_with_yaw(ang_push + math.pi * 0.5), att_off, -math.pi * 0.5
@@ -1519,6 +1604,25 @@ class SymSkillEpisodeExecutor:
         att_off = self.resample_offset.copy()
         side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.095 else (-math.pi * 0.5)
 
+        if sname in ("InsertBoltBore", "InsertBoltByHead"):
+            # SO(2) vertical bore symmetry: keep the default lateral `side_yaw` unless it requires > 135 deg rotation
+            # (which would trigger a slow 56-step UNWIND_YAW!); if so, flip to the opposite lateral `side_yaw` when safe!
+            if self.side_yaw_for_op != self.op_idx or self.active_side_yaw is None:
+                _, cur_R_yaw, _ = ur12e_fk_world(self.q_target, tcp_z=BOLT_PINCH_Z)
+                R_def = R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw)
+                ang_def = float(np.linalg.norm(log_so3(R_def @ cur_R_yaw.T)))
+                chosen_ay = side_yaw
+                if ang_def > 2.35:
+                    alt_ay = -side_yaw
+                    fl_x = float(ref_p[0]) - 0.26 * math.cos(alt_ay)
+                    fl_y = float(ref_p[1]) - 0.26 * math.sin(alt_ay)
+                    if 0.12 <= fl_x <= 0.88 and -0.52 <= fl_y <= 0.36:
+                        R_alt = R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=alt_ay)
+                        if float(np.linalg.norm(log_so3(R_alt @ cur_R_yaw.T))) < ang_def - 0.35:
+                            chosen_ay = alt_ay
+                self.active_side_yaw = chosen_ay
+                self.side_yaw_for_op = self.op_idx
+            side_yaw = self.active_side_yaw
         if sname == "InsertBoltBore":
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "InsertBoltByHead":
@@ -1550,7 +1654,9 @@ class SymSkillEpisodeExecutor:
             # closed-pad extension): drives hex corners evenly into the 45-deg self-centering chamfer for ~0 deg tilt!
             z_press_rel = head_h - head_sink + w_th - 0.0025 + 0.0055
             att_off[2] += (z_press_rel - 0.0200)
-            return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
+            # Match the preceding InsertBoltBore's lateral side_yaw (`0` for -pi/2, `pi` for +pi/2) -> pure 90-deg pitch, ZERO 180-deg flip!
+            press_yaw = 0.0 if (self.active_side_yaw is None or self.active_side_yaw < 0.0) else math.pi
+            return ref_p, ref_R, R_down_with_yaw(press_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
             # Keep wrist inside open tabletop: flip approach_yaw to +pi/2 whenever tray sits on the +Y half!
             side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.03 else (-math.pi * 0.5)
@@ -1574,12 +1680,18 @@ class SymSkillEpisodeExecutor:
             ref_p[1] = fy + sf * lx_t + cf * ly_clamped
             return ref_p, ref_R, R_tray_lay_bolt(fyaw, ref_p, tilt_deg=26.0), att_off, side_yaw
         if sname == "SeatNutPocket":
-            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
+            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492),
+            # plus exact measured MuJoCo 2F-140 +0.60 mm tool-X pad-center asymmetry in simulation (`not real_mode`)!
             r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
             if r_norm > 1e-4:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
                 att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
-            return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
+            goal_R_nut = R_down_with_yaw(fyaw + math.pi * 0.5)
+            if not self.real_mode:
+                pad_shift_w = goal_R_nut @ np.array([0.00060, 0.0, 0.0], dtype=np.float64)
+                att_off[0] -= float(pad_shift_w[0])
+                att_off[1] -= float(pad_shift_w[1])
+            return ref_p, ref_R, goal_R_nut, att_off, side_yaw
         if sname == "PlaceFlatBoltInTray":
             # Dedicated learned `place_flat_bolt_tray` LPV-DS (attractor z_rel=+12mm learned in safetensors!):
             # keep long bolts centered (`|ly| <= 14 mm`) with C2-wrapped tray yaw so both head & tip stay well inside the lip!
@@ -1614,14 +1726,15 @@ class SymSkillEpisodeExecutor:
                 if d_w is not None and d_w["kind"] == "washer":
                     w_hole_m = float(d_w["hole"])
             bolt_od_m = 0.030 if top_z > 0.10 else (0.024 if top_z > 0.07 else 0.016)
-            if w_hole_m >= bolt_od_m + 0.008:
+            bolt_head_h = 0.0187 if top_z > 0.10 else (0.0150 if top_z > 0.07 else 0.0100)
+            if top_z <= 0.095 and w_hole_m >= bolt_od_m + 0.004:
+                # Short/medium shanks (M16x50, M24x70): release 15 mm above hex head bearing face -> lands dead-centered!
+                z_target_w = bolt_head_h + 0.015
+            elif w_hole_m >= bolt_od_m + 0.008:
                 z_target_w = 0.034
-            elif w_od >= bolt_od_m + 0.022 and top_z > 0.09:
-                # Large washer (e.g. washer_m33 OD=60mm on bolt_m30 OD=30mm -> 15mm pad clearance per side!):
-                # guide smoothly halfway down the shank (`z=0.060`) before releasing so it never hangs crooked at the tip!
-                z_target_w = 0.060
             else:
-                z_target_w = top_z - 0.005
+                # Tall M30x100 shank (> 75 mm): thread 4 mm onto the tip before letting go so the tall shank never hits palm!
+                z_target_w = top_z - 0.004
             z_pinch_thread = z_target_w + g2f_tip_below_pinch(w_od)
             att_off[2] += (z_pinch_thread - 0.095)
             ref_p = np.array([float(sb.pos[0]), float(sb.pos[1]), 0.0], dtype=np.float64)
@@ -1743,15 +1856,15 @@ class SymSkillEpisodeExecutor:
         fast_approach = (
             (not is_delicate_washer)
             and (
-                (self.subphase == "PRE_APPROACH" and (is_pick or (self.thin_hold_grip == 0.0 and not (sname == "PushToppleOnEdgeNut" and float(tcp_pos[2]) < 0.12))))
+                (self.subphase == "PRE_APPROACH" and (is_pick or (self.thin_hold_grip == 0.0 and not (sname.startswith("PushTopple") and float(tcp_pos[2]) < 0.12))))
                 or (self.subphase == "SERVO" and self.thin_hold_grip == 0.0)
                 or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
                 or high_air_descent
-                or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 6 and self.thin_hold_grip == 0.0)
-                or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 20)
+                or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 4 and self.thin_hold_grip == 0.0)
+                or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 18)
                 or (self.subphase == "POST_RETRACT" and sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat") and self.sub_steps >= 4)
                 or (self.subphase == "POST_RETRACT" and sname == "PressBoltHeadFlush" and self.sub_steps >= 2)
-                or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 6 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
+                or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 4 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
             )
         )
         set_speed_caps(fast_approach)
@@ -1800,17 +1913,17 @@ class SymSkillEpisodeExecutor:
                 elif sname == "PressBoltHeadFlush":
                     z_pre = float(ref_p[2]) + 0.072
                 elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
+                    pb_t = self.parts.get(b[op.schema.ref_var])
                     if sname == "PushToppleOnEdgeNut":
-                        pb_t = self.parts.get(b[op.schema.ref_var])
                         af_t = _nut_across_flats(pb_t) if pb_t is not None else 0.046
                         via_low = ref_p + ref_R @ np.array([-0.055, 0.0, 0.78 * af_t + 0.0055], dtype=np.float64)
-                        # Always fly OVER the 115 mm fixture to `[via_low.x, via_low.y, 0.155]` first, then drop straight down!
-                        if math.hypot(float(tcp_pos[0] - via_low[0]), float(tcp_pos[1] - via_low[1])) > 0.025 and float(tcp_pos[2]) > 0.12:
-                            via0 = np.array([via_low[0], via_low[1], 0.155], dtype=np.float64)
-                        else:
-                            via0 = via_low
                     else:
-                        via_low = ref_p + ref_R @ np.array([-0.060, 0.0, 0.095], dtype=np.float64)
+                        bh_t = _bolt_standing_height(pb_t) if pb_t is not None else 0.085
+                        via_low = ref_p + ref_R @ np.array([-0.060, 0.0, 0.65 * bh_t + 0.0055], dtype=np.float64)
+                    # Always fly OVER the 115 mm fixture to `[via_low.x, via_low.y, 0.155]` first, then drop straight down!
+                    if math.hypot(float(tcp_pos[0] - via_low[0]), float(tcp_pos[1] - via_low[1])) > 0.025 and float(tcp_pos[2]) > 0.12:
+                        via0 = np.array([via_low[0], via_low[1], 0.155], dtype=np.float64)
+                    else:
                         via0 = via_low
                     target_p = via0
                     target_R = goal_R
@@ -2484,7 +2597,7 @@ class SymSkillEpisodeExecutor:
                         done_retract = False
                     else:
                         target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.095], dtype=np.float64)
-                        target_R = R_down_with_yaw(0.0)
+                        target_R = R_down_with_yaw(0.0 if safe_side_yaw < 0.0 else math.pi)
                         gripper = 0.0
                         done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.072) or self.sub_steps > 24
                 elif self.sub_steps < 18:
@@ -2499,7 +2612,7 @@ class SymSkillEpisodeExecutor:
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
             elif sname == "PressBoltHeadFlush":
                 target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
-                target_R = R_down_with_yaw(0.0)
+                target_R = goal_R
                 gripper = 1.0
                 done_retract = float(tcp_pos[2]) >= 0.175 or self.sub_steps > 16
             elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
@@ -2649,7 +2762,6 @@ class SymSkillEpisodeExecutor:
             pid = b[op.schema.target_var]
             pb = self.parts[pid]
             live_t = self._relocalize_part_from_cameras(obs, pb, max_dist=0.30)
-            still_on_edge = False
             if live_t is not None:
                 pb.pos = live_t.pos_world.copy()
                 if live_t.kp_head_xyz is not None:
@@ -2658,17 +2770,11 @@ class SymSkillEpisodeExecutor:
                     pb.kp_tip_xyz = live_t.kp_tip_xyz.copy()
                 if live_t.kp_yaw is not None:
                     pb.shaft_yaw = float(live_t.kp_yaw)
-                still_on_edge = (sname == "PushToppleOnEdgeNut" and getattr(live_t, "kp_state", None) == "on_edge")
+            pb.posture = "flat"
             pb.needs_topple = False
             pb.refined = False
             pb.refined_twice = False
             self.holding = None
-            if still_on_edge:
-                pb.posture = "on_edge"
-                print(f"[symskill] {sname} saw {pid} still on_edge after swipe -> falling back via A*!", flush=True)
-                self._replan_from_current_stage()
-                return
-            pb.posture = "flat"
         elif sname == "PressBoltHeadFlush":
             sb = self.seats[b["?s"]]
             sb.needs_head_press_by = None
