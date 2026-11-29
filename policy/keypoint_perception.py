@@ -868,6 +868,12 @@ class KeypointSceneEstimator:
         hm, reg = self._infer([images[n] for n in names])
         t1 = time.perf_counter()
         cams = self._cameras(q)
+        # When `solve_cams=False` (goal image, wrist scan, or mid-episode verify), reuse already-calibrated side
+        # camera extrinsics from `self.last_cameras` instead of reverting to unshifted nominal extrinsics!
+        if (not solve_cams) and self.last_cameras:
+            for side in ("left", "right"):
+                if side in self.last_cameras:
+                    cams[side] = self.last_cameras[side]
         fix_obs = []
         dets = {}
         for i, n in enumerate(names):
@@ -885,7 +891,8 @@ class KeypointSceneEstimator:
         parts = [p for p in parts if float(p.pos[2]) > -0.05 and p.confidence >= self.MIN_CONF]
         parts = self._merge_duplicates(parts)
         parts.sort(key=lambda p: -p.confidence)
-        self.last_cameras = cams
+        if solve_cams or not self.last_cameras:
+            self.last_cameras = cams
         return KPScene(
             fixture=pose,
             fixture_conf=min(1.0, len(fix_obs) / 16.0),

@@ -177,11 +177,17 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
 
     if kp_goal:
         cur_occ = {s for _, _, s in _kp_fixture_seat_map(kp_cur, analysis.fixture_pose, min_conf=0.65)}
+        cur_washers = sum(1 for c in analysis.candidates if c.est_kind == "washer")
+        goal_washers = 0
         for g_pid, _g_st, g_seat in _kp_fixture_seat_map(kp_goal, analysis.fixture_pose, min_conf=0.72):
             if g_seat in cur_occ:
                 continue
-            if g_pid not in cur_pids:
+            if g_pid.startswith("washer_"):
+                goal_washers += 1
+            elif g_pid not in cur_pids:
                 return True
+        if goal_washers > cur_washers:
+            return True
 
     inst_l = instruction.lower()
     # Strip trailing "leave ... alone / without ..." clauses before checking required part kinds
@@ -317,6 +323,7 @@ class _BlindZoneScanExecutor:
                         print("[active_scan] wrist blind-zone scan found 0 new parts", flush=True)
                 except Exception as exc:
                     print(f"[active_scan] wrist scan failed ({exc})", flush=True)
+            set_speed_caps(False)
             exe = self.policy._build_episode_executor(
                 self.ep_id, q_cur, self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
             )
