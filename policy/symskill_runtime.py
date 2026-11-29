@@ -823,13 +823,18 @@ class SymSkillEpisodeExecutor:
         self.unwind_checked_for_op = -1
         self.held_bolt_head_pos_y = True
 
-        # Re-observe live with kinematic robot-arm self-occlusion mask within local nudge radius (<= 95 mm)!
-        # (A missed grasp can nudge a part 1-8 cm; searching 45 cm steals distant decoys/targets!)
-        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.095)
+        # Re-observe live with kinematic robot-arm self-occlusion mask!
+        # Start within tight local nudge radius (95 mm) so we never steal decoys; if a bolt rolled further after >=2
+        # empty grasps, expand to 240 mm (still strictly excluding all other known parts, decoys, and targets!).
+        search_r = 0.24 if (pb.attempt_sigma >= 2.0 and pb.kind == "bolt") else 0.095
+        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=search_r)
 
         if live_c is None:
             # No live metallic part visible where pb was believed to be -> strong negative Bayesian likelihood!
             pb.belief_p *= 0.25
+            # If a standing/leaning bolt was knocked flat after repeated misses, drop tall posture so wrist re-checks!
+            if pb.attempt_sigma >= 1.0 and pb.posture in ("standing", "leaning"):
+                pb.posture = "flat"
         else:
             shift = math.hypot(float(live_c.pos_world[0] - pb.pos[0]), float(live_c.pos_world[1] - pb.pos[1]))
             if shift > 0.015:
@@ -1066,10 +1071,11 @@ class SymSkillEpisodeExecutor:
                 yaw = float(pb.shaft_yaw) - math.pi * 0.5
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
-                # Small M12/M16/M20 nuts (10.6-16 mm tall, length < 36 mm) sit lower than M24/M30/M36:
-                # lower grasp attractor by 4.5 mm to z=+0.0005 m (middle of 10.6 mm nut, never scraping table!)
+                # Small M12/M16/M20 nuts (10.6-16 mm tall, length < 36 mm) sit lower than M24/M30/M36.
+                # Accounting for 2F-140 pad tip Z-drop (~5.5 mm as jaws close from 0.55 -> 0.20), lowering by 1.0 mm
+                # places closed pads cleanly at z = +4 mm (center of 10.8 mm nut_m12, clearing table by 3 mm!).
                 if pb.refined and pb.length_m < 0.036:
-                    att_off[2] -= 0.0045
+                    att_off[2] -= 0.0010
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
@@ -1120,7 +1126,8 @@ class SymSkillEpisodeExecutor:
 
         if sname == "InsertBoltBore":
             if sb.has_washer:
-                att_off[2] += 0.004
+                # PR #23 bolt-through-washer clearance: washer thickness + 2 mm pad clearance above washer face
+                att_off[2] += 0.0060
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
             side_yaw = -math.pi * 0.58 if float(ref_p[1]) > 0.075 else (-math.pi * 0.5)
@@ -1138,6 +1145,11 @@ class SymSkillEpisodeExecutor:
             att_off[2] += (0.072 - float(ref_p[2]) - 0.039)
             return ref_p, ref_R, R_down_with_yaw(fyaw), att_off, side_yaw
         if sname == "SeatNutPocket":
+            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
+            r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
+            if r_norm > 1e-4:
+                att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
+                att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
             return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
         if sname in ("PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceWasherInTray"):
             yaw = fyaw if sname == "PlaceFlatBoltInTray" else 0.0
@@ -1610,95 +1622,99 @@ class SymSkillEpisodeExecutor:
             # Closed-Loop Contact-Compliant Impedance Grasp Controller for ALL washers & small M12/M16/M20 nuts:
             # Never slam `gripper = 0.0` at 100% max actuator force onto thin discs or tiny chamfered nuts!
             # Instead, smoothly ramp jaws down while monitoring closing velocity `dg`; the instant jaw motion arrests
-            # on the part outer diameter, lock gentle impedance preload (`grip_now - delta_preload`) — and for washers
-            # bound for tight bores or standing bolts, perform a gentle 2-axis orthogonal self-centering re-grip
-            # (`open to grip+0.16`, rotate 90 deg, re-close with impedance lock) so BOTH X & Y center to < 1.0 mm!
+            # on the part outer diameter, lock firm-yet-compliant preload (NO lifting/turning disturbance on thin discs!).
             pb_hold = self.parts.get(b[op.schema.ref_var]) if op.schema.ref_var in b else None
             use_imp_grasp = (
                 sname == "PickWasher"
                 or (sname == "PickFlatNutC6" and pb_hold is not None and pb_hold.refined and pb_hold.length_m < 0.036)
             )
-            need_ortho_2d = (
-                sname == "PickWasher"
-                and (self.op_idx + 1 < len(self.plan))
-                and (self.plan[self.op_idx + 1].schema.name in ("PlaceWasherOnBore", "ThreadWasherOnBolt"))
-            )
             grip_now = float(obs.get("proprio", {}).get("gripper", 1.0))
             if use_imp_grasp and pb_hold is not None:
                 self.imp_phase_steps += 1
-                if self.imp_phase in (0, 2):
-                    # Smooth contact-compliant impedance closing ramp (axis 1: yaw, axis 2: yaw + pi/2)
-                    turned = (self.imp_phase == 2)
-                    target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + (math.pi * 0.5 if turned else 0.0))
-                    self.washer_ortho_step = 2 if turned else 0
+                if self.imp_phase == 0:
+                    target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + self.pick_retry_yaw_off)
+                    self.washer_ortho_step = 0
                     dg = (self.imp_prev - grip_now) if self.imp_prev is not None else 1.0
                     contact_arrested = (
                         self.imp_phase_steps >= 4
                         and self.imp_cmd < grip_now - 0.012
                         and dg < 0.005
-                        and grip_now > 0.078
+                        and grip_now > 0.080
                     )
                     if contact_arrested:
-                        if need_ortho_2d and self.imp_phase == 0:
-                            # Axis 1 centered! Gently release (+0.16, NO wide 1.0 sweep), lift 14 mm, rotate 90 deg!
-                            self.imp_open_g = min(0.64, grip_now + 0.16)
-                            self.imp_phase = 1
-                            self.imp_phase_steps = 0
-                            self.imp_prev = None
-                            gripper = self.imp_open_g
-                        else:
-                            # Final axis contacted -> lock gentle impedance preload (ZERO over-squeeze / ejection!)
-                            preload = 0.036 if sname == "PickFlatNutC6" else 0.011
-                            self.thin_hold_grip = max(0.0, grip_now - preload)
-                            if sname == "PickWasher":
-                                self.last_washer_grip = grip_now
-                            self.imp_phase = 3
-                            self.imp_phase_steps = 0
-                            gripper = self.thin_hold_grip
+                        # Lock firm-yet-non-ejecting impedance preload: 0.022 (~3 mm) for steel washers, 0.052 (~6.5 mm) for small M12/M16 nuts!
+                        preload = 0.052 if sname == "PickFlatNutC6" else 0.022
+                        self.thin_hold_grip = max(0.0, grip_now - preload)
+                        if sname == "PickWasher":
+                            self.last_washer_grip = grip_now
+                        self.imp_phase = 3
+                        self.imp_phase_steps = 0
+                        gripper = self.thin_hold_grip
                     else:
-                        self.imp_cmd = max(0.0, self.imp_cmd - 0.055)
+                        self.imp_cmd = max(0.0, self.imp_cmd - 0.050)
                         gripper = self.imp_cmd
                         self.imp_prev = grip_now
-                        if self.imp_phase_steps >= 26:
-                            # Reached bottom (empty or max ramp) -> lock gently if holding, else exit to empty check
-                            if grip_now > 0.078:
-                                preload = 0.036 if sname == "PickFlatNutC6" else 0.011
+                        if self.imp_phase_steps >= 24:
+                            if grip_now > 0.080:
+                                preload = 0.052 if sname == "PickFlatNutC6" else 0.022
                                 self.thin_hold_grip = max(0.0, grip_now - preload)
                                 if sname == "PickWasher":
                                     self.last_washer_grip = grip_now
                             self.washer_ortho_step = 0
                             self.subphase, self.sub_steps = "POST_RETRACT", 0
                             self.lyap.reset()
-                elif self.imp_phase == 1:
-                    # Gentle 2nd-axis re-orientation: release in place -> lift 14 mm & turn 90 deg -> descend cleanly
-                    max_lin = 0.22
-                    gripper = self.imp_open_g
-                    if self.imp_phase_steps <= 4:
-                        target_p = np.array([goal_p_w[0], goal_p_w[1], goal_p_w[2] + 0.002], dtype=np.float64)
-                        target_R = R_down_with_yaw(float(pb_hold.shaft_yaw))
-                    elif self.imp_phase_steps <= 18:
-                        target_p = np.array([goal_p_w[0], goal_p_w[1], goal_p_w[2] + 0.016], dtype=np.float64)
-                        target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + math.pi * 0.5)
-                        self.washer_ortho_step = 2
-                    elif self.imp_phase_steps <= 24:
-                        target_p = goal_p_w
-                        target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + math.pi * 0.5)
-                        self.washer_ortho_step = 2
-                    else:
-                        self.imp_phase = 2
-                        self.imp_phase_steps = 0
-                        self.imp_cmd = self.imp_open_g
-                        self.imp_prev = None
-                        target_p = goal_p_w
-                        target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + math.pi * 0.5)
-                else:  # imp_phase == 3: 2-tick impedance settle before smooth lift
-                    turned = need_ortho_2d
-                    target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + (math.pi * 0.5 if turned else 0.0))
+                else:  # imp_phase == 3: 3-tick impedance settle before smooth lift
+                    target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + self.pick_retry_yaw_off)
                     gripper = self.thin_hold_grip
                     if self.imp_phase_steps >= 3:
                         self.washer_ortho_step = 0
                         self.subphase, self.sub_steps = "POST_RETRACT", 0
                         self.lyap.reset()
+            elif sname in ("PlaceWasherOnBore", "ThreadWasherOnBolt"):
+                # Two-stage ramped washer release (PR #22): single-step `gripper -> 1.0` swings the 2F-140 four-bar
+                # pads upward & inward, flinging thin washers 3-4.4 mm off-bore!
+                # Stage 1 (ticks 1-2): unclamp +1.5 mm (`+0.012`) so the ring drops flat onto the seat with 0 kick.
+                # Stage 2 (ticks 3-8): smoothly ramp open to +7 mm (`+0.060`) over 4 steps + 2-step hold before straight lift!
+                self.imp_phase_steps += 1
+                if self.imp_phase == 0:
+                    self.imp_open_g = grip_now
+                    self.imp_phase = 1
+                g0 = self.imp_open_g
+                if self.imp_phase_steps <= 2:
+                    gripper = min(1.0, g0 + 0.012)
+                elif self.imp_phase_steps <= 6:
+                    frac = float(self.imp_phase_steps - 2) / 4.0
+                    gripper = min(1.0, g0 + 0.012 + 0.048 * frac)
+                else:
+                    gripper = min(1.0, g0 + 0.060)
+                if self.imp_phase_steps >= 8:
+                    self.imp_open_g = min(1.0, g0 + 0.060)
+                    self.washer_ortho_step = 0
+                    self.subphase, self.sub_steps = "POST_RETRACT", 0
+                    self.lyap.reset()
+            elif sname == "SeatNutPocket":
+                # Minimal-clearance pocket-nut release (1d479a3): open only +6 mm (`+0.055`) above grasp width so the
+                # 2F-140 fingers NEVER sweep into an adjacent seated bolt in bore_m30!
+                self.imp_phase_steps += 1
+                if self.imp_phase == 0:
+                    self.imp_open_g = min(1.0, grip_now + 0.055)
+                    self.imp_phase = 1
+                gripper = self.imp_open_g
+                if self.imp_phase_steps >= 4:
+                    self.washer_ortho_step = 0
+                    self.subphase, self.sub_steps = "POST_RETRACT", 0
+                    self.lyap.reset()
+            elif sname == "InsertBoltBore" and self.seats.get(b.get("?s", "")) is not None and self.seats[b["?s"]].has_washer:
+                # Gentle head release for bolt-through-washer: unclamp +7 mm (`+0.065`) before lifting straight up!
+                self.imp_phase_steps += 1
+                if self.imp_phase == 0:
+                    self.imp_open_g = min(1.0, grip_now + 0.065)
+                    self.imp_phase = 1
+                gripper = self.imp_open_g
+                if self.imp_phase_steps >= 4:
+                    self.washer_ortho_step = 0
+                    self.subphase, self.sub_steps = "POST_RETRACT", 0
+                    self.lyap.reset()
             else:
                 if self.sub_steps >= skill.hold_steps:
                     self.washer_ortho_step = 0
@@ -1766,15 +1782,20 @@ class SymSkillEpisodeExecutor:
                 target_R = goal_R
                 done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 34
             elif sname == "SeatNutPocket":
-                # Compliant yaw-dithered flush-tamp press: closed jaws press gently to `ref_p[2] + 0.006` while
-                # applying a subtle +/-10 deg rotational dither + 2 mm micro-circle so any corner-caught hex nut clicks flush!
-                if self.sub_steps < 8:
+                # Minimal-clearance straight lift first (staying at +6 mm gap so fingers clear adjacent bolts!),
+                # then compliant +/-10 deg yaw-dithered flush-tamp press so any corner-caught hex nut clicks flush!
+                if self.sub_steps < 6:
+                    target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.068], dtype=np.float64)
+                    target_R = goal_R
+                    gripper = self.imp_open_g
+                    max_lin = 0.22
+                elif self.sub_steps < 10:
                     target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.068], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 0.0
                     max_lin = 0.25
-                elif self.sub_steps < 26:
-                    dt_t = self.sub_steps - 8
+                elif self.sub_steps < 28:
+                    dt_t = self.sub_steps - 10
                     yaw_dither = 0.17 * math.sin(0.65 * dt_t)
                     r_d = 0.0020 * (1.0 - dt_t / 18.0)
                     target_p = np.array(
@@ -1792,7 +1813,7 @@ class SymSkillEpisodeExecutor:
                     target_p = np.array([ref_p[0], ref_p[1], 0.26], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
-                done_retract = (self.sub_steps >= 26 and float(tcp_pos[2]) >= 0.23) or self.sub_steps > 52
+                done_retract = (self.sub_steps >= 28 and float(tcp_pos[2]) >= 0.23) or self.sub_steps > 54
             elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                 # Lift clear then singularity-free joint-space unwind toward HOME_Q!
                 if self.sub_steps < 8:
@@ -1813,7 +1834,18 @@ class SymSkillEpisodeExecutor:
                         self._commit_operator_effects(op, obs)
                     return {"type": "action_chunk", "actions": chunk_actions}
             elif is_side:
-                if self.sub_steps < 18:
+                has_w_under = (
+                    sname == "InsertBoltBore"
+                    and self.seats.get(b.get("?s", "")) is not None
+                    and self.seats[b["?s"]].has_washer
+                )
+                if has_w_under and self.sub_steps < 8:
+                    target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.085], dtype=np.float64)
+                    target_R = goal_R
+                    gripper = self.imp_open_g
+                    max_lin = 0.16
+                    done_retract = False
+                elif self.sub_steps < 18:
                     if sname == "StandBoltInTrayFromFlat":
                         target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
                     else:
@@ -1852,6 +1884,26 @@ class SymSkillEpisodeExecutor:
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
                 done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.245) or self.sub_steps > 46
+            elif sname in ("PlaceWasherOnBore", "ThreadWasherOnBolt") and not (
+                sname == "ThreadWasherOnBolt"
+                and self.parts.get(b.get("?w", "")) is not None
+                and self.parts[b["?w"]].attempt_sigma > 0.0
+            ):
+                # Straight-up gentle clearance lift (+45 mm at 0.14 m/s) while keeping jaws at minimal ramped gap
+                # (`self.imp_open_g`), then open wide & retract to transit height (eliminates four-bar washer fling!).
+                z_ret = 0.275 if sname == "ThreadWasherOnBolt" else 0.255
+                z_clear = float(ref_p[2] + skill.pos_attractor[2] + att_off[2]) + 0.048
+                if self.sub_steps < 10 and float(tcp_pos[2]) < z_clear:
+                    target_p = np.array([ref_p[0], ref_p[1], z_clear], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = self.imp_open_g
+                    max_lin = 0.14
+                    done_retract = False
+                else:
+                    target_p = np.array([ref_p[0], ref_p[1], z_ret], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = 1.0
+                    done_retract = float(tcp_pos[2]) >= (z_ret - 0.03) or self.sub_steps > 34
             else:
                 z_ret = 0.275 if sname in ("ThreadWasherOnBolt", "StandBoltInTrayFromStanding") else 0.255
                 target_p = np.array([ref_p[0], ref_p[1], z_ret], dtype=np.float64)

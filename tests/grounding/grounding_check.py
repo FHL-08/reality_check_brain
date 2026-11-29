@@ -39,10 +39,14 @@ IN_STYLE = {"size_word", "nearest_farthest", "order_word", "public"}  # organise
 
 
 def load_brain(root):
-    if not (root / "policy" / "local_vlm.py").is_file():
+    if (root / "policy" / "local_vlm.py").is_file():
+        pkg_root = root
+    elif (root / "submission" / "policy" / "local_vlm.py").is_file():
+        pkg_root = root / "submission"
+    else:
         sys.exit(f"{root} has no policy/local_vlm.py")
     os.environ["RC_DISABLE_VLM"] = "1"  # Brain's own VLM-off switch (local_vlm.py load())
-    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(pkg_root))
     from policy import kinematics_safety, local_vlm, perception
 
     reasoner = local_vlm.LocalVLMReasoner()
