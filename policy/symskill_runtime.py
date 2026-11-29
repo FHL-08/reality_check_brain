@@ -62,6 +62,31 @@ from policy.perception import (
 # Verified physical closed-loop control constants in SymSkill runtime:
 EMPTY_GRASP_MAX = 0.102       # Empty closed 2F-140 reads ~0.073; standard bolt/nut reads >= 0.16
 EMPTY_GRASP_MAX_THIN = 0.078  # Empty jaws read ~0.073; pinched M12 nut (18 mm AF) reads ~0.083-0.11, thin washers >= 0.14
+
+# BRAIN_FAST_DESCENT: two-phase pick/place descent. Above FAST_DESCENT_BAND_M over the contact height the learned field's
+# speed is raised to FAST_DESCENT_GAIN x (height over the band), at most FAST_DESCENT_VMAX; inside the band (and wherever
+# the field is already faster) nothing changes, so the last 30 mm, the final pose and the contact speed are the base ones.
+FAST_DESCENT_BAND_M = 0.030
+FAST_DESCENT_GAIN = 10.0
+FAST_DESCENT_VMAX = 0.36
+# Only the operators whose stubbed descent is tested against the base; standing, leaning and on-edge parts keep the base descent.
+FAST_DESCENT_OPS = frozenset(("PickFlatBoltHead", "PickFlatNutC6", "PlaceFlatBoltInTray", "PlaceNutInTray"))
+
+# BRAIN_FAST_DWELL (close after a pick) and BRAIN_FAST_DWELL_OPEN (open after a place): the fixed dwell of the plain
+# grasps and releases ends on the measured finger reading. Washer, small-nut, nut-seat and tray releases are untouched.
+FAST_DWELL_STILL = 0.004      # reading change per chunk under which the jaws count as stopped
+FAST_DWELL_MIN_CLOSE = 6      # steps a close is always held
+FAST_DWELL_MIN_OPEN = 6       # steps an open is always held
+FAST_DWELL_OPEN_CLEAR = 0.20  # reading gain (about 28 mm of jaw gap) that counts as released
+
+# BRAIN_FAST_FINAL_RETRACT: lift kept after the last tray drop of a plan before the arm stops.
+FAST_FINAL_LIFT_M = 0.030
+
+
+def _fast_switch(name: str) -> bool:
+    """Speed switches `BRAIN_FAST_<NAME>` are read per call and are off unless set to a true value."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
 BELIEF_PRUNE_THRESHOLD = 0.30 # Bayesian posterior below which a phantom/ungraspable candidate is pruned
 UNWIND_MIN_TURN_RAD = math.radians(140.0)
 UNWIND_MAX_STEP_RAD = 0.60
@@ -781,6 +806,13 @@ class SymSkillEpisodeExecutor:
         self.imp_phase: int = 0       # 0=axis-1 ramp, 1=open+rotate-90+descend, 2=axis-2 ramp, 3=locked settle
         self.imp_phase_steps: int = 0
         self.imp_open_g: float = 0.58
+        # BRAIN_FAST_DWELL: finger reading when the close/open dwell began, the last reading, and chunks it has stood still.
+        self.dwell_g0: float = 1.0
+        self.dwell_prev: float = 1.0
+        self.dwell_still: int = 0
+        # BRAIN_FAST_FINAL_RETRACT: operator whose final lift is being measured, and the hand height where it began.
+        self.final_retract_op: int = -1
+        self.final_retract_z0: float = 0.0
         self.press_yaw: float | None = None
         self.press_yaw_for_op: int = -1
         self._in_fallthrough: bool = False
@@ -2556,6 +2588,22 @@ class SymSkillEpisodeExecutor:
                 max_speed_override=far_cap,
                 far_clear=far_clear,
             )
+            if (
+                _fast_switch("BRAIN_FAST_DESCENT")
+                and sname in FAST_DESCENT_OPS
+                and not is_delicate_washer
+                and not small_nut_pre
+                and self.thin_hold_grip == 0.0
+                and skill.spiral_amp == 0.0
+                and float(v_lpv[2]) < 0.0
+                and ori_err < 0.10
+                and math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1]))) < 0.008
+            ):
+                # Aligned and still high over the contact height: only the speed of the same straight-down field changes.
+                v_now = float(np.linalg.norm(v_lpv))
+                v_high = min(FAST_DESCENT_VMAX, FAST_DESCENT_GAIN * (float(tcp_pos[2]) - z_goal_w - FAST_DESCENT_BAND_M))
+                if v_now > 1e-6 and v_high > v_now:
+                    v_lpv = v_lpv * (v_high / v_now)
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname in ("InsertBoltBore", "InsertBoltByHead"):
                 xy_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1])))
@@ -2655,6 +2703,8 @@ class SymSkillEpisodeExecutor:
                 self.imp_phase = 0
                 self.imp_phase_steps = 0
                 self.imp_open_g = 0.58
+                self.dwell_g0 = self.dwell_prev = float(obs.get("proprio", {}).get("gripper", 1.0))
+                self.dwell_still = 0
                 self.lyap.reset()
 
         elif self.subphase == "HOLD_GRIP":
@@ -2771,6 +2821,25 @@ class SymSkillEpisodeExecutor:
                 else:
                     # Keep FULL `skill.hold_steps` on ALL picks so 2F-140 closes completely from 140mm -> 16mm without slip!
                     eff_hold = skill.hold_steps
+                    fast_close, fast_open = _fast_switch("BRAIN_FAST_DWELL"), _fast_switch("BRAIN_FAST_DWELL_OPEN")
+                    if fast_close or fast_open:
+                        # End the fixed dwell early only on what the fingers measure, never on a shorter blind count.
+                        self.dwell_still = self.dwell_still + 1 if abs(grip_now - self.dwell_prev) < FAST_DWELL_STILL else 0
+                        self.dwell_prev = grip_now
+                        if fast_close and is_pick and skill.gripper_end == 0.0:
+                            # Closed on the part: the jaws left the open reading, have stood still for two chunks (0.2 s
+                            # of squeeze) and stopped clear above the empty-jaw reading. An empty close keeps the full dwell.
+                            if (
+                                self.sub_steps >= FAST_DWELL_MIN_CLOSE
+                                and self.dwell_still >= 2
+                                and grip_now < self.dwell_g0 - 0.05
+                                and grip_now > self._empty_grasp_threshold(pb_hold) + 0.02
+                            ):
+                                eff_hold = self.sub_steps
+                        elif fast_open and (not is_pick) and skill.gripper_end == 1.0:
+                            # Released: the jaws measure FAST_DWELL_OPEN_CLEAR wider than they held the part (or fully open).
+                            if self.sub_steps >= FAST_DWELL_MIN_OPEN and grip_now >= min(0.95, self.dwell_g0 + FAST_DWELL_OPEN_CLEAR):
+                                eff_hold = self.sub_steps
                 if self.sub_steps >= eff_hold:
                     self.washer_ortho_step = 0
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
@@ -3024,6 +3093,18 @@ class SymSkillEpisodeExecutor:
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0
                 done_retract = float(tcp_pos[2]) >= (z_ret - 0.025) or self.sub_steps > 30
+                if (
+                    _fast_switch("BRAIN_FAST_FINAL_RETRACT")
+                    and is_final_op
+                    and sname in ("PlaceWasherInTray", "PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray")
+                ):
+                    # Nothing follows the last tray drop: stop lifting once the hand is FAST_FINAL_LIFT_M above where it
+                    # let go and the fingers measure open, instead of climbing on to the transit height. Same path, shorter.
+                    if self.final_retract_op != self.op_idx:
+                        self.final_retract_op, self.final_retract_z0 = self.op_idx, float(tcp_pos[2])
+                    grip_ret = float(obs.get("proprio", {}).get("gripper", 0.0))
+                    if float(tcp_pos[2]) >= self.final_retract_z0 + FAST_FINAL_LIFT_M and grip_ret >= min(0.95, self.dwell_g0 + FAST_DWELL_OPEN_CLEAR):
+                        done_retract = True
 
             if done_retract:
                 self._commit_operator_effects(op, obs)
