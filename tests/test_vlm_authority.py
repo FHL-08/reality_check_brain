@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -35,10 +36,7 @@ REPLAY_MINIMUMS = {
 }
 
 
-def _analysis(
-    kits: list[str],
-    goal_seat_ids: list[str],
-) -> perception.SceneAnalysis:
+def _analysis(kits: list[str], goal_seat_ids: list[str]) -> perception.SceneAnalysis:
     pose = (
         *kinematics_safety.FIXTURE_NOMINAL_XY,
         kinematics_safety.FIXTURE_NOMINAL_YAW,
@@ -67,126 +65,324 @@ def _analysis(
     return perception.SceneAnalysis(pose, candidates, goal_seats, [])
 
 
-def _reconcile(
-    analysis: perception.SceneAnalysis,
-    instruction: str,
-    steps: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    reasoner = local_vlm.LocalVLMReasoner()
-    clauses = local_vlm._split_instruction_clauses(instruction)
-    cleaned = reasoner._clean_vlm_steps({"steps": steps}, analysis, len(clauses))
-    return reasoner._reconcile_vlm_steps(cleaned, analysis, clauses, instruction.lower())
+def _step(
+    *,
+    mark: int = 1,
+    kind: str = "nut",
+    target: str = "hex_pocket",
+    seat: str | None = "H36",
+    size: str = "any",
+    clause: int = 1,
+    pose: str = "default",
+) -> dict[str, Any]:
+    return {
+        "clause": clause,
+        "kind": kind,
+        "part_mark": mark,
+        "target_type": target,
+        "goal_seat": seat,
+        "size": size,
+        "goal_pose": pose,
+    }
 
 
-@pytest.mark.parametrize(
-    ("clause", "expected"),
-    [
-        (
-            "begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore",
-            False,
-        ),
-        (
-            "the m33 washer goes in the tray before the m24 bolt goes in the 28 mm hole",
-            False,
-        ),
-        ("slide the flat disc with the hole in it into the tray", False),
-        ("put the nut in the large hex pocket", True),
-        ("seat the two bigger nuts in the hex pockets that match their sizes", True),
-        ("the washer goes over the m24 bolt's hole", True),
-    ],
-)
-def test_clause_atomicity(clause: str, expected: bool) -> None:
-    assert local_vlm._clause_is_atomic(clause) is expected
-
-
-@pytest.mark.parametrize(
-    ("clause", "target_type", "expected"),
-    [
-        ("put the shorter bolt into the medium bore", "bore", "medium"),
-        ("one bolt belongs in the narrowest hole, and it is not the long one", "bore", "small"),
-        ("the washer goes over the M24 bolt's hole", "bore", None),
-        ("seat the two bigger nuts in the hex pockets that match their sizes", "hex_pocket", None),
-        ("sliding the long screw into its bore", "bore", None),
-    ],
-)
-def test_destination_size_only_uses_text_after_destination(
-    clause: str,
-    target_type: str,
-    expected: str | None,
-) -> None:
-    assert local_vlm._dest_size(clause, target_type) == expected
-
-
-def test_bore_fallback_does_not_use_excluded_part_size() -> None:
-    instruction = "Keep the M30 bolt out of the fixture and seat the M16 bolt in its hole."
-    analysis = _analysis(["bolt_m30x100", "bolt_m16x50"], [])
-    reasoner = local_vlm.LocalVLMReasoner()
-
-    seat_id, _, _ = reasoner._resolve_cv_seat_for_target_type(
-        "bore",
-        "small",
-        analysis,
-        set(),
-        instruction.lower(),
+def _reply(steps: list[dict[str, Any]], sub_instructions: list[str] | None = None) -> str:
+    return json.dumps(
+        {
+            "sub_instructions": sub_instructions or ["Move the selected part to its goal."],
+            "steps": steps,
+            "ignored_marks": [],
+        }
     )
 
-    assert seat_id == "bore_m16"
+
+def _fake_generate(
+    monkeypatch: Any,
+    reasoner: local_vlm.LocalVLMReasoner,
+    replies: list[str],
+    *,
+    verify: str = "0",
+    repair_rounds: str = "2",
+) -> list[dict[str, Any]]:
+    reasoner.is_neural_vlm = True
+    monkeypatch.setenv("RC_VLM_VERIFY", verify)
+    monkeypatch.setenv("RC_VLM_REPAIR_ROUNDS", repair_rounds)
+    monkeypatch.setattr(
+        reasoner,
+        "_build_vlm_messages",
+        lambda cur_imgs, goal_imgs, analysis, instruction: (
+            [
+                {"role": "system", "content": [{"type": "text", "text": "test system prompt"}]},
+                {"role": "user", "content": [{"type": "text", "text": f"Instruction: {instruction}"}]},
+            ],
+            [],
+        ),
+    )
+    results: list[dict[str, Any]] = []
+    generated = iter(replies)
+
+    def generate(messages: list[dict[str, Any]], images: list[Any], max_new: int) -> str:
+        del images
+        results.append({"messages": list(messages), "max_new": max_new})
+        return next(generated)
+
+    monkeypatch.setattr(reasoner, "_generate", generate)
+    return results
 
 
-def test_unknown_bore_size_uses_m_number_from_vlm_clause() -> None:
-    instruction = "Insert the M30 bolt into its hole."
+def test_vlm_prompt_asks_qwen_to_decompose_and_keeps_scene_evidence(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m36"], ["hex_m36"])
+    image = local_vlm.Image.new("RGB", (8, 8))
+    monkeypatch.setattr(local_vlm, "render_som_cur_right", lambda *args: image)
+    monkeypatch.setattr(local_vlm, "render_goal_view", lambda *args: image)
+    reasoner = local_vlm.LocalVLMReasoner()
+    messages, images = reasoner._build_vlm_messages(
+        {"right": np.zeros((360, 640, 3), dtype=np.uint8)},
+        {"right": np.zeros((360, 640, 3), dtype=np.uint8)},
+        analysis,
+        "Fit the nut in its pocket.",
+    )
+    system = messages[0]["content"][0]["text"]
+    user = "\n".join(part["text"] for part in messages[1]["content"] if part["type"] == "text")
+
+    assert len(images) == 2
+    assert "First rewrite the instruction as ordered single-action sub_instructions" in system
+    assert '"sub_instructions": ["<ordered single-action sub-instruction>"]' in system
+    assert "First rewrite the instruction as ordered single-action sub_instructions" in user
+    assert "Image 1 - CURRENT scene" in user
+    assert "Image 2 - GOAL scene" in user
+    assert "[1] compact, nut or washer" in user
+    assert "Geometric check found these seats filled in the goal: [H36]." in user
+    assert "target_type: 'bore'" in system
+
+
+def test_geometry_kind_conflict_is_repaired_from_problem_prompt(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m36"], [])
+    reasoner = local_vlm.LocalVLMReasoner()
+    bad_reply = _reply([_step(kind="bolt", target="bore", seat="B30")])
+    good_reply = _reply([_step(kind="nut", target="hex_pocket", seat="H36")])
+    calls = _fake_generate(monkeypatch, reasoner, [bad_reply, good_reply], repair_rounds="1")
+
+    steps = reasoner._query_neural_vlm({"right": None}, {"right": None}, analysis, "Move the nut.")
+
+    assert steps is not None and steps[0]["kind"] == "nut"
+    repair_text = calls[1]["messages"][-1]["content"][0]["text"]
+    assert repair_text.startswith("Your plan has these problems:\n- ")
+    assert "Step 1: mark [1] looks like a nut_or_washer (" in repair_text
+    assert "but you called it a bolt." in repair_text
+
+
+def test_validator_reports_marks_targets_labels_and_duplicate_seats() -> None:
+    analysis = _analysis(["nut_m36"], [])
+    steps = [
+        _step(mark=9, kind="nut", target="hex_pocket", seat="H36"),
+        _step(mark=9, kind="nut", target="hex_pocket", seat="H36"),
+        _step(mark=1, kind="nut", target="bore", seat="H36"),
+    ]
+
+    problems = local_vlm._validate_vlm_steps(steps, analysis)
+
+    assert "Step 1: mark [9] does not exist (valid marks: 1)." in problems
+    assert "Step 2: mark [9] is already used by step 1." in problems
+    assert any("goal_seat 'H36' is already used by step 1" in problem for problem in problems)
+    assert any("target_type 'bore' is incompatible with kind 'nut'" in problem for problem in problems)
+    assert any("goal_seat 'H36' is incompatible with target_type 'bore'" in problem for problem in problems)
+
+    stacked = _analysis(["washer_m33", "bolt_m24x70"], [])
+    assert local_vlm._validate_vlm_steps(
+        [
+            _step(mark=1, kind="washer", target="washer_on_bore", seat="B24"),
+            _step(mark=2, kind="bolt", target="bore", seat="B24"),
+        ],
+        stacked,
+    ) == []
+
+
+def test_invalid_replies_exhaust_repairs_and_fall_back_to_composer(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m36"], [])
+    reasoner = local_vlm.LocalVLMReasoner()
+    calls = _fake_generate(monkeypatch, reasoner, ["not json", "{}", "still not json"], repair_rounds="2")
+
+    plan = reasoner.plan_episode(
+        {"right": None},
+        {"right": None},
+        analysis,
+        "Place the nut in the tray.",
+    )
+
+    assert len(calls) == 3
+    assert plan
+    assert reasoner.last_plan_source == "composer"
+
+
+def test_valid_verification_change_is_used(monkeypatch: Any) -> None:
     analysis = _analysis(["bolt_m30x100"], [])
     reasoner = local_vlm.LocalVLMReasoner()
+    calls = _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply([_step(kind="bolt", target="bore", seat="B30", size="large")]),
+            _reply([_step(kind="bolt", target="tray", seat="T", size="any")]),
+        ],
+        verify="1",
+        repair_rounds="0",
+    )
 
-    def query(
-        cur_imgs: dict[str, np.ndarray],
-        goal_imgs: dict[str, np.ndarray],
-        scene: perception.SceneAnalysis,
-        text: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs, scene, text
-        return [
-            {
-                "clause": 1,
-                "kind": "bolt",
-                "part_mark": 1,
-                "target_type": "bore",
-                "goal_seat": "NONE",
-                "size": "any",
-                "goal_pose": "default",
-            }
-        ]
+    steps = reasoner._query_neural_vlm({"right": None}, {"right": None}, analysis, "Move the bolt.")
 
-    reasoner._query_neural_vlm = query
-    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
+    assert steps is not None and steps[0]["target_type"] == "tray"
+    verify_text = calls[1]["messages"][-1]["content"][0]["text"]
+    assert "Here is your plan:" in verify_text
+    assert "Step 1 (Move the selected part to its goal.): move mark [1] (bolt) to B30, pose default" in verify_text
+    assert "nothing missing, nothing extra" in verify_text
+
+
+def test_invalid_verification_keeps_preverification_plan(monkeypatch: Any) -> None:
+    analysis = _analysis(["bolt_m30x100"], [])
+    reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply([_step(kind="bolt", target="bore", seat="B30", size="large")]),
+            _reply([_step(mark=9, kind="bolt", target="tray", seat="T")]),
+        ],
+        verify="1",
+        repair_rounds="0",
+    )
+
+    steps = reasoner._query_neural_vlm({"right": None}, {"right": None}, analysis, "Move the bolt.")
+
+    assert steps is not None
+    assert steps[0]["target_type"] == "bore"
+    assert steps[0]["part_mark"] == 1
+
+
+def test_flat_disc_tray_plan_is_not_overridden_by_hole_word(monkeypatch: Any) -> None:
+    analysis = _analysis(["washer_m33"], [])
+    reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply(
+                [_step(kind="washer", target="tray", seat="T")],
+                ["Slide the flat disc with the hole in it into the tray."],
+            )
+        ],
+    )
+
+    plan = reasoner.plan_episode(
+        {"right": None},
+        {"right": None},
+        analysis,
+        "Slide the flat disc with the hole in it into the tray.",
+    )
 
     assert len(plan) == 1
-    assert plan[0].seat_id == "bore_m30"
+    assert plan[0].seat_id == "tray"
+    assert plan[0].seat_kind == "tray"
+    assert reasoner.last_plan_source == "vlm"
 
 
-def test_washer_on_bolt_fallback_requires_one_standing_bolt() -> None:
+def test_compound_vlm_steps_and_order_are_not_overridden_by_text(monkeypatch: Any) -> None:
+    instruction = "Begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore."
+    analysis = _analysis(["bolt_m30x100", "nut_m36"], [])
     reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply(
+                [
+                    _step(mark=2, kind="nut", target="hex_pocket", seat="H36", size="large", clause=1),
+                    _step(mark=1, kind="bolt", target="bore", seat="B30", size="large", clause=2),
+                ],
+                ["Fit the nut in H36.", "Slide the screw into B30."],
+            )
+        ],
+    )
+
+    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
+    vlm_replay._install_rc_sdk_stub()
+    from policy import reality_check_policy
+
+    ordered = reality_check_policy._order_plan_for_source(plan, instruction, reasoner.last_plan_source)
+
+    assert [(placement.est_kind, placement.seat_id) for placement in ordered] == [
+        ("nut", "hex_m36"),
+        ("bolt", "bore_m30"),
+    ]
+    assert reasoner.last_plan_source == "vlm"
+
+
+def test_vlm_does_not_add_placements_for_decoy_parts(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m24", "nut_m30", "nut_m36"], ["hex_m30"])
+    reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [_reply([_step(mark=2, kind="nut", target="hex_pocket", seat="H30", size="medium")])],
+    )
+
+    plan = reasoner.plan_episode(
+        {"right": None},
+        {"right": None},
+        analysis,
+        "Skip the biggest and smallest nuts; move the remaining nut to its pocket.",
+    )
+
+    assert len(plan) == 1
+    assert plan[0].mark_id == 2
+    assert plan[0].seat_id == "hex_m30"
+
+
+def test_sub_instruction_indices_outside_range_map_to_zero() -> None:
+    reasoner = local_vlm.LocalVLMReasoner()
+    analysis = _analysis(["nut_m36"], [])
+    cleaned = reasoner._clean_vlm_steps(
+        {
+            "steps": [
+                _step(clause=1),
+                _step(clause=2),
+                _step(clause=0),
+            ]
+        },
+        analysis,
+        1,
+    )
+
+    assert [step["clause"] for step in cleaned] == [1, 0, 0]
+
+
+def test_standing_vlm_pose_survives_policy_pose_and_ordering(monkeypatch: Any) -> None:
+    instruction = "Put the bolt in the tray."
     analysis = _analysis(["bolt_m30x100"], [])
-    instruction = "Slip the washer over the standing bolt."
-
-    seat_id, _, kind = reasoner._resolve_cv_seat_for_target_type(
-        "washer_on_bolt",
-        "any",
-        analysis,
-        set(),
-        instruction.lower(),
+    reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [_reply([_step(kind="bolt", target="tray", seat="T", pose="standing")])],
     )
-    assert (seat_id, kind) == ("tray", "tray")
+    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
+    vlm_replay._install_rc_sdk_stub()
+    from policy import reality_check_policy
 
-    analysis.candidates[0].is_tall = True
-    seat_id, _, kind = reasoner._resolve_cv_seat_for_target_type(
-        "washer_on_bolt",
-        "any",
-        analysis,
-        set(),
-        instruction.lower(),
-    )
-    assert (seat_id, kind) == ("table_target", "washer_on_bolt")
+    processed = reality_check_policy._apply_standing_pose_policy(plan, instruction, "vlm", [])
+    ordered = reality_check_policy._order_plan_for_source(processed, instruction, "vlm")
+
+    assert ordered[0].goal_pose == "standing"
+
+
+def test_composer_standing_pose_policy_is_unchanged() -> None:
+    vlm_replay._install_rc_sdk_stub()
+    from policy import reality_check_policy
+
+    placement = SimpleNamespace(seat_kind="tray", goal_pose="standing")
+    result = reality_check_policy._apply_standing_pose_policy([placement], "Put the bolt in the tray.", "composer", [])
+
+    assert result[0].goal_pose == "default"
 
 
 def test_washer_on_bolt_detection_checks_whole_instruction() -> None:
@@ -196,300 +392,7 @@ def test_washer_on_bolt_detection_checks_whole_instruction() -> None:
     assert local_vlm._wants_washer_on_bolt("Slip the washer onto the standing bolt.")
 
 
-def test_landmark_screw_does_not_hide_tray_destination() -> None:
-    assert local_vlm._clause_expectations("move the washer near a screw into tray t")["target_type"] == "tray"
-
-
-def test_tray_destination_precedes_bolt_through_bore_cue() -> None:
-    assert local_vlm._clause_expectations("move the bolt through the gap into the tray") == {
-        "kind": "bolt",
-        "target_type": "tray",
-    }
-
-
-def test_bolt_and_screw_through_object_clauses_are_bores() -> None:
-    for clause in ("insert the bolt through the washer", "feed that screw down through the ring"):
-        assert local_vlm._clause_expectations(clause) == {"kind": "bolt", "target_type": "bore"}
-
-    assert local_vlm._clause_expectations("rest the flat ring over the smaller screw's bore") == {
-        "target_type": "bore",
-        "size": "small",
-    }
-
-    instruction = "Put the washer over the M24 hole, then insert the bolt through the washer."
-    clauses = local_vlm._split_instruction_clauses(instruction)
-    assert local_vlm._vlm_incomplete([{"clause": 1}], clauses)
-
-
-def test_preposition_led_washer_kind_skips_possessive_screw_reference() -> None:
-    assert local_vlm._clause_expectations("over the medium bore, place the washer") == {
-        "kind": "washer",
-        "target_type": "washer_on_bore",
-        "size": "medium",
-    }
-    assert local_vlm._clause_expectations("hang the flat ring on the upright screw") == {}
-    assert local_vlm._clause_expectations("rest the flat ring over the smaller screw's bore") == {
-        "target_type": "bore",
-        "size": "small",
-    }
-
-
-def test_reconcile_keeps_goal_image_seat_sizes_for_multiple_nuts() -> None:
-    instruction = "Seat the two bigger nuts in the hex pockets that match their sizes."
-    analysis = _analysis(["nut_m30", "nut_m36"], ["hex_m30", "hex_m36"])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 1,
-                "kind": "nut",
-                "part_mark": 1,
-                "target_type": "hex_pocket",
-                "goal_seat": "H30",
-                "size": "any",
-            },
-            {
-                "clause": 1,
-                "kind": "nut",
-                "part_mark": 2,
-                "target_type": "hex_pocket",
-                "goal_seat": "H36",
-                "size": "any",
-            },
-        ],
-    )
-
-    assert [step["goal_seat"] for step in steps] == ["H30", "H36"]
-    assert [step["size"] for step in steps] == ["medium", "large"]
-
-
-def test_shared_clause_size_does_not_override_multiple_vlm_seats() -> None:
-    instruction = "Place the two bolts into the medium bore and the large bore."
-    analysis = _analysis(["bolt_m24x70", "bolt_m30x100"], ["bore_m24"])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 1,
-                "kind": "bolt",
-                "part_mark": 1,
-                "target_type": "bore",
-                "goal_seat": "B24",
-                "size": "any",
-            },
-            {
-                "clause": 1,
-                "kind": "bolt",
-                "part_mark": 2,
-                "target_type": "bore",
-                "goal_seat": "B30",
-                "size": "any",
-            },
-        ],
-    )
-
-    assert [step["goal_seat"] for step in steps] == ["B24", "B30"]
-    assert [step["size"] for step in steps] == ["medium", "large"]
-
-
-def test_shared_single_destination_size_applies_to_washer_bolt_stack() -> None:
-    instruction = "Stack the washer and the bolt in the medium bore."
-    analysis = _analysis(["washer_m33", "bolt_m24x70"], [])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 1,
-                "kind": "washer",
-                "part_mark": 1,
-                "target_type": "washer_on_bore",
-                "goal_seat": "NONE",
-                "size": "any",
-            },
-            {
-                "clause": 1,
-                "kind": "bolt",
-                "part_mark": 2,
-                "target_type": "bore",
-                "goal_seat": "NONE",
-                "size": "any",
-            },
-        ],
-    )
-    assert [step["size"] for step in steps] == ["medium", "medium"]
-
-    reasoner = local_vlm.LocalVLMReasoner()
-
-    def query(
-        cur_imgs: dict[str, np.ndarray],
-        goal_imgs: dict[str, np.ndarray],
-        scene: perception.SceneAnalysis,
-        text: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs, scene, text
-        return steps
-
-    reasoner._query_neural_vlm = query
-    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
-
-    assert [placement.seat_id for placement in plan] == ["bore_m24", "bore_m24"]
-
-
-def test_reconcile_preserves_distinct_compound_step_targets() -> None:
-    instruction = (
-        "Begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore."
-    )
-    analysis = _analysis(["nut_m36", "bolt_m30x100"], ["hex_m36", "bore_m30"])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 1,
-                "kind": "nut",
-                "part_mark": 1,
-                "target_type": "hex_pocket",
-                "goal_seat": "H36",
-                "size": "any",
-            },
-            {
-                "clause": 2,
-                "kind": "bolt",
-                "part_mark": 2,
-                "target_type": "bore",
-                "goal_seat": "B30",
-                "size": "any",
-            },
-        ],
-    )
-
-    assert [(step["kind"], step["target_type"]) for step in steps] == [
-        ("nut", "hex_pocket"),
-        ("bolt", "bore"),
-    ]
-    assert [step["goal_seat"] for step in steps] == ["H36", "B30"]
-
-
-def test_destination_size_keeps_b24_without_cv_completeness_duplication() -> None:
-    instruction = "put the shorter bolt into the medium bore"
-    bolt_kit = next(kit for kit in KIT_BOXES if kit.startswith("bolt_"))
-    analysis = _analysis([bolt_kit], ["bore_m24"])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 1,
-                "kind": "bolt",
-                "part_mark": 1,
-                "target_type": "bore",
-                "goal_seat": "B24",
-                "size": "small",
-            }
-        ],
-    )
-    reasoner = local_vlm.LocalVLMReasoner()
-
-    def query(
-        cur_imgs: dict[str, np.ndarray],
-        goal_imgs: dict[str, np.ndarray],
-        scene: perception.SceneAnalysis,
-        text: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs, scene, text
-        return steps
-
-    reasoner._query_neural_vlm = query
-    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
-
-    assert len(plan) == 1
-    assert plan[0].seat_id == "bore_m24"
-    assert reasoner.last_plan_source == "vlm"
-
-
-def test_complete_vlm_answer_with_decoys_does_not_add_another_nut() -> None:
-    instruction = "Skip the biggest nut and the smallest nut; the remaining one goes in its hex pocket."
-    analysis = _analysis(["nut_m24", "nut_m30", "nut_m36"], ["hex_m30"])
-    steps = _reconcile(
-        analysis,
-        instruction,
-        [
-            {
-                "clause": 2,
-                "kind": "nut",
-                "part_mark": 2,
-                "target_type": "hex_pocket",
-                "goal_seat": "H30",
-                "size": "any",
-            }
-        ],
-    )
-    reasoner = local_vlm.LocalVLMReasoner()
-
-    def query(
-        cur_imgs: dict[str, np.ndarray],
-        goal_imgs: dict[str, np.ndarray],
-        scene: perception.SceneAnalysis,
-        text: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs, scene, text
-        return steps
-
-    reasoner._query_neural_vlm = query
-    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
-
-    assert len(plan) == 1
-    assert plan[0].mark_id == 2
-
-
-def test_cv_recovered_vlm_placement_uses_instruction_order() -> None:
-    instruction = "First put the nut in the hex pocket, then insert the bolt into its bore."
-    analysis = _analysis(["bolt_m30x100", "nut_m36"], ["hex_m36"])
-    reasoner = local_vlm.LocalVLMReasoner()
-
-    def query(
-        cur_imgs: dict[str, np.ndarray],
-        goal_imgs: dict[str, np.ndarray],
-        scene: perception.SceneAnalysis,
-        text: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs, scene, text
-        return [
-            {
-                "clause": 2,
-                "kind": "bolt",
-                "part_mark": 1,
-                "target_type": "bore",
-                "goal_seat": "B30",
-                "size": "large",
-            }
-        ]
-
-    reasoner._query_neural_vlm = query
-    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
-
-    assert reasoner.last_plan_source == "vlm+cv"
-    assert [placement.est_kind for placement in plan] == ["bolt", "nut"]
-
-    vlm_replay._install_rc_sdk_stub()
-    from policy import reality_check_policy
-
-    ordered = reality_check_policy._order_plan_for_source(plan, instruction, reasoner.last_plan_source)
-    assert [placement.est_kind for placement in ordered] == ["nut", "bolt"]
-
-
-def test_truncated_compound_clause_is_incomplete() -> None:
-    instruction = "put the m24 bolt and the nut in the tray"
-    clauses = local_vlm._split_instruction_clauses(instruction)
-    assert local_vlm._vlm_incomplete([{"clause": 1}], clauses)
-
-
-def test_vlm_source_order_only_moves_blockers_and_required_washer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_vlm_source_order_only_moves_blockers_and_required_washer(monkeypatch: Any) -> None:
     vlm_replay._install_rc_sdk_stub()
     from policy import reality_check_policy
 

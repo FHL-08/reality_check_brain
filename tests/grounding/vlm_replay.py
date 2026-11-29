@@ -5,11 +5,12 @@ import contextlib
 import io
 import itertools
 import json
+import os
 import sys
 import types
-from collections import Counter
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 
@@ -77,20 +78,27 @@ def run_perfect_vlm_replay(
     layout_limit = grounding.MAX_LAYOUTS if max_layouts is None else max_layouts
     oracle_context: dict[str, Any] = {}
 
-    def oracle_query(
+    def oracle_messages(
         cur_imgs: dict[str, np.ndarray],
         goal_imgs: dict[str, np.ndarray],
         analysis: Any,
         instruction: str,
-    ) -> list[dict[str, Any]]:
-        del cur_imgs, goal_imgs
-        clauses = local_vlm._split_instruction_clauses(instruction)
-        expectations = [local_vlm._clause_expectations(clause) for clause in clauses]
+    ) -> tuple[list[dict[str, Any]], list[Any]]:
+        del cur_imgs, goal_imgs, analysis
+        oracle_context["instruction"] = instruction
+        return [{"role": "user", "content": [{"type": "text", "text": instruction}]}], []
+
+    def oracle_generate(
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        max_new: int,
+    ) -> str:
+        del messages, images, max_new
         name_by_mark = oracle_context["names"]
         kits = oracle_context["kits"]
         steps: list[dict[str, Any]] = []
-        used_clauses: Counter[int] = Counter()
-        for kit, seat in oracle_context["expected"]:
+        sub_instructions: list[str] = []
+        for clause, (kit, seat) in enumerate(oracle_context["expected"], start=1):
             mark = next(
                 mark_id
                 for mark_id, name in name_by_mark.items()
@@ -98,43 +106,37 @@ def run_perfect_vlm_replay(
             )
             kind = kit.split("_")[0]
             target_type = _seat_to_target_type(kit, seat)
-            preferred_clause = 0
-            for predicate in (
-                lambda exp, expected_kind=kind, expected_target=target_type: (
-                    exp.get("kind") == expected_kind and exp.get("target_type") == expected_target
-                ),
-                lambda exp, expected_target=target_type: exp.get("target_type") == expected_target,
-                lambda exp, expected_kind=kind: exp.get("kind") == expected_kind,
-                lambda exp: True,
-            ):
-                candidates = [i for i, exp in enumerate(expectations, 1) if predicate(exp)]
-                if candidates:
-                    preferred_clause = min(candidates, key=lambda i: (used_clauses[i], i))
-                    break
-            used_clauses[preferred_clause] += 1
+            sub_instructions.append(f"Move the {kind} to {seat or 'the table'}.")
+            goal_seat = (
+                "NONE"
+                if oracle == "noseat"
+                else local_vlm.SEAT_SHORT.get(seat, "TABLE") if seat else "TABLE"
+            )
+            if goal_seat == "T" and any(step["goal_seat"] == "T" for step in steps):
+                goal_seat = "TABLE"
             steps.append(
                 {
-                    "clause": preferred_clause,
+                    "clause": clause,
                     "kind": kind,
                     "part_mark": mark,
                     "target_type": target_type,
-                    "goal_seat": (
-                        "NONE"
-                        if oracle == "noseat"
-                        else local_vlm.SEAT_SHORT.get(seat, "TABLE") if seat else "TABLE"
-                    ),
+                    "goal_seat": goal_seat,
                     "size": _size_for_seat(seat),
                     "goal_pose": "default",
                 }
             )
-        cleaned = reasoner._clean_vlm_steps(
-            {"steps": steps, "ignored_marks": []},
-            analysis,
-            len(clauses),
+        selected_marks = {step["part_mark"] for step in steps}
+        ignored_marks = [mark for mark in name_by_mark if mark not in selected_marks]
+        return json.dumps(
+            {
+                "sub_instructions": sub_instructions,
+                "steps": steps,
+                "ignored_marks": ignored_marks,
+            }
         )
-        return reasoner._reconcile_vlm_steps(cleaned, analysis, clauses, instruction.lower())
 
-    reasoner._query_neural_vlm = oracle_query
+    reasoner._build_vlm_messages = oracle_messages
+    reasoner._generate = oracle_generate
     reasoner.is_neural_vlm = True
     data = json.loads(Path(phrasings_path).read_text())
     rows: list[dict[str, Any]] = []
@@ -239,7 +241,10 @@ def run_perfect_vlm_replay(
                             [],
                         )
                         oracle_context.update(names=names, kits=kits, expected=expected)
-                        with contextlib.redirect_stdout(io.StringIO()):
+                        with (
+                            patch.dict(os.environ, {"RC_VLM_VERIFY": "0"}),
+                            contextlib.redirect_stdout(io.StringIO()),
+                        ):
                             plan = reasoner.plan_episode(
                                 {"right": None},
                                 {"right": None, "wrist": None},
