@@ -218,11 +218,13 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
     n_nuts = sum(1 for c in analysis.candidates if c.est_kind == "nut")
     n_washers = sum(1 for c in analysis.candidates if c.est_kind == "washer")
     if asks_bolt and n_bolts < 2:
-        bolt_mentions = len(re.findall(r"\b(?:bolt|screw)s?\b", pos_inst))
+        # Never treat "over the standing bolt so it rests on the bolt head" (washer-on-bolt) as asking for 2 bolts!
+        inst_no_head = re.sub(r"\bbolt\s+heads?\b", "head", pos_inst)
+        bolt_mentions = len(re.findall(r"\b(?:bolt|screw)s?\b", inst_no_head))
         if (
             bolt_mentions >= 2
-            or bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:bolt|screw)s?\b", pos_inst))
-            or bool(re.search(r"\b(?:bolts|screws)\b", pos_inst))
+            or bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:bolt|screw)s?\b", inst_no_head))
+            or bool(re.search(r"\b(?:bolts|screws)\b", inst_no_head))
         ):
             return True
     if asks_nut and n_nuts < 2:

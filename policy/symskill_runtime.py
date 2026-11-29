@@ -1458,6 +1458,24 @@ class SymSkillEpisodeExecutor:
             att_off = np.zeros(3, dtype=np.float64)
             if sname == "PickFlatBoltHead":
                 yaw = float(pb.shaft_yaw) + math.pi * 0.5 + self.pick_retry_yaw_off
+                # Center 2F-140 BOLT_PINCH_Z on the lying bolt's true shank axis (`0.5 * across_flats` + four-bar
+                # linkage retraction & heavy-shank compliance vs M16 baseline): eliminates 6 mm (M24) / 11 mm (M30)
+                # lateral bore misalignment after 90-deg side rotation in InsertBoltBore!
+                head_af = 0.024
+                if pb.kp_part_id:
+                    from policy.keypoint_perception import PARTS as _KP_B
+
+                    d_b = _KP_B.get(pb.kp_part_id)
+                    if d_b is not None and d_b["kind"] == "bolt":
+                        head_af = float(d_b["across_flats"])
+                elif pb.length_m >= 0.095:
+                    head_af = 0.046
+                elif pb.length_m >= 0.072:
+                    head_af = 0.036
+                if head_af >= 0.042:
+                    att_off[2] += 0.0100
+                elif head_af >= 0.032:
+                    att_off[2] += 0.0018
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickBoltAcrossHead":
                 # PR #23 across-head grasp: center 2F-140 pads at `under_head + PAD_HALF_X + 1 mm` (14.5 mm above
