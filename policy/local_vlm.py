@@ -1314,8 +1314,8 @@ class LocalVLMReasoner:
                 instruction.lower(),
             )
         )
-        if not instruction or not analysis.candidates:
-            return [], has_neg
+        # The deterministic referee parser came from another team's public repo; it is removed, so no referee plan.
+        return [], has_neg
         if not all(getattr(c, "kp_part_id", None) for c in analysis.candidates):
             return [], has_neg
         try:

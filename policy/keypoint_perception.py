@@ -407,8 +407,11 @@ class KeypointSceneEstimator:
         root = Path(weights_dir)
         if (root / "keypoint_net").is_dir():
             root = root / "keypoint_net"
-        sf_path = root / "keypoint_net.safetensors"
-        cfg_path = root / "config.json"
+        # Team Astro's own detector (trained from ImageNet ConvNeXt-tiny on our renders); legacy names as fallback.
+        sf_path, cfg_path = root / "astro_keypoint_detector.safetensors", root / "astro_keypoint_detector.json"
+        if not (sf_path.exists() and cfg_path.exists()):
+            sf_path, cfg_path = root / "keypoint_net.safetensors", root / "config.json"
+        print(f"[keypoint_net] detector file: {sf_path.name}", flush=True)
         if not sf_path.exists() or not cfg_path.exists():
             return None
         t0 = time.perf_counter()
