@@ -227,6 +227,7 @@ def test_preposition_led_washer_kind_skips_possessive_screw_reference() -> None:
         "target_type": "washer_on_bore",
         "size": "medium",
     }
+    assert local_vlm._clause_expectations("hang the flat ring on the upright screw") == {}
     assert local_vlm._clause_expectations("rest the flat ring over the smaller screw's bore") == {
         "target_type": "bore",
         "size": "small",

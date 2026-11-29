@@ -212,6 +212,7 @@ _DESTINATION_NOUN_RE = re.compile(
     r"\b(?:trays?|holes?|bores?|hex(?:agonal)?\s+pockets?|pockets?|hex(?:agonal)?|recess(?:es)?|sockets?)\b"
 )
 _PART_KIND_RE = re.compile(r"\b(bolts?|screws?|nuts?|washers?)\b")
+_PLACEMENT_VERB_RE = re.compile(r"\b(?:place|put|set|seat|insert|feed|move|slide|stack|press|fit|rest|hang|lay|drop|position|push|thread)\b")
 _SEQ_SPLIT_RE = re.compile(
     r"\s*(?:[.;]|,?\s*\b(?:and\s+then|then|after\s+that|afterwards|next|finally|lastly|followed\s+by)\b)\s*"
 )
@@ -345,6 +346,10 @@ def _clause_expectations(clause: str) -> dict[str, str]:
             (match for match in part_matches if not re.match(r"['’]s\b", c[match.end() :])),
             None,
         )
+        if first and prep and first.start() > prep.end():
+            between_prep_and_part = c[prep.end() : first.start()]
+            if not _PLACEMENT_VERB_RE.search(between_prep_and_part):
+                first = None
     kind = _part_kind_for_match(first) if first else None
     if first and kind is not None and len(moving) <= 1:
         exp["kind"] = kind
