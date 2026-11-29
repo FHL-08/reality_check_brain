@@ -107,11 +107,11 @@ def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
 
 
-_FIX_DEFAULT_ON = ("BORE_SIDE", "FIXTURE_BIAS", "KNOWN_Z")  # Zeus 29 Nov 11:33Z: paired v15.31 run, 7 tasks, no rep lost
+_FIX_DEFAULT_ON = ("BORE_SIDE", "FIXTURE_BIAS", "KNOWN_Z", "SOFT_TAMP")  # Zeus 29 Nov 11:33Z: paired v15.31 run, 7 tasks, no rep lost
 
 
 def _fix(name: str) -> bool:
-    """Behaviour switch `BRAIN_FIX_<NAME>`: the three above default on, the rest off; set the env var to 0/1 to override."""
+    """Behaviour switch `BRAIN_FIX_<NAME>`: the four above default on, the rest off; set the env var to 0/1 to override."""
     return os.environ.get(f"BRAIN_FIX_{name}", "1" if name in _FIX_DEFAULT_ON else "").strip().lower() in ("1", "true", "yes")
 
 
@@ -2910,11 +2910,17 @@ class SymSkillEpisodeExecutor:
                 elif self.sub_steps < 16:
                     dt_t = self.sub_steps - 8
                     yaw_dither = 0.16 * math.sin(0.75 * dt_t)
+                    z_tamp = 0.006
+                    if _fix("SOFT_TAMP"):
+                        # +6 mm puts the closed pad tips 11-15 mm down into the hole of a seated nut, and the dithered
+                        # press pushes the nut to a pocket flat (v15.30 rt_12/b3/hv_18: nut dy +/-2.4 mm, Q 0.32-0.44).
+                        # Stop the tips 1 mm above a seated nut's top, so only a nut caught high on a corner is pressed.
+                        z_tamp = seated_nut_top_rel(self.seats[b[op.schema.ref_var]].seat_id) + g2f_tip_below_pinch(0.0) + 0.001
                     target_p = np.array(
                         [
                             ref_p[0],
                             ref_p[1],
-                            float(ref_p[2]) + 0.006,
+                            float(ref_p[2]) + z_tamp,
                         ],
                         dtype=np.float64,
                     )
