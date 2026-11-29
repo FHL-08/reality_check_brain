@@ -276,19 +276,16 @@ def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
             continue
         dx, dy = float(pos[0] - fx), float(pos[1] - fy)
         lx, ly = cf * dx + sf * dy, -sf * dx + cf * dy
-        where: str | None = None
-        if -0.128 <= lx <= -0.022 and -0.118 <= ly <= 0.118:
-            where = "T"
-        else:
-            best_s, best_d = None, 0.042
-            for sid, sp in FIXTURE_SEATS_LOCAL.items():
-                if sid == "tray":
-                    continue
-                d = math.hypot(lx - float(sp["xy"][0]), ly - float(sp["xy"][1]))
-                if d < best_d:
-                    best_d = d
-                    best_s = SEAT_SHORT.get(sid, sid)
-            where = best_s
+        # Only report crisp fixture bores & hex pockets (skip recessed tray T where tray walls partially occlude parts!)
+        best_s, best_d = None, 0.042
+        for sid, sp in FIXTURE_SEATS_LOCAL.items():
+            if sid == "tray":
+                continue
+            d = math.hypot(lx - float(sp["xy"][0]), ly - float(sp["xy"][1]))
+            if d < best_d:
+                best_d = d
+                best_s = SEAT_SHORT.get(sid, sid)
+        where = best_s
         if where is None:
             continue
         key = (pid, where)
