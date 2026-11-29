@@ -48,6 +48,14 @@ JOINT_LIMIT = 2.0 * math.pi - 0.05
 MAX_FLANGE_SPEED_MPS = 0.29
 MAX_TCP_SPEED_MPS = 0.42
 MAX_ELBOW_SPEED_MPS = 0.42
+
+
+def set_speed_caps(fast_approach: bool) -> None:
+    """Switch speed caps per step: crisp free-space air transit (<= 0.54 m/s flange keeps real peak < 0.55 m/s under 0.60 m/s SafetyBox stop), gentle precision caps near contact."""
+    global MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS
+    MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS = (
+        (0.049, 0.54, 0.70, 0.70) if fast_approach else (0.044, 0.29, 0.42, 0.42)
+    )
 # SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22-35 mm safety margin:
 # real stops: bottom >= -0.20, left <= +0.45, right >= -0.60, back >= -0.50, front <= +0.95
 SAFETY_BOX_PLANES: tuple[tuple[str, int, float, float], ...] = (
@@ -102,6 +110,11 @@ CAM_SPEC: dict[str, dict[str, Any]] = {
 WRIST_CAM_POS = np.array([0.0140, 0.1103, 0.0649], dtype=np.float64)
 WRIST_CAM_XYAXES = np.array([-1.0, 0.0, 0.0, 0.0, 0.92388, 0.38268], dtype=np.float64)
 WRIST_CAM_FOVY = 61.1
+
+# Per-episode fitted side-camera extrinsics (populated at step 0 by `perception.fit_side_camera_pose` when
+# harder/hidden scenes shift the tripod cameras beyond the nominal band!).
+CAM_UV_OFFSET: dict[str, tuple[float, float]] = {}
+CAM_POSE_FIT: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
 # Official fixture v3 geometry (meters, fixture-local frame, `fixture_v3.json`)
 FIXTURE_NOMINAL_XY = (0.594, 0.009)
@@ -317,6 +330,20 @@ def log_so3(R: np.ndarray) -> np.ndarray:
     theta = math.acos(cos_t)
     if theta < 1e-7:
         return 0.5 * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=np.float64)
+    if theta > math.pi - 1e-4:
+        # Singularity-safe unit-axis extraction near theta = pi (sin(theta) -> 0)
+        diag = np.maximum(0.0, 0.5 * (np.diag(R) + 1.0))
+        i = int(np.argmax(diag))
+        axis = np.zeros(3, dtype=np.float64)
+        axis[i] = math.sqrt(float(diag[i]))
+        if axis[i] > 1e-9:
+            for j in range(3):
+                if j != i:
+                    axis[j] = 0.5 * (float(R[i, j]) + float(R[j, i])) / (2.0 * axis[i])
+        nrm = float(np.linalg.norm(axis))
+        if nrm > 1e-9:
+            return (theta / nrm) * axis
+        return np.array([0.0, 0.0, theta], dtype=np.float64)
     w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=np.float64)
     return (theta / (2.0 * math.sin(theta))) * w
 
@@ -361,6 +388,30 @@ def R_side_nut_lay_flat(approach_yaw: float = -math.pi * 0.5, tilt_rad: float = 
     return np.column_stack([x_ax, y_ax, z_ax])
 
 
+def R_tray_lay_bolt(fyaw: float, ref_p: np.ndarray, tilt_deg: float = 26.0) -> np.ndarray:
+    """`tool_mount` rotation pitching a shank-held leaning bolt toward the 222 mm tray long axis (`±y_local`).
+
+    Uses C2 tray symmetry (`fyaw mod pi`) so wrist_3 stays near 0 with zero joint-limit wrap and 100% reachability,
+    choosing whichever ±y_local tilt keeps the wrist closer to the robot pedestal and clear of the fixture block.
+    """
+    yaw_c2 = ((fyaw + math.pi * 0.5) % math.pi) - math.pi * 0.5
+    R0 = R_down_with_yaw(yaw_c2)
+    best: tuple[float, np.ndarray] | None = None
+    for sgn in (1.0, -1.0):
+        a = sgn * math.radians(tilt_deg)
+        Rx = np.array(
+            [[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]],
+            dtype=np.float64,
+        )
+        R = R0 @ Rx
+        p_w = ref_p - BOLT_PINCH_Z * R[:, 2]
+        cand = (math.hypot(float(p_w[0]), float(p_w[1])), R)
+        if best is None or cand[0] < best[0]:
+            best = cand
+    assert best is not None
+    return best[1]
+
+
 def seat_world_pos(fx: float, fy: float, fyaw: float, seat_id: str) -> np.ndarray:
     """Return `[wx, wy, top_z]` of a fixture seat in world tabletop Z=0 coordinates."""
     s = FIXTURE_SEATS_LOCAL[seat_id]
@@ -391,7 +442,17 @@ def cam_pose_and_fovy(view: str, q: np.ndarray | None = None) -> tuple[np.ndarra
         p, R = wrist_cam_world(q)
         return p, R, WRIST_CAM_FOVY
     sp = CAM_SPEC[view]
-    return sp["pos"], xyaxes_to_R(sp["xyaxes"]), float(sp["fovy"])
+    if view in CAM_POSE_FIT:
+        return CAM_POSE_FIT[view][0], CAM_POSE_FIT[view][1], float(sp["fovy"])
+    R = xyaxes_to_R(sp["xyaxes"])
+    du, dv = CAM_UV_OFFSET.get(view, (0.0, 0.0))
+    if du or dv:
+        f = 0.5 * CAM_H / math.tan(math.radians(float(sp["fovy"])) / 2.0)
+        a, b = math.atan(du / f), math.atan(dv / f)
+        ry = np.array([[math.cos(a), 0.0, math.sin(a)], [0.0, 1.0, 0.0], [-math.sin(a), 0.0, math.cos(a)]], dtype=np.float64)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(b), -math.sin(b)], [0.0, math.sin(b), math.cos(b)]], dtype=np.float64)
+        R = R @ ry @ rx
+    return sp["pos"], R, float(sp["fovy"])
 
 
 def project_world_to_cam(
@@ -437,6 +498,36 @@ def intersect_plane_z(origin: np.ndarray, ray: np.ndarray, z_plane: float) -> np
     if t <= 0.0:
         return None
     return origin + t * ray
+
+
+def batch_pixels_to_plane_z(
+    us: np.ndarray,
+    vs: np.ndarray,
+    p_cam: np.ndarray,
+    R_cam: np.ndarray,
+    fovy_deg: float,
+    z_plane: float,
+    w: int = CAM_W,
+    h: int = CAM_H,
+) -> np.ndarray:
+    """Vectorized ray-plane intersection matching `cam_ray_world` + `intersect_plane_z` to float64 precision."""
+    us_f = np.asarray(us, dtype=np.float64)
+    vs_f = np.asarray(vs, dtype=np.float64)
+    if us_f.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    fy = (h / 2.0) / math.tan(math.radians(fovy_deg) / 2.0)
+    cx, cy = w / 2.0, h / 2.0
+    d_cam = np.stack([(us_f - cx) / fy, (cy - vs_f) / fy, np.full_like(us_f, -1.0)], axis=1)
+    d_cam /= (np.linalg.norm(d_cam, axis=1, keepdims=True) + 1e-12)
+    rays = d_cam @ R_cam.T
+    rz = rays[:, 2]
+    valid = np.abs(rz) >= 1e-6
+    t = np.zeros_like(rz)
+    t[valid] = (z_plane - float(p_cam[2])) / rz[valid]
+    valid &= t > 0.0
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64)
+    return p_cam[None, :] + t[valid, None] * rays[valid]
 
 
 # ---------------------------------------------------------------------------
@@ -1063,10 +1154,11 @@ class SafetyController:
         q_goal: np.ndarray = HOME_Q,
         *,
         gain: float = 0.18,
+        max_step: float = 0.042,
         fixture_pose: tuple[float, float, float] | None = None,
     ) -> np.ndarray:
         """Singularity-free joint-space unwind toward `q_goal` through the exact V_jnt + V_box + V_eca + flange filter."""
-        dq_nom = np.clip(gain * (q_goal - q_cur), -0.042, 0.042)
+        dq_nom = np.clip(gain * (q_goal - q_cur), -max_step, max_step)
         q_min = np.array([J1_MIN_RAD, -JOINT_LIMIT, J3_MIN_RAD, -JOINT_LIMIT, -JOINT_LIMIT, -JOINT_LIMIT], dtype=np.float64)
         q_max = np.array([J1_MAX_RAD, JOINT_LIMIT, J3_MAX_RAD, JOINT_LIMIT, JOINT_LIMIT, JOINT_LIMIT], dtype=np.float64)
         lb = np.maximum(-MAX_JOINT_DELTA, q_min - q_cur)

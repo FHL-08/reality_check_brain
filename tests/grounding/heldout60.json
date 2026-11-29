@@ -1,0 +1,1437 @@
+{
+ "version": "2026-11-28.heldout1",
+ "source": "Held-out set, written without sight of the Brain parser fix. Same schema and category labels as 2026-11-28-eval-phrasings.json; no sentence reused from it. Scenes cover the published schema evenly (each task part, each seat, one and two placements, ordered and unordered, both washer stacks); not weighted by any guess at hidden tasks.",
+ "notes": "expected[].order follows the sentence and binds only when scene.ordered is true (designs 9, 10). when = engine condition under which a position phrasing is valid. In-style categories: size_word, nearest_farthest, order_word; stress: metric, synonym, negation, decoy_mention.",
+ "designs": [
+  {
+   "design": 1,
+   "title": "Smaller bolt (M16) to its hole, M30 bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "small_bolt",
+      "kit": "bolt_m16x50"
+     },
+     {
+      "name": "large_bolt",
+      "kit": "bolt_m30x100"
+     }
+    ],
+    "goals": [
+     {
+      "part": "small_bolt",
+      "seat": "bore_m16"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "large_bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h01_p01",
+     "text": "Stand the shorter of the two bolts in the hole that fits it.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h01_p02",
+     "text": "Take the bolt nearer the robot and insert it into its own hole.",
+     "category": "nearest_farthest",
+     "when": "nearest:small_bolt:robot",
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h01_p03",
+     "text": "Push the M16 bolt into the 20 mm hole.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h01_p04",
+     "text": "One bolt belongs in the narrowest hole, and it is not the long one.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h01_p05",
+     "text": "Keep the M30 bolt out of the fixture and seat the M16 bolt in its hole.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 2,
+   "title": "Mid-sized nut (M30) to its pocket, two nut decoys",
+   "scene": {
+    "parts": [
+     {
+      "name": "small_nut",
+      "kit": "nut_m24"
+     },
+     {
+      "name": "mid_nut",
+      "kit": "nut_m30"
+     },
+     {
+      "name": "large_nut",
+      "kit": "nut_m36"
+     }
+    ],
+    "goals": [
+     {
+      "part": "mid_nut",
+      "seat": "hex_m30"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "small_nut",
+      "not_in": [
+       "hex_m24",
+       "hex_m30",
+       "hex_m36"
+      ]
+     },
+     {
+      "part": "large_nut",
+      "not_in": [
+       "hex_m24",
+       "hex_m30",
+       "hex_m36"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h02_p01",
+     "text": "Of the three nuts, seat the medium one in its matching hex pocket.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h02_p02",
+     "text": "Seat the nut closest to the tray in its own hex pocket.",
+     "category": "nearest_farthest",
+     "when": "nearest:mid_nut:tray",
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h02_p03",
+     "text": "Drop the medium hex nut into the hexagonal socket of its size.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h02_p04",
+     "text": "Skip the biggest nut and the smallest nut; the remaining one goes in its hex pocket.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h02_p05",
+     "text": "The M24 nut and the M36 nut stay put; seat the M30 nut in its hex pocket.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 3,
+   "title": "Washer to the tray, nut and bolt decoys",
+   "scene": {
+    "parts": [
+     {
+      "name": "washer",
+      "kit": "washer_m33"
+     },
+     {
+      "name": "nut",
+      "kit": "nut_m36"
+     },
+     {
+      "name": "bolt",
+      "kit": "bolt_m24x70"
+     }
+    ],
+    "goals": [
+     {
+      "part": "washer",
+      "seat": "tray"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "nut",
+      "not_in": [
+       "tray"
+      ]
+     },
+     {
+      "part": "bolt",
+      "not_in": [
+       "tray"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h03_p01",
+     "text": "Move the washer nearest the robot into the tray.",
+     "category": "nearest_farthest",
+     "when": "nearest:washer:robot",
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h03_p02",
+     "text": "Set the M33 washer down inside the tray.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h03_p03",
+     "text": "Slide the flat disc with the hole in it into the tray.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h03_p04",
+     "text": "Only the washer goes in the tray, nothing else.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h03_p05",
+     "text": "Keep the nut and the bolt out of the tray; the washer goes in it.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 4,
+   "title": "Longer bolt (M24) to the tray, M16 bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "large_bolt",
+      "kit": "bolt_m24x70"
+     },
+     {
+      "name": "small_bolt",
+      "kit": "bolt_m16x50"
+     }
+    ],
+    "goals": [
+     {
+      "part": "large_bolt",
+      "seat": "tray"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "small_bolt",
+      "not_in": [
+       "tray"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h04_p01",
+     "text": "Carry the longer bolt over to the tray.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h04_p02",
+     "text": "Drop the bolt farther from the tray into the tray.",
+     "category": "nearest_farthest",
+     "when": "nearest:small_bolt:tray",
+     "expected": [
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h04_p03",
+     "text": "Move the M24 bolt to the tray.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h04_p04",
+     "text": "Deposit the bigger machine screw in the tray compartment.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h04_p05",
+     "text": "The M16 bolt stays on the table; the other bolt goes in the tray.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "tray",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 5,
+   "title": "Smaller nut (M24) to its pocket, M30 nut decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "small_nut",
+      "kit": "nut_m24"
+     },
+     {
+      "name": "mid_nut",
+      "kit": "nut_m30"
+     }
+    ],
+    "goals": [
+     {
+      "part": "small_nut",
+      "seat": "hex_m24"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "mid_nut",
+      "not_in": [
+       "hex_m24",
+       "hex_m30",
+       "hex_m36"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h05_p01",
+     "text": "Put the smaller of the two nuts in its matching hex pocket.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m24",
+       "seat": "hex_m24",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h05_p02",
+     "text": "Seat the nut farther from the robot in the hex pocket that matches its size.",
+     "category": "nearest_farthest",
+     "when": "nearest:mid_nut:robot",
+     "expected": [
+      {
+       "part_kit": "nut_m24",
+       "seat": "hex_m24",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h05_p03",
+     "text": "The 41 mm hex pocket takes the M24 nut; seat it there.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m24",
+       "seat": "hex_m24",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h05_p04",
+     "text": "Press the little hex nut into its six-sided cavity.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m24",
+       "seat": "hex_m24",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h05_p05",
+     "text": "Seat a nut in the smallest hex pocket; do not use the bigger nut.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m24",
+       "seat": "hex_m24",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 6,
+   "title": "Washer flat over the 35 mm hole, M16 bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "washer",
+      "kit": "washer_m33"
+     },
+     {
+      "name": "bolt",
+      "kit": "bolt_m16x50"
+     }
+    ],
+    "goals": [
+     {
+      "part": "washer",
+      "seat": "bore_m30"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h06_p01",
+     "text": "Rest the washer on top of the biggest hole.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h06_p02",
+     "text": "Centre the M33 washer over the 35 mm hole.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h06_p03",
+     "text": "Cover the widest bore with the flat ring.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h06_p04",
+     "text": "Place the washer over a hole, but not one of the narrow ones: use the widest.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m30",
+       "order": 1
+      }
+     ]
+    },
+    {
+     "id": "h06_p05",
+     "text": "Do not touch the bolt; put the washer over the largest hole.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m30",
+       "order": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 7,
+   "title": "Smallest and largest bolts to their holes, mid-sized bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "small_bolt",
+      "kit": "bolt_m16x50"
+     },
+     {
+      "name": "mid_bolt",
+      "kit": "bolt_m24x70"
+     },
+     {
+      "name": "large_bolt",
+      "kit": "bolt_m30x100"
+     }
+    ],
+    "goals": [
+     {
+      "part": "small_bolt",
+      "seat": "bore_m16"
+     },
+     {
+      "part": "large_bolt",
+      "seat": "bore_m30"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "mid_bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h07_p01",
+     "text": "Insert the shortest bolt into its hole and then the longest bolt into its hole.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h07_p02",
+     "text": "The largest and the smallest bolt each go in the hole that matches their size.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h07_p03",
+     "text": "Two of the three bolts go into their matching holes: the two that are not nearest the tray.",
+     "category": "nearest_farthest",
+     "when": "nearest:mid_bolt:tray",
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h07_p04",
+     "text": "Insert every bolt into its own hole apart from the mid-sized one.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h07_p05",
+     "text": "The M24 bolt stays on the table while the M16 and M30 bolts go into their holes.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "bolt_m16x50",
+       "seat": "bore_m16",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 8,
+   "title": "Two bigger nuts to their pockets, smallest nut decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "small_nut",
+      "kit": "nut_m24"
+     },
+     {
+      "name": "mid_nut",
+      "kit": "nut_m30"
+     },
+     {
+      "name": "large_nut",
+      "kit": "nut_m36"
+     }
+    ],
+    "goals": [
+     {
+      "part": "mid_nut",
+      "seat": "hex_m30"
+     },
+     {
+      "part": "large_nut",
+      "seat": "hex_m36"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "small_nut",
+      "not_in": [
+       "hex_m24",
+       "hex_m30",
+       "hex_m36"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h08_p01",
+     "text": "Once the largest nut is in its hex pocket, seat the mid-sized nut in its hex pocket.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h08_p02",
+     "text": "Seat the two bigger nuts in the hex pockets that match their sizes.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h08_p03",
+     "text": "Seat every nut except the one closest to the robot in its matching hex pocket.",
+     "category": "nearest_farthest",
+     "when": "nearest:small_nut:robot",
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h08_p04",
+     "text": "The M30 nut goes in the 51 mm hex pocket and the M36 nut in the 60 mm one.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h08_p05",
+     "text": "Drop the two larger hex nuts into their own hexagonal sockets.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m30",
+       "seat": "hex_m30",
+       "order": 1
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 9,
+   "title": "Ordered: nut to its pocket, then the longer bolt to its hole; M16 bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "nut",
+      "kit": "nut_m36"
+     },
+     {
+      "name": "large_bolt",
+      "kit": "bolt_m30x100"
+     },
+     {
+      "name": "small_bolt",
+      "kit": "bolt_m16x50"
+     }
+    ],
+    "goals": [
+     {
+      "part": "nut",
+      "seat": "hex_m36"
+     },
+     {
+      "part": "large_bolt",
+      "seat": "bore_m30"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "small_bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30"
+      ]
+     }
+    ],
+    "ordered": true
+   },
+   "phrasings": [
+    {
+     "id": "h09_p01",
+     "text": "Seat the nut in its hex pocket first; after that, insert the longer bolt into its hole.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h09_p02",
+     "text": "Start with the M36 nut in the 60 mm hex pocket, then stand the M30 bolt in the 35 mm hole.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h09_p03",
+     "text": "Begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h09_p04",
+     "text": "Do not insert the longer bolt into its hole until the nut is seated in its hex pocket.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h09_p05",
+     "text": "Seat the nut in its hex pocket, then insert the M30 bolt into its hole, and never move the M16 bolt.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m30x100",
+       "seat": "bore_m30",
+       "order": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 10,
+   "title": "Ordered: washer to the tray, then bolt to its hole; nut decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "washer",
+      "kit": "washer_m33"
+     },
+     {
+      "name": "bolt",
+      "kit": "bolt_m24x70"
+     },
+     {
+      "name": "nut",
+      "kit": "nut_m30"
+     }
+    ],
+    "goals": [
+     {
+      "part": "washer",
+      "seat": "tray"
+     },
+     {
+      "part": "bolt",
+      "seat": "bore_m24"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "nut",
+      "not_in": [
+       "tray",
+       "hex_m24",
+       "hex_m30",
+       "hex_m36"
+      ]
+     }
+    ],
+    "ordered": true
+   },
+   "phrasings": [
+    {
+     "id": "h10_p01",
+     "text": "Put the washer in the tray, and only then insert the bolt into the hole that matches its size.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h10_p02",
+     "text": "Washer to the tray first, then the bolt into the mid-sized hole.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h10_p03",
+     "text": "Place the washer in the tray, then stand the bolt nearest the tray in its matching hole.",
+     "category": "nearest_farthest",
+     "when": "nearest:bolt:tray",
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h10_p04",
+     "text": "The M33 washer goes in the tray before the M24 bolt goes in the 28 mm hole.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h10_p05",
+     "text": "Leave the nut on the table; move the washer to the tray, then insert the bolt into its hole.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "tray",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 11,
+   "title": "Washer stack: washer over the 28 mm hole and the M24 bolt through it; M30 bolt decoy",
+   "scene": {
+    "parts": [
+     {
+      "name": "washer",
+      "kit": "washer_m33"
+     },
+     {
+      "name": "bolt",
+      "kit": "bolt_m24x70"
+     },
+     {
+      "name": "long_bolt",
+      "kit": "bolt_m30x100"
+     }
+    ],
+    "goals": [
+     {
+      "part": "washer",
+      "seat": "bore_m24"
+     },
+     {
+      "part": "bolt",
+      "seat": "bore_m24",
+      "on": "washer"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "long_bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h11_p01",
+     "text": "Lay the washer over the hole that matches the shorter bolt, then insert that bolt through the washer.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m24",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2,
+       "on": "washer_m33"
+      }
+     ]
+    },
+    {
+     "id": "h11_p02",
+     "text": "The washer sits flat over the mid-sized hole and the shorter bolt stands in that hole through the washer.",
+     "category": "size_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m24",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2,
+       "on": "washer_m33"
+      }
+     ]
+    },
+    {
+     "id": "h11_p03",
+     "text": "Rest the flat ring over the smaller screw's bore and feed that screw down through the ring.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m24",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2,
+       "on": "washer_m33"
+      }
+     ]
+    },
+    {
+     "id": "h11_p04",
+     "text": "Put the washer over the hole for the shorter bolt and that bolt through it; do not use the longest bolt.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m24",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2,
+       "on": "washer_m33"
+      }
+     ]
+    },
+    {
+     "id": "h11_p05",
+     "text": "Keep the M30 bolt on the table: the washer goes over the M24 bolt's hole and the M24 bolt goes through the washer.",
+     "category": "decoy_mention",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": "bore_m24",
+       "order": 1
+      },
+      {
+       "part_kit": "bolt_m24x70",
+       "seat": "bore_m24",
+       "order": 2,
+       "on": "washer_m33"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "design": 12,
+   "title": "Washer onto a standing M24 bolt, and nut to its pocket",
+   "scene": {
+    "parts": [
+     {
+      "name": "bolt",
+      "kit": "bolt_m24x70"
+     },
+     {
+      "name": "washer",
+      "kit": "washer_m33"
+     },
+     {
+      "name": "nut",
+      "kit": "nut_m36"
+     }
+    ],
+    "goals": [
+     {
+      "part": "washer",
+      "seat": null,
+      "on": "bolt"
+     },
+     {
+      "part": "nut",
+      "seat": "hex_m36"
+     }
+    ],
+    "decoys": [
+     {
+      "part": "bolt",
+      "not_in": [
+       "bore_m16",
+       "bore_m24",
+       "bore_m30",
+       "tray"
+      ]
+     }
+    ],
+    "ordered": false
+   },
+   "phrasings": [
+    {
+     "id": "h12_p01",
+     "text": "Seat the nut in its hex pocket, then slip the washer over the standing bolt.",
+     "category": "order_word",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 1
+      },
+      {
+       "part_kit": "washer_m33",
+       "seat": null,
+       "order": 2,
+       "on": "bolt_m24x70"
+      }
+     ]
+    },
+    {
+     "id": "h12_p02",
+     "text": "Slip the washer onto the standing bolt and seat the nut nearest the robot in its matching hex pocket.",
+     "category": "nearest_farthest",
+     "when": "nearest:nut:robot",
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": null,
+       "order": 1,
+       "on": "bolt_m24x70"
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h12_p03",
+     "text": "Place the M33 washer over the M24 bolt and the M36 nut in the 60 mm hex pocket.",
+     "category": "metric",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": null,
+       "order": 1,
+       "on": "bolt_m24x70"
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h12_p04",
+     "text": "Hang the flat ring on the upright screw and press the hex nut into its matching recess.",
+     "category": "synonym",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": null,
+       "order": 1,
+       "on": "bolt_m24x70"
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    },
+    {
+     "id": "h12_p05",
+     "text": "Without moving the bolt, put the washer on it; the nut goes in its hex pocket, not the tray.",
+     "category": "negation",
+     "when": null,
+     "expected": [
+      {
+       "part_kit": "washer_m33",
+       "seat": null,
+       "order": 1,
+       "on": "bolt_m24x70"
+      },
+      {
+       "part_kit": "nut_m36",
+       "seat": "hex_m36",
+       "order": 2
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
