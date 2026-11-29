@@ -166,14 +166,27 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
 
     Triggers ONLY when:
     1) KeypointNet detects a high-confidence part seated in a fixture bore/pocket in the GOAL image (empty at t=0)
-       whose `part_id` is NOT yet found anywhere in `analysis.kp_parts`, OR
-    2) The instruction positively names a part kind (`washer`/`ring`, `nut`, `bolt`) with ZERO matching candidates
-       detected at t=0.
+       whose kind matches the instruction and whose `part_id` is NOT yet found anywhere in `analysis.kp_parts`, OR
+    2) The positive (non-negated) clauses of the instruction require a part kind/count missing from `analysis.candidates`
+       (including comparative/multi-part counts or when only tiny clutter-size nuts are visible).
     """
     kp_cur = getattr(analysis, "kp_parts", None) or []
     kp_goal = getattr(analysis, "kp_goal_parts", None) or []
     cur_pids = {str(getattr(p, "part_id", "")) for p in kp_cur}
     cur_kinds = {c.est_kind for c in analysis.candidates}
+
+    inst_l = instruction.lower()
+    # Strip negated phrases ONLY within each sentence (never discard a later sentence after "without moving it."!)
+    pos_sents: list[str] = []
+    for sent in re.split(r"[.!?;]+", inst_l):
+        s_clean = re.split(r"\b(?:leave|without|do not|don't|ignore|keep .* empty)\b", sent)[0].strip()
+        if s_clean:
+            pos_sents.append(s_clean)
+    pos_inst = " . ".join(pos_sents)
+
+    asks_bolt = bool(re.search(r"\b(?:bolt|screw)s?\b", pos_inst))
+    asks_nut = bool(re.search(r"\b(?:nut)s?\b", pos_inst))
+    asks_washer = bool(re.search(r"\b(?:washer|ring)s?\b", pos_inst))
 
     if kp_goal:
         cur_occ = {s for _, _, s in _kp_fixture_seat_map(kp_cur, analysis.fixture_pose, min_conf=0.65)}
@@ -182,23 +195,52 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
         for g_pid, _g_st, g_seat in _kp_fixture_seat_map(kp_goal, analysis.fixture_pose, min_conf=0.72):
             if g_seat in cur_occ:
                 continue
-            if g_pid.startswith("washer_"):
+            # A washer seated on a bore can look like a small bolt head in goal_kp; never treat it as a missing bolt
+            # when the instruction asks for washer(s) and never mentions bolts!
+            if g_pid.startswith("washer_") or (g_pid.startswith("bolt_") and g_seat.startswith("B") and asks_washer and not asks_bolt):
                 goal_washers += 1
             elif g_pid not in cur_pids:
                 return True
         if goal_washers > cur_washers:
             return True
 
-    inst_l = instruction.lower()
-    # Strip trailing "leave ... alone / without ..." clauses before checking required part kinds
-    pos_inst = re.split(r"\b(?:leave|without|do not|don't|ignore|keep .* empty)\b", inst_l)[0]
-    if re.search(r"\b(?:washer|ring)s?\b", pos_inst) and "washer" not in cur_kinds:
+    if asks_washer and "washer" not in cur_kinds:
         return True
-    if re.search(r"\b(?:nut)s?\b", pos_inst) and "nut" not in cur_kinds:
+    if asks_nut and "nut" not in cur_kinds:
         return True
-    if re.search(r"\b(?:bolt|screw)s?\b", pos_inst) and "bolt" not in cur_kinds:
+    if asks_bolt and "bolt" not in cur_kinds:
         # Ignore static standing bolt when instruction asks for washer on bolt
         if not any(getattr(p, "kind", "") == "bolt" for p in kp_cur):
+            return True
+
+    # Multi-part / comparative count checks (e.g. "short bolt ... longer bolt" with only 1 bolt visible in static cams)
+    n_bolts = sum(1 for c in analysis.candidates if c.est_kind == "bolt")
+    n_nuts = sum(1 for c in analysis.candidates if c.est_kind == "nut")
+    n_washers = sum(1 for c in analysis.candidates if c.est_kind == "washer")
+    if asks_bolt and n_bolts < 2:
+        bolt_mentions = len(re.findall(r"\b(?:bolt|screw)s?\b", pos_inst))
+        if (
+            bolt_mentions >= 2
+            or bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:bolt|screw)s?\b", pos_inst))
+            or bool(re.search(r"\b(?:bolts|screws)\b", pos_inst))
+        ):
+            return True
+    if asks_nut and n_nuts < 2:
+        nut_mentions = len(re.findall(r"\b(?:nut)s?\b", pos_inst))
+        if (
+            nut_mentions >= 2
+            or bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:nut)s?\b", pos_inst))
+            or bool(re.search(r"\b(?:nuts)\b", pos_inst))
+        ):
+            return True
+    if asks_washer and n_washers < 2:
+        if bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:washer|ring)s?\b", pos_inst)) or bool(re.search(r"\b(?:washers|rings)\b", pos_inst)):
+            return True
+    # Clutter-only nut guard: if instruction asks for a nut and ONLY tiny clutter-size nuts (M12/M16/M20) are visible,
+    # scan the blind corner in case the real M24/M30/M36 task nut spawned there!
+    if asks_nut and n_nuts >= 1:
+        nut_pids = [getattr(c, "kp_part_id", None) for c in analysis.candidates if c.est_kind == "nut"]
+        if nut_pids and all(pid in ("nut_m12", "nut_m16", "nut_m20") for pid in nut_pids):
             return True
     return False
 
@@ -287,6 +329,7 @@ class _BlindZoneScanExecutor:
         self,
         policy: "RealityCheckPolicy",
         ep_id: str,
+        q_init: np.ndarray,
         analysis: SceneAnalysis,
         cur_imgs0: dict[str, np.ndarray],
         goal_imgs: dict[str, np.ndarray],
@@ -294,6 +337,8 @@ class _BlindZoneScanExecutor:
     ) -> None:
         self.policy = policy
         self.ep_id = ep_id
+        # Track integrated joint target identically to env.q_ctrl & SymSkillEpisodeExecutor so handoff has 0.000 mm drift!
+        self.q_target = np.asarray(q_init, dtype=np.float64).copy()
         self.analysis = analysis
         self.cur_imgs0 = cur_imgs0
         self.goal_imgs = goal_imgs
@@ -301,17 +346,23 @@ class _BlindZoneScanExecutor:
         self.target_p = np.array([0.84, -0.40, 0.28], dtype=np.float64)
         self.target_R = R_down_with_yaw(0.0)
         self.ticks = 0
+        self.settle_ticks = 0
 
     def step(self, obs: dict[str, Any], safety: SafetyController) -> dict[str, Any]:
-        q_cur = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
-        tcp_pos, _, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
+        q_meas = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
+        tcp_pos, _, _ = ur12e_fk_world(self.q_target, tcp_z=PAD_PINCH_Z)
         dist = float(np.linalg.norm(tcp_pos - self.target_p))
-        if (dist < 0.028 and self.ticks >= 4) or self.ticks >= 18:
+        if (dist < 0.028 and self.ticks >= 4) or self.ticks >= 16:
+            # Hold 1 zero-delta settle chunk so servo lag clears & wrist camera image has zero motion blur!
+            if self.settle_ticks < 1:
+                self.settle_ticks += 1
+                set_speed_caps(False)
+                return {"type": "action_chunk", "actions": [{"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}] * 2}
             # Capture live wrist frame and discover any blind-zone parts via KeypointNet!
             if self.policy.kp_est is not None and "wrist" in obs.get("images", {}):
                 try:
                     w_rgb = decode_rgb(obs["images"]["wrist"])
-                    kp_scan = self.policy.kp_est.estimate({"wrist": w_rgb}, q_cur, episode_id=None, solve_cams=False)
+                    kp_scan = self.policy.kp_est.estimate({"wrist": w_rgb}, q_meas, episode_id=None, solve_cams=False)
                     self.analysis, n_add = _merge_blind_zone_parts(self.analysis, kp_scan.parts)
                     if n_add > 0:
                         print(
@@ -325,7 +376,7 @@ class _BlindZoneScanExecutor:
                     print(f"[active_scan] wrist scan failed ({exc})", flush=True)
             set_speed_caps(False)
             exe = self.policy._build_episode_executor(
-                self.ep_id, q_cur, self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
+                self.ep_id, self.q_target.copy(), self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
             )
             self.policy._episodes[self.ep_id] = exe
             return exe.step(obs, safety)
@@ -333,7 +384,7 @@ class _BlindZoneScanExecutor:
         self.ticks += 1
         set_speed_caps(True)
         chunk_actions = []
-        q_sim = q_cur.copy()
+        q_sim = self.q_target.copy()
         for _ in range(2):
             dq = safety.compute_safe_joint_delta(
                 q_sim,
@@ -347,6 +398,7 @@ class _BlindZoneScanExecutor:
             )
             q_sim = q_sim + dq
             chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
+        self.q_target = q_sim
         return {"type": "action_chunk", "actions": chunk_actions}
 
 
@@ -400,6 +452,7 @@ class RealityCheckPolicy(Policy):
             self.symskill,
             sam2_seg=self.sam2,
             kp_est=self.kp_est,
+            instruction=inst_str,
         )
 
     def _get_or_init_episode(self, obs: dict[str, Any]) -> Any:
@@ -423,13 +476,13 @@ class RealityCheckPolicy(Policy):
             can_scan = (self.kp_est is not None) and (not getattr(self.kp_est, "real_mode", False)) and ("wrist" in cur_imgs)
             if can_scan and _needs_blind_zone_scan(analysis, inst_str):
                 print("[active_scan] missing goal/instruction part at t=0 -> starting fast wrist blind-zone scan", flush=True)
-                exe: Any = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
+                exe: Any = _BlindZoneScanExecutor(self, ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
             else:
                 exe = self._build_episode_executor(ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
                 # If Qwen hit validation problems (e.g. missing blind-corner part), rescue via fast wrist blind-zone scan!
                 if can_scan and getattr(self.vlm, "is_neural_vlm", False) and getattr(self.vlm, "last_vlm_had_problems", False):
                     print("[active_scan] VLM had missing/conflicting marks at t=0 -> rescuing with fast wrist blind-zone scan", flush=True)
-                    exe = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
+                    exe = _BlindZoneScanExecutor(self, ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
             if len(self._episodes) > 8:
                 self._episodes.clear()
             self._episodes[ep_id] = exe

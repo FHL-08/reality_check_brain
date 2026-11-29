@@ -228,9 +228,13 @@ def _describe_candidate(c: DetectedCandidate) -> str:
     if getattr(c, "source_views", "") == "wrist_scan":
         extra += "; found by wrist camera scan in far tabletop corner outside Image 1"
     if kp_id:
+        from policy.keypoint_perception import part_metric_size_m
+
+        metric_sz = float(part_metric_size_m(kp_id))
+        disp_sz_mm = (metric_sz if metric_sz > 0.0 else float(c.est_size_m)) * 1000.0
         st_tag = f", {kp_st}" if kp_st else ""
         return (
-            f"[{c.mark_id}] {kp_id} ({g}{st_tag}); size~{c.est_size_m * 1000:.0f}mm, "
+            f"[{c.mark_id}] {kp_id} ({g}{st_tag}); size~{disp_sz_mm:.0f}mm, "
             f"height~{c.est_height_m * 1000:.0f}mm; {c.dist_to_tray * 100:.0f}cm from tray, "
             f"{c.dist_to_robot * 100:.0f}cm from robot{extra}"
         )
@@ -853,10 +857,17 @@ class LocalVLMReasoner:
             gpose = str(item.get("goal_pose", "default")).strip().lower()
             if gpose not in ("default", "standing"):
                 gpose = "default"
+            kind_s = str(item.get("kind", "unknown")).strip().lower()
+            # Normalize unambiguous washer-on-bore phrasing so Qwen never wastes a repair turn on target_type='bore'!
+            if kind_s == "washer":
+                if ttype == "bore" or (seat_lbl in ("B16", "B24", "B30") and ttype != "tray"):
+                    ttype = "washer_on_bore"
+                if gpose == "standing":
+                    gpose = "default"
             steps_clean.append(
                 {
                     "part_mark": mk,
-                    "kind": str(item.get("kind", "unknown")).strip().lower(),
+                    "kind": kind_s,
                     "target_type": ttype,
                     "size": str(item.get("size", "any")).strip().lower(),
                     "goal_pose": gpose,
@@ -911,7 +922,7 @@ class LocalVLMReasoner:
             except ValueError:
                 explicit_rounds = None
         t_start = time.monotonic()
-        time_budget_s = 14.0
+        time_budget_s = 28.0
         seen_problem_sigs: set[tuple[str, ...]] = set()
         last_steps: list[dict[str, Any]] = []
         raw_text = ""

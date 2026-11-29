@@ -18,6 +18,7 @@ import heapq
 import itertools
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -558,6 +559,7 @@ class SymSkillEpisodeExecutor:
         library: SymSkillLibraryRuntime,
         sam2_seg: Any = None,
         kp_est: Any = None,
+        instruction: str = "",
     ) -> None:
         self.episode_id = episode_id
         self.q_target = q0.copy()
@@ -565,6 +567,13 @@ class SymSkillEpisodeExecutor:
         self.library = library
         self.sam2_seg = sam2_seg
         self.kp_est = kp_est
+        self.instruction = instruction
+        self.is_ordered = bool(
+            re.search(
+                r"\b(?:first|then|before|after|followed by|next|last|finally|in that order|start with|follow with|finish with|from largest|from smallest)\b",
+                instruction.lower(),
+            )
+        )
         self.rng = np.random.default_rng(abs(hash(episode_id)) % (2**32))
 
         self.parts: dict[str, PartBelief] = {}
@@ -1010,7 +1019,10 @@ class SymSkillEpisodeExecutor:
                 pb.belief_p = max(0.55, pb.belief_p * 0.85)
             else:
                 pb.belief_p *= 0.62
-            if not live_c.is_tall:
+            kp_st_live = getattr(live_c, "kp_state", None)
+            if kp_st_live == "on_edge":
+                pb.posture = "on_edge"
+            elif (not live_c.is_tall) and pb.posture != "on_edge":
                 pb.posture = "flat"
 
         # Information-theoretic belief collapse & adaptive time-budget stage scheduling (no hardcoded retry counts!):
@@ -1025,20 +1037,22 @@ class SymSkillEpisodeExecutor:
                 self.pick_retry_yaw_off = 0.0
                 print(f"[symskill] belief posterior {pb.belief_p:.2f} < {BELIEF_PRUNE_THRESHOLD} on {pid} -> switched candidate via A*!", flush=True)
                 return True
-            # Adaptive time-budget guard: if remaining episode budget is tight for remaining stages (or posterior
-            # collapsed with zero visual progress), advance cleanly so later stages still complete!
-            budget_tight = (rem_stages > 1) and (rem_steps < 260 * rem_stages) and (not made_physical_progress)
-            belief_collapsed = (pb.belief_p < 0.08) and (not made_physical_progress) and ((self.goal_stage_idx + 1) < len(self.goal_stages))
-            if budget_tight or belief_collapsed:
-                print(
-                    f"[symskill] adaptive budget/belief advance past {pid} (p={pb.belief_p:.2f}, rem={rem_steps} steps, stages={rem_stages}) -> stage {self.goal_stage_idx + 1}",
-                    flush=True,
-                )
-                self.goal_stage_idx += 1
-                self.pick_retry_z_off = 0.0
-                self.pick_retry_yaw_off = 0.0
-                self._replan_from_current_stage()
-                return True
+            # Adaptive time-budget guard: ONLY on UNORDERED tasks (never violate explicit stage order!),
+            # if remaining episode budget is tight for remaining stages (or posterior collapsed with zero progress),
+            # advance cleanly so later stages still complete!
+            if not self.is_ordered:
+                budget_tight = (rem_stages > 1) and (rem_steps < 180 * rem_stages) and (pb.belief_p < 0.15) and (not made_physical_progress)
+                belief_collapsed = (pb.belief_p < 0.08) and (not made_physical_progress) and ((self.goal_stage_idx + 1) < len(self.goal_stages))
+                if budget_tight or belief_collapsed:
+                    print(
+                        f"[symskill] adaptive budget/belief advance past {pid} (p={pb.belief_p:.2f}, rem={rem_steps} steps, stages={rem_stages}) -> stage {self.goal_stage_idx + 1}",
+                        flush=True,
+                    )
+                    self.goal_stage_idx += 1
+                    self.pick_retry_z_off = 0.0
+                    self.pick_retry_yaw_off = 0.0
+                    self._replan_from_current_stage()
+                    return True
             pb.belief_p = max(0.15, pb.belief_p)
 
         pb.attempt_sigma += 1.0
@@ -1355,8 +1369,9 @@ class SymSkillEpisodeExecutor:
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
-                ry = float(pb.shaft_yaw) + math.pi * 0.5
+                ry = float(pb.shaft_yaw) + math.pi * 0.5 + self.pick_retry_yaw_off
                 yaw = ((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickWasher":
                 # Exact 2F-140 four-bar Z compensation for ALL washers (M12/M16/M20/M33):
@@ -1421,7 +1436,9 @@ class SymSkillEpisodeExecutor:
                 if d_b is not None and d_b["kind"] == "bolt":
                     head_h = float(d_b["head_height"])
             w_th = sb.washer_thickness_m if sb.has_washer else 0.0
-            z_press_rel = head_h + w_th + 0.0015 + 0.0055
+            # Gentle 0.5 mm seating contact onto the bolt head top (`head_h + w_th - 0.0005`, plus 5.5 mm closed-pad
+            # extension): drives M16/M24/M30 heads completely flush into the bore for high position precision!
+            z_press_rel = head_h + w_th - 0.0005 + 0.0055
             att_off[2] += (z_press_rel - 0.0200)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
@@ -1600,7 +1617,12 @@ class SymSkillEpisodeExecutor:
             and (
                 (self.subphase == "PRE_APPROACH" and is_pick)
                 or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 8 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
-                or (self.subphase == "PRE_APPROACH" and (not is_pick) and self.thin_hold_grip == 0.0 and len(self.goal_stages) >= 3)
+                or (
+                    self.subphase == "PRE_APPROACH"
+                    and (not is_pick)
+                    and self.thin_hold_grip == 0.0
+                    and (len(self.goal_stages) >= 3 or sname in ("PressBoltHeadFlush", "LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"))
+                )
             )
         )
         set_speed_caps(fast_approach)
@@ -1646,7 +1668,7 @@ class SymSkillEpisodeExecutor:
                     pb_b = self.parts[b["?b"]]
                     z_pre = float(ref_p[2]) + max(0.035, pb_b.length_m - 0.015) + 0.055
                 elif sname == "PressBoltHeadFlush":
-                    z_pre = float(ref_p[2]) + 0.088
+                    z_pre = float(ref_p[2]) + 0.072
                 elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                     via0 = ref_p + ref_R @ (np.array([-0.060, 0.0, 0.095]) if "Bolt" in sname else np.array([-0.050, 0.0, 0.065]))
                     target_p = via0
@@ -2286,6 +2308,18 @@ class SymSkillEpisodeExecutor:
                         target_R = R_down_with_yaw(0.0)
                         gripper = 0.0
                         done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.080) or self.sub_steps > 28
+                elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
+                    # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~22 steps/lay-flat!)
+                    if self.sub_steps < 6:
+                        target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
+                        target_R = goal_R
+                        gripper = 1.0
+                        done_retract = False
+                    else:
+                        target_p = np.array([ref_p[0], ref_p[1], 0.195], dtype=np.float64)
+                        target_R = R_down_with_yaw(0.0)
+                        gripper = 1.0
+                        done_retract = (float(tcp_R[2, 2]) < -0.92 and float(tcp_pos[2]) >= 0.175) or self.sub_steps > 24
                 elif self.sub_steps < 18:
                     target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
                     target_R = goal_R
