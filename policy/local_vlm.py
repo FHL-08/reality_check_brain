@@ -463,18 +463,15 @@ def _wants_standing_bolt_goal(instruction: str) -> bool:
 
 def _wants_washer_on_bolt(instruction: str) -> bool:
     """Detect instructions asking to stack/place a washer onto a standing bolt on the table."""
-    for clause in _split_instruction_clauses(instruction):
-        inst = clause.lower()
-        if "washer" not in inst:
-            continue
-        if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
-            continue
-        if any(
-            kw in inst
-            for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt")
-        ):
-            return True
-    return False
+    inst = instruction.lower()
+    if "washer" not in inst:
+        return False
+    if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
+        return False
+    return any(
+        kw in inst
+        for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt")
+    )
 
 
 def _strip_negated_clauses(inst: str) -> str:

@@ -189,6 +189,13 @@ def test_washer_on_bolt_fallback_requires_one_standing_bolt() -> None:
     assert (seat_id, kind) == ("table_target", "washer_on_bolt")
 
 
+def test_washer_on_bolt_detection_checks_whole_instruction() -> None:
+    assert not local_vlm._wants_washer_on_bolt(
+        "Slip the washer onto the standing bolt and seat the nut in its hex pocket."
+    )
+    assert local_vlm._wants_washer_on_bolt("Slip the washer onto the standing bolt.")
+
+
 def test_landmark_screw_does_not_hide_tray_destination() -> None:
     assert local_vlm._clause_expectations("move the washer near a screw into tray t")["target_type"] == "tray"
 
