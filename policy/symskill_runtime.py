@@ -1912,7 +1912,8 @@ class SymSkillEpisodeExecutor:
             else:
                 self.open_table_spot = np.array([0.78, -0.36, 0.015], dtype=np.float64)
             if fast_layflat.lay_spot_on():  # BRAIN_FAST_LAY_SPOT (default off): a spot nearer the part's next seat
-                self.open_table_spot = fast_layflat.closer_lay_spot(self, op)
+                self.open_table_spot = fast_layflat.closer_lay_spot(
+                    self, op, decode_rgb(obs["images"]["right"]) if "right" in obs.get("images", {}) else None)
 
         use_tcp_z = skill.tcp_z if self.subphase in ("LPVDS_EXEC", "HOLD_GRIP") else PAD_PINCH_Z
         if self.subphase == "PRE_APPROACH" and is_side:
