@@ -33,6 +33,8 @@ from scipy.optimize import minimize
 from policy.kinematics_safety import (
     ALL_SEAT_IDS,
     CAM_H,
+    CAM_POSE_FIT,
+    CAM_UV_OFFSET,
     CAM_W,
     FIXTURE_NOMINAL_XY,
     FIXTURE_NOMINAL_YAW,
@@ -800,6 +802,8 @@ def detect_source_parts(
     part_cur = _part_pixel_mask(hsv_cur, v_min=78) & (cur_v > goal_v + 16)
     pick_mask_r = (table_r & (de_r > 20.0) & part_cur).astype(np.uint8) * 255
     pick_mask_r[:95, :] = 0
+    # Zeus SMALL_LEAN: a small bolt's thread is a 1-px bright/dim pattern; close 3x3 FIRST so open doesn't split it!
+    pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
@@ -907,11 +911,12 @@ def detect_source_parts(
         pt = intersect_plane_z(orig_r, ray_r, z_est)
         if pt is None:
             continue
-        if not (0.36 <= float(pt[0]) <= 1.05 and -0.54 <= float(pt[1]) <= 0.36):
+        if not (0.36 <= float(pt[0]) <= 1.05 and -0.60 <= float(pt[1]) <= 0.36):
             continue
 
         # 3D multi-view consistency with `left` camera: single-view arm-pose/shadow ghosts in `cur_right - goal_right`
         # project to empty wood in `left_rgb` whenever the 3D point is unoccluded by the fixture!
+        # Keep strong compact flat parts (thin 2.5-3 mm washers/M12 nuts that barely show in low-angle `left`!).
         src_views = "right"
         if left_chg_mask is not None and not _ray_hits_fixture_box(p_l, pt, fx, fy, fyaw):
             uv_l = project_world_to_cam(pt[None, :], p_l, R_l, fovy_l)[0]
@@ -920,7 +925,13 @@ def detect_source_parts(
                 win = left_chg_mask[max(0, vl - 46) : min(CAM_H, vl + 47), max(0, ul - 46) : min(CAM_W, ul + 47)]
                 hits_l = int(win.sum())
                 min_hits_l = 4 if area < 85 else (8 if area < 150 else 16)
-                if hits_l < min_hits_l and (area < 420 or float(pt[1]) > fy + 0.06 or (w_box <= 18 and h_box >= 22)):
+                flat_strong = (
+                    area <= 420
+                    and max(w_box, h_box) <= 1.6 * max(1, min(w_box, h_box))
+                    and area >= 0.55 * w_box * h_box
+                    and mean_de >= 60.0
+                )
+                if hits_l < min_hits_l and (area < 420 or float(pt[1]) > fy + 0.06 or (w_box <= 18 and h_box >= 22)) and not flat_strong:
                     continue
                 if hits_l >= min_hits_l:
                     src_views = "right+left"
@@ -1070,6 +1081,63 @@ def detect_source_parts(
     return raw_cands
 
 
+def detect_leaning_bolts(
+    cur_right: np.ndarray,
+    goal_right: np.ndarray,
+    fx: float,
+    fy: float,
+    fyaw: float,
+) -> list[DetectedCandidate]:
+    """Zeus BOLT_SECOND_LOOK (0820b9b + 4f33682): recover small bolts leaning head-down against the fixture's +x face.
+
+    When the fixture is rotated > ~15 deg, its cyan block partially occludes a small leaning M16 bolt from `right`
+    and causes the visible tip to project inside the fixture footprint at z=0.015. Intersecting strong tall blobs
+    (60..400 px, h > w, mean Delta-E >= 60) with z=30 mm in the +x lean band snaps them cleanly to the lean face!
+    """
+    de = _lab_delta_e(cur_right, goal_right)
+    hsv_cur = cv2.cvtColor(cur_right, cv2.COLOR_RGB2HSV)
+    hsv_goal = cv2.cvtColor(goal_right, cv2.COLOR_RGB2HSV)
+    brighter = hsv_cur[:, :, 2].astype(np.int16) > hsv_goal[:, :, 2].astype(np.int16) + 16
+    mask = ((tabletop_mask_for_view("right") > 0) & (de > 20.0) & _part_pixel_mask(hsv_cur, v_min=78) & brighter).astype(np.uint8) * 255
+    mask[:95, :] = 0
+    for op, k in ((cv2.MORPH_CLOSE, 3), (cv2.MORPH_OPEN, 3), (cv2.MORPH_CLOSE, 7)):
+        mask = cv2.morphologyEx(mask, op, np.ones((k, k), np.uint8))
+    n, lab, stats, cen = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    R = rz(fyaw)
+    t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
+    tray_w = seat_world_pos(fx, fy, fyaw, "tray")
+    out: list[DetectedCandidate] = []
+    for lbl in range(1, n):
+        x0, y0, w_box, h_box, area = (int(v) for v in stats[lbl, :5])
+        if not (60 <= area <= 400) or h_box <= w_box or float(de[lab == lbl].mean()) < 60.0:
+            continue
+        orig, ray = cam_ray_world("right", float(cen[lbl, 0]), float(cen[lbl, 1]))
+        pt = intersect_plane_z(orig, ray, 0.030)
+        if pt is None:
+            continue
+        loc = R.T @ (pt - t_fix)
+        if not (0.09 <= float(loc[0]) <= 0.20 and abs(float(loc[1])) <= 0.11):
+            continue
+        pos = t_fix + R @ np.array([0.148, float(loc[1]), 0.0], dtype=np.float64)
+        pos[2] = 0.030
+        out.append(
+            DetectedCandidate(
+                mark_id=0,
+                pos_world=pos,
+                bbox_right=(x0, y0, w_box, h_box),
+                area_px=area,
+                aspect=max(w_box, h_box) / max(1.0, float(min(w_box, h_box))),
+                is_tall=True,
+                est_kind="bolt",
+                dist_to_fixture=0.148,
+                est_size_m=0.050,
+                dist_to_tray=math.hypot(float(pos[0] - tray_w[0]), float(pos[1] - tray_w[1])),
+                dist_to_robot=math.hypot(float(pos[0]), float(pos[1])),
+            )
+        )
+    return out
+
+
 def find_open_tabletop_spot(
     cur_right: np.ndarray,
     fixture_pose: tuple[float, float, float],
@@ -1118,6 +1186,94 @@ def find_open_tabletop_spot(
     return best_spot
 
 
+CAM_BAND_PX = 20.0
+CAM_BAND_MM = 35.0
+SEAT_FLOOR_RATIO = 0.17
+
+
+def calibrate_side_cameras(cur_imgs: dict[str, np.ndarray], fx: float, fy: float, fyaw: float, min_iou: float = 0.65) -> None:
+    """Estimate initial pixel shift of tripod cameras (`right`, `left`) relative to the wrist-calibrated fixture."""
+    Rz, t = rz(fyaw), np.array([fx, fy, 0.0], dtype=np.float64)
+    for view in ("right", "left"):
+        CAM_UV_OFFSET.pop(view, None)
+        CAM_POSE_FIT.pop(view, None)
+        if view not in cur_imgs:
+            continue
+        p_cam, R_cam, fovy = cam_pose_and_fovy(view)
+        nominal = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+        for verts in (_FIXTURE_BLOCK_VERTS, _FIXTURE_TRAY_VERTS):
+            uv = np.round(project_world_to_cam(verts @ Rz.T + t, p_cam, R_cam, fovy)).astype(np.int32)
+            cv2.fillConvexPoly(nominal, cv2.convexHull(uv), 255)
+        seen = _is_cyan_mask(cv2.cvtColor(cur_imgs[view], cv2.COLOR_RGB2HSV))
+        if int(seen.sum()) < 400:
+            continue
+
+        def _iou(nom: np.ndarray, cyan: np.ndarray, du: int, dv: int) -> float:
+            moved = cv2.warpAffine(nom, np.float32([[1, 0, du], [0, 1, dv]]), (nom.shape[1], nom.shape[0]), flags=cv2.INTER_NEAREST) > 0
+            return float(np.logical_and(moved, cyan).sum()) / max(1.0, float(np.logical_or(moved, cyan).sum()))
+
+        _, du, dv = max((_iou(nominal[::4, ::4], seen[::4, ::4], a, b), 4 * a, 4 * b) for a in range(-16, 17) for b in range(-12, 13))
+        iou, du, dv = max((_iou(nominal, seen, a, b), a, b) for a in range(du - 6, du + 7) for b in range(dv - 6, dv + 7))
+        if iou >= min_iou:
+            CAM_UV_OFFSET[view] = (float(du), float(dv))
+
+
+def fit_side_camera_pose(cur_imgs: dict[str, np.ndarray], fx: float, fy: float, fyaw: float, band_px: float = CAM_BAND_PX) -> None:
+    """Zeus CAM_POSE_FIT: fit tripod camera 4-DOF pose `(rx, ry, rz, dz)` when hidden/harder scenes move cameras ~40-50 mm.
+
+    Uses `CAM_BAND_PX = 20` / `CAM_BAND_MM = 35` so nominal cameras stay untouched while genuinely shifted cameras
+    snap cleanly onto the wrist-calibrated cyan fixture (`IoU >= 0.65`)!
+    """
+    calibrate_side_cameras(cur_imgs, fx, fy, fyaw)
+    Rz, t = rz(fyaw), np.array([fx, fy, 0.0], dtype=np.float64)
+    for view in ("right", "left"):
+        CAM_POSE_FIT.pop(view, None)
+        if view not in cur_imgs:
+            continue
+        du, dv = CAM_UV_OFFSET.pop(view, (0.0, 0.0))
+        pos0, R0, fovy = cam_pose_and_fovy(view)
+        seen = _is_cyan_mask(cv2.cvtColor(cur_imgs[view], cv2.COLOR_RGB2HSV))
+        if int(seen.sum()) < 400:
+            continue
+        f = 0.5 * CAM_H / math.tan(math.radians(fovy) / 2.0)
+
+        def _pose(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            a, b, c, dz = (float(v) for v in x)
+            ry = np.array([[math.cos(a), 0.0, math.sin(a)], [0.0, 1.0, 0.0], [-math.sin(a), 0.0, math.cos(a)]], dtype=np.float64)
+            rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(b), -math.sin(b)], [0.0, math.sin(b), math.cos(b)]], dtype=np.float64)
+            R = R0 @ ry @ rx @ rz(c)
+            return pos0 - dz * R[:, 2], R
+
+        def _loss(x: np.ndarray) -> float:
+            if abs(x[2]) > 0.2 or abs(x[3]) > 0.12:
+                return 1.0
+            pos, R = _pose(x)
+            m = np.zeros((CAM_H, CAM_W), dtype=np.uint8)
+            for verts in (_FIXTURE_BLOCK_VERTS, _FIXTURE_TRAY_VERTS):
+                uv = np.round(project_world_to_cam(verts @ Rz.T + t, pos, R, fovy)).astype(np.int32)
+                cv2.fillConvexPoly(m, cv2.convexHull(uv), 1)
+            return 1.0 - float(np.logical_and(m > 0, seen).sum()) / max(1.0, float(np.logical_or(m > 0, seen).sum()))
+
+        x0 = np.array([math.atan(du / f), math.atan(dv / f), 0.0, 0.0], dtype=np.float64)
+        res = minimize(
+            _loss,
+            x0,
+            method="Nelder-Mead",
+            options={
+                "initial_simplex": np.vstack([x0, x0 + [0.01, 0, 0, 0], x0 + [0, 0.01, 0, 0], x0 + [0, 0, 0.03, 0], x0 + [0, 0, 0, 0.03]]),
+                "xatol": 2e-4,
+                "fatol": 1e-4,
+                "maxiter": 160,
+            },
+        )
+        pos_fit, R_fit = _pose(res.x)
+        move_mm = float(np.linalg.norm(pos_fit - pos0)) * 1000.0
+        small = band_px > 0 and math.hypot(du, dv) < band_px and move_mm < CAM_BAND_MM
+        if (not small) and res.fun <= 0.35:
+            CAM_POSE_FIT[view] = (pos_fit, R_fit)
+            print(f"[perception] side-cam fit {view}: shift_px=({du:.0f},{dv:.0f}) move={move_mm:.0f}mm IoU={1.0 - res.fun:.2f}", flush=True)
+
+
 def analyze_scene_and_goal(
     cur_imgs: dict[str, np.ndarray],
     goal_imgs: dict[str, np.ndarray],
@@ -1125,8 +1281,20 @@ def analyze_scene_and_goal(
     depth_est: OfflineDepthEstimator | None = None,
     dino_diff: Any = None,
 ) -> SceneAnalysis:
+    CAM_UV_OFFSET.clear()
+    CAM_POSE_FIT.clear()
     fx, fy, fyaw = fit_fixture_from_wrist(cur_imgs["wrist"], q)
+    fit_side_camera_pose(cur_imgs, fx, fy, fyaw, band_px=CAM_BAND_PX)
     goal_seats, blockers = detect_goal_seats_from_images(cur_imgs, goal_imgs, q, fx, fy, fyaw, dino_diff=dino_diff)
+    # Zeus SEAT_FLOOR: drop weak noise seats scoring < 17% of the strongest seat of the same kind
+    if goal_seats:
+        best_by_kind: dict[str, float] = {}
+        for ev in goal_seats:
+            best_by_kind[ev.kind] = max(best_by_kind.get(ev.kind, 0.0), float(ev.score))
+        goal_seats = [
+            ev for ev in goal_seats
+            if ev.seat_id == "table_target" or float(ev.score) >= SEAT_FLOOR_RATIO * best_by_kind.get(ev.kind, 0.0)
+        ]
     candidates = detect_source_parts(
         cur_imgs["right"],
         goal_imgs["right"],

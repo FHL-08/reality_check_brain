@@ -43,13 +43,25 @@ _fit_fixture_from_wrist = fit_fixture_from_wrist
 _ORDER_WORDS = re.compile(r"\b(then|first|after|before|finally)\b")
 
 
+def _washer_before_bolt(plan: list[Any]) -> list[Any]:
+    """Physical invariant: a washer bound for a bore MUST be placed before a bolt bound for that SAME bore."""
+    out = list(plan)
+    for w in [p for p in out if p.seat_kind == "washer_on_hole"]:
+        wi = next(i for i, p in enumerate(out) if p is w)
+        bi = next((i for i, p in enumerate(out) if p.seat_kind == "hole_vertical" and p.seat_id == w.seat_id), None)
+        if bi is not None and bi < wi:
+            out.insert(bi, out.pop(wi))
+    return out
+
+
 def _order_plan(plan: list[Any], instruction: str) -> list[Any]:
-    """Order VLM/geometric plan steps (Zeus INSTRUCTION_ORDER + BOLT_FIRST, upgraded for multi-bore & washer+bolt stacks).
+    """Order VLM/geometric plan steps (Zeus INSTRUCTION_ORDER + BOLT_FIRST + washer_before_bolt).
 
     - Blocker clears ALWAYS come first.
     - If an explicit order word (`first/then/after/before/finally`) is present, follow exact chronological
       `(seat_id, seat_kind)` order from `_detect_instruction_seat_order(instruction)` (falling back to `seat_kind`).
     - Otherwise (unordered tasks), keep `washer_on_hole` before `hole_vertical`, and `hole_vertical` before `hex_pocket`!
+    - Always enforce `_washer_before_bolt` on any shared bore (a washer can never go under an already-seated bolt).
     """
     if len(plan) <= 1:
         return plan
@@ -67,9 +79,39 @@ def _order_plan(plan: list[Any], instruction: str) -> list[Any]:
                 return said_kinds.index(p.seat_kind)
             return len(said_pairs)
 
-        return sorted(plan, key=_ord_key)
+        return _washer_before_bolt(sorted(plan, key=_ord_key))
     prio = {"washer_on_hole": 0, "washer_on_bolt": 0, "hole_vertical": 1, "hex_pocket": 2, "tray": 3}
-    return sorted(plan, key=lambda p: -1 if p.is_blocker_clear else prio.get(p.seat_kind, 4))
+    return _washer_before_bolt(sorted(plan, key=lambda p: -1 if p.is_blocker_clear else prio.get(p.seat_kind, 4)))
+
+
+class ActDeadline:
+    """Response-time guard: runs `/act` in a worker thread with a soft deadline, holding current gripper if slow."""
+
+    def __init__(self, seconds: float = 12.0) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.seconds = seconds
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.busy: Any = None
+        self.grip: float = 1.0
+
+    def call(self, fn: Any, obs: dict[str, Any]) -> dict[str, Any]:
+        from concurrent.futures import TimeoutError as Late
+
+        hold = {"type": "joint_delta", "values": [0.0] * 6, "gripper": self.grip}
+        if self.busy is not None and not self.busy.done():
+            return hold
+        fut = self.pool.submit(fn, obs)
+        try:
+            out = fut.result(timeout=self.seconds)
+        except Late:
+            self.busy = fut
+            print(f"[policy] /act passed {self.seconds:g} s at step {obs.get('step')}; holding grip={self.grip:.2f}", flush=True)
+            return hold
+        acts = out.get("actions") or [out]
+        if acts and "gripper" in acts[-1]:
+            self.grip = float(acts[-1]["gripper"])
+        return out
 
 
 class RealityCheckPolicy(Policy):
@@ -84,6 +126,8 @@ class RealityCheckPolicy(Policy):
         self.symskill = SymSkillLibraryRuntime()
         self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "1").strip().lower() in ("1", "true", "yes")
         self._episodes: dict[str, Any] = {}
+        self._last_grip: float = 1.0
+        self._deadline: ActDeadline | None = None
 
     def load(self) -> None:
         """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-8B + DepthAnythingV2 (opt-in SAM2/DINOv2)."""
@@ -139,11 +183,25 @@ class RealityCheckPolicy(Policy):
             self._episodes[ep_id] = exe
         return self._episodes[ep_id]
 
-    def act(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas) with defensive fault guard."""
+    def _act_inner(self, obs: dict[str, Any]) -> dict[str, Any]:
         try:
             exe = self._get_or_init_episode(obs)
-            return exe.step(obs, self.safety)
+            out = exe.step(obs, self.safety)
+            acts = out.get("actions") or [out]
+            if acts and "gripper" in acts[-1]:
+                self._last_grip = float(acts[-1]["gripper"])
+            return out
         except Exception as exc:
-            print(f"[policy] defensive guard caught exception ({exc}); holding safe pose", flush=True)
-            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+            # Hold current gripper state on error — NEVER open jaws mid-carry and drop the part!
+            print(f"[policy] defensive guard caught exception ({exc}); holding safe pose & grip={self._last_grip:.2f}", flush=True)
+            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": self._last_grip}
+
+    def act(self, obs: dict[str, Any]) -> dict[str, Any]:
+        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas) with deadline + fault guard."""
+        if int(obs.get("step", 0)) == 0:
+            self._last_grip = 1.0
+            # Step 0 includes initial VLM reasoning; run directly without prematurely cutting off step-0 planning
+            return self._act_inner(obs)
+        if self._deadline is None:
+            self._deadline = ActDeadline(seconds=10.0)
+        return self._deadline.call(self._act_inner, obs)

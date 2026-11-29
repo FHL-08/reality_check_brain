@@ -544,7 +544,7 @@ class SymSkillEpisodeExecutor:
         self.washer_ortho_step: int = 0  # 0=initial pinch, 1=open+rotate 90deg, 2=orthogonal self-centering pinch (thick M33)
         self.thin_hold_grip: float = 0.0  # gentle carry command (`reading - 0.006`) so thin 2.5-3mm discs neither fold nor slip!
         # Real-time closed-loop perception, Lyapunov progress monitor, & Bayesian belief state:
-        self.lyap = LyapunovMonitor(window=12, dt_chunk=0.10)
+        self.lyap = LyapunovMonitor(window=14, dt_chunk=0.10)
         self.held_bolt_head_pos_y: bool = True
         self.in_hand_checked_for_op: int = -1
         self.transit_empty_ticks: int = 0
@@ -552,6 +552,15 @@ class SymSkillEpisodeExecutor:
         self.idle_settle_ticks: int = 0
         self.pick_retry_z_off: float = 0.0
         self.pick_retry_yaw_off: float = 0.0
+        # Zeus BORE_INSERT measured-Z micro-search & WASHER_STACK held-steps state:
+        self.bore_stall_cnt: int = 0
+        self.bore_search_call: int = 0
+        self.bore_search_tries: int = 0
+        self.bore_stall_z: float = 0.0
+        self.bore_prev_z: float | None = None
+        self.stack_held_steps: int = 0
+        self.offseat_reapproaches: int = 0
+        self.last_washer_grip: float = 0.45
 
         self._init_belief_and_goals(analysis, initial_placements)
         self._replan_from_current_stage()
@@ -731,6 +740,12 @@ class SymSkillEpisodeExecutor:
         self.transit_empty_ticks = 0
         self.insert_jams_for_op = 0
         self.in_hand_checked_for_op = -1
+        self.bore_stall_cnt = 0
+        self.bore_search_call = 0
+        self.bore_search_tries = 0
+        self.bore_prev_z = None
+        self.stack_held_steps = 0
+        self.offseat_reapproaches = 0
         self.lyap.reset()
         sigs = [op.signature for op in self.plan]
         print(f"[symskill] A* planned {len(self.plan)} operators from stage {self.goal_stage_idx}: {sigs}", flush=True)
@@ -822,7 +837,15 @@ class SymSkillEpisodeExecutor:
                 self.pick_retry_yaw_off = 0.0
                 print(f"[symskill] belief posterior {pb.belief_p:.2f} < {BELIEF_PRUNE_THRESHOLD} on {pid} -> switched candidate via A*!", flush=True)
                 return True
-            # No alternative candidate exists -> refresh posterior on observed part and widen exploration
+            # Anti-starvation: if no alternative candidate exists and repeated tries made no progress while
+            # later goal stages still remain, advance cleanly so we don't starve later stages!
+            if pb.attempt_sigma >= 3.0 and (self.goal_stage_idx + 1) < len(self.goal_stages):
+                print(f"[symskill] anti-starvation: advancing past ungraspable {pid} to stage {self.goal_stage_idx + 1}", flush=True)
+                self.goal_stage_idx += 1
+                self.pick_retry_z_off = 0.0
+                self.pick_retry_yaw_off = 0.0
+                self._replan_from_current_stage()
+                return True
             pb.belief_p = 0.50
 
         pb.attempt_sigma += 1.0
@@ -1442,12 +1465,17 @@ class SymSkillEpisodeExecutor:
             # Execute the learned Lyapunov-certified SE(3) LPV-DS + Quaternion-DS velocity field!
             use_lpvds = True
             sp_off = att_off.copy()
-            if skill.spiral_amp > 0.0:
+            # Zeus WASHER_STACK: when inserting a bolt through a seated washer (`sb.has_washer`), the washer covers
+            # the bore's 8 mm chamfer leaving only 2.5 mm play — disable spiral & tighten XY gate to 2.5 mm!
+            sb_ins = self.seats.get(b.get("?s", "")) if sname == "InsertBoltBore" else None
+            tight_stack = bool(sb_ins is not None and sb_ins.has_washer and self.stack_held_steps <= 30)
+            sp_scale = 0.0 if tight_stack else 1.0
+            if skill.spiral_amp > 0.0 and sp_scale > 0.0:
                 self.spiral_tick += 1
                 z_goal_w = float(ref_p[2] + skill.pos_attractor[2] + att_off[2])
                 dz_rem = max(0.0, float(tcp_pos[2]) - z_goal_w)
                 if dz_rem < 0.065:
-                    r_sp = skill.spiral_amp * (dz_rem / 0.065)
+                    r_sp = skill.spiral_amp * sp_scale * (dz_rem / 0.065)
                     ang = 0.68 * self.spiral_tick
                     sp_off[0] += r_sp * math.cos(ang)
                     sp_off[1] += r_sp * math.sin(ang)
@@ -1457,6 +1485,47 @@ class SymSkillEpisodeExecutor:
             goal_R_eval = goal_R
             tcp_meas, _, _ = ur12e_fk_world(q_meas, tcp_z=use_tcp_z)
             _, _, lyap_settled, lyap_jammed = self.lyap.update(tcp_meas, tcp_pos)
+
+            # Zeus BORE_INSERT (9c3d885): instant 2-call measured-Z contact search when bolt shank rests on block
+            # beside the bore -> micro-lift +8 mm (4 calls) -> 2-4 mm outward circle pressing 3 mm under stall!
+            if sname == "InsertBoltBore":
+                b_z = float(tcp_meas[2])
+                ori_now = float(np.linalg.norm(log_so3(goal_R @ tcp_R.T)))
+                if self.bore_search_call == 0:
+                    fell = 1.0 if self.bore_prev_z is None else (self.bore_prev_z - b_z)
+                    lead = b_z - float(tcp_pos[2])
+                    on_block = (ori_now <= 0.10) and (lead > 0.004) and ((b_z - z_goal_w) > 0.006) and (fell < 0.0005)
+                    self.bore_stall_cnt = (self.bore_stall_cnt + 1) if on_block else 0
+                    if self.bore_stall_cnt >= 2 and self.bore_search_tries < 2:
+                        self.bore_search_tries += 1
+                        self.bore_search_call = 1
+                        self.bore_stall_z = b_z
+                        self.bore_stall_cnt = 0
+                        print(f"[symskill] bore_insert contact stall at z={b_z:.3f} (goal {z_goal_w:.3f}); starting micro-search try {self.bore_search_tries}/2!", flush=True)
+                self.bore_prev_z = b_z
+                if self.bore_search_call > 0:
+                    n_s = max(0, self.bore_search_call - 4)
+                    r_s = 0.002 + 0.002 * min(1.0, float(n_s) / 20.0)
+                    ang_s = 0.5 * float(n_s) + math.pi * float(self.bore_search_tries - 1)
+                    ox_s, oy_s = r_s * math.cos(ang_s), r_s * math.sin(ang_s)
+                    if self.bore_search_call <= 4:
+                        z_s = self.bore_stall_z + 0.008
+                        self.bore_search_call += 1
+                        return self._emit_safe_chunk(q_cur, np.array([ref_p[0] + ox_s, ref_p[1] + oy_s, z_s]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.18, True, False)
+                    if b_z < self.bore_stall_z - 0.004:
+                        # Dropped physically into the bore! Lock true offset & finish smooth descent!
+                        self.resample_offset = np.array([ox_s, oy_s, 0.0], dtype=np.float64)
+                        self.bore_search_call = 0
+                        self.bore_prev_z = None
+                        self.lyap.reset()
+                        print(f"[symskill] bore_insert FOUND bore at offset=({ox_s*1000:+.1f},{oy_s*1000:+.1f})mm -> lowering to full depth!", flush=True)
+                    elif self.bore_search_call > 24:
+                        self.bore_search_call = 0
+                        self.bore_prev_z = None
+                    else:
+                        z_s = self.bore_stall_z - 0.003
+                        self.bore_search_call += 1
+                        return self._emit_safe_chunk(q_cur, np.array([ref_p[0] + ox_s, ref_p[1] + oy_s, z_s]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.16, True, False)
 
             # Compliant hex-alignment yaw dither on SeatNutPocket whenever physical contact stalls descent above pocket rim!
             if sname == "SeatNutPocket" and (lyap_jammed or (lyap_settled and self.sub_steps > 26)) and float(tcp_meas[2]) > z_goal_w + 0.005:
@@ -1470,9 +1539,12 @@ class SymSkillEpisodeExecutor:
             )
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname == "InsertBoltBore":
-                xy_err = math.hypot(float(tcp_pos[0] - ref_p[0]), float(tcp_pos[1] - ref_p[1]))
-                if (ori_err > 0.10 or xy_err > 0.008) and v_lpv[2] < 0.0:
+                xy_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1])))
+                xy_gate = 0.0025 if tight_stack else 0.008
+                if (ori_err > 0.10 or xy_err > xy_gate) and v_lpv[2] < 0.0:
                     v_lpv[2] = 0.0
+                    if tight_stack:
+                        self.stack_held_steps += 2
 
             small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.042)
             gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
@@ -1481,39 +1553,40 @@ class SymSkillEpisodeExecutor:
                 else (0.0025 if sname == "PickWasher" else (0.0030 if sname == "SeatNutPocket" else (0.0045 if is_pick else 0.006)))
             )
             # Pre-release real-time alignment gate: verify BOTH XY centering AND orientation before opening jaws!
-            xy_seat_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
+            xy_seat_err = math.hypot(float(tcp_meas[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_meas[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
             centre_ok = True
             if sname == "SeatNutPocket" and self.sub_steps < 50:
-                centre_ok = xy_seat_err < 0.0012 and ori_err < 0.10
+                centre_ok = xy_seat_err < 0.0015 and ori_err < 0.10
             elif sname == "PlaceWasherOnBore" and self.sub_steps < 56:
-                centre_ok = xy_seat_err < 0.0012
+                centre_ok = xy_seat_err < 0.0015
             elif sname == "InsertBoltBore" and self.sub_steps < 80:
-                centre_ok = xy_seat_err < 0.0015 and ori_err < 0.09
+                centre_ok = xy_seat_err < 0.0020 and ori_err < 0.09
             elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
-            # True impedance contact-jam escape on InsertBoltBore: ONLY when actually near the fixture top
-            # (`tcp_meas[2] < ref_p[2] + 0.095`) AND physically jammed (`lyap_jammed`) above bore bottom!
-            if (
-                lyap_jammed
-                and sname == "InsertBoltBore"
-                and (z_goal_w + 0.014 < float(tcp_meas[2]) < float(ref_p[2]) + 0.095)
-                and self.insert_jams_for_op < 3
-            ):
-                self.insert_jams_for_op += 1
-                ang_j = (math.pi * 0.65) * float(self.insert_jams_for_op)
-                rad_j = 0.0025 + 0.0015 * float(self.insert_jams_for_op)
-                self.resample_offset = np.array([rad_j * math.cos(ang_j), rad_j * math.sin(ang_j), 0.0], dtype=np.float64)
-                self.subphase, self.sub_steps, self.spiral_tick = "PRE_APPROACH", 0, 0
-                self.lyap.reset()
-                print(f"[symskill] impedance contact-jam at bore rim (z={tcp_meas[2]:.3f} > {z_goal_w:.3f}); compliant lift & spiral ({rad_j*1000:.1f}mm)!", flush=True)
-                return self._emit_safe_chunk(q_cur, np.array([ref_p[0], ref_p[1], float(tcp_meas[2]) + 0.038]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.25, False, False)
-
-            # Transition to HOLD_GRIP ONLY when truly converged OR physically settled right at the seat (< 5 mm)!
+            # Off-Seat Release Gate: NEVER dump a held part on `stalled_safety` if the measured hand is OFF the seat!
             settled_at_seat = lyap_settled and (pos_err < max(tol_pos * 1.6, 0.0050))
             stalled_safety = lyap_settled and self.sub_steps > (105 if sname in ("InsertBoltBore", "ThreadWasherOnBolt") else 72)
+            if stalled_safety and (not is_pick) and sname not in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
+                # Check if measured hand is genuinely over the seat/tray interior
+                on_seat = xy_seat_err <= 0.012
+                if sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding"):
+                    fx, fy, fyaw = self.fixture_pose
+                    cf, sf = math.cos(fyaw), math.sin(fyaw)
+                    dx_t, dy_t = float(tcp_meas[0] - fx), float(tcp_meas[1] - fy)
+                    lx_t, ly_t = cf * dx_t + sf * dy_t, -sf * dx_t + cf * dy_t
+                    on_seat = (abs(lx_t - (-0.0735)) <= 0.0375) and (abs(ly_t) <= 0.101)
+                if (not on_seat) and self.offseat_reapproaches < 1:
+                    self.offseat_reapproaches += 1
+                    self.subphase, self.sub_steps, self.spiral_tick = "PRE_APPROACH", 0, 0
+                    self.lyap.reset()
+                    print(f"[symskill] release gate blocked off-seat release on {sname} (xy_err={xy_seat_err*1000:.0f}mm) -> lifting & re-approaching!", flush=True)
+                    return self._emit_safe_chunk(q_cur, np.array([float(tcp_meas[0]), float(tcp_meas[1]), float(tcp_meas[2]) + 0.07]), goal_R, carry_grip, safety, use_tcp_z, 0.28, False, False)
+
             if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety:
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
+                self.bore_search_call = 0
+                self.bore_prev_z = None
                 self.lyap.reset()
 
         elif self.subphase == "HOLD_GRIP":
@@ -1609,6 +1682,8 @@ class SymSkillEpisodeExecutor:
                 # at `reading - 0.004` so full actuator force never tips a 2.5-3 mm disc out of the rubber pads!
                 if sname in ("PickWasher", "PickFlatNutC6") and self.thin_hold_grip == 0.0 and float(tcp_pos[2]) > 0.030:
                     grip_lift = float(obs.get("proprio", {}).get("gripper", 1.0))
+                    if sname == "PickWasher":
+                        self.last_washer_grip = grip_lift
                     max_thin = 0.36 if sname == "PickWasher" else 0.23
                     if 0.088 < grip_lift < max_thin:
                         self.thin_hold_grip = max(0.0, grip_lift - 0.004)
@@ -1670,8 +1745,32 @@ class SymSkillEpisodeExecutor:
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
+            elif sname == "ThreadWasherOnBolt":
+                # Zeus push_gap: after dropping washer over standing bolt shank, close jaws to exact shank-clearing gap
+                # (`0.19` for M16/M20 washers -> 27 mm gap; `0.31` for M33 -> 42 mm gap) and gently press washer flush
+                # onto the bolt head, then open & retract!
+                small_w = self.last_washer_grip < 0.36
+                push_g = 0.19 if small_w else 0.31
+                push_z = 0.024 if small_w else 0.035
+                if self.sub_steps < 6:
+                    target_p = np.array([ref_p[0], ref_p[1], 0.115 if small_w else 0.135], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = push_g
+                    max_lin = 0.22
+                    allow_tbl = True
+                elif self.sub_steps < 20:
+                    target_p = np.array([ref_p[0], ref_p[1], push_z], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = push_g
+                    max_lin = 0.14
+                    allow_tbl = True
+                else:
+                    target_p = np.array([ref_p[0], ref_p[1], 0.275], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = 1.0
+                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.245) or self.sub_steps > 46
             else:
-                z_ret = 0.275 if sname in ("ThreadWasherOnBolt", "StandBoltInTrayFromStanding") else 0.255
+                z_ret = 0.275 if sname == "StandBoltInTrayFromStanding" else 0.255
                 target_p = np.array([ref_p[0], ref_p[1], z_ret], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0

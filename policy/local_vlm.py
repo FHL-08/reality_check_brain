@@ -41,6 +41,7 @@ from policy.perception import (
     SceneAnalysis,
     _is_cyan_mask,
     _lab_delta_e,
+    detect_leaning_bolts,
     tabletop_mask_for_view,
 )
 
@@ -123,17 +124,12 @@ def _goal_change_contours(
     return cnts[:max_regions]
 
 
-def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 34) -> bool:
-    """True if projected seat points sit on/around the cyan fixture body.
-
-    Uses `r=34` px so high-res overhead `goal.wrist` bore holes (35 mm ≈ 45 px) and seated metallic
-    fasteners (60 mm ≈ 65 px) still detect their surrounding cyan fixture deck instead of falsely
-    stripping all seat labels!
-    """
+def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 10) -> bool:
+    """True if most projected seat points sit on cyan fixture pixels (skips mis-projected `goal.wrist` poses)."""
     if not uvs:
         return False
     cyan = _is_cyan_mask(cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
-    hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.08)
+    hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.14)
     return hits * 2 >= len(uvs)
 
 
@@ -1048,6 +1044,28 @@ class LocalVLMReasoner:
         wants_wob = _wants_washer_on_bolt(instruction)
         placements: list[PlannedPlacement] = []
 
+        # Zeus BOLT_SECOND_LOOK (0820b9b + 4f33682): when a non-tray-only instruction names a bolt and no
+        # candidate is yet a bolt, recover a small M16 bolt leaning on the fixture's +x face!
+        tray_only_inst = ("tray" in inst_low) and not re.search(r"\b(?:holes?|bores?|pockets?|hex)\b", inst_low)
+        if (
+            (not tray_only_inst)
+            and re.search(r"\b(?:bolt|screw)s?\b", inst_low)
+            and not any(c.est_kind == "bolt" or c.is_tall for c in analysis.candidates)
+            and cur_imgs.get("right") is not None
+            and goal_imgs.get("right") is not None
+        ):
+            extra_bolts = [
+                b for b in detect_leaning_bolts(cur_imgs["right"], goal_imgs["right"], fx, fy, fyaw)
+                if all(math.hypot(float(b.pos_world[0] - c.pos_world[0]), float(b.pos_world[1] - c.pos_world[1])) >= 0.065 for c in analysis.candidates)
+            ]
+            if extra_bolts:
+                next_mk = max((c.mark_id for c in analysis.candidates), default=0) + 1
+                for b in extra_bolts:
+                    b.mark_id = next_mk
+                    next_mk += 1
+                analysis = SceneAnalysis(analysis.fixture_pose, list(analysis.candidates) + extra_bolts, analysis.goal_seats, analysis.blockers)
+                print(f"[local_vlm] bolt_second_look added leaning bolt(s): {[(b.mark_id, round(float(b.pos_world[0]), 3), round(float(b.pos_world[1]), 3)) for b in extra_bolts]}", flush=True)
+
         # 1. Clear any pre-existing blocker/decoy occupying a destination seat at t=0
         goal_seat_ids_set = {e.seat_id for e in analysis.goal_seats}
         for blk in analysis.blockers:
@@ -1072,6 +1090,23 @@ class LocalVLMReasoner:
         vlm_steps = self._query_neural_vlm(cur_imgs, goal_imgs, analysis, instruction)
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         inst_seats = _detect_instruction_seat_order(instruction)
+        # Zeus LONE_MARK (572327e): if instruction asks for BOTH bolt and nut, and ONLY ONE compact part
+        # (`aspect < 1.45, not is_tall`) was detected, it's the nut — never send a compact nut into a bore!
+        if (
+            vlm_steps
+            and len(analysis.candidates) == 1
+            and (not analysis.candidates[0].is_tall)
+            and analysis.candidates[0].aspect < 1.45
+            and re.search(r"\b(?:bolt|screw)s?\b", inst_low)
+            and re.search(r"\bnuts?\b", inst_low)
+            and any(k == "hex_pocket" for _, k in inst_seats)
+        ):
+            for st in vlm_steps:
+                if st.get("target_type") == "bore":
+                    st["kind"] = "nut"
+                    st["target_type"] = "hex_pocket"
+                    st["goal_seat"] = None
+                    print("[local_vlm] lone_mark: redirected single compact mark bore -> hex_pocket", flush=True)
         if vlm_steps:
             used_marks: set[int] = set()
             used_seat_pairs: set[tuple[str, str]] = set()

@@ -111,6 +111,11 @@ WRIST_CAM_POS = np.array([0.0140, 0.1103, 0.0649], dtype=np.float64)
 WRIST_CAM_XYAXES = np.array([-1.0, 0.0, 0.0, 0.0, 0.92388, 0.38268], dtype=np.float64)
 WRIST_CAM_FOVY = 61.1
 
+# Per-episode fitted side-camera extrinsics (populated at step 0 by `perception.fit_side_camera_pose` when
+# harder/hidden scenes shift the tripod cameras beyond the nominal band!).
+CAM_UV_OFFSET: dict[str, tuple[float, float]] = {}
+CAM_POSE_FIT: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
 # Official fixture v3 geometry (meters, fixture-local frame, `fixture_v3.json`)
 FIXTURE_NOMINAL_XY = (0.594, 0.009)
 FIXTURE_NOMINAL_YAW = -math.pi / 2.0  # -90 deg
@@ -399,7 +404,17 @@ def cam_pose_and_fovy(view: str, q: np.ndarray | None = None) -> tuple[np.ndarra
         p, R = wrist_cam_world(q)
         return p, R, WRIST_CAM_FOVY
     sp = CAM_SPEC[view]
-    return sp["pos"], xyaxes_to_R(sp["xyaxes"]), float(sp["fovy"])
+    if view in CAM_POSE_FIT:
+        return CAM_POSE_FIT[view][0], CAM_POSE_FIT[view][1], float(sp["fovy"])
+    R = xyaxes_to_R(sp["xyaxes"])
+    du, dv = CAM_UV_OFFSET.get(view, (0.0, 0.0))
+    if du or dv:
+        f = 0.5 * CAM_H / math.tan(math.radians(float(sp["fovy"])) / 2.0)
+        a, b = math.atan(du / f), math.atan(dv / f)
+        ry = np.array([[math.cos(a), 0.0, math.sin(a)], [0.0, 1.0, 0.0], [-math.sin(a), 0.0, math.cos(a)]], dtype=np.float64)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(b), -math.sin(b)], [0.0, math.sin(b), math.cos(b)]], dtype=np.float64)
+        R = R @ ry @ rx
+    return sp["pos"], R, float(sp["fovy"])
 
 
 def project_world_to_cam(
