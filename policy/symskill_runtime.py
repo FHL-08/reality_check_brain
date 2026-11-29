@@ -1531,7 +1531,44 @@ class SymSkillEpisodeExecutor:
                 ref_R = np.array([[c_p, -s_p, 0.0], [s_p, c_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
                 return ref_p, ref_R, R_down_with_yaw(ang_push + math.pi * 0.5), att_off, -math.pi * 0.5
             if sname == "PickFlatBoltCenterInv":
-                yaw = float(pb.shaft_yaw) - math.pi * 0.5
+                # Exact lying bolt shank-axis Z centering (same as PickFlatBoltHead!) so M24/M30 bolts are gripped
+                # dead-center on their shank instead of 10 mm too low (fixes hv_09 s=4 & a4 s=4!).
+                head_af_c = 0.024
+                if pb.kp_part_id:
+                    from policy.keypoint_perception import PARTS as _KP_BC
+
+                    d_bc = _KP_BC.get(pb.kp_part_id)
+                    if d_bc is not None and d_bc["kind"] == "bolt":
+                        head_af_c = float(d_bc["across_flats"])
+                elif pb.length_m >= 0.095:
+                    head_af_c = 0.046
+                elif pb.length_m >= 0.072:
+                    head_af_c = 0.036
+                if head_af_c >= 0.042:
+                    att_off[2] += 0.0100
+                elif head_af_c >= 0.032:
+                    att_off[2] += 0.0018
+                att_off[2] += self.pick_retry_z_off
+                yaw1 = float(pb.shaft_yaw) - math.pi * 0.5 + self.pick_retry_yaw_off
+                yaw2 = yaw1 + math.pi
+                # Fixture-wall clearance check for the +110 mm wrist camera (+y_ax = (sin y, -cos y)):
+                # if yaw1 points the wrist camera into the cyan fixture block, flip 180 deg to yaw2 and track
+                # `held_bolt_head_pos_y = False` so StandBoltInTrayFromFlat still stands the bolt HEAD-DOWN!
+                cf_c, sf_c = math.cos(fyaw), math.sin(fyaw)
+                def _d_fix_bc(px: float, py: float) -> float:
+                    lx_i = cf_c * (px - fx) + sf_c * (py - fy)
+                    ly_i = -sf_c * (px - fx) + cf_c * (py - fy)
+                    cx_i, cy_i = float(np.clip(lx_i, -0.026, 0.125)), float(np.clip(ly_i, -0.115, 0.115))
+                    return math.hypot(lx_i - cx_i, ly_i - cy_i)
+
+                d_cam1 = _d_fix_bc(float(pb.pos[0]) + 0.11 * math.sin(yaw1), float(pb.pos[1]) - 0.11 * math.cos(yaw1))
+                d_cam2 = _d_fix_bc(float(pb.pos[0]) + 0.11 * math.sin(yaw2), float(pb.pos[1]) - 0.11 * math.cos(yaw2))
+                if d_cam1 < 0.065 and d_cam2 > d_cam1 + 0.015:
+                    yaw = yaw2
+                    self.held_bolt_head_pos_y = False
+                else:
+                    yaw = yaw1
+                    self.held_bolt_head_pos_y = True
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
                 # Exact 2F-140 four-bar Z compensation: place closed pad tips at z_tip = +0.5 mm above wood for small
@@ -1680,8 +1717,38 @@ class SymSkillEpisodeExecutor:
                 self.press_yaw_for_op = self.op_idx
             return ref_p, ref_R, R_down_with_yaw(self.press_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
-            # Keep wrist inside open tabletop: flip approach_yaw to +pi/2 whenever tray sits on the +Y half!
-            side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.03 else (-math.pi * 0.5)
+            # Clamp target strictly inside tray interior (`lx=-0.0735`, `|ly|<=0.055`) AND choose horizontal approach
+            # `side_yaw` that keeps the gripper body & wrist 100% clear of the 115 mm tall cyan fixture block so
+            # V_eca NEVER repels the standing bolt past the tray lip (fixes a4_bolt_standing_in_tray s=2!).
+            cf_s, sf_s = math.cos(fyaw), math.sin(fyaw)
+            dx_t, dy_t = float(ref_p[0] - fx), float(ref_p[1] - fy)
+            lx_t, ly_t = cf_s * dx_t + sf_s * dy_t, -sf_s * dx_t + cf_s * dy_t
+            lx_c = float(np.clip(lx_t, -0.088, -0.060))
+            ly_c = float(np.clip(ly_t, -0.055, 0.055))
+            ref_p[0] = fx + cf_s * lx_c - sf_s * ly_c
+            ref_p[1] = fy + sf_s * lx_c + cf_s * ly_c
+
+            def _d_tall_block(px: float, py: float) -> float:
+                lxi = cf_s * (px - fx) + sf_s * (py - fy)
+                lyi = -sf_s * (px - fx) + cf_s * (py - fy)
+                cxi, cyi = float(np.clip(lxi, -0.026, 0.125)), float(np.clip(lyi, -0.115, 0.115))
+                return math.hypot(lxi - cxi, lyi - cyi)
+
+            best_sy = (math.pi * 0.5) if float(ref_p[1]) > 0.03 else (-math.pi * 0.5)
+            best_sc = (-1, -1e9)
+            for cand_ay in (fyaw, fyaw + math.pi * 0.5, fyaw - math.pi * 0.5, -math.pi * 0.5, math.pi * 0.5):
+                ay_w = ((cand_ay + math.pi) % (2.0 * math.pi)) - math.pi
+                ca, sa = math.cos(ay_w), math.sin(ay_w)
+                # Wrist & forearm lie behind the fingertips along `-z_ax = (-ca, -sa)`
+                w1x, w1y = float(ref_p[0]) - 0.12 * ca, float(ref_p[1]) - 0.12 * sa
+                w2x, w2y = float(ref_p[0]) - 0.22 * ca, float(ref_p[1]) - 0.22 * sa
+                d_clr = min(_d_tall_block(w1x, w1y), _d_tall_block(w2x, w2y))
+                r_w2 = math.hypot(w2x, w2y)
+                in_box = 1 if (0.18 <= w2x <= 0.88 and abs(w2y) <= 0.52 and r_w2 <= 0.94) else 0
+                sc_ay = (in_box, (1.0 if d_clr >= 0.085 else 0.0) + d_clr - 0.18 * r_w2)
+                if sc_ay > best_sc:
+                    best_sc, best_sy = sc_ay, ay_w
+            side_yaw = best_sy
             pb = self.parts[b["?b"]]
             # Adjust relative Z offset from tray `top_z=0.022` to `0.004 + max(0.044, 0.52*L) + 0.004`
             z_want = 0.004 + max(0.044, 0.52 * pb.length_m) + 0.004
@@ -2392,7 +2459,7 @@ class SymSkillEpisodeExecutor:
                 centre_ok = xy_seat_err < 0.0025 and z_seat_err < 0.0030
             elif sname in ("InsertBoltBore", "InsertBoltByHead") and self.sub_steps < 80:
                 centre_ok = xy_seat_err < 0.0020 and ori_err < 0.09
-            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
+            elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
             # Off-Seat Release Gate: NEVER dump a held part on `stalled_safety` if the measured hand is OFF the seat!
@@ -2867,34 +2934,30 @@ class SymSkillEpisodeExecutor:
             if grip_meas < self._empty_grasp_threshold(pb_p):
                 if self._handle_empty_grasp(op, obs, grip_meas):
                     return
-            # Layer-4 Proprioceptive Guard: if PickFlatNutC6 closed to a main nut's THICKNESS (19-29 mm) instead of
-            # ACROSS-FLATS (36-55 mm), we are holding the nut ON-EDGE! Route straight to LayNutFlat in-hand so we
-            # NEVER carry an on-edge nut over to SeatNutPocket and drop it vertically into the pocket!
+            # Layer-4 Proprioceptive Guard: if PickFlatNutC6 closed to a main nut's THICKNESS (19-29 mm, grip ~0.16-0.24)
+            # instead of ACROSS-FLATS (36-55 mm, grip ~0.29-0.44), we are holding the nut ON-EDGE! Route straight to
+            # LayNutFlat in-hand so we NEVER carry an on-edge nut over to SeatNutPocket and drop it vertically!
+            _nut_edge_thr = {"nut_m24": 0.220, "nut_m30": 0.280, "nut_m36": 0.335}
             if (
                 sname == "PickFlatNutC6"
                 and pb_p is not None
-                and pb_p.kp_part_id in ("nut_m24", "nut_m30", "nut_m36")
+                and pb_p.kp_part_id in _nut_edge_thr
                 and (self.op_idx + 1 < len(self.plan))
                 and self.plan[self.op_idx + 1].schema.name == "SeatNutPocket"
             ):
-                from policy.keypoint_perception import PARTS as _KP_N4
-
-                d_n4 = _KP_N4.get(pb_p.kp_part_id)
-                if d_n4 is not None:
-                    mid_gap = 0.5 * (float(d_n4["across_flats"]) + float(d_n4["thickness"]))
-                    mid_cmd = g2f_cmd_for_gap(mid_gap) - 0.015
-                    if grip_meas < mid_cmd:
-                        print(
-                            f"[symskill] PROPRIOCEPTIVE GUARD: PickFlatNutC6 gripped {pb_p.kp_part_id} ON-EDGE "
-                            f"(grip={grip_meas:.3f} < flat_thr={mid_cmd:.3f}) -> routing in-hand to LayNutFlat!",
-                            flush=True,
-                        )
-                        self.holding = (pid, "on_edge")
-                        pb_p.posture = "on_edge"
-                        pb_p.needs_topple = False
-                        self.open_table_spot = self._choose_open_table_spot()
-                        self._replan_from_current_stage()
-                        return
+                edge_thr = _nut_edge_thr[pb_p.kp_part_id]
+                if grip_meas < edge_thr:
+                    print(
+                        f"[symskill] PROPRIOCEPTIVE GUARD: PickFlatNutC6 gripped {pb_p.kp_part_id} ON-EDGE "
+                        f"(grip={grip_meas:.3f} < edge_thr={edge_thr:.3f}) -> routing in-hand to LayNutFlat!",
+                        flush=True,
+                    )
+                    self.holding = (pid, "on_edge")
+                    pb_p.posture = "on_edge"
+                    pb_p.needs_topple = False
+                    self.open_table_spot = None
+                    self._replan_from_current_stage()
+                    return
             mode = next((a[2] for a in op.add if a[0] == "Holding"), "flat_head")
             self.holding = (pid, mode)
             self.washer_ortho_step = 0
