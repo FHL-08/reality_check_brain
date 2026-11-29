@@ -18,6 +18,7 @@ Composes all four architectural pillars locally inside the judged container (zer
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any
@@ -26,14 +27,36 @@ import numpy as np
 from rc_sdk.policy import Policy
 
 from policy.kinematics_safety import (
+    CAM_H,
+    CAM_W,
     HOME_Q,
+    PAD_PINCH_Z,
+    R_down_with_yaw,
     SafetyController,
+    cam_pose_and_fovy,
+    project_world_to_cam,
     resolve_weights_dir,
+    seat_world_pos,
+    set_speed_caps,
+    ur12e_fk_world,
 )
 from policy.foundation_vision import OfflineDINOv2Diff, OfflineSAM2Segmenter
-from policy.keypoint_perception import KeypointSceneEstimator
-from policy.local_vlm import LocalVLMReasoner, _detect_instruction_seat_order, _wants_standing_bolt_goal
-from policy.perception import OfflineDepthEstimator, analyze_scene_and_goal, decode_rgb, fit_fixture_from_wrist
+from policy.keypoint_perception import PARTS as KP_PARTS, KeypointSceneEstimator, part_metric_size_m
+from policy.local_vlm import (
+    LocalVLMReasoner,
+    _detect_instruction_seat_order,
+    _kp_fixture_seat_map,
+    _wants_standing_bolt_goal,
+)
+from policy.perception import (
+    DetectedCandidate,
+    OfflineDepthEstimator,
+    SceneAnalysis,
+    analyze_scene_and_goal,
+    decode_rgb,
+    fit_fixture_from_wrist,
+    is_inside_fixture_aabb,
+)
 from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
 
 # Re-export helpers used by diagnostics / scripts
@@ -138,6 +161,188 @@ class ActDeadline:
         return out
 
 
+def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
+    """Detect when a required part is likely hidden in the static side cameras' geometric blind spot (x~0.93, y~-0.34).
+
+    Triggers ONLY when:
+    1) KeypointNet detects a high-confidence part seated in a fixture bore/pocket in the GOAL image (empty at t=0)
+       whose `part_id` is NOT yet found anywhere in `analysis.kp_parts`, OR
+    2) The instruction positively names a part kind (`washer`/`ring`, `nut`, `bolt`) with ZERO matching candidates
+       detected at t=0.
+    """
+    kp_cur = getattr(analysis, "kp_parts", None) or []
+    kp_goal = getattr(analysis, "kp_goal_parts", None) or []
+    cur_pids = {str(getattr(p, "part_id", "")) for p in kp_cur}
+    cur_kinds = {c.est_kind for c in analysis.candidates}
+
+    if kp_goal:
+        cur_occ = {s for _, _, s in _kp_fixture_seat_map(kp_cur, analysis.fixture_pose, min_conf=0.65)}
+        for g_pid, _g_st, g_seat in _kp_fixture_seat_map(kp_goal, analysis.fixture_pose, min_conf=0.72):
+            if g_seat in cur_occ:
+                continue
+            if g_pid not in cur_pids:
+                return True
+
+    inst_l = instruction.lower()
+    # Strip trailing "leave ... alone / without ..." clauses before checking required part kinds
+    pos_inst = re.split(r"\b(?:leave|without|do not|don't|ignore|keep .* empty)\b", inst_l)[0]
+    if re.search(r"\b(?:washer|ring)s?\b", pos_inst) and "washer" not in cur_kinds:
+        return True
+    if re.search(r"\b(?:nut)s?\b", pos_inst) and "nut" not in cur_kinds:
+        return True
+    if re.search(r"\b(?:bolt|screw)s?\b", pos_inst) and "bolt" not in cur_kinds:
+        # Ignore static standing bolt when instruction asks for washer on bolt
+        if not any(getattr(p, "kind", "") == "bolt" for p in kp_cur):
+            return True
+    return False
+
+
+def _merge_blind_zone_parts(analysis: SceneAnalysis, scan_parts: list[Any]) -> tuple[SceneAnalysis, int]:
+    """Merge newly discovered blind-zone KeypointNet detections into `SceneAnalysis` cleanly."""
+    fx, fy, fyaw = analysis.fixture_pose
+    tray_xy = seat_world_pos(fx, fy, fyaw, "tray")[:2]
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
+    cands = list(analysis.candidates)
+    kp_parts = list(getattr(analysis, "kp_parts", None) or [])
+    added = 0
+    for p in scan_parts:
+        if float(getattr(p, "confidence", 0.0)) < 0.40:
+            continue
+        if is_inside_fixture_aabb(p.pos[:2], analysis.fixture_pose, margin=0.015):
+            continue
+        if any(math.hypot(float(p.pos[0] - c.pos_world[0]), float(p.pos[1] - c.pos_world[1])) < 0.045 for c in cands):
+            continue
+        if any(math.hypot(float(p.pos[0] - kp.pos[0]), float(p.pos[1] - kp.pos[1])) < 0.045 for kp in kp_parts):
+            continue
+        sz_m = part_metric_size_m(p.part_id)
+        rad = max(0.014, 0.52 * sz_m)
+        uv_c = project_world_to_cam(p.pos[None, :], p_r, R_r, fovy_r)[0]
+        dist_r = max(0.25, float(np.linalg.norm(p.pos - p_r)))
+        f_r = (CAM_H * 0.5) / math.tan(math.radians(fovy_r) * 0.5)
+        r_px = int(np.clip(round(f_r * rad / dist_r), 10, 56))
+        cx_i, cy_i = int(np.clip(round(float(uv_c[0])), 0, CAM_W - 1)), int(np.clip(round(float(uv_c[1])), 0, CAM_H - 1))
+        x0, y0 = max(0, cx_i - r_px), max(0, cy_i - r_px)
+        bw, bh = min(CAM_W - x0, 2 * r_px), min(CAM_H - y0, 2 * r_px)
+        is_tall = p.kind == "bolt" and p.state in ("standing", "leaning")
+        d_spec = KP_PARTS[p.part_id]
+        if p.kind == "bolt":
+            asp = float(d_spec["length"]) / max(float(d_spec["diameter"]), 1e-3) if not is_tall else 1.25
+            h_m = float(d_spec["length"]) + float(d_spec["head_height"]) if is_tall else float(d_spec["across_flats"])
+        elif p.kind == "nut":
+            asp = 1.65 if p.state == "on_edge" else 1.08
+            h_m = float(d_spec["across_flats"]) if p.state == "on_edge" else float(d_spec["thickness"])
+        else:
+            asp = 1.04
+            h_m = float(d_spec["thickness"])
+        cands.append(
+            DetectedCandidate(
+                mark_id=len(cands) + 1,
+                pos_world=p.pos.copy(),
+                bbox_right=(x0, y0, max(12, bw), max(12, bh)),
+                area_px=max(144, bw * bh),
+                aspect=float(asp),
+                is_tall=is_tall,
+                est_kind=p.kind,
+                dist_to_fixture=math.hypot(float(p.pos[0] - fx), float(p.pos[1] - fy)),
+                source_views="wrist_scan",
+                from_seat_id=None,
+                est_size_m=float(sz_m),
+                dist_to_tray=math.hypot(float(p.pos[0] - tray_xy[0]), float(p.pos[1] - tray_xy[1])),
+                dist_to_robot=math.hypot(float(p.pos[0]), float(p.pos[1])),
+                est_height_m=float(h_m),
+                kp_part_id=p.part_id,
+                kp_state=p.state,
+                kp_head_xyz=p.head.copy() if p.head is not None else None,
+                kp_tip_xyz=p.tip.copy() if p.tip is not None else None,
+                kp_yaw=p.yaw,
+            )
+        )
+        kp_parts.append(p)
+        added += 1
+    new_ana = SceneAnalysis(
+        fixture_pose=analysis.fixture_pose,
+        candidates=cands,
+        goal_seats=analysis.goal_seats,
+        blockers=analysis.blockers,
+        kp_parts=kp_parts,
+        kp_goal_parts=analysis.kp_goal_parts,
+    )
+    return new_ana, added
+
+
+class _BlindZoneScanExecutor:
+    """Fast 1-second active-perception wrist scan over the static-camera blind corner `[0.86, -0.32]`.
+
+    Sweeps overhead with `gripper=1.0`, runs `KeypointNet` on the live wrist frame, merges any newly
+    discovered parts into `SceneAnalysis`, and hands off seamlessly to Qwen + SymSkill A*!
+    """
+
+    def __init__(
+        self,
+        policy: "RealityCheckPolicy",
+        ep_id: str,
+        analysis: SceneAnalysis,
+        cur_imgs0: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
+        instruction: str,
+    ) -> None:
+        self.policy = policy
+        self.ep_id = ep_id
+        self.analysis = analysis
+        self.cur_imgs0 = cur_imgs0
+        self.goal_imgs = goal_imgs
+        self.instruction = instruction
+        self.target_p = np.array([0.86, -0.32, 0.25], dtype=np.float64)
+        self.target_R = R_down_with_yaw(0.0)
+        self.ticks = 0
+
+    def step(self, obs: dict[str, Any], safety: SafetyController) -> dict[str, Any]:
+        q_cur = np.asarray(obs["proprio"]["joint_pos"], dtype=np.float64)
+        tcp_pos, _, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
+        dist = float(np.linalg.norm(tcp_pos - self.target_p))
+        if (dist < 0.028 and self.ticks >= 4) or self.ticks >= 18:
+            # Capture live wrist frame and discover any blind-zone parts via KeypointNet!
+            if self.policy.kp_est is not None and "wrist" in obs.get("images", {}):
+                try:
+                    w_rgb = decode_rgb(obs["images"]["wrist"])
+                    kp_scan = self.policy.kp_est.estimate({"wrist": w_rgb}, q_cur, episode_id=None, solve_cams=False)
+                    self.analysis, n_add = _merge_blind_zone_parts(self.analysis, kp_scan.parts)
+                    if n_add > 0:
+                        print(
+                            f"[active_scan] wrist blind-zone scan discovered {n_add} part(s): "
+                            f"{[(c.mark_id, c.kp_part_id, c.kp_state, c.pos_world[:2].round(3).tolist()) for c in self.analysis.candidates[-n_add:]]}",
+                            flush=True,
+                        )
+                    else:
+                        print("[active_scan] wrist blind-zone scan found 0 new parts", flush=True)
+                except Exception as exc:
+                    print(f"[active_scan] wrist scan failed ({exc})", flush=True)
+            exe = self.policy._build_episode_executor(
+                self.ep_id, q_cur, self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
+            )
+            self.policy._episodes[self.ep_id] = exe
+            return exe.step(obs, safety)
+
+        self.ticks += 1
+        set_speed_caps(True)
+        chunk_actions = []
+        q_sim = q_cur.copy()
+        for _ in range(2):
+            dq = safety.compute_safe_joint_delta(
+                q_sim,
+                self.target_p,
+                self.target_R,
+                tcp_z=PAD_PINCH_Z,
+                max_lin_vel=0.55,
+                fixture_pose=self.analysis.fixture_pose,
+                allow_fixture_contact=False,
+                allow_table_contact=False,
+            )
+            q_sim = q_sim + dq
+            chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
+        return {"type": "action_chunk", "actions": chunk_actions}
+
+
 class RealityCheckPolicy(Policy):
     """Full offline local VLM + DepthAnythingV2 + multi-view CV + SymSkill LPV-DS/A* + VPP-VC safety policy."""
 
@@ -168,6 +373,28 @@ class RealityCheckPolicy(Policy):
         if not self.symskill.available:
             raise RuntimeError(f"Required SymSkill library failed to load from {wdir}")
 
+    def _build_episode_executor(
+        self,
+        ep_id: str,
+        q_init: np.ndarray,
+        analysis: SceneAnalysis,
+        cur_imgs: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
+        inst_str: str,
+    ) -> SymSkillEpisodeExecutor:
+        plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, inst_str)
+        plan = _apply_standing_pose_policy(plan, inst_str, self.vlm.last_plan_source, analysis.goal_seats)
+        plan = _order_plan_for_source(plan, inst_str, self.vlm.last_plan_source)
+        return SymSkillEpisodeExecutor(
+            ep_id,
+            q_init,
+            analysis,
+            plan,
+            self.symskill,
+            sam2_seg=self.sam2,
+            kp_est=self.kp_est,
+        )
+
     def _get_or_init_episode(self, obs: dict[str, Any]) -> Any:
         ep_id = str(obs["episode_id"])
         step = int(obs["step"])
@@ -186,18 +413,16 @@ class RealityCheckPolicy(Policy):
                 episode_id=ep_id,
             )
             inst_str = str(obs.get("instruction", ""))
-            plan = self.vlm.plan_episode(cur_imgs, goal_imgs, analysis, inst_str)
-            plan = _apply_standing_pose_policy(plan, inst_str, self.vlm.last_plan_source, analysis.goal_seats)
-            plan = _order_plan_for_source(plan, inst_str, self.vlm.last_plan_source)
-            exe = SymSkillEpisodeExecutor(
-                ep_id,
-                q0,
-                analysis,
-                plan,
-                self.symskill,
-                sam2_seg=self.sam2,
-                kp_est=self.kp_est,
-            )
+            can_scan = (self.kp_est is not None) and (not getattr(self.kp_est, "real_mode", False)) and ("wrist" in cur_imgs)
+            if can_scan and _needs_blind_zone_scan(analysis, inst_str):
+                print("[active_scan] missing goal/instruction part at t=0 -> starting fast wrist blind-zone scan", flush=True)
+                exe: Any = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
+            else:
+                exe = self._build_episode_executor(ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
+                # If Qwen fell back to legacy composer (e.g. missing part caused mark reuse/mismatch), rescue via blind-zone scan!
+                if can_scan and getattr(self.vlm, "is_neural_vlm", False) and self.vlm.last_plan_source != "vlm":
+                    print("[active_scan] VLM failed validation at t=0 -> rescuing with fast wrist blind-zone scan", flush=True)
+                    exe = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
             if len(self._episodes) > 8:
                 self._episodes.clear()
             self._episodes[ep_id] = exe

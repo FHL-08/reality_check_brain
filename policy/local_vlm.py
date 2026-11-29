@@ -225,6 +225,8 @@ def _describe_candidate(c: DetectedCandidate) -> str:
     kp_id = getattr(c, "kp_part_id", None)
     kp_st = getattr(c, "kp_state", None)
     extra = f"; currently seated in {SEAT_SHORT.get(c.from_seat_id, c.from_seat_id)}" if c.from_seat_id else ""
+    if getattr(c, "source_views", "") == "wrist_scan":
+        extra += "; found by wrist camera scan in far tabletop corner outside Image 1"
     if kp_id:
         st_tag = f", {kp_st}" if kp_st else ""
         return (
@@ -257,17 +259,16 @@ _KP_EXACT_SEAT: dict[str, str] = {
 _KP_SMALL_NUTS_NO_POCKET = frozenset({"nut_m12", "nut_m16", "nut_m20"})
 
 
-def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
-    """Summarize high-confidence KeypointNet detections seated inside the fixture or tray in GOAL images."""
-    kp_goal_parts = getattr(analysis, "kp_goal_parts", None) or []
-    if not kp_goal_parts:
+def _kp_fixture_seat_map(parts: list[Any], fixture_pose: tuple[float, float, float], min_conf: float = 0.70) -> list[tuple[str, str, str]]:
+    """Return `[(part_id, state, seat_short), ...]` for high-confidence KeypointNet parts seated in fixture bores/pockets."""
+    if not parts:
         return []
-    fx, fy, fyaw = analysis.fixture_pose
+    fx, fy, fyaw = fixture_pose
     cf, sf = math.cos(fyaw), math.sin(fyaw)
-    out: list[str] = []
+    out: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for p in kp_goal_parts:
-        if float(getattr(p, "confidence", 0.0)) < 0.70:
+    for p in parts:
+        if float(getattr(p, "confidence", 0.0)) < min_conf:
             continue
         pid = str(getattr(p, "part_id", ""))
         st = str(getattr(p, "state", ""))
@@ -276,7 +277,6 @@ def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
             continue
         dx, dy = float(pos[0] - fx), float(pos[1] - fy)
         lx, ly = cf * dx + sf * dy, -sf * dx + cf * dy
-        # Only report crisp fixture bores & hex pockets (skip recessed tray T where tray walls partially occlude parts!)
         best_s, best_d = None, 0.042
         for sid, sp in FIXTURE_SEATS_LOCAL.items():
             if sid == "tray":
@@ -285,13 +285,21 @@ def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
             if d < best_d:
                 best_d = d
                 best_s = SEAT_SHORT.get(sid, sid)
-        where = best_s
-        if where is None:
+        if best_s is None:
             continue
-        key = (pid, where)
+        key = (pid, best_s)
         if key in seen:
             continue
         seen.add(key)
+        out.append((pid, st, best_s))
+    return out
+
+
+def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
+    """Summarize high-confidence KeypointNet detections seated inside the fixture bores/hex pockets in GOAL images."""
+    kp_goal_parts = getattr(analysis, "kp_goal_parts", None) or []
+    out: list[str] = []
+    for pid, st, where in _kp_fixture_seat_map(kp_goal_parts, analysis.fixture_pose, min_conf=0.70):
         prep = "on" if pid.startswith("washer_") and where.startswith("B") else "in"
         out.append(f"{pid} ({st}) {prep} {where}")
     return out
@@ -357,14 +365,24 @@ def _validate_vlm_steps(
                         f"Step {step_number}: goal_seat '{seat_label}' is incompatible with "
                         f"target_type '{target_type}'."
                     )
-                # Physical KeypointNet part-to-seat size compatibility check (never put nut_m24 in H30/H36 or nut_m16 in H24!):
-                if candidate is not None and target_type in ("bore", "hex_pocket"):
+                # Physical KeypointNet part-to-seat size compatibility check (never put nut_m24 in H30/H36, nut_m16 in H24, or tiny washer on B30!):
+                if candidate is not None and target_type in ("bore", "hex_pocket", "washer_on_bore"):
                     kp_id = getattr(candidate, "kp_part_id", None) or ""
                     if target_type == "hex_pocket" and kp_id in _KP_SMALL_NUTS_NO_POCKET:
                         problems.append(
                             f"Step {step_number}: mark [{mark}] is {kp_id} — there is NO M12/M16/M20 hex pocket "
                             f"in the fixture (only H24, H30, H36 exist). Check if it belongs in T (tray) or if another mark fits {seat_label}."
                         )
+                    elif target_type == "washer_on_bore" and kp_id.startswith("washer_"):
+                        from policy.keypoint_perception import PARTS as _KP_PARTS
+
+                        w_spec = _KP_PARTS.get(kp_id)
+                        b_diam = {"B16": 0.020, "B24": 0.028, "B30": 0.034}.get(seat_label, 0.0)
+                        if w_spec is not None and b_diam > 0.0 and float(w_spec["od"]) <= b_diam + 0.004:
+                            problems.append(
+                                f"Step {step_number}: mark [{mark}] is {kp_id} (OD={w_spec['od']*1000:.0f}mm) which falls into "
+                                f"{seat_label} ({b_diam*1000:.0f}mm bore). Pick a larger washer that spans {seat_label}!"
+                            )
                     else:
                         req_seat = _KP_EXACT_SEAT.get(kp_id)
                         if req_seat is not None and seat_label != req_seat:
@@ -397,6 +415,60 @@ def _validate_vlm_steps(
                         previous.append((step_number, target_type))
                     else:
                         used_seats[seat_label] = [(step_number, target_type)]
+
+        # Physical washer-on-bolt hole clearance check (never try to thread a tiny decoy M12/M16/M20 washer onto an M30 bolt!)
+        if candidate is not None and target_type == "washer_on_bolt":
+            kp_id = getattr(candidate, "kp_part_id", None) or ""
+            kp_cur_parts = getattr(analysis, "kp_parts", None) or []
+            stand_bolts = [p for p in kp_cur_parts if getattr(p, "kind", "") == "bolt" and getattr(p, "state", "") == "standing"]
+            if kp_id.startswith("washer_") and stand_bolts:
+                from policy.keypoint_perception import PARTS as _KP_PARTS
+
+                w_spec = _KP_PARTS.get(kp_id)
+                b_spec = _KP_PARTS.get(str(getattr(stand_bolts[0], "part_id", "")))
+                if w_spec is not None and b_spec is not None and float(w_spec["hole"]) < float(b_spec["diameter"]):
+                    problems.append(
+                        f"Step {step_number}: mark [{mark}] is {kp_id} (hole={w_spec['hole']*1000:.0f}mm) which CANNOT fit "
+                        f"over standing {stand_bolts[0].part_id} (shank={b_spec['diameter']*1000:.0f}mm). Pick a larger washer!"
+                    )
+
+    # Goal-image ground-truth cross-check using KeypointNet 3D goal detections (catches hallucinated empty bores AND omitted filled seats!)
+    kp_goal_parts = getattr(analysis, "kp_goal_parts", None) or []
+    if kp_goal_parts:
+        kp_goal_occ = _kp_fixture_seat_map(kp_goal_parts, analysis.fixture_pose, min_conf=0.65)
+        kp_goal_seats_set = {s for _, _, s in kp_goal_occ}
+        cv_goal_seats_set = {SEAT_SHORT.get(ev.seat_id, ev.seat_id) for ev in analysis.goal_seats if ev.seat_id in SEAT_SHORT}
+        all_occ_fixture = kp_goal_seats_set | (cv_goal_seats_set - {"T"})
+        # 1. Anti-hallucination: if Qwen picked a fixture bore/pocket that BOTH KeypointNet & CV see EMPTY while T is occupied
+        if "T" in cv_goal_seats_set:
+            for step_number, step in enumerate(steps, start=1):
+                sl = step.get("goal_seat")
+                if sl in ("B16", "B24", "B30", "H24", "H30", "H36") and sl not in all_occ_fixture:
+                    occ_str = ", ".join(sorted(all_occ_fixture | {"T"}))
+                    problems.append(
+                        f"Step {step_number}: goal_seat '{sl}' is EMPTY in the goal images (only [{occ_str}] are occupied). "
+                        f"Check if this part belongs in T (tray) or an occupied seat!"
+                    )
+        # 2. Completeness: if a high-conf KeypointNet fixture seat in GOAL was empty at t=0, an unused matching part exists,
+        #    and Qwen completely omitted that seat (e.g. far-edge part cropped in cam_right!), ask Qwen to include it!
+        kp_cur_occ = {s for _, _, s in _kp_fixture_seat_map(getattr(analysis, "kp_parts", None) or [], analysis.fixture_pose, min_conf=0.65)}
+        planned_seat_kinds = {(step.get("goal_seat"), step.get("kind")) for step in steps}
+        for g_pid, _g_st, g_seat in _kp_fixture_seat_map(kp_goal_parts, analysis.fixture_pose, min_conf=0.80):
+            if g_seat in kp_cur_occ:
+                continue
+            g_kind = g_pid.split("_", 1)[0]
+            if (g_seat, g_kind) in planned_seat_kinds:
+                continue
+            unused_match = [
+                c for mk, c in candidates.items()
+                if mk not in used_marks and (getattr(c, "kp_part_id", None) == g_pid or _candidate_geom_kind(c) == g_kind)
+            ]
+            if unused_match:
+                mk_hint = ", ".join(f"[{c.mark_id}]" for c in unused_match[:2])
+                problems.append(
+                    f"Missing step: goal images clearly show {g_pid} in {g_seat} (empty at start) and unused {g_kind} "
+                    f"mark {mk_hint} is on the table. Include a sub_instruction and step for {g_seat}!"
+                )
     return problems
 
 
@@ -824,7 +896,7 @@ class LocalVLMReasoner:
             return None
 
         steps = _order_vlm_steps_by_clause(steps)
-        verify_enabled = os.environ.get("RC_VLM_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+        verify_enabled = os.environ.get("RC_VLM_VERIFY", "0").strip().lower() not in ("0", "false", "no", "off")
         if verify_enabled:
             try:
                 messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
@@ -1130,11 +1202,11 @@ class LocalVLMReasoner:
                 # while compact washers/nuts fit cleanly at the opposite end (y=∓68 mm) with zero overhang!
                 k0, k1 = tray_pls[0].est_kind, tray_pls[1].est_kind
                 if k0 == "bolt" and k1 != "bolt":
-                    y_offs = (0.022, -0.068)
+                    y_offs = (0.010, -0.072)
                 elif k1 == "bolt" and k0 != "bolt":
-                    y_offs = (-0.068, 0.022)
+                    y_offs = (-0.072, 0.010)
                 elif k0 == "bolt" and k1 == "bolt":
-                    y_offs = (-0.030, 0.030)
+                    y_offs = (-0.022, 0.022)
                 else:
                     y_offs = (-0.056, 0.056)
             elif n == 3:

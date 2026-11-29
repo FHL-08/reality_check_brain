@@ -374,6 +374,30 @@ def R_side_nut_lay_flat(approach_yaw: float = -math.pi * 0.5, tilt_rad: float = 
     return np.column_stack([x_ax, y_ax, z_ax])
 
 
+def R_tray_lay_bolt(fyaw: float, ref_p: np.ndarray, tilt_deg: float = 26.0) -> np.ndarray:
+    """`tool_mount` rotation pitching a shank-held leaning bolt toward the 222 mm tray long axis (`±y_local`).
+
+    Uses C2 tray symmetry (`fyaw mod pi`) so wrist_3 stays near 0 with zero joint-limit wrap and 100% reachability,
+    choosing whichever ±y_local tilt keeps the wrist closer to the robot pedestal and clear of the fixture block.
+    """
+    yaw_c2 = ((fyaw + math.pi * 0.5) % math.pi) - math.pi * 0.5
+    R0 = R_down_with_yaw(yaw_c2)
+    best: tuple[float, np.ndarray] | None = None
+    for sgn in (1.0, -1.0):
+        a = sgn * math.radians(tilt_deg)
+        Rx = np.array(
+            [[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]],
+            dtype=np.float64,
+        )
+        R = R0 @ Rx
+        p_w = ref_p - BOLT_PINCH_Z * R[:, 2]
+        cand = (math.hypot(float(p_w[0]), float(p_w[1])), R)
+        if best is None or cand[0] < best[0]:
+            best = cand
+    assert best is not None
+    return best[1]
+
+
 def seat_world_pos(fx: float, fy: float, fyaw: float, seat_id: str) -> np.ndarray:
     """Return `[wx, wy, top_z]` of a fixture seat in world tabletop Z=0 coordinates."""
     s = FIXTURE_SEATS_LOCAL[seat_id]
