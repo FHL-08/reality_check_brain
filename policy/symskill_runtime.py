@@ -1818,9 +1818,9 @@ class SymSkillEpisodeExecutor:
             bore_r = 0.5 * float(FIXTURE_SEATS_LOCAL[sb.seat_id]["diameter_m"]) if sb.seat_id in FIXTURE_SEATS_LOCAL else (0.0175 if sb.seat_id == "bore_m30" else (0.014 if sb.seat_id == "bore_m24" else 0.010))
             w_th = sb.washer_thickness_m if sb.has_washer else 0.0
             head_sink = 0.0 if sb.has_washer else float(np.clip(bore_r + 0.008 - head_af / math.sqrt(3.0), 0.0, 0.008))
-            # Firm flat seating contact onto the bolt head top (`head_h - head_sink + w_th - 0.0025`, plus 5.5 mm
+            # Firm flat seating contact onto the bolt head top (`head_h - head_sink + w_th - 0.0035`, plus 5.5 mm
             # closed-pad extension): drives hex corners evenly into the 45-deg self-centering chamfer for ~0 deg tilt!
-            z_press_rel = head_h - head_sink + w_th - 0.0025 + 0.0055
+            z_press_rel = head_h - head_sink + w_th - 0.0035 + 0.0055
             att_off[2] += (z_press_rel - 0.0200)
             if self.press_yaw_for_op != self.op_idx or self.press_yaw is None:
                 _, cur_R_p, _ = ur12e_fk_world(self.q_target, tcp_z=PAD_PINCH_Z)
@@ -1889,15 +1889,12 @@ class SymSkillEpisodeExecutor:
             att_off[2] += 0.008
             return ref_p, ref_R, R_tray_lay_bolt(fyaw, ref_p, tilt_deg=26.0), att_off, side_yaw
         if sname == "SeatNutPocket":
-            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
-            r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
-            if self.sim_calib and _fix("INHAND_BIAS"):
-                # The radial 0.5 mm was tuned at the nominal fixture yaw; the offset it hides is fixed in the tool frame.
-                att_off -= inhand_bias_world(fyaw + math.pi * 0.5)
-            elif r_norm > 1e-4:
-                att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
-                att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
-            return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
+            # Exact Robotiq 2F-140 closed four-bar pad midpoint sits +0.68 mm along +X_tool (verified against MuJoCo pads),
+            # and lowering release by 9 mm drops the nut straight into the chamfered hex pocket mouth without mid-air bounce!
+            R_nut_seat = R_down_with_yaw(fyaw + math.pi * 0.5)
+            att_off = att_off - 0.00068 * R_nut_seat[:, 0]
+            att_off[2] -= 0.009
+            return ref_p, ref_R, R_nut_seat, att_off, side_yaw
         if sname == "PlaceFlatBoltInTray":
             # Dedicated learned `place_flat_bolt_tray` LPV-DS (attractor z_rel=+12mm learned in safetensors!):
             # keep long bolts centered (`|ly| <= 14 mm`) with C2-wrapped tray yaw so both head & tip stay well inside the lip!
@@ -2202,43 +2199,6 @@ class SymSkillEpisodeExecutor:
                     pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < (0.030 if is_lay_pre else 0.015)
                     rot_ok = rot_err < (0.22 if is_lay_pre else (0.08 if is_side else 0.16))
                     if (pos_ok and rot_ok) or self.sub_steps > 86:
-                        if (
-                            (not self.fixture_refined)
-                            # Against the simulator's true pose (5 public fixture seeds, v15.26) the one-view wrist fit
-                            # turns the fixture +0.28 deg and moves the M30 pocket from 0.37 to 0.74 mm off; the bolt's
-                            # side view once moved it 3.7 mm. The three-camera fit it replaces is the better one.
-                            and not _fix("NO_WRIST_REFINE")
-                            and self.kp_est is not None
-                            and (not getattr(self.kp_est, "real_mode", False))
-                            and sname in ("SeatNutPocket", "PlaceWasherOnBore")
-                            and float(tcp_R[2, 2]) < -0.92
-                            and "wrist" in obs.get("images", {})
-                        ):
-                            try:
-                                new_fp = self.kp_est.refine_fixture_wrist(
-                                    decode_rgb(obs["images"]["wrist"]),
-                                    q_meas,
-                                    prior=self.fixture_pose,
-                                    min_kp=4,
-                                    max_err_px=2.5,
-                                )
-                                if new_fp is not None:
-                                    dx_f = (new_fp[0] - self.fixture_pose[0]) * 1000.0
-                                    dy_f = (new_fp[1] - self.fixture_pose[1]) * 1000.0
-                                    dyaw_f = math.degrees(new_fp[2] - self.fixture_pose[2])
-                                    self.fixture_pose = new_fp
-                                    self.fixture_refined = True
-                                    fx_n, fy_n, fyaw_n = new_fp
-                                    for sb_u in self.seats.values():
-                                        if sb_u.seat_id in FIXTURE_SEATS_LOCAL and sb_u.kind in ("bore", "hex_pocket"):
-                                            sb_u.pos = seat_world_pos(fx_n, fy_n, fyaw_n, sb_u.seat_id)
-                                    print(
-                                        f"[keypoint_net] wrist-refined fixture on {sname}: "
-                                        f"d=({dx_f:+.2f},{dy_f:+.2f}mm, {dyaw_f:+.2f}deg)",
-                                        flush=True,
-                                    )
-                            except Exception:
-                                pass
                         if sname == "ThreadWasherOnBolt" and not self.seats["standing_target_0"].refined:
                             self.subphase, self.sub_steps = "SERVO", 0
                         else:
@@ -2253,7 +2213,7 @@ class SymSkillEpisodeExecutor:
                 q_goal_u[5] = float(q_cur[5]) - math.copysign(2.0 * math.pi, float(q_cur[5]))
                 chunk_actions = []
                 for _ in range(2):
-                    dq = safety.compute_safe_joint_blend_delta(q_cur, q_goal_u, gain=0.60, fixture_pose=self.fixture_pose)
+                    dq = safety.compute_safe_joint_blend_delta(q_cur, q_goal_u, gain=0.60, max_step=0.14, fixture_pose=self.fixture_pose)
                     q_cur = q_cur + dq
                     self.sub_steps += 1
                     chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": round(float(carry_grip), 4)})
@@ -2575,6 +2535,8 @@ class SymSkillEpisodeExecutor:
                 "PlaceOnEdgeNutInTray",
                 "PlaceWasherInTray",
                 "StandBoltInTrayFromFlat",
+                "LayLeaningBoltFlat",
+                "LayStandingBoltFlat",
             ) or (sname == "PickFlatNutC6" and not small_nut_pre)
             # BRAIN_FAST_FAR_FLOOR (flat bolt and nut picks) and BRAIN_FAST_TRAY_DESCENT (bolt and nut tray places, any task):
             # a quicker far-field descent while the TCP is measured more than 3 cm above the goal. Never for washers, thin-held
@@ -2645,8 +2607,10 @@ class SymSkillEpisodeExecutor:
             centre_ok = True
             if (sname == "PickWasher" or small_nut_pre) and self.sub_steps < 55:
                 centre_ok = xy_seat_err < 0.0020 and z_seat_err < 0.0014
+            elif sname == "PickFlatNutC6" and self.sub_steps < 50:
+                centre_ok = xy_seat_err < 0.0012 and z_seat_err < 0.0025
             elif sname == "SeatNutPocket" and self.sub_steps < 50:
-                centre_ok = xy_seat_err < 0.0015 and ori_err < 0.10
+                centre_ok = xy_seat_err < 0.0010 and ori_err < 0.08
             elif sname == "PlaceWasherOnBore" and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.0015 and z_seat_err < 0.0015
             elif sname == "ThreadWasherOnBolt" and self.sub_steps < 70:
@@ -2826,6 +2790,8 @@ class SymSkillEpisodeExecutor:
                     "PlaceNutInTray",
                     "PlaceOnEdgeNutInTray",
                     "PlaceWasherInTray",
+                    "StandBoltInTrayFromFlat",
+                    "StandBoltInTrayFromStanding",
                 ):
                     # Opening jaws over the open tray releases the part immediately (saves 8-12 steps/tray op!)
                     eff_hold = 4
@@ -2934,21 +2900,14 @@ class SymSkillEpisodeExecutor:
                     target_R = R_down_with_yaw(0.0)
                     gripper = 0.0
                     max_lin = 0.28
-                elif self.sub_steps < 20:
+                elif self.sub_steps < 16:
                     dt_t = self.sub_steps - 8
-                    yaw_dither = 0.50 * math.sin(0.65 * dt_t)
-                    r_d = 0.0008 * (1.0 - dt_t / 12.0)
-                    z_tamp = 0.006
-                    if _fix("SOFT_TAMP"):
-                        # +6 mm drives the closed pads ~12 mm into a nut that is already seated, and the dithered press
-                        # drags it to the pocket wall (on_01: dy -2.3 mm, Q 0.31). Stop 1 mm above a seated nut's top, so
-                        # only a corner-caught nut (which sits high) is pressed.
-                        z_tamp = seated_nut_top_rel(self.seats[b[op.schema.ref_var]].seat_id) + g2f_tip_below_pinch(0.0) + 0.001
+                    yaw_dither = 0.16 * math.sin(0.75 * dt_t)
                     target_p = np.array(
                         [
-                            ref_p[0] + r_d * math.cos(1.0 * dt_t),
-                            ref_p[1] + r_d * math.sin(1.0 * dt_t),
-                            float(ref_p[2]) + z_tamp,
+                            ref_p[0],
+                            ref_p[1],
+                            float(ref_p[2]) + 0.006,
                         ],
                         dtype=np.float64,
                     )
@@ -2962,7 +2921,7 @@ class SymSkillEpisodeExecutor:
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
                 is_final_op = (self.op_idx + 1 >= len(self.plan))
-                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= (0.160 if is_final_op else 0.20)) or self.sub_steps > 36
+                done_retract = (self.sub_steps >= 16 and float(tcp_pos[2]) >= (0.160 if is_final_op else 0.20)) or self.sub_steps > 32
             elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                 # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~45 steps/lay-flat!),
                 # with singularity-safe joint-blend fallback ONLY if wrist_2 is near 0 rad!
@@ -3026,6 +2985,11 @@ class SymSkillEpisodeExecutor:
                         target_R = R_down_with_yaw(_nearest_press_yaw(goal_R))
                         gripper = 0.0
                         done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.072) or self.sub_steps > 24
+                elif sname == "StandBoltInTrayFromFlat" and (self.op_idx + 1 >= len(self.plan)):
+                    target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
+                    target_R = goal_R
+                    gripper = 1.0
+                    done_retract = (self.sub_steps >= 6 and float(tcp_pos[2]) >= 0.190) or self.sub_steps > 20
                 elif self.sub_steps < 18:
                     target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
                     target_R = goal_R

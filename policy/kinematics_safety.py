@@ -1154,10 +1154,11 @@ class SafetyController:
         q_goal: np.ndarray = HOME_Q,
         *,
         gain: float = 0.18,
+        max_step: float = 0.042,
         fixture_pose: tuple[float, float, float] | None = None,
     ) -> np.ndarray:
         """Singularity-free joint-space unwind toward `q_goal` through the exact V_jnt + V_box + V_eca + flange filter."""
-        dq_nom = np.clip(gain * (q_goal - q_cur), -0.042, 0.042)
+        dq_nom = np.clip(gain * (q_goal - q_cur), -max_step, max_step)
         q_min = np.array([J1_MIN_RAD, -JOINT_LIMIT, J3_MIN_RAD, -JOINT_LIMIT, -JOINT_LIMIT, -JOINT_LIMIT], dtype=np.float64)
         q_max = np.array([J1_MAX_RAD, JOINT_LIMIT, J3_MAX_RAD, JOINT_LIMIT, JOINT_LIMIT, JOINT_LIMIT], dtype=np.float64)
         lb = np.maximum(-MAX_JOINT_DELTA, q_min - q_cur)
