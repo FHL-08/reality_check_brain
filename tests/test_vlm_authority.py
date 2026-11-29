@@ -360,6 +360,42 @@ def test_complete_vlm_answer_with_decoys_does_not_add_another_nut() -> None:
     assert plan[0].mark_id == 2
 
 
+def test_cv_recovered_vlm_placement_uses_instruction_order() -> None:
+    instruction = "First put the nut in the hex pocket, then insert the bolt into its bore."
+    analysis = _analysis(["bolt_m30x100", "nut_m36"], ["hex_m36"])
+    reasoner = local_vlm.LocalVLMReasoner()
+
+    def query(
+        cur_imgs: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
+        scene: perception.SceneAnalysis,
+        text: str,
+    ) -> list[dict[str, Any]]:
+        del cur_imgs, goal_imgs, scene, text
+        return [
+            {
+                "clause": 2,
+                "kind": "bolt",
+                "part_mark": 1,
+                "target_type": "bore",
+                "goal_seat": "B30",
+                "size": "large",
+            }
+        ]
+
+    reasoner._query_neural_vlm = query
+    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
+
+    assert reasoner.last_plan_source == "vlm+cv"
+    assert [placement.est_kind for placement in plan] == ["bolt", "nut"]
+
+    vlm_replay._install_rc_sdk_stub()
+    from policy import reality_check_policy
+
+    ordered = reality_check_policy._order_plan_for_source(plan, instruction, reasoner.last_plan_source)
+    assert [placement.est_kind for placement in ordered] == ["nut", "bolt"]
+
+
 def test_truncated_compound_clause_is_incomplete() -> None:
     instruction = "put the m24 bolt and the nut in the tray"
     clauses = local_vlm._split_instruction_clauses(instruction)

@@ -1254,6 +1254,7 @@ class LocalVLMReasoner:
                     st["goal_seat"] = None
                     print("[local_vlm] lone_mark: redirected single compact mark bore -> hex_pocket", flush=True)
         if vlm_steps:
+            cv_added = False
             used_marks: set[int] = set()
             used_seat_pairs: set[tuple[str, str]] = set()
             vlm_seats = [SHORT_TO_SEAT.get(st.get("goal_seat") or "") for st in vlm_steps]
@@ -1377,6 +1378,7 @@ class LocalVLMReasoner:
                         goal_pose=gpose,
                     )
                 )
+                cv_added = True
                 print(f"[local_vlm] CV completeness added missing {ek}->{sid} ({ikind}) from mark [{best_c.mark_id}]", flush=True)
 
             # Add high-confidence 3D CV filled seats missed by VLM when instruction is vague (`not inst_seats`)
@@ -1414,9 +1416,10 @@ class LocalVLMReasoner:
                                 goal_pose=gpose,
                             )
                         )
+                        cv_added = True
                         print(f"[local_vlm] CV novel-seat guard added {ek}->{ev.seat_id} ({ev_out_kind}) from mark [{chosen.mark_id}]", flush=True)
             if placements:
-                self.last_plan_source = "vlm"
+                self.last_plan_source = "vlm+cv" if cv_added else "vlm"
                 return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
 
         # 3. Deterministic multi-view geometric goal-seat + instruction composer (works offline & on unknown tasks!)
