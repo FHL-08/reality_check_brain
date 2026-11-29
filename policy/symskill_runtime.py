@@ -1309,11 +1309,9 @@ class SymSkillEpisodeExecutor:
             ref_R = np.eye(3, dtype=np.float64)
             side_yaw = (math.pi * 0.5) if float(spot[1]) > 0.095 else (-math.pi * 0.5)
             if sname == "LayNutFlat":
-                if self.edge_nut_diam_grasp:
-                    # Wall clearance forced a diameter grasp (hex-face normal along tool_mount ±Y):
-                    # point tool_mount +Y vertical so the flat hex face lands squarely on the table!
-                    return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), np.zeros(3), side_yaw
-                return ref_p, ref_R, R_side_nut_lay_flat(approach_yaw=side_yaw, tilt_rad=-math.radians(42.0)), np.zeros(3), side_yaw
+                # Release tilted only -18 deg from dead-flat (deep inside the 59 deg hex-nut tipping cone
+                # for ALL nut sizes M24/M30/M36 so light M24 nuts never bounce back up on-edge!).
+                return ref_p, ref_R, R_side_nut_lay_flat(approach_yaw=side_yaw, tilt_rad=-math.radians(18.0)), np.zeros(3), side_yaw
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), np.zeros(3), side_yaw
 
         ref_id = b[op.schema.ref_var]
@@ -1384,11 +1382,11 @@ class SymSkillEpisodeExecutor:
                 lx, ly = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
                 cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
                 d_wall = math.hypot(lx - cx, ly - cy)
-                if 1e-4 < d_wall < 0.038:
+                if 1e-4 < d_wall < 0.075:
                     nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
                     nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
                     wall_n_ang = math.atan2(ny_w, nx_w)
-                    if abs(math.cos(yaw_thick - wall_n_ang)) > 0.55:
+                    if abs(math.cos(yaw_thick - wall_n_ang)) > 0.45:
                         raw_t = wall_n_ang + math.pi * 0.5
                         yaw = ((raw_t + math.pi * 0.5) % math.pi) - math.pi * 0.5
                 self.edge_nut_diam_grasp = abs(math.sin(yaw - yaw_thick)) > 0.707
@@ -1661,6 +1659,7 @@ class SymSkillEpisodeExecutor:
                 or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 6 and self.thin_hold_grip == 0.0)
                 or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 20)
                 or (self.subphase == "POST_RETRACT" and sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat") and self.sub_steps >= 4)
+                or (self.subphase == "POST_RETRACT" and sname == "PressBoltHeadFlush" and self.sub_steps >= 2)
                 or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 6 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
             )
         )
@@ -1737,8 +1736,9 @@ class SymSkillEpisodeExecutor:
                     allow_fix = (sname == "PressBoltHeadFlush")
                     allow_tbl = False
                     rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
-                    pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < 0.015
-                    rot_ok = rot_err < (0.08 if is_side else 0.16)
+                    is_lay_pre = sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
+                    pos_ok = float(np.linalg.norm(tcp_pos - target_p)) < (0.030 if is_lay_pre else 0.015)
+                    rot_ok = rot_err < (0.22 if is_lay_pre else (0.08 if is_side else 0.16))
                     if (pos_ok and rot_ok) or self.sub_steps > 86:
                         if sname == "ThreadWasherOnBolt" and not self.seats["standing_target_0"].refined:
                             self.subphase, self.sub_steps = "SERVO", 0
@@ -2202,6 +2202,8 @@ class SymSkillEpisodeExecutor:
             else:
                 if sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                     eff_hold = 5
+                elif sname == "PressBoltHeadFlush":
+                    eff_hold = 4
                 elif sname in (
                     "PickFlatBoltHead",
                     "PickFlatNutC6",
@@ -2209,7 +2211,6 @@ class SymSkillEpisodeExecutor:
                     "PickLeaningBolt",
                     "PickOnEdgeNut",
                     "InsertBoltBore",
-                    "PressBoltHeadFlush",
                     "PlaceFlatBoltInTray",
                     "PlaceLeaningBoltInTray",
                     "PlaceNutInTray",
@@ -2395,10 +2396,10 @@ class SymSkillEpisodeExecutor:
                     gripper = 1.0
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
             elif sname == "PressBoltHeadFlush":
-                target_p = np.array([ref_p[0], ref_p[1], 0.22], dtype=np.float64)
+                target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0
-                done_retract = float(tcp_pos[2]) >= 0.205 or self.sub_steps > 20
+                done_retract = float(tcp_pos[2]) >= 0.175 or self.sub_steps > 16
             elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                 target_p = np.array([float(tcp_pos[0]), float(tcp_pos[1]), 0.19], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
@@ -2473,10 +2474,7 @@ class SymSkillEpisodeExecutor:
                 dq = safety.compute_safe_joint_delta(
                     q_cur, target_p, target_R,
                     tcp_z=use_tcp_z,
-                    kp_pos=6.2 if fast_approach else 4.2,
-                    kp_rot=4.2 if fast_approach else 2.6,
                     max_lin_vel=max_lin,
-                    max_rot_vel=2.4 if fast_approach else 1.45,
                     fixture_pose=self.fixture_pose,
                     allow_fixture_contact=allow_fix,
                     allow_table_contact=allow_tbl,
