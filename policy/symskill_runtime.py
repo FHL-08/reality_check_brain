@@ -1999,12 +1999,16 @@ class SymSkillEpisodeExecutor:
                 target_R = goal_R if prerot_ok else R_down_with_yaw(0.0)
                 gripper = 1.0
                 allow_fix, allow_tbl = False, False
-                if (float(np.linalg.norm(tcp_pos - target_p)) < 0.025 and float(tcp_R[2, 2]) < -0.96) or self.sub_steps > 55:
+                arrived = float(np.linalg.norm(tcp_pos - target_p)) < 0.025 and float(tcp_R[2, 2]) < -0.96
+                if arrived or self.sub_steps > 55:
                     self.subphase, self.sub_steps = ("SERVO" if sname != "UnseatPartToTable" else "LPVDS_EXEC"), 0
-                    if self.subphase == "SERVO" and os.environ.get("BRAIN_FAST_LOOK_ON_ARRIVAL", "0") == "1":
-                        # Run the SERVO wrist look on this tick's image instead of spending one chunk (2 steps) first.
-                        self.sub_steps = 1  # passes the first-look gate; later looks keep their 4-step spacing
-                        return self.step(obs, safety)
+                    # Not on the timeout path: a wrist that never arrived keeps the legacy one-chunk wait before its look.
+                    if arrived and self.subphase == "SERVO" and os.environ.get("BRAIN_FAST_LOOK_ON_ARRIVAL", "0") == "1":
+                        p_meas, R_meas, _ = ur12e_fk_world(q_meas, tcp_z=use_tcp_z)
+                        if float(np.linalg.norm(p_meas - target_p)) < 0.025 and float(R_meas[2, 2]) < -0.96:
+                            # The measured wrist is in place too: run the SERVO look on this tick's image (saves 2 steps).
+                            self.sub_steps = 1  # passes the first-look gate; later looks keep their 4-step spacing
+                            return self.step(obs, safety)
             else:
                 # Jack's 51b9201 UNWIND_YAW repair: if turning a held horizontal bolt to `R_side_bolt_insert`
                 # requires > 140 deg rotation (head pointing +y), unwind smoothly around vertical +Z BEFORE pitching!
