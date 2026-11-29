@@ -1384,7 +1384,7 @@ class SymSkillEpisodeExecutor:
                 lx, ly = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
                 cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
                 d_wall = math.hypot(lx - cx, ly - cy)
-                if 1e-4 < d_wall < 0.060:
+                if 1e-4 < d_wall < 0.038:
                     nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
                     nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
                     wall_n_ang = math.atan2(ny_w, nx_w)
@@ -2473,7 +2473,10 @@ class SymSkillEpisodeExecutor:
                 dq = safety.compute_safe_joint_delta(
                     q_cur, target_p, target_R,
                     tcp_z=use_tcp_z,
+                    kp_pos=6.2 if fast_approach else 4.2,
+                    kp_rot=4.2 if fast_approach else 2.6,
                     max_lin_vel=max_lin,
+                    max_rot_vel=2.4 if fast_approach else 1.45,
                     fixture_pose=self.fixture_pose,
                     allow_fixture_contact=allow_fix,
                     allow_table_contact=allow_tbl,
