@@ -88,6 +88,7 @@ def _fast_switch(name: str) -> bool:
     """Speed switches `BRAIN_FAST_<NAME>` are read per call and are off unless set to a true value."""
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
+EDGE_PICK_MAX_MISSES = 2       # Empty PickOnEdgeNut grasps on one nut before falling back to the flat pinch
 BELIEF_PRUNE_THRESHOLD = 0.30 # Bayesian posterior below which a phantom/ungraspable candidate is pruned
 UNWIND_MIN_TURN_RAD = math.radians(140.0)
 UNWIND_MAX_STEP_RAD = 0.60
@@ -783,6 +784,9 @@ class SymSkillEpisodeExecutor:
         self.resample_offset: np.ndarray = np.zeros(3, dtype=np.float64)
         self.retries_per_stage: dict[int, int] = {}
         self.grasp_misses_per_stage: dict[int, int] = {}
+        # Empty PickOnEdgeNut grasps per part: after EDGE_PICK_MAX_MISSES we stop re-flagging the nut on-edge
+        # and fall back to the top-down PickFlatNutC6 pinch (bounds the on-edge <-> flat replan loop).
+        self.edge_pick_misses: dict[str, int] = {}
         self.tried_parts_per_stage: dict[int, set[str]] = {}
         self.replans_done: int = 0
         self.unwind_checked_for_op: int = -1
@@ -1233,6 +1237,16 @@ class SymSkillEpisodeExecutor:
                 pb.posture = "on_edge"
             elif kp_st_live == "flat" or ((not live_c.is_tall) and pb.posture != "on_edge"):
                 pb.posture = "flat"
+
+        # Bound the on-edge grasp loop: a nut that slips out of PickOnEdgeNut again and again is retried with the
+        # top-down flat pinch (the proprioceptive guard still routes an on-edge hold to LayNutFlat if needed).
+        if op.schema.name == "PickOnEdgeNut":
+            self.edge_pick_misses[pid] = self.edge_pick_misses.get(pid, 0) + 1
+            print(f"[symskill] PickOnEdgeNut missed {pid} {self.edge_pick_misses[pid]}x", flush=True)
+        if self.edge_pick_misses.get(pid, 0) >= EDGE_PICK_MAX_MISSES and pb.kind == "nut":
+            pb.posture = "flat"
+            pb.needs_topple = False
+            print(f"[symskill] on-edge pick fallback on {pid} -> PickFlatNutC6", flush=True)
 
         # Information-theoretic belief collapse & adaptive time-budget stage scheduling (no hardcoded retry counts!):
         sim_step = int(obs.get("step", 0))
@@ -2318,7 +2332,10 @@ class SymSkillEpisodeExecutor:
                         # Trust direct overhead KeypointNet `kp_state == "on_edge"` so PickFlatNutC6 NEVER descends
                         # onto a nut that is still standing on-edge (prevents vertical nut drops into pockets!).
                         # Only ignore heuristic HSV aspect when KeypointNet explicitly confirmed flat (`kp_state == "flat"`).
-                        if ref.kp_state == "on_edge" or (ref.kp_state is None and ref.posture == "on_edge_nut" and ((not pb.kp_part_id) or pb.posture == "on_edge")):
+                        edge_fallback = self.edge_pick_misses.get(pid, 0) >= EDGE_PICK_MAX_MISSES
+                        if edge_fallback:
+                            pb.posture = "flat"
+                        elif ref.kp_state == "on_edge" or (ref.kp_state is None and ref.posture == "on_edge_nut" and ((not pb.kp_part_id) or pb.posture == "on_edge")):
                             pb.posture = "on_edge"
                         elif pb.posture not in ("standing", "leaning", "on_edge"):
                             pb.posture = "flat"
