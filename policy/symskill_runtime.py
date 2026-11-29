@@ -2047,6 +2047,10 @@ class SymSkillEpisodeExecutor:
                     if (pos_ok and rot_ok) or self.sub_steps > 86:
                         if (
                             (not self.fixture_refined)
+                            # Against the simulator's true pose (5 public fixture seeds, v15.26) the one-view wrist fit
+                            # turns the fixture +0.28 deg and moves the M30 pocket from 0.37 to 0.74 mm off; the bolt's
+                            # side view once moved it 3.7 mm. The three-camera fit it replaces is the better one.
+                            and not _fix("NO_WRIST_REFINE")
                             and self.kp_est is not None
                             and (not getattr(self.kp_est, "real_mode", False))
                             and sname in ("SeatNutPocket", "InsertBoltBore", "InsertBoltByHead", "PlaceWasherOnBore")
