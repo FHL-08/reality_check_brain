@@ -1463,6 +1463,7 @@ class WristPartRefinement:
     posture: str  # "flat" | "on_edge_nut" | "leaning_or_standing"
     inferred_kind: str  # "bolt" | "nut" | "washer" | "unknown"
     head_to_center_m: float = 0.035  # exact distance from center_xy to hex-head end (+major)
+    kp_state: str | None = None  # direct KeypointNet wrist posture ('flat'|'on_edge'|'standing'|'leaning'|'lying')
 
 
 def cut_table_streaks(mask: np.ndarray, planned_kind: str) -> np.ndarray:
@@ -1583,6 +1584,7 @@ def refine_part_from_wrist(
                         posture=posture,
                         inferred_kind="bolt",
                         head_to_center_m=0.5 * float(d_spec["length"]),
+                        kp_state=str(kp_p.state),
                     )
                 if kp_p.kind == "nut":
                     af = float(d_spec["across_flats"])
@@ -1600,6 +1602,7 @@ def refine_part_from_wrist(
                         has_center_hole=(posture == "flat"),
                         posture=posture,
                         inferred_kind="nut",
+                        kp_state=str(kp_p.state),
                     )
                 # Washer
                 od = float(d_spec["outer_diameter"])
@@ -1614,6 +1617,7 @@ def refine_part_from_wrist(
                     has_center_hole=True,
                     posture="flat",
                     inferred_kind="washer",
+                    kp_state=str(kp_p.state),
                 )
         except Exception as exc:
             print(f"[keypoint_net] wrist refine skipped ({exc}); falling back to CV", flush=True)

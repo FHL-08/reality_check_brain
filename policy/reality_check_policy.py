@@ -18,9 +18,11 @@ Composes all four architectural pillars locally inside the judged container (zer
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import re
+import traceback
 from typing import Any
 
 import numpy as np
@@ -151,6 +153,12 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
         if s_clean:
             pos_sents.append(s_clean)
     pos_inst = " . ".join(pos_sents)
+    # "both the bolt and the nut" joins two distinct kinds; it does not ask for two bolts!
+    pos_inst = re.sub(
+        r"\bboth\s+(?=(?:the\s+|a\s+)?(?:[a-z0-9-]+\s+){0,2}?(?:bolt|screw|nut|washer|ring)\s+and\b)",
+        "",
+        pos_inst,
+    )
 
     asks_bolt = bool(re.search(r"\b(?:bolt|screw)s?\b", pos_inst))
     asks_nut = bool(re.search(r"\b(?:nut)s?\b", pos_inst))
@@ -279,14 +287,7 @@ def _merge_blind_zone_parts(analysis: SceneAnalysis, scan_parts: list[Any]) -> t
         )
         kp_parts.append(p)
         added += 1
-    new_ana = SceneAnalysis(
-        fixture_pose=analysis.fixture_pose,
-        candidates=cands,
-        goal_seats=analysis.goal_seats,
-        blockers=analysis.blockers,
-        kp_parts=kp_parts,
-        kp_goal_parts=analysis.kp_goal_parts,
-    )
+    new_ana = dataclasses.replace(analysis, candidates=cands, kp_parts=kp_parts)
     return new_ana, added
 
 
@@ -306,9 +307,11 @@ class _BlindZoneScanExecutor:
         cur_imgs0: dict[str, np.ndarray],
         goal_imgs: dict[str, np.ndarray],
         instruction: str,
+        fallback_exe: Any = None,
     ) -> None:
         self.policy = policy
         self.ep_id = ep_id
+        self.fallback_exe = fallback_exe
         # Track integrated joint target identically to env.q_ctrl & SymSkillEpisodeExecutor so handoff has 0.000 mm drift!
         self.q_target = np.asarray(q_init, dtype=np.float64).copy()
         self.analysis = analysis
@@ -331,6 +334,7 @@ class _BlindZoneScanExecutor:
                 set_speed_caps(False)
                 return {"type": "action_chunk", "actions": [{"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}] * 2}
             # Capture live wrist frame and discover any blind-zone parts via KeypointNet!
+            n_add = 0
             if self.policy.kp_est is not None and "wrist" in obs.get("images", {}):
                 try:
                     w_rgb = decode_rgb(obs["images"]["wrist"])
@@ -349,9 +353,14 @@ class _BlindZoneScanExecutor:
                 except Exception as exc:
                     print(f"[active_scan] wrist scan failed ({exc})", flush=True)
             set_speed_caps(False)
-            exe = self.policy._build_episode_executor(
-                self.ep_id, self.q_target.copy(), self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
-            )
+            if self.fallback_exe is not None and n_add == 0:
+                print("[active_scan] scan added nothing -> reusing step-0 plan (skipping redundant VLM pass)", flush=True)
+                exe = self.fallback_exe
+                exe.q_target = self.q_target.copy()
+            else:
+                exe = self.policy._build_episode_executor(
+                    self.ep_id, self.q_target.copy(), self.analysis, self.cur_imgs0, self.goal_imgs, self.instruction
+                )
             self.policy._episodes[self.ep_id] = exe
             return exe.step(obs, safety)
 
@@ -388,6 +397,8 @@ class RealityCheckPolicy(Policy):
         self.kp_est: KeypointSceneEstimator | None = None
         self.symskill = SymSkillLibraryRuntime()
         self._episodes: dict[str, Any] = {}
+        self._init_failures: dict[str, int] = {}
+        self._seen_exc_msgs: set[str] = set()
         self._last_grip: float = 1.0
 
     def load(self) -> None:
@@ -447,13 +458,15 @@ class RealityCheckPolicy(Policy):
                 # If Qwen failed specifically due to missing visual evidence (e.g. blind-corner part), rescue via wrist scan!
                 if can_scan and getattr(self.vlm, "is_neural_vlm", False) and getattr(self.vlm, "last_vlm_missing_evidence", False):
                     print("[active_scan] VLM had missing visual evidence at t=0 -> rescuing with fast wrist blind-zone scan", flush=True)
-                    exe = _BlindZoneScanExecutor(self, ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
+                    exe = _BlindZoneScanExecutor(self, ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str, fallback_exe=exe)
             if len(self._episodes) > 8:
                 self._episodes.clear()
+                self._init_failures.clear()
             self._episodes[ep_id] = exe
         return self._episodes[ep_id]
 
     def _act_inner(self, obs: dict[str, Any]) -> dict[str, Any]:
+        ep_id = str(obs.get("episode_id", ""))
         try:
             exe = self._get_or_init_episode(obs)
             out = exe.step(obs, self.safety)
@@ -462,6 +475,18 @@ class RealityCheckPolicy(Policy):
                 self._last_grip = float(acts[-1]["gripper"])
             return out
         except Exception as exc:
+            # Guard against repeated init failure burning the /act budget on every subsequent tick
+            if ep_id and ep_id not in self._episodes:
+                self._init_failures[ep_id] = self._init_failures.get(ep_id, 0) + 1
+                if self._init_failures[ep_id] >= 2:
+                    class _HoldExecutor:
+                        def step(self, _obs: dict[str, Any], _safety: SafetyController) -> dict[str, Any]:
+                            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+                    self._episodes[ep_id] = _HoldExecutor()
+            msg = str(exc)
+            if msg not in self._seen_exc_msgs:
+                self._seen_exc_msgs.add(msg)
+                traceback.print_exc()
             # Hold current gripper state on error — NEVER open jaws mid-carry and drop the part!
             print(f"[policy] defensive guard caught exception ({exc}); holding safe pose & grip={self._last_grip:.2f}", flush=True)
             return {"type": "joint_delta", "values": [0.0] * 6, "gripper": self._last_grip}

@@ -226,8 +226,16 @@ def render_som_goal_seats(
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """Parse one JSON object from a VLM reply."""
+    """Parse one JSON object from a VLM reply (uses raw_decode first so trailing text never breaks parsing)."""
     text = re.sub(r"```(?:json)?", "", text.strip())
+    brace = text.find("{")
+    if brace >= 0:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text[brace:])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
     if not m:
         return None
@@ -375,7 +383,15 @@ def _validate_vlm_steps(
     for clause in range(1, n_sub_instructions + 1):
         if clause not in clauses_with_steps:
             problems.append(f"Sub-instruction {clause} has no step.")
+    goal_occ_now = {SEAT_SHORT.get(ev.seat_id, ev.seat_id) for ev in analysis.goal_seats if ev.seat_id in SEAT_SHORT}
+    goal_occ_now |= {
+        s
+        for _, _, s in _kp_fixture_seat_map(
+            getattr(analysis, "kp_goal_parts", None) or [], analysis.fixture_pose, min_conf=0.65
+        )
+    }
     for step_number, step in enumerate(steps, start=1):
+        clause = step.get("clause")
         mark = step.get("part_mark")
         candidate = candidates.get(mark)
         if candidate is None:
@@ -438,8 +454,6 @@ def _validate_vlm_steps(
                         req_seat = _KP_EXACT_SEAT.get(kp_id)
                         # Single top-down wrist-scan views foreshorten standing/leaning bolt length (M30 vs M24):
                         # allow goal-confirmed bore seat when candidate came solely from a top-down wrist scan!
-                        goal_occ_now = {SEAT_SHORT.get(ev.seat_id, ev.seat_id) for ev in analysis.goal_seats if ev.seat_id in SEAT_SHORT}
-                        goal_occ_now |= {s for _, _, s in _kp_fixture_seat_map(getattr(analysis, "kp_goal_parts", None) or [], analysis.fixture_pose, min_conf=0.65)}
                         wrist_standing_bolt = (
                             getattr(candidate, "source_views", "") == "wrist_scan"
                             and getattr(candidate, "kp_state", "") in ("standing", "leaning")
@@ -451,14 +465,6 @@ def _validate_vlm_steps(
                                 f"Step {step_number}: mark [{mark}] is {kp_id} which only fits {req_seat}, "
                                 f"NOT {seat_label}. Re-check both part_mark and goal_seat against the goal images."
                             )
-                # Catch size-vs-seat self-contradictions (e.g. size='medium' with goal_seat='H24'!)
-                step_sz = step.get("size", "any")
-                lbl_sz = _seat_label_size(seat_label)
-                if step_sz in ("small", "medium", "large") and lbl_sz is not None and step_sz != lbl_sz and target_type in ("bore", "hex_pocket"):
-                    problems.append(
-                        f"Step {step_number}: size='{step_sz}' contradicts goal_seat='{seat_label}' ({lbl_sz}). "
-                        f"Pick the matching seat AND part mark for size='{step_sz}'."
-                    )
                 if seat_label != "T" and target_type not in ("tray", "table"):
                     previous = used_seats.get(seat_label)
                     if previous is not None:
@@ -482,7 +488,7 @@ def _validate_vlm_steps(
         step_sz_cmp = step.get("size", "any")
         clause_txt = ""
         if sub_instructions and isinstance(clause, int) and 1 <= clause <= len(sub_instructions):
-            clause_txt = sub_instructions[clause - 1].lower()
+            clause_txt = _strip_negated_clauses(sub_instructions[clause - 1].lower())
         if instruction and len(steps) == 1:
             inst_clean = _strip_negated_clauses(instruction.lower())
             if not clause_txt:
@@ -501,10 +507,18 @@ def _validate_vlm_steps(
         if candidate is not None and step_sz_cmp in ("small", "medium", "large") and getattr(candidate, "kp_part_id", None):
             from policy.keypoint_perception import part_metric_size_m as _kp_sz_m
 
-            same_k = [
+            all_same_k = [
                 c for c in analysis.candidates
                 if _candidate_geom_kind(c) == kind and getattr(c, "kp_part_id", None)
             ]
+            # Zeus R5: rank comparative sizes among MAIN parts first when >=2 main parts exist (never let tiny clutter shift ranks!)
+            _main_ids = {
+                "bolt": {"bolt_m16x50", "bolt_m24x70", "bolt_m30x100"},
+                "nut": {"nut_m24", "nut_m30", "nut_m36"},
+                "washer": {"washer_m33"},
+            }.get(kind, set())
+            main_same_k = [c for c in all_same_k if c.kp_part_id in _main_ids]
+            same_k = main_same_k if (len(main_same_k) >= 2 and candidate.kp_part_id in _main_ids) else all_same_k
             uniq_sizes = sorted({round(float(_kp_sz_m(c.kp_part_id)), 4) for c in same_k})
             cand_sz = round(float(_kp_sz_m(candidate.kp_part_id)), 4)
             if len(uniq_sizes) >= 3 and step_sz_cmp == "medium" and (cand_sz == uniq_sizes[0] or cand_sz == uniq_sizes[-1]):
@@ -549,8 +563,9 @@ def _validate_vlm_steps(
                     f"unused full-size nut {hint} is on the table. Re-check the goal tray image and use {hint} if it is the target nut!"
                 )
 
-        # Standing-bolt-in-tray consistency check when instruction explicitly asks to stand bolt head-down/upright
-        if instruction and kind == "bolt" and target_type == "tray" and step.get("goal_pose", "default") != "standing" and _wants_standing_bolt_goal(instruction):
+        # Standing-bolt-in-tray consistency check: test this step's own clause text on multi-step plans (Zeus R7)
+        stand_txt = clause_txt if (len(steps) > 1 and clause_txt) else (instruction or "")
+        if stand_txt and kind == "bolt" and target_type == "tray" and step.get("goal_pose", "default") != "standing" and _wants_standing_bolt_goal(stand_txt):
             problems.append(
                 f"Step {step_number}: instruction asks to stand the bolt upright on its head in the tray; set goal_pose='standing'."
             )
@@ -706,7 +721,7 @@ def _order_vlm_steps_by_clause(steps: list[dict[str, Any]]) -> list[dict[str, An
 
 def _wants_standing_bolt_goal(instruction: str) -> bool:
     """Detect instructions asking to stand a bolt upright on its head (shank pointing UP, Zeus STANDING_ASKED)."""
-    inst = instruction.lower()
+    inst = _strip_negated_clauses(instruction.lower())
     if any(kw in inst for kw in ("head-up", "head up", "shank down", "shank-down")):
         return False
     if any(
@@ -721,11 +736,19 @@ def _wants_standing_bolt_goal(instruction: str) -> bool:
             "head-down",
             "shank up",
             "shank-up",
+            "upside-down",
+            "upside down",
+            "upended",
+            "upend",
+            "inverted",
+            "on-end",
+            "on end",
+            "vertically",
         )
     ):
         return True
     # "upright in the tray" / "standing in the tray" (excludes "washer on the standing bolt" & "bolt into the hole")
-    if "tray" in inst and re.search(r"\b(?:upright|standing|stand)\b", inst) and "washer" not in inst:
+    if "tray" in inst and re.search(r"\b(?:upright|standing|stand|vertical)\b", inst) and "washer" not in inst:
         return True
     return False
 
@@ -744,33 +767,34 @@ def _wants_washer_on_bolt(instruction: str) -> bool:
 
 
 def _strip_negated_clauses(inst: str) -> str:
-    """Remove negated / decoy exclusion clauses (`leave X out`, `keep Y empty`, `do not ...`) before parsing goals."""
+    """Remove negated / decoy exclusion clauses (`leave X out`, `keep Y empty`, `do not ...`, `but not ...`) before parsing goals."""
     cleaned = re.sub(
         r"\b(?:leave|keep)\s+[^.,;]{1,45}\b(?:out|empty|alone|untouched|on the table)\b",
         " ",
         inst,
     )
     cleaned = re.sub(r"\b(?:do\s+not|don'?t|never)\s+[^.,;]{1,50}", " ", cleaned)
+    cleaned = re.sub(r"(?:,\s*not\b|\bbut\s+not\b|\bother\s+than\b|\bexcept\b)[^.;]*", " ", cleaned)
     return cleaned
 
 
 def _reorder_clauses_chronological(inst: str) -> str:
-    """Normalize reverse-order English (`B after A`, `before B, do A`, `B, but first A`) into execution order."""
-    # Pattern: "<B>, but first <A>" -> "<A>, then <B>"
-    m = re.match(r"^\s*(.+?)[,;]\s*but\s+first\s+(.+)$", inst)
+    """Normalize reverse-order English (`B after A`, `before B, do A`, `B, but first A`, `B; start with A`) into execution order."""
+    # Pattern: "<B>, but first <A>" or "<B>; start/begin with <A>" -> "<A>, then <B>"
+    m = re.match(r"^\s*(.+?)[,;.]\s*(?:but\s+first|(?:and\s+)?(?:start|begin)(?:ning)?\s+(?:with|by))\s+(.+)$", inst)
     if m:
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     # Pattern: "before <B>, <A>" -> "<A>, then <B>"
     m = re.match(r"^\s*before\s+(.+?)[,;]\s+(.+)$", inst)
     if m:
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
-    # Pattern: "<B> after <A>" (when `after` is NOT at the start of the sentence)
-    m = re.match(r"^\s*(.+?)\s+after\s+(.+)$", inst)
+    # Pattern: "<B> after/once/as soon as <A>" (when trigger is NOT at start of sentence)
+    m = re.match(r"^\s*(.+?)[,]?\s+(?:after|once|as\s+soon\s+as)\s+(.+)$", inst)
     forward_seq = m is not None and (
-        re.match(r"(?:that|this)\b\s*[,;]?\s*$|(?:that|this)\s*[,;]", m.group(2)) is not None
-        or (re.match(r"(?:that|this)\b", m.group(2)) is not None and re.search(r"(?:[,;.]|\band)\s*$", m.group(1)) is not None)
+        re.match(r"(?:that|this|which)\b\s*[,;]?\s*$|(?:that|this|which)\s*[,;]", m.group(2)) is not None
+        or (re.match(r"(?:that|this|which)\b", m.group(2)) is not None and re.search(r"(?:[,;.]|\band)\s*$", m.group(1)) is not None)
     )
-    if m and not forward_seq and not m.group(1).strip().startswith(("first", "after")):
+    if m and not forward_seq and not m.group(1).strip().startswith(("first", "after", "once")):
         return f"{m.group(2).strip()}, then {m.group(1).strip()}"
     return inst
 
@@ -886,8 +910,6 @@ def _problems_suggest_missing_evidence(problems: list[str]) -> bool:
                 "falls into",
                 "cannot fit over standing",
                 "tiny clutter",
-                "missing step:",
-                "non-empty steps list",
                 "has no step",
             )
         ):
@@ -1090,19 +1112,20 @@ class LocalVLMReasoner:
         items = parsed.get("steps")
         if not isinstance(items, list):
             return steps_clean
+        cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         for item in items:
             if not isinstance(item, dict):
                 continue
-            try:
-                mk = int(item.get("part_mark", -1))
-            except (TypeError, ValueError):
-                mk = -1
+            raw_mk = re.sub(r"\D", "", str(item.get("part_mark", "")))
+            mk = int(raw_mk) if raw_mk else -1
             try:
                 clause = int(item.get("clause", 0))
             except (TypeError, ValueError):
                 clause = 0
             ttype = str(item.get("target_type", item.get("seat", ""))).strip().lower()
-            seat_lbl = str(item.get("goal_seat", "")).strip().upper().replace("BORE_M", "B").replace("HEX_M", "H")
+            raw_seat = str(item.get("goal_seat", "")).strip().upper()
+            seat_lbl = raw_seat.replace("BORE_M", "B").replace("HEX_M", "H")
+            seat_lbl = re.sub(r"[^A-Z0-9]", "", seat_lbl)
             if seat_lbl == "TRAY":
                 seat_lbl = "T"
             if ttype.startswith("bore_"):
@@ -1114,18 +1137,32 @@ class LocalVLMReasoner:
             elif ttype.upper() in SHORT_TO_SEAT:
                 seat_lbl = seat_lbl or ttype.upper()
                 ttype = _SEAT_TARGETS[ttype.upper()[0]][0]
-            if seat_lbl in ("", "NONE", "TABLE"):
+            if seat_lbl in ("", "NONE", "NULL", "TABLE"):
                 seat_lbl = None
+            if not ttype and seat_lbl and seat_lbl in SHORT_TO_SEAT:
+                ttype = _SEAT_TARGETS[seat_lbl[0]][0]
             gpose = str(item.get("goal_pose", "default")).strip().lower()
             if gpose not in ("default", "standing"):
                 gpose = "default"
             kind_s = str(item.get("kind", "unknown")).strip().lower()
+            if kind_s in ("screw", "hex bolt"):
+                kind_s = "bolt"
+            elif kind_s in ("hex nut", "hexagonal nut"):
+                kind_s = "nut"
+            elif kind_s in ("ring", "flat washer", "metal ring"):
+                kind_s = "washer"
             # Normalize unambiguous washer-on-bore phrasing so Qwen never wastes a repair turn on target_type='bore'!
             if kind_s == "washer":
                 if ttype == "bore" or (seat_lbl in ("B16", "B24", "B30") and ttype != "tray"):
                     ttype = "washer_on_bore"
                 if gpose == "standing":
                     gpose = "default"
+            # Zeus R9: if bore/hex_pocket step left goal_seat empty and KeypointNet knows exact part_id, fill exact seat!
+            if seat_lbl is None and ttype in ("bore", "hex_pocket"):
+                cand_i = cand_by_mark.get(mk)
+                kp_i = getattr(cand_i, "kp_part_id", None) if cand_i is not None else None
+                if kp_i in _KP_EXACT_SEAT:
+                    seat_lbl = _KP_EXACT_SEAT[kp_i]
             steps_clean.append(
                 {
                     "part_mark": mk,
@@ -1137,6 +1174,9 @@ class LocalVLMReasoner:
                     "clause": clause if 1 <= clause <= n_clauses else 0,
                 }
             )
+        if steps_clean and n_clauses == len(steps_clean) and all(st["clause"] == 0 for st in steps_clean):
+            for idx_c, st in enumerate(steps_clean, start=1):
+                st["clause"] = idx_c
         return steps_clean
 
     def _prepare_image_cache(self, images: list[Image.Image]) -> dict[str, Any] | None:
@@ -1257,6 +1297,129 @@ class LocalVLMReasoner:
                 return False
         return True
 
+    def _run_instruction_referee(
+        self,
+        instruction: str,
+        analysis: SceneAnalysis,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Run deterministic instruction_referee.parse over KeypointNet-identified candidates (Zeus R1).
+
+        Returns `(ref_steps, has_negation)`. Never overrides Qwen blindly; used to skip redundant verify
+        when both agree, provide a 1-line repair hint on non-negated disagreements, and prevent empty-plan
+        1,200-step idles if Qwen completely fails.
+        """
+        has_neg = bool(
+            re.search(
+                r"\b(?:not|neither|nor|except|without|leave|other\s+than|don'?t|never|untouched|stays?\s+put)\b",
+                instruction.lower(),
+            )
+        )
+        if not instruction or not analysis.candidates:
+            return [], has_neg
+        if not all(getattr(c, "kp_part_id", None) for c in analysis.candidates):
+            return [], has_neg
+        try:
+            from policy.instruction_referee import ScenePart, parse as _ref_parse
+
+            fx, fy, fyaw = analysis.fixture_pose
+            tray_xy = tuple(seat_world_pos(fx, fy, fyaw, "tray")[:2].tolist())
+            scene_parts: list[ScenePart] = []
+            cand_by_mark: dict[int, DetectedCandidate] = {}
+            for c in analysis.candidates:
+                kp_id = str(c.kp_part_id)
+                kind = kp_id.split("_", 1)[0]
+                m_sz = re.search(r"_m(\d+)", kp_id)
+                if kind not in ("bolt", "nut", "washer") or not m_sz:
+                    return [], has_neg
+                scene_parts.append(ScenePart(str(c.mark_id), kind, int(m_sz.group(1)), (float(c.pos_world[0]), float(c.pos_world[1]))))
+                cand_by_mark[c.mark_id] = c
+            goals = _ref_parse(instruction, scene_parts, tray_xy)
+            if not goals:
+                return [], has_neg
+            ref_steps: list[dict[str, Any]] = []
+            for idx, g in enumerate(goals, start=1):
+                mk = int(g.part)
+                c = cand_by_mark.get(mk)
+                if c is None:
+                    return [], has_neg
+                kind = str(c.kp_part_id).split("_", 1)[0]
+                if g.seat == "tray":
+                    ttype, sl, gpose = "tray", "T", ("standing" if g.pose == "standing" else "default")
+                elif g.seat.startswith("bore_m"):
+                    sl = "B" + g.seat[6:]
+                    ttype = "washer_on_bore" if kind == "washer" else "bore"
+                    gpose = "default"
+                elif g.seat.startswith("hex_m"):
+                    sl = "H" + g.seat[5:]
+                    ttype = "hex_pocket"
+                    gpose = "default"
+                elif g.on and not g.seat and kind == "washer":
+                    sl, ttype, gpose = None, "washer_on_bolt", "default"
+                else:
+                    return [], has_neg
+                ref_steps.append(
+                    {
+                        "part_mark": mk,
+                        "kind": kind,
+                        "target_type": ttype,
+                        "size": "any",
+                        "goal_pose": gpose,
+                        "goal_seat": sl,
+                        "clause": idx,
+                    }
+                )
+            return ref_steps, has_neg
+        except Exception:
+            return [], has_neg
+
+    @staticmethod
+    def _plan_sig(steps: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        return [
+            (st.get("part_mark"), st.get("kind"), st.get("target_type"), st.get("goal_seat"), st.get("goal_pose", "default"))
+            for st in _order_vlm_steps_by_clause(steps)
+        ]
+
+    @staticmethod
+    def _enforce_distinct_class_order(steps: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+        """Zeus R2: when instruction has explicit order words and distinct seat classes match the plan's classes,
+        deterministically align step order to the instruction's chronological seat-class sequence."""
+        if not instruction or len(steps) < 2:
+            return steps
+        if not re.search(
+            r"\b(?:in that order|first|then|before|after|followed by|next|last|finally|start with|begin with|once|as soon as)\b",
+            instruction.lower(),
+        ):
+            return steps
+        inst_order = _detect_instruction_seat_order(instruction)
+        _cls_map = {
+            "hole_vertical": "bore",
+            "hex_pocket": "hex_pocket",
+            "tray": "tray",
+            "washer_on_hole": "washer_on_bore",
+            "washer_on_bolt": "washer_on_bolt",
+        }
+        want_cls = [_cls_map.get(k) for _, k in inst_order if k in _cls_map]
+        ordered = _order_vlm_steps_by_clause(steps)
+        got_cls = [st.get("target_type") for st in ordered]
+        if (
+            len(want_cls) == len(ordered)
+            and len(set(want_cls)) == len(want_cls)
+            and set(want_cls) == set(got_cls)
+            and want_cls != got_cls
+        ):
+            # Never put a bolt bore before its own washer_on_bore on the same bore!
+            by_cls = {st.get("target_type"): dict(st) for st in ordered}
+            reordered = [by_cls[c] for c in want_cls]
+            if "washer_on_bore" in want_cls and "bore" in want_cls:
+                wi, bi = want_cls.index("washer_on_bore"), want_cls.index("bore")
+                if by_cls["washer_on_bore"].get("goal_seat") == by_cls["bore"].get("goal_seat") and bi < wi:
+                    return ordered
+            for idx_r, st_r in enumerate(reordered, start=1):
+                st_r["clause"] = idx_r
+            print(f"[local_vlm] deterministic class-order alignment: {got_cls} -> {want_cls}", flush=True)
+            return reordered
+        return ordered
+
     def _query_neural_vlm(
         self,
         cur_imgs: dict[str, np.ndarray],
@@ -1289,6 +1452,20 @@ class LocalVLMReasoner:
         steps: list[dict[str, Any]] = []
         attempt = 0
 
+        ref_steps, ref_has_neg = self._run_instruction_referee(instruction, analysis)
+        ref_valid = bool(
+            ref_steps
+            and not _validate_vlm_steps(ref_steps, analysis, len(ref_steps), instruction=instruction, sub_instructions=None)
+        )
+        ref_hint_line = ""
+        if ref_valid and not ref_has_neg:
+            ref_summary = ", then ".join(
+                f"[{s['part_mark']}] {s['kind']} -> {s['goal_seat'] or s['target_type']}"
+                + (" (standing)" if s["goal_pose"] == "standing" else "")
+                for s in ref_steps
+            )
+            ref_hint_line = f"\nDeterministic reading of the instruction: {ref_summary}. Re-check carefully."
+
         try:
             messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction)
             self._cached_image_ctx = self._prepare_image_cache(images)
@@ -1320,6 +1497,9 @@ class LocalVLMReasoner:
                     self.last_vlm_had_problems = True
                     self.last_vlm_missing_evidence = _problems_suggest_missing_evidence(problems)
                     salvaged = _salvage_valid_vlm_steps(last_steps, analysis)
+                    if not salvaged and ref_valid and not ref_has_neg:
+                        print("[local_vlm] VLM repair produced 0 steps -> salvaging validated instruction_referee plan", flush=True)
+                        return ref_steps
                     why = "no progress" if no_progress else ("diverging" if diverging else "repair cap")
                     print(
                         f"[local_vlm] VLM repair stopped ({why}); problems: {'; '.join(problems)} -> "
@@ -1333,13 +1513,26 @@ class LocalVLMReasoner:
                 repair_prompt = (
                     "Your plan has these problems:\n"
                     + "\n".join(f"- {problem}" for problem in problems)
+                    + (ref_hint_line if (ref_hint_line and self._plan_sig(steps) != self._plan_sig(ref_steps)) else "")
                     + "\nLook at the images again and return the full corrected JSON."
                 )
                 messages.append({"role": "user", "content": [{"type": "text", "text": repair_prompt}]})
 
-            steps = _order_vlm_steps_by_clause(steps)
-            verify_mode = os.environ.get("RC_VLM_VERIFY", "1")
-            if self._should_verify_plan(verify_mode, steps, analysis, instruction, repaired=(attempt > 0)):
+            steps = self._enforce_distinct_class_order(_order_vlm_steps_by_clause(steps), instruction)
+            verify_mode = os.environ.get("RC_VLM_VERIFY", "referee")
+            ref_agrees = bool(ref_valid and self._plan_sig(steps) == self._plan_sig(ref_steps))
+            need_verify = (
+                False
+                if (verify_mode.strip().lower() in ("referee", "auto") and ref_agrees and attempt == 0)
+                else self._should_verify_plan(
+                    "1" if verify_mode.strip().lower() == "referee" else verify_mode,
+                    steps,
+                    analysis,
+                    instruction,
+                    repaired=(attempt > 0),
+                )
+            )
+            if need_verify:
                 try:
                     messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
                     plan_lines = []
@@ -1355,9 +1548,15 @@ class LocalVLMReasoner:
                             f"Step {step_number} ({sub_instruction}): move mark [{step['part_mark']}] "
                             f"({step['kind']}) to {destination}, pose {step['goal_pose']}"
                         )
+                    disagree_hint = (
+                        ref_hint_line
+                        if (ref_hint_line and not ref_agrees)
+                        else ""
+                    )
                     verification_prompt = (
                         "Here is your plan:\n"
                         + "\n".join(plan_lines)
+                        + disagree_hint
                         + "\nCheck every step against the instruction and the GOAL images: right part, right destination, "
                         "right order, nothing missing, nothing extra. Return the same JSON if it is correct, otherwise "
                         "the corrected JSON."
@@ -1385,7 +1584,7 @@ class LocalVLMReasoner:
                     if verify_problems:
                         print(f"[local_vlm] verify: unchanged (rejected invalid revision: {'; '.join(verify_problems)})", flush=True)
                     else:
-                        verified_steps = _order_vlm_steps_by_clause(verified_steps)
+                        verified_steps = self._enforce_distinct_class_order(_order_vlm_steps_by_clause(verified_steps), instruction)
                         if verified_steps == steps:
                             print("[local_vlm] verify: unchanged", flush=True)
                         else:
@@ -1394,13 +1593,17 @@ class LocalVLMReasoner:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[local_vlm] verify: unchanged ({exc})", flush=True)
             else:
-                print("[local_vlm] verify: skipped (high-confidence 1-step plan)", flush=True)
+                why_skip = "referee agreed" if ref_agrees else "high-confidence 1-step plan"
+                print(f"[local_vlm] verify: skipped ({why_skip})", flush=True)
         except Exception as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self.last_vlm_had_problems = True
             self.last_vlm_missing_evidence = False
             print(f"[local_vlm] neural VLM exception ({exc})", flush=True)
+            if ref_valid and not ref_has_neg:
+                print("[local_vlm] recovering from neural VLM exception via validated instruction_referee plan", flush=True)
+                return ref_steps
             return []
         finally:
             self._cached_image_ctx = None
