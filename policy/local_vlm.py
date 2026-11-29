@@ -798,6 +798,7 @@ class LocalVLMReasoner:
         instruction_low: str,
         pref_seat: str | None = None,
         reserved_seats: frozenset[str] = frozenset(),
+        strict_target_type: bool = False,
     ) -> tuple[str, np.ndarray, str]:
         """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats.
 
@@ -845,6 +846,11 @@ class LocalVLMReasoner:
             and FIXTURE_SEATS_LOCAL[pref_seat]["kind"] == cv_kind
             and (out_kind == "tray" or (pref_seat, out_kind) not in used_seat_pairs)
         )
+        if strict_target_type and cv_kind in ("hole_vertical", "hex_pocket") and pref_ok:
+            hit = next((e for e in matches if e.seat_id == pref_seat), None)
+            if hit is not None:
+                return hit.seat_id, hit.world_pos.copy(), out_kind
+            return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if matches:
             if pref_ok:
                 hit = next((e for e in matches if e.seat_id == pref_seat), None)
@@ -880,7 +886,7 @@ class LocalVLMReasoner:
         # 'washer_on_bolt' filled!), snap to the strongest unused CV-verified filled seat!
         used_sids = {s for s, _ in used_seat_pairs}
         alt_cv = [e for e in analysis.goal_seats if e.score >= 1.2 and e.seat_id not in used_sids]
-        if alt_cv and not (
+        if not strict_target_type and alt_cv and not (
             (cv_kind == "hole_vertical" and any(w in instruction_low for w in ("hole", "bore")))
             or (cv_kind == "hex_pocket" and any(w in instruction_low for w in ("pocket", "hex")))
             or (cv_kind == "tray" and "tray" in instruction_low)
@@ -1124,6 +1130,7 @@ class LocalVLMReasoner:
                         x for j, x in enumerate(vlm_seats)
                         if x and j != si and vlm_steps[j]["target_type"] == step["target_type"]
                     ),
+                    strict_target_type=True,
                 )
                 used_seat_pairs.add((sid, out_kind))
                 placements.append(

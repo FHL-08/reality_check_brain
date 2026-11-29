@@ -407,6 +407,32 @@ def test_vlm_does_not_add_placements_for_decoy_parts(monkeypatch: Any) -> None:
     assert plan[0].seat_id == "hex_m30"
 
 
+def test_vlm_keeps_preferred_hex_when_cv_only_detects_bore(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m36"], ["bore_m30"])
+    reasoner = local_vlm.LocalVLMReasoner()
+    _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply(
+                [_step(kind="nut", target="hex_pocket", seat="H36", size="large")],
+                ["Fit the nut in H36."],
+            )
+        ],
+    )
+
+    plan = reasoner.plan_episode(
+        {"right": None},
+        {"right": None},
+        analysis,
+        "Fit the nut in the large hex pocket.",
+    )
+
+    assert len(plan) == 1
+    assert plan[0].seat_id == "hex_m36"
+    assert plan[0].seat_kind == "hex_pocket"
+
+
 def test_sub_instruction_indices_outside_range_map_to_zero() -> None:
     reasoner = local_vlm.LocalVLMReasoner()
     analysis = _analysis(["nut_m36"], [])
