@@ -2896,7 +2896,10 @@ class SymSkillEpisodeExecutor:
 
                 # THIN_WASHER gentle carry: once fingertips clear the table (`z > 0.03`), hold small thin washers/nuts
                 # at `reading - 0.004` so full actuator force never tips a 2.5-3 mm disc or 10.6 mm nut out of the pads!
-                if sname in ("PickWasher", "PickFlatNutC6") and self.thin_hold_grip == 0.0 and float(tcp_pos[2]) > 0.030:
+                # Not for an on-edge nut on the PickFlatNutC6 fallback: the soft hold lets it slip, and the jaws then stay
+                # at the soft command so the transit drop monitor never sees the empty grasp.
+                edge_fallback_hold = self.edge_pick_misses.get(b.get(op.schema.target_var, ""), 0) >= EDGE_PICK_MAX_MISSES
+                if sname in ("PickWasher", "PickFlatNutC6") and self.thin_hold_grip == 0.0 and float(tcp_pos[2]) > 0.030 and not edge_fallback_hold:
                     grip_lift = float(obs.get("proprio", {}).get("gripper", 1.0))
                     if sname == "PickWasher":
                         self.last_washer_grip = grip_lift
