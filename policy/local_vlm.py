@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -181,116 +182,19 @@ def render_som_goal_seats(
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """Parse the VLM JSON reply; salvage complete step objects if the reply was truncated or malformed."""
+    """Parse one JSON object from a VLM reply."""
     text = re.sub(r"```(?:json)?", "", text.strip())
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
-    steps: list[dict[str, Any]] = []
-    for frag in re.findall(r"\{[^{}]*\}", text):
-        try:
-            o = json.loads(frag)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(o, dict) and "part_mark" in o:
-            steps.append(o)
-    return {"steps": steps} if steps else None
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 _PART_KINDS = ("bolt", "nut", "washer")
-_DEST_RE = re.compile(r"\b(?:holes?|bores?|pockets?|trays?|tables?|fixtures?|slots?|seats?|shanks?|through\s+it|into\s+it|onto\s+it|in\s+it|on\s+it)\b")
-_SEQ_SPLIT_RE = re.compile(
-    r"\s*(?:[.;]|,?\s*\b(?:and\s+then|then|after\s+that|afterwards|next|finally|lastly|followed\s+by)\b)\s*"
-)
-
-
-def _split_instruction_clauses(instruction: str) -> list[str]:
-    """Split a compound instruction into ordered single-action sub-instructions (execution order)."""
-    inst = instruction.strip().lower()
-    if not inst:
-        return []
-    inst = _reorder_clauses_chronological(inst.rstrip(". "))
-    out: list[str] = []
-    for part in _SEQ_SPLIT_RE.split(inst):
-        part = re.sub(r"^(?:first(?:ly)?|and|then|,)\s+", "", part.strip(" ,")).strip(" ,")
-        part = re.sub(r"\s+and$", "", part)
-        if not part:
-            continue
-        sub = [x.strip(" ,") for x in re.split(r",?\s+\band\b\s+", part) if x.strip(" ,")]
-        if len(sub) > 1 and all(_DEST_RE.search(x) for x in sub):
-            out.extend(sub)
-        else:
-            out.append(part)
-    return out or [instruction.strip()]
-
-
-def _size_from_text(text: str, target_type: str | None) -> str | None:
-    has_small = bool(re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter)\b", text))
-    has_large = bool(re.search(r"\b(?:large|larger|largest|big|bigger|biggest|long|longer)\b", text))
-    has_med = bool(re.search(r"\b(?:medium|middle|mid-sized)\b", text))
-    # Never force a single size when one clause names multiple sizes (e.g. "the smaller bolt and the larger bolt")!
-    if int(has_small) + int(has_large) + int(has_med) > 1:
-        return None
-    if has_small:
-        return "small"
-    if has_large:
-        return "large"
-    if has_med:
-        return "medium"
-    mm = re.search(r"\bm(16|24|30|36)\b", text)
-    if mm:
-        n = int(mm.group(1))
-        if target_type == "hex_pocket":
-            return {24: "small", 30: "medium", 36: "large"}.get(n)
-        return {16: "small", 24: "medium", 30: "large"}.get(n)
-    return None
-
-
-def _clause_expectations(clause: str) -> dict[str, str]:
-    """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
-    c = _strip_negated_clauses(clause.lower())
-    c = re.sub(r"\b(?:from|out\s+of|off(?:\s+of)?)\s+(?:the\s+)?(?:[\w-]+\s+){0,3}?(?:tray|table|bore|hole|pocket|fixture|seat|slot)s?\b", " ", c)
-    c = re.sub(
-        r"\b(?:(?:near(?:est)?|closest)\s+(?:to\s+)?(?:the|an?)|(?:next|nearest|closest)\s+to|beside|by\s+(?:the|an?))\s+"
-        r"(?:(?:the|an?)\s+)?(?:[\w-]+\s+){0,2}?"
-        r"(?:bolt|nut|washer|tray|table|bore|hole|pocket|fixture|robot|base)s?\b",
-        " ",
-        c,
-    )
-    exp: dict[str, str] = {}
-    first = re.search(r"\b(bolt|nut|washer)s?\b", c)
-    prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
-    moving = set(re.findall(r"\b(bolt|nut|washer)s?\b", c[: prep.start()] if prep else c))
-    if first and len(moving) <= 1:
-        exp["kind"] = first.group(1)
-    kind = first.group(1) if first else None
-    ttype: str | None = None
-    if kind == "washer":
-        if re.search(r"\b(?:holes?|bores?)\b", c):
-            ttype = "washer_on_bore"
-        elif re.search(r"\b(?:bolts?|shanks?)\b", c[first.end():] if first else c):
-            ttype = "washer_on_bolt"
-        elif "tray" in c:
-            ttype = "tray"
-    elif re.search(r"\b(?:hex\s+pockets?|pockets?|hexagonal)\b", c):
-        ttype = "hex_pocket"
-    elif re.search(r"\b(?:holes?|bores?)\b", c) or (kind == "bolt" and re.search(r"\b(?:through\s+it|into\s+it)\b", c)):
-        ttype = "bore"
-    elif "tray" in c:
-        ttype = "tray"
-    if ttype:
-        exp["target_type"] = ttype
-    sz = _size_from_text(c, ttype)
-    if sz:
-        exp["size"] = sz
-    return exp
-
-
 def _candidate_geom_kind(c: DetectedCandidate) -> str:
     if c.est_kind in _PART_KINDS:
         return c.est_kind
@@ -318,7 +222,16 @@ def _describe_candidate(c: DetectedCandidate) -> str:
         "nut": "compact hex, nut-like",
         "washer": "thin flat ring, washer-like",
     }.get(g, "compact, nut or washer")
+    kp_id = getattr(c, "kp_part_id", None)
+    kp_st = getattr(c, "kp_state", None)
     extra = f"; currently seated in {SEAT_SHORT.get(c.from_seat_id, c.from_seat_id)}" if c.from_seat_id else ""
+    if kp_id:
+        st_tag = f", {kp_st}" if kp_st else ""
+        return (
+            f"[{c.mark_id}] {kp_id} ({g}{st_tag}); size~{c.est_size_m * 1000:.0f}mm, "
+            f"height~{c.est_height_m * 1000:.0f}mm; {c.dist_to_tray * 100:.0f}cm from tray, "
+            f"{c.dist_to_robot * 100:.0f}cm from robot{extra}"
+        )
     return (
         f"[{c.mark_id}] {look}{' (standing upright)' if c.is_tall else ''}; size~{c.est_size_m * 1000:.0f}mm, "
         f"height~{c.est_height_m * 1000:.0f}mm; {c.dist_to_tray * 100:.0f}cm from tray, "
@@ -333,12 +246,96 @@ _SIZE_OF_SHORT = {"16": "small", "24": "medium", "30": "large"}
 _SIZE_OF_HEX = {"24": "small", "30": "medium", "36": "large"}
 
 
+def _validate_vlm_steps(
+    steps: list[dict[str, Any]] | None,
+    analysis: SceneAnalysis,
+    n_sub_instructions: int,
+) -> list[str]:
+    if not steps:
+        return [
+            "Reply was not valid JSON with a non-empty steps list.",
+            *(f"Sub-instruction {clause} has no step." for clause in range(1, n_sub_instructions + 1)),
+        ]
+
+    candidates = {candidate.mark_id: candidate for candidate in analysis.candidates}
+    valid_marks = ", ".join(str(mark) for mark in sorted(candidates))
+    used_marks: dict[int, int] = {}
+    used_seats: dict[str, list[tuple[int, str]]] = {}
+    problems: list[str] = []
+    clauses_with_steps = {step.get("clause") for step in steps}
+    for clause in range(1, n_sub_instructions + 1):
+        if clause not in clauses_with_steps:
+            problems.append(f"Sub-instruction {clause} has no step.")
+    for step_number, step in enumerate(steps, start=1):
+        mark = step.get("part_mark")
+        candidate = candidates.get(mark)
+        if candidate is None:
+            problems.append(f"Step {step_number}: mark [{mark}] does not exist (valid marks: {valid_marks}).")
+        previous_step = used_marks.get(mark)
+        if previous_step is not None:
+            problems.append(f"Step {step_number}: mark [{mark}] is already used by step {previous_step}.")
+        else:
+            used_marks[mark] = step_number
+
+        kind = step.get("kind")
+        target_type = step.get("target_type")
+        if kind not in _TARGET_FOR_KIND:
+            problems.append(f"Step {step_number}: kind '{kind}' is not supported.")
+        elif target_type not in _TARGET_FOR_KIND[kind]:
+            problems.append(f"Step {step_number}: target_type '{target_type}' is incompatible with kind '{kind}'.")
+        if step.get("goal_pose") == "standing" and kind != "bolt":
+            problems.append(
+                f"Step {step_number}: only a bolt can be placed standing; "
+                f"use goal_pose 'default' for a {kind}."
+            )
+
+        if candidate is not None and _kind_conflict(candidate, kind):
+            geom_kind = _candidate_geom_kind(candidate)
+            problems.append(
+                f"Step {step_number}: mark [{mark}] looks like a {geom_kind} ({_describe_candidate(candidate)}) "
+                f"but you called it a {kind}."
+            )
+
+        seat_label = step.get("goal_seat")
+        if seat_label:
+            if seat_label not in SHORT_TO_SEAT:
+                problems.append(f"Step {step_number}: goal_seat '{seat_label}' is not a recognized fixture label.")
+            else:
+                if target_type not in _SEAT_TARGETS.get(seat_label[0], ()):
+                    problems.append(
+                        f"Step {step_number}: goal_seat '{seat_label}' is incompatible with "
+                        f"target_type '{target_type}'."
+                    )
+                if seat_label != "T" and target_type not in ("tray", "table"):
+                    previous = used_seats.get(seat_label)
+                    if previous is not None:
+                        previous_step_number = previous[0][0]
+                        is_washer_bolt_stack = (
+                            len(previous) == 1
+                            and seat_label.startswith("B")
+                            and {previous[0][1], target_type} == {"bore", "washer_on_bore"}
+                        )
+                        if not is_washer_bolt_stack:
+                            problems.append(
+                                f"Step {step_number}: goal_seat '{seat_label}' is already used by step "
+                                f"{previous_step_number}."
+                            )
+                        previous.append((step_number, target_type))
+                    else:
+                        used_seats[seat_label] = [(step_number, target_type)]
+    return problems
+
+
 def _seat_label_size(short: str) -> str | None:
     if short.startswith("B"):
         return _SIZE_OF_SHORT.get(short[1:])
     if short.startswith("H"):
         return _SIZE_OF_HEX.get(short[1:])
     return None
+
+
+def _order_vlm_steps_by_clause(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(steps, key=lambda step: (step.get("clause", 0) == 0, step.get("clause", 0)))
 
 
 def _wants_standing_bolt_goal(instruction: str) -> bool:
@@ -374,7 +371,10 @@ def _wants_washer_on_bolt(instruction: str) -> bool:
         return False
     if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
         return False
-    return any(kw in inst for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt"))
+    return any(
+        kw in inst
+        for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt")
+    )
 
 
 def _strip_negated_clauses(inst: str) -> str:
@@ -486,8 +486,6 @@ class LocalVLMReasoner:
 
     def load(self, weights_dir: Path | None = None) -> None:
         """Load offline Qwen3-VL from `/weights/qwen3_vl` (or `/weights/vlm`) if present."""
-        import os
-
         if os.environ.get("RC_DISABLE_VLM", "").strip().lower() in ("1", "true", "yes"):
             print("[local_vlm] disabled via RC_DISABLE_VLM=1; using multi-view geometric goal composer", flush=True)
             return
@@ -539,7 +537,6 @@ class LocalVLMReasoner:
         goal_imgs: dict[str, np.ndarray],
         analysis: SceneAnalysis,
         instruction: str,
-        clauses: list[str],
     ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
         """Interleave every image with its own caption so Qwen3-VL knows exactly which view/state it is looking at."""
         content: list[dict[str, Any]] = []
@@ -565,7 +562,6 @@ class LocalVLMReasoner:
         n_goal = len(images) - 1
 
         cand_lines = "\n".join(_describe_candidate(c) for c in analysis.candidates) or "(none detected)"
-        clause_lines = "\n".join(f"{i}. {c}" for i, c in enumerate(clauses, start=1))
         cv_seen: list[str] = []
         for e in analysis.goal_seats:
             if e.score >= 0.85:
@@ -578,14 +574,16 @@ class LocalVLMReasoner:
                 "type": "text",
                 "text": (
                     f"Instruction: {instruction}\n"
-                    f"Sub-instructions in execution order:\n{clause_lines}\n"
+                    "First rewrite the instruction as ordered single-action sub_instructions "
+                    "(one per moved part, in execution order; drop negated/leave-alone parts), "
+                    "then output one step per sub_instruction.\n"
                     f"Movable parts in Image 1:\n{cand_lines}\n"
                     f"Geometric check found these seats filled in the goal: [{', '.join(cv_seen) or 'unknown'}].\n"
                     "Task: for every part that must move, look at the goal images to see WHERE that part ends up "
                     "(which labelled seat or tray, and its pose), then output one step per moved part in execution order.\n"
-                    "For each step: first copy which sub-instruction it serves, then name the part kind that sub-instruction "
-                    "talks about, then pick the mark [k] in Image 1 whose shape matches that kind and size, then the seat "
-                    f"label where {goal_refs} show it."
+                    "For each step: use the 1-based index of its matching sub_instruction as clause, name the part kind, "
+                    "pick the mark [k] in Image 1 whose shape matches that kind and size, then name the seat label "
+                    f"where {goal_refs} show it."
                 ),
             }
         )
@@ -597,6 +595,9 @@ class LocalVLMReasoner:
             "contradict, and never skip a part that visibly moved into a seat in the goal images.\n"
             "Keep parts separate: a bolt is elongated, a nut is a compact hexagon, a washer is a thin flat ring. Never "
             "assign one sub-instruction's part or seat to another, and never use the same mark twice.\n"
+            "First rewrite the instruction as ordered single-action sub_instructions (one per moved part, in execution "
+            "order; drop negated/leave-alone parts), then output one step per sub_instruction. Each step's clause is "
+            "the 1-based index into sub_instructions.\n"
             "Rules:\n"
             "- target_type: 'bore' = bolt in a round hole, 'hex_pocket' = nut in a hex pocket, 'washer_on_bore' = washer "
             "over a round hole, 'washer_on_bolt' = washer around a standing bolt shank, 'tray' = fixture tray, "
@@ -609,7 +610,8 @@ class LocalVLMReasoner:
             "untouched marks in ignored_marks.\n"
             "- goal_pose='standing' ONLY when a bolt must stand upright on its head (shank up); otherwise 'default'.\n"
             "Return ONLY compact JSON, no markdown:\n"
-            '{"steps": [{"clause": <int>, "kind": "bolt"|"nut"|"washer", "part_mark": <int>, '
+            '{"sub_instructions": ["<ordered single-action sub-instruction>"], '
+            '"steps": [{"clause": <1-based index>, "kind": "bolt"|"nut"|"washer", "part_mark": <int>, '
             '"target_type": "bore"|"hex_pocket"|"tray"|"washer_on_bore"|"washer_on_bolt"|"table", '
             '"goal_seat": "<label>", "size": "small"|"medium"|"large"|"any", "goal_pose": "default"|"standing"}], '
             '"ignored_marks": [<int>]}'
@@ -622,10 +624,11 @@ class LocalVLMReasoner:
 
     @staticmethod
     def _clean_vlm_steps(parsed: dict[str, Any], analysis: SceneAnalysis, n_clauses: int) -> list[dict[str, Any]]:
-        valid_marks = {c.mark_id for c in analysis.candidates}
-        valid_types = {"bore", "hex_pocket", "tray", "washer_on_bore", "washer_on_bolt", "table"}
         steps_clean: list[dict[str, Any]] = []
-        for item in parsed.get("steps") or []:
+        items = parsed.get("steps")
+        if not isinstance(items, list):
+            return steps_clean
+        for item in items:
             if not isinstance(item, dict):
                 continue
             try:
@@ -642,113 +645,51 @@ class LocalVLMReasoner:
                 seat_lbl = "T"
             if ttype.startswith("bore_"):
                 ttype = "bore"
-            elif ttype.startswith("hex_"):
+            elif ttype.startswith("hex_") and ttype != "hex_pocket":
                 ttype = "hex_pocket"
             elif ttype in ("washer_on_hole", "washer_on_bore_hole"):
                 ttype = "washer_on_bore"
             elif ttype.upper() in SHORT_TO_SEAT:
                 seat_lbl = seat_lbl or ttype.upper()
                 ttype = _SEAT_TARGETS[ttype.upper()[0]][0]
+            if seat_lbl in ("", "NONE", "TABLE"):
+                seat_lbl = None
             gpose = str(item.get("goal_pose", "default")).strip().lower()
             if gpose not in ("default", "standing"):
                 gpose = "default"
-            if mk in valid_marks and ttype in valid_types:
-                steps_clean.append(
-                    {
-                        "part_mark": mk,
-                        "kind": str(item.get("kind", "unknown")).strip().lower(),
-                        "target_type": ttype,
-                        "size": str(item.get("size", "any")).strip().lower(),
-                        "goal_pose": gpose,
-                        "goal_seat": seat_lbl if seat_lbl in SHORT_TO_SEAT else None,
-                        "clause": clause if 1 <= clause <= n_clauses else 0,
-                    }
-                )
+            steps_clean.append(
+                {
+                    "part_mark": mk,
+                    "kind": str(item.get("kind", "unknown")).strip().lower(),
+                    "target_type": ttype,
+                    "size": str(item.get("size", "any")).strip().lower(),
+                    "goal_pose": gpose,
+                    "goal_seat": seat_lbl or None,
+                    "clause": clause if 1 <= clause <= n_clauses else 0,
+                }
+            )
         return steps_clean
 
-    def _reconcile_vlm_steps(
+    def _generate(
         self,
-        steps: list[dict[str, Any]],
-        analysis: SceneAnalysis,
-        clauses: list[str],
-        inst_low: str,
-    ) -> list[dict[str, Any]]:
-        """Bind each VLM step to its sub-instruction and to a geometrically consistent, unused part mark."""
-        cand_by_mark = {c.mark_id: c for c in analysis.candidates}
-        used: set[int] = set()
-        out: list[dict[str, Any]] = []
-        for st in steps:
-            st = dict(st)
-            exp = _clause_expectations(clauses[st["clause"] - 1]) if st.get("clause") else {}
-            want_kind = exp.get("kind") or (st["kind"] if st["kind"] in _PART_KINDS else None)
-            ttype = st["target_type"]
-            if exp.get("target_type") and exp["target_type"] != ttype:
-                print(f"[local_vlm] step target {ttype} -> {exp['target_type']} (from sub-instruction)", flush=True)
-                ttype = exp["target_type"]
-            elif want_kind and ttype not in _TARGET_FOR_KIND[want_kind]:
-                ttype = _TARGET_FOR_KIND[want_kind][0]
-            st["target_type"] = ttype
-            if exp.get("size"):
-                st["size"] = exp["size"]
-            seat_lbl = st.get("goal_seat")
-            if seat_lbl and ttype not in _SEAT_TARGETS.get(seat_lbl[0], ()):
-                seat_lbl = None
-            lbl_size = _seat_label_size(seat_lbl) if seat_lbl else None
-            if seat_lbl and exp.get("size") and lbl_size and lbl_size != exp["size"]:
-                seat_lbl = None
-            elif lbl_size and st["size"] not in ("small", "medium", "large"):
-                st["size"] = lbl_size
-            st["goal_seat"] = seat_lbl
-            if want_kind:
-                st["kind"] = want_kind
-
-            mk = st["part_mark"]
-            c = cand_by_mark.get(mk)
-            clause_txt = clauses[st["clause"] - 1].lower() if st.get("clause") else inst_low
-            seat_sid_est = SHORT_TO_SEAT.get(seat_lbl or "", "tray")
-            seat_kind_est = {"bore": "hole_vertical", "hex_pocket": "hex_pocket", "washer_on_bore": "washer_on_hole",
-                             "washer_on_bolt": "washer_on_bolt"}.get(ttype, "tray")
-            if seat_sid_est == "tray" and ttype == "bore":
-                seat_sid_est = {"small": "bore_m16", "medium": "bore_m24", "large": "bore_m30"}.get(st.get("size", ""), "bore_m16")
-            elif seat_sid_est == "tray" and ttype == "hex_pocket":
-                seat_sid_est = {"small": "hex_m24", "medium": "hex_m30", "large": "hex_m36"}.get(st.get("size", ""), "hex_m30")
-
-            # Also check 3D calibrated metric size & spatial-referent agreement (prevents picking wrong-size bolt/nut
-            # or violating "nearer/farther/closest/farthest" spatial referents when candidates differ clearly in 3D!)
-            alts_pool = [x for x in analysis.candidates if x.mark_id not in used]
-            metric_mismatch = False
-            if c is not None and mk not in used and not _kind_conflict(c, want_kind) and len(alts_pool) >= 2:
-                same_k = [x for x in alts_pool if not _kind_conflict(x, want_kind)] if want_kind else alts_pool
-                if len(same_k) >= 2:
-                    best_m, _ = self._pick_best_candidate_for_seat(same_k, seat_sid_est, seat_kind_est, clause_txt)
-                    if best_m.mark_id != mk:
-                        has_spatial = bool(re.search(r"\b(?:near(?:er|est)?|closest|far(?:ther|thest)?|furth(?:er|est))\b", clause_txt))
-                        if has_spatial:
-                            metric_mismatch = True
-                        elif seat_kind_est in ("hole_vertical", "hex_pocket"):
-                            tgt_mm = float(FIXTURE_SEATS_LOCAL.get(seat_sid_est, {}).get("part_size_mm", 55.0))
-                            err_cur = abs(c.est_size_m * 1000.0 - tgt_mm)
-                            err_best = abs(best_m.est_size_m * 1000.0 - tgt_mm)
-                            if (err_cur - err_best) >= 14.0 and abs(c.est_size_m - best_m.est_size_m) * 1000.0 >= 14.0:
-                                metric_mismatch = True
-
-            if c is None or mk in used or _kind_conflict(c, want_kind) or metric_mismatch:
-                alts = [x for x in analysis.candidates if x.mark_id not in used and x.mark_id != mk]
-                if want_kind:
-                    alts = [x for x in alts if not _kind_conflict(x, want_kind)]
-                    exact = [x for x in alts if _candidate_geom_kind(x) == want_kind]
-                    alts = exact or alts
-                if alts:
-                    best, _ = self._pick_best_candidate_for_seat(alts, seat_sid_est, seat_kind_est, clause_txt)
-                    why_r = "3D metric/spatial" if metric_mismatch else f"match '{want_kind}'"
-                    print(f"[local_vlm] remapped step mark [{mk}] -> [{best.mark_id}] ({why_r})", flush=True)
-                    st["part_mark"] = best.mark_id
-                elif mk in used or c is None:
-                    print(f"[local_vlm] dropped step reusing mark [{mk}]", flush=True)
-                    continue
-            used.add(st["part_mark"])
-            out.append(st)
-        return out
+        messages: list[dict[str, Any]],
+        images: list[Image.Image],
+        max_new: int,
+    ) -> str:
+        text_in = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(
+            text=[text_in],
+            images=images,
+            padding=True,
+            return_tensors="pt",
+        ).to(self.model.device)
+        with torch.inference_mode():
+            out_ids = self.model.generate(**inputs, max_new_tokens=max_new, do_sample=False)
+        gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
+        raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return raw_text
 
     def _query_neural_vlm(
         self,
@@ -757,42 +698,105 @@ class LocalVLMReasoner:
         analysis: SceneAnalysis,
         instruction: str,
     ) -> list[dict[str, Any]] | None:
-        if not self.is_neural_vlm or self.model is None or self.processor is None:
+        if not self.is_neural_vlm:
             return None
         if "right" not in cur_imgs or "right" not in goal_imgs or not analysis.candidates:
             return None
 
-        clauses = _split_instruction_clauses(instruction)
-        messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction, clauses)
-        n_steps = max(len(analysis.candidates), len(clauses), 1)
-        max_new = min(640, 128 + 72 * n_steps)
+        max_new = min(640, 128 + 112 * max(len(analysis.candidates), 1))
         try:
-            text_in = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            inputs = self.processor(
-                text=[text_in],
-                images=images,
-                padding=True,
-                return_tensors="pt",
-            ).to(self.model.device)
-            with torch.inference_mode():
-                out_ids = self.model.generate(**inputs, max_new_tokens=max_new, do_sample=False)
-            gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
-            raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            parsed = _extract_json_object(raw_text)
-            if parsed:
-                steps_clean = self._clean_vlm_steps(parsed, analysis, len(clauses))
-                steps_clean = self._reconcile_vlm_steps(steps_clean, analysis, clauses, instruction.lower())
-                if steps_clean:
-                    print(f"[local_vlm] semantic plan={steps_clean} (clauses={clauses})", flush=True)
-                    return steps_clean
-            print(f"[local_vlm] unusable VLM reply: {raw_text[:240]!r}", flush=True)
+            repair_rounds = max(0, int(os.environ.get("RC_VLM_REPAIR_ROUNDS", "2")))
+        except ValueError:
+            repair_rounds = 2
+
+        try:
+            messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction)
+            for attempt in range(repair_rounds + 1):
+                raw_text = self._generate(messages, images, max_new)
+                parsed = _extract_json_object(raw_text)
+                sub_instructions = parsed.get("sub_instructions", []) if parsed else []
+                if not isinstance(sub_instructions, list) or not sub_instructions or not all(
+                    isinstance(text, str) and text.strip() for text in sub_instructions
+                ):
+                    sub_instructions = []
+                    steps = []
+                else:
+                    steps = self._clean_vlm_steps(parsed, analysis, len(sub_instructions))
+                problems = _validate_vlm_steps(steps, analysis, len(sub_instructions))
+                if not problems:
+                    break
+                if attempt == repair_rounds:
+                    print(f"[local_vlm] unusable VLM reply: {'; '.join(problems)}", flush=True)
+                    return None
+                print(f"[local_vlm] repair round {attempt + 1}: {'; '.join(problems)}", flush=True)
+                messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
+                repair_prompt = (
+                    "Your plan has these problems:\n"
+                    + "\n".join(f"- {problem}" for problem in problems)
+                    + "\nLook at the images again and return the full corrected JSON."
+                )
+                messages.append({"role": "user", "content": [{"type": "text", "text": repair_prompt}]})
         except Exception as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             print(f"[local_vlm] neural VLM step skipped ({exc}); using geometric composer", flush=True)
-        return None
+            return None
+
+        steps = _order_vlm_steps_by_clause(steps)
+        verify_enabled = os.environ.get("RC_VLM_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+        if verify_enabled:
+            try:
+                messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
+                plan_lines = []
+                for step_number, step in enumerate(steps, start=1):
+                    clause = step.get("clause", 0)
+                    sub_instruction = (
+                        sub_instructions[clause - 1]
+                        if isinstance(clause, int) and 1 <= clause <= len(sub_instructions)
+                        else "unmapped sub-instruction"
+                    )
+                    destination = step.get("goal_seat") or step.get("target_type")
+                    plan_lines.append(
+                        f"Step {step_number} ({sub_instruction}): move mark [{step['part_mark']}] "
+                        f"({step['kind']}) to {destination}, pose {step['goal_pose']}"
+                    )
+                verification_prompt = (
+                    "Here is your plan:\n"
+                    + "\n".join(plan_lines)
+                    + "\nCheck every step against the instruction and the GOAL images: right part, right destination, "
+                    "right order, nothing missing, nothing extra. Return the same JSON if it is correct, otherwise "
+                    "the corrected JSON."
+                )
+                messages.append({"role": "user", "content": [{"type": "text", "text": verification_prompt}]})
+                verified_text = self._generate(messages, images, max_new)
+                verified = _extract_json_object(verified_text)
+                verified_sub_instructions = verified.get("sub_instructions", []) if verified else []
+                if not isinstance(verified_sub_instructions, list) or not verified_sub_instructions or not all(
+                    isinstance(text, str) and text.strip() for text in verified_sub_instructions
+                ):
+                    verified_sub_instructions = []
+                    verified_steps = []
+                else:
+                    verified_steps = self._clean_vlm_steps(verified, analysis, len(verified_sub_instructions))
+                verify_problems = _validate_vlm_steps(
+                    verified_steps,
+                    analysis,
+                    len(verified_sub_instructions),
+                )
+                if verify_problems:
+                    print("[local_vlm] verify: unchanged", flush=True)
+                else:
+                    verified_steps = _order_vlm_steps_by_clause(verified_steps)
+                    if verified_steps == steps:
+                        print("[local_vlm] verify: unchanged", flush=True)
+                    else:
+                        steps = verified_steps
+                        print("[local_vlm] verify: changed", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[local_vlm] verify: unchanged ({exc})", flush=True)
+
+        print(f"[local_vlm] semantic plan={steps}", flush=True)
+        return steps
 
     def _resolve_cv_seat_for_target_type(
         self,
@@ -803,6 +807,7 @@ class LocalVLMReasoner:
         instruction_low: str,
         pref_seat: str | None = None,
         reserved_seats: frozenset[str] = frozenset(),
+        strict_target_type: bool = False,
     ) -> tuple[str, np.ndarray, str]:
         """Map semantic `target_type` to the EXACT 3D CV-verified seat without duplicating same-kind seats.
 
@@ -826,6 +831,11 @@ class LocalVLMReasoner:
                 wob = next((e for e in analysis.goal_seats if e.kind == "washer_on_bolt"), None)
                 if wob is not None:
                     return wob.seat_id, wob.world_pos.copy(), "washer_on_bolt"
+                standing = [
+                    c for c in analysis.candidates if c.is_tall and _candidate_geom_kind(c) == "bolt"
+                ]
+                if len(standing) == 1:
+                    return "table_target", standing[0].pos_world.copy(), "washer_on_bolt"
             return "tray", seat_world_pos(fx, fy, fyaw, "tray"), "tray"
         else:
             cv_kind = "tray"
@@ -845,6 +855,11 @@ class LocalVLMReasoner:
             and FIXTURE_SEATS_LOCAL[pref_seat]["kind"] == cv_kind
             and (out_kind == "tray" or (pref_seat, out_kind) not in used_seat_pairs)
         )
+        if strict_target_type and cv_kind in ("hole_vertical", "hex_pocket") and pref_ok:
+            hit = next((e for e in matches if e.seat_id == pref_seat), None)
+            if hit is not None:
+                return hit.seat_id, hit.world_pos.copy(), out_kind
+            return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if matches:
             if pref_ok:
                 hit = next((e for e in matches if e.seat_id == pref_seat), None)
@@ -880,7 +895,7 @@ class LocalVLMReasoner:
         # 'washer_on_bolt' filled!), snap to the strongest unused CV-verified filled seat!
         used_sids = {s for s, _ in used_seat_pairs}
         alt_cv = [e for e in analysis.goal_seats if e.score >= 1.2 and e.seat_id not in used_sids]
-        if alt_cv and not (
+        if not strict_target_type and alt_cv and not (
             (cv_kind == "hole_vertical" and any(w in instruction_low for w in ("hole", "bore")))
             or (cv_kind == "hex_pocket" and any(w in instruction_low for w in ("pocket", "hex")))
             or (cv_kind == "tray" and "tray" in instruction_low)
@@ -894,17 +909,31 @@ class LocalVLMReasoner:
         if pref_ok and cv_kind in ("hole_vertical", "hex_pocket"):
             return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if cv_kind == "hole_vertical":
-            if size_hint == "large" or ("m30" in instruction_low and ("bore_m30", out_kind) not in used_seat_pairs):
+            explicit_size = size_hint in ("small", "medium", "large")
+            if (
+                not explicit_size
+                and re.search(r"\bm30\b", instruction_low)
+                and ("bore_m30", out_kind) not in used_seat_pairs
+            ):
                 order = ("bore_m30", "bore_m24", "bore_m16")
-            elif size_hint == "medium" or "m24" in instruction_low:
+            elif not explicit_size and re.search(r"\bm24\b", instruction_low):
+                order = ("bore_m24", "bore_m16", "bore_m30")
+            elif size_hint == "large":
+                order = ("bore_m30", "bore_m24", "bore_m16")
+            elif size_hint == "medium":
                 order = ("bore_m24", "bore_m16", "bore_m30")
             else:
                 order = ("bore_m16", "bore_m24", "bore_m30")
             sid = next((s for s in order if (s, out_kind) not in used_seat_pairs), order[0])
         elif cv_kind == "hex_pocket":
-            if size_hint == "large" or "m36" in instruction_low:
+            explicit_size = size_hint in ("small", "medium", "large")
+            if not explicit_size and re.search(r"\bm36\b", instruction_low):
                 order = ("hex_m36", "hex_m30", "hex_m24")
-            elif size_hint == "small" or "m24" in instruction_low:
+            elif not explicit_size and re.search(r"\bm24\b", instruction_low):
+                order = ("hex_m24", "hex_m30", "hex_m36")
+            elif size_hint == "large":
+                order = ("hex_m36", "hex_m30", "hex_m24")
+            elif size_hint == "small":
                 order = ("hex_m24", "hex_m30", "hex_m36")
             else:
                 order = ("hex_m30", "hex_m24", "hex_m36")
@@ -1038,6 +1067,7 @@ class LocalVLMReasoner:
         instruction: str,
     ) -> list[PlannedPlacement]:
         """Compose an ordered list of verified `(part -> seat)` placements for ANY known or unknown task."""
+        self.last_plan_source = "composer"
         fx, fy, fyaw = analysis.fixture_pose
         inst_low = instruction.lower()
         wants_standing = _wants_standing_bolt_goal(instruction)
@@ -1088,180 +1118,49 @@ class LocalVLMReasoner:
 
         # 2. Try local offline Qwen3-VL semantic + ordering plan, grounded STRICTLY to 3D multi-view CV seats!
         vlm_steps = self._query_neural_vlm(cur_imgs, goal_imgs, analysis, instruction)
-        cand_by_mark = {c.mark_id: c for c in analysis.candidates}
-        inst_seats = _detect_instruction_seat_order(instruction)
-        # Zeus LONE_MARK (572327e): if instruction asks for BOTH bolt and nut, and ONLY ONE compact part
-        # (`aspect < 1.45, not is_tall`) was detected, it's the nut — never send a compact nut into a bore!
-        if (
-            vlm_steps
-            and len(analysis.candidates) == 1
-            and (not analysis.candidates[0].is_tall)
-            and analysis.candidates[0].aspect < 1.45
-            and re.search(r"\b(?:bolt|screw)s?\b", inst_low)
-            and re.search(r"\bnuts?\b", inst_low)
-            and any(k == "hex_pocket" for _, k in inst_seats)
-        ):
-            for st in vlm_steps:
-                if st.get("target_type") == "bore":
-                    st["kind"] = "nut"
-                    st["target_type"] = "hex_pocket"
-                    st["goal_seat"] = None
-                    print("[local_vlm] lone_mark: redirected single compact mark bore -> hex_pocket", flush=True)
         if vlm_steps:
-            used_marks: set[int] = set()
             used_seat_pairs: set[tuple[str, str]] = set()
             vlm_seats = [SHORT_TO_SEAT.get(st.get("goal_seat") or "") for st in vlm_steps]
             for si, step in enumerate(vlm_steps):
                 mk = step["part_mark"]
-                if mk in used_marks or mk not in cand_by_mark:
-                    continue
-                c = cand_by_mark[mk]
+                c = next(candidate for candidate in analysis.candidates if candidate.mark_id == mk)
                 ttype = step["target_type"]
-                if wants_wob and ttype in ("table", "tray"):
-                    ttype = "washer_on_bolt"
+                size_hint = step.get("size", "any")
+                if size_hint not in ("small", "medium", "large"):
+                    size_hint = _seat_label_size(step.get("goal_seat") or "") or "any"
                 sid, spos, out_kind = self._resolve_cv_seat_for_target_type(
                     ttype,
-                    step.get("size", "any"),
+                    size_hint,
                     analysis,
                     used_seat_pairs,
-                    inst_low,
+                    "",
                     pref_seat=vlm_seats[si],
                     reserved_seats=frozenset(
                         x for j, x in enumerate(vlm_seats)
                         if x and j != si and vlm_steps[j]["target_type"] == step["target_type"]
                     ),
+                    strict_target_type=True,
                 )
-                used_marks.add(mk)
                 used_seat_pairs.add((sid, out_kind))
-                est_k = step["kind"] if step["kind"] in ("bolt", "nut", "washer") else c.est_kind
-                if out_kind in ("washer_on_hole", "washer_on_bolt"):
-                    est_k = "washer"
-                gpose = (
-                    "standing"
-                    if (
-                        out_kind == "tray"
-                        and est_k == "bolt"
-                        and (step.get("goal_pose") == "standing" or wants_standing)
-                    )
-                    else "default"
-                )
                 placements.append(
                     PlannedPlacement(
                         mark_id=mk,
                         pick_pos=c.pos_world.copy(),
                         is_tall=c.is_tall,
-                        est_kind=est_k,
+                        est_kind=step["kind"],
                         seat_id=sid,
                         seat_pos=spos,
                         seat_kind=out_kind,
                         fixture_yaw=fyaw,
                         from_seat_id=c.from_seat_id,
-                        goal_pose=gpose,
+                        goal_pose=step["goal_pose"],
                     )
                 )
-            # Ensure VLM never drops a required seat when instruction or 3D CV clearly shows an uncovered filled seat!
-            covered_pairs = {(p.seat_id, p.seat_kind) for p in placements if not p.is_blocker_clear}
-            rem_cands = [c for c in analysis.candidates if c.mark_id not in used_marks]
-            for isid, ikind in inst_seats:
-                if not rem_cands:
-                    break
-                # Check if this specific seat (or enough seats of this kind) is already covered
-                if ikind == "washer_on_bolt":
-                    if any(pk == "washer_on_bolt" for _, pk in covered_pairs):
-                        continue
-                    tbl = next((e for e in analysis.goal_seats if e.seat_id == "table_target" or e.kind == "washer_on_bolt"), None)
-                    if tbl is None:
-                        continue
-                    sid, spos = tbl.seat_id, tbl.world_pos.copy()
-                elif ikind == "washer_on_hole":
-                    if any(pk == "washer_on_hole" for _, pk in covered_pairs):
-                        continue
-                    cv_match = next((e for e in analysis.goal_seats if e.kind == "hole_vertical"), None)
-                    sid = cv_match.seat_id if cv_match is not None else isid
-                    spos = cv_match.world_pos.copy() if cv_match is not None else seat_world_pos(fx, fy, fyaw, sid)
-                else:
-                    # Need one distinct seat per requested `(isid, ikind)`
-                    want_count = sum(1 for _, k in inst_seats if k == ikind)
-                    have_count = sum(1 for _, k in covered_pairs if k == ikind)
-                    if have_count >= want_count:
-                        continue
-                    cv_unused = [
-                        e for e in analysis.goal_seats
-                        if e.kind == ikind and e.seat_id != "table_target" and (e.seat_id, ikind) not in covered_pairs
-                    ]
-                    if cv_unused:
-                        if isid in ("bore_m16", "hex_m24"):
-                            cv_match = min(cv_unused, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
-                        elif isid in ("bore_m30", "hex_m36"):
-                            cv_match = max(cv_unused, key=lambda e: FIXTURE_SEATS_LOCAL[e.seat_id]["part_size_mm"])
-                        else:
-                            cv_match = cv_unused[0]
-                        sid, spos = cv_match.seat_id, cv_match.world_pos.copy()
-                    else:
-                        sid = isid
-                        spos = seat_world_pos(fx, fy, fyaw, sid)
-                best_c, ek = self._pick_best_candidate_for_seat(rem_cands, sid, ikind, inst_low)
-                rem_cands.remove(best_c)
-                used_marks.add(best_c.mark_id)
-                used_seat_pairs.add((sid, ikind))
-                covered_pairs.add((sid, ikind))
-                gpose = "standing" if (ikind == "tray" and wants_standing) else "default"
-                placements.append(
-                    PlannedPlacement(
-                        mark_id=best_c.mark_id,
-                        pick_pos=best_c.pos_world.copy(),
-                        is_tall=best_c.is_tall,
-                        est_kind=ek,
-                        seat_id=sid,
-                        seat_pos=spos,
-                        seat_kind=ikind,
-                        fixture_yaw=fyaw,
-                        from_seat_id=best_c.from_seat_id,
-                        goal_pose=gpose,
-                    )
-                )
-                print(f"[local_vlm] CV completeness added missing {ek}->{sid} ({ikind}) from mark [{best_c.mark_id}]", flush=True)
-
-            # Add high-confidence 3D CV filled seats missed by VLM when instruction is vague (`not inst_seats`)
-            # OR explicitly multi-part/plural ("both nuts", "each bolt", "two washers", "holes", "pockets")!
-            wants_multi_seats = bool(re.search(r"\b(?:both|each|two|three|all|every|holes|bores|pockets|bolts|nuts|washers)\b", inst_low))
-            if (not inst_seats) or wants_multi_seats:
-                allowed_kinds = {k for _, k in inst_seats} if inst_seats else None
-                for ev in analysis.goal_seats:
-                    if not rem_cands:
-                        break
-                    ev_out_kind = ev.kind if ev.kind == "washer_on_bolt" else ("tray" if ev.seat_id == "table_target" else ev.kind)
-                    if allowed_kinds and ev_out_kind not in allowed_kinds and not (ev_out_kind == "hole_vertical" and "washer_on_hole" in allowed_kinds):
-                        continue
-                    if ev_out_kind == "hole_vertical" and allowed_kinds == {"washer_on_hole"}:
-                        ev_out_kind = "washer_on_hole"
-                    if ev.score >= 1.5 and (ev.seat_id, ev_out_kind) not in covered_pairs:
-                        if ev.seat_id == "table_target" and ev_out_kind != "washer_on_bolt" and covered_pairs:
-                            continue
-                        chosen, ek = self._pick_best_candidate_for_seat(rem_cands, ev.seat_id, ev_out_kind, inst_low)
-                        rem_cands.remove(chosen)
-                        used_marks.add(chosen.mark_id)
-                        covered_pairs.add((ev.seat_id, ev_out_kind))
-                        gpose = "standing" if (ev_out_kind == "tray" and wants_standing) else "default"
-                        placements.append(
-                            PlannedPlacement(
-                                mark_id=chosen.mark_id,
-                                pick_pos=chosen.pos_world.copy(),
-                                is_tall=chosen.is_tall,
-                                est_kind=ek,
-                                seat_id=ev.seat_id,
-                                seat_pos=ev.world_pos.copy(),
-                                seat_kind=ev_out_kind,
-                                fixture_yaw=fyaw,
-                                from_seat_id=chosen.from_seat_id,
-                                goal_pose=gpose,
-                            )
-                        )
-                        print(f"[local_vlm] CV novel-seat guard added {ek}->{ev.seat_id} ({ev_out_kind}) from mark [{chosen.mark_id}]", flush=True)
-            if placements:
-                return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
+            self.last_plan_source = "vlm"
+            return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
 
         # 3. Deterministic multi-view geometric goal-seat + instruction composer (works offline & on unknown tasks!)
+        inst_seats = _detect_instruction_seat_order(instruction)
         cv_fixture_ev = [e for e in analysis.goal_seats if e.seat_id in FIXTURE_SEATS_LOCAL]
         cv_custom = next((e for e in analysis.goal_seats if e.seat_id == "table_target"), None)
         selected_pairs: list[tuple[str, str]] = []
@@ -1362,4 +1261,5 @@ class LocalVLMReasoner:
                     goal_pose=gpose,
                 )
             )
+        self.last_plan_source = "composer"
         return self._assign_tray_packing_slots(placements, fx, fy, fyaw)

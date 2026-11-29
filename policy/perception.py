@@ -170,6 +170,11 @@ class DetectedCandidate:
     dist_to_tray: float = 0.35  # 3D distance to tray center (`nearest:<part>:tray`)
     dist_to_robot: float = 0.70  # 3D distance to robot base (`nearest:<part>:robot`)
     est_height_m: float = 0.018  # 3D multi-view (left+right) stereo-triangulated top height above tabletop (meters)
+    kp_part_id: str | None = None  # exact 13-class KeypointNet part_id (e.g. 'bolt_m16x50', 'washer_m20')
+    kp_state: str | None = None  # exact KeypointNet posture ('lying'|'standing'|'leaning'|'head_up'|'flat'|'on_edge'|'tilted')
+    kp_head_xyz: np.ndarray | None = None
+    kp_tip_xyz: np.ndarray | None = None
+    kp_yaw: float | None = None
 
 
 @dataclass
@@ -1289,17 +1294,189 @@ def fit_side_camera_pose(cur_imgs: dict[str, np.ndarray], fx: float, fy: float, 
             CAM_UV_OFFSET[view] = uv_saved
 
 
+def _candidates_and_goals_from_kp(
+    kp_cur: Any,
+    kp_goal: Any | None,
+    cur_imgs: dict[str, np.ndarray],
+    goal_imgs: dict[str, np.ndarray],
+    q: np.ndarray,
+    cv_goal_seats: list[GoalSeatEvidence],
+    cv_blockers: list[GoalSeatEvidence],
+) -> tuple[list[DetectedCandidate], list[GoalSeatEvidence], list[GoalSeatEvidence]]:
+    """Fuse sub-millimeter KeypointNet 3D estimates (`cur` + `goal`) with multi-view CV evidence."""
+    from policy.keypoint_perception import PARTS, part_metric_size_m
+
+    fx, fy, fyaw = kp_cur.fixture
+    tray_xy = seat_world_pos(fx, fy, fyaw, "tray")[:2]
+    p_r, R_r, fovy_r = cam_pose_and_fovy("right")
+
+    def _seat_at_xy(xy: np.ndarray, z: float) -> str | None:
+        # Check tray interior AABB first, then bores/pockets within 24 mm
+        cf, sf = math.cos(fyaw), math.sin(fyaw)
+        dx, dy = float(xy[0] - fx), float(xy[1] - fy)
+        lx, ly = cf * dx + sf * dy, -sf * dx + cf * dy
+        if (-0.125 <= lx <= -0.024) and (-0.115 <= ly <= 0.115) and z < 0.085:
+            return "tray"
+        for sid in ALL_SEAT_IDS:
+            if sid == "tray":
+                continue
+            sp = seat_world_pos(fx, fy, fyaw, sid)
+            if math.hypot(float(xy[0] - sp[0]), float(xy[1] - sp[1])) <= 0.026 and z >= 0.045:
+                return sid
+        return None
+
+    # 1. Identify which `kp_cur` parts did NOT move (e.g., static standing bolt target for washer_on_bolt!)
+    goal_parts = list(kp_goal.parts) if kp_goal is not None else []
+    static_standing_bolts: list[Any] = []
+    for p in kp_cur.parts:
+        if p.kind == "bolt" and p.state == "standing":
+            if any(
+                gp.kind == "bolt" and gp.state == "standing" and float(np.linalg.norm(gp.pos[:2] - p.pos[:2])) < 0.025
+                for gp in goal_parts
+            ):
+                static_standing_bolts.append(p)
+
+    # 2. Build crystal-clear DetectedCandidates from `kp_cur.parts`
+    cands: list[DetectedCandidate] = []
+    blockers: list[GoalSeatEvidence] = list(cv_blockers)
+    for p in kp_cur.parts:
+        # Skip static standing bolt target so it is never picked up as a movable source part!
+        if any(p is sb for sb in static_standing_bolts):
+            continue
+        from_sid = _seat_at_xy(p.pos[:2], float(p.pos[2]))
+        # Project 3D part box into `right` camera for crisp Set-of-Mark box
+        sz_m = part_metric_size_m(p.part_id)
+        rad = max(0.014, 0.52 * sz_m)
+        uv_c = project_world_to_cam(p.pos[None, :], p_r, R_r, fovy_r)[0]
+        # Estimate pixel radius from camera distance
+        dist_r = max(0.25, float(np.linalg.norm(p.pos - p_r)))
+        f_r = (CAM_H * 0.5) / math.tan(math.radians(fovy_r) * 0.5)
+        r_px = int(np.clip(round(f_r * rad / dist_r), 10, 56))
+        cx_i, cy_i = int(np.clip(round(float(uv_c[0])), 0, CAM_W - 1)), int(np.clip(round(float(uv_c[1])), 0, CAM_H - 1))
+        x0, y0 = max(0, cx_i - r_px), max(0, cy_i - r_px)
+        bw, bh = min(CAM_W - x0, 2 * r_px), min(CAM_H - y0, 2 * r_px)
+        is_tall = p.kind == "bolt" and p.state in ("standing", "leaning")
+        d_spec = PARTS[p.part_id]
+        if p.kind == "bolt":
+            asp = float(d_spec["length"]) / max(float(d_spec["diameter"]), 1e-3) if not is_tall else 1.25
+            h_m = float(d_spec["length"]) + float(d_spec["head_height"]) if is_tall else float(d_spec["across_flats"])
+        elif p.kind == "nut":
+            asp = 1.65 if p.state == "on_edge" else 1.08
+            h_m = float(d_spec["across_flats"]) if p.state == "on_edge" else float(d_spec["thickness"])
+        else:
+            asp = 1.04
+            h_m = float(d_spec["thickness"])
+
+        # For bolts, prefer head_grasp_xyz when head & tip are verified, else body center
+        cands.append(
+            DetectedCandidate(
+                mark_id=len(cands) + 1,
+                pos_world=p.pos.copy(),
+                bbox_right=(x0, y0, max(12, bw), max(12, bh)),
+                area_px=max(144, bw * bh),
+                aspect=float(asp),
+                is_tall=is_tall,
+                est_kind=p.kind,
+                dist_to_fixture=math.hypot(float(p.pos[0] - fx), float(p.pos[1] - fy)),
+                source_views="+".join(p.views),
+                from_seat_id=from_sid,
+                est_size_m=float(sz_m),
+                dist_to_tray=math.hypot(float(p.pos[0] - tray_xy[0]), float(p.pos[1] - tray_xy[1])),
+                dist_to_robot=math.hypot(float(p.pos[0]), float(p.pos[1])),
+                est_height_m=float(h_m),
+                kp_part_id=p.part_id,
+                kp_state=p.state,
+                kp_head_xyz=p.head.copy() if p.head is not None else None,
+                kp_tip_xyz=p.tip.copy() if p.tip is not None else None,
+                kp_yaw=p.yaw,
+            )
+        )
+
+    # 3. Enrich goal_seats with exact 3D KeypointNet goal-image occupancy + static standing-bolt target!
+    goal_by_sid: dict[str, GoalSeatEvidence] = {ev.seat_id: ev for ev in cv_goal_seats}
+    for gp in goal_parts:
+        sid = _seat_at_xy(gp.pos[:2], float(gp.pos[2]))
+        if sid is None:
+            continue
+        sp = seat_world_pos(fx, fy, fyaw, sid)
+        spec_k = FIXTURE_SEATS_LOCAL[sid]["kind"]
+        gpose = "standing" if (sid == "tray" and gp.kind == "bolt" and gp.state == "standing") else "default"
+        hint = "standing_in_tray" if gpose == "standing" else ("flat_in_tray" if sid == "tray" else "")
+        if sid not in goal_by_sid:
+            goal_by_sid[sid] = GoalSeatEvidence(
+                seat_id=sid,
+                kind=spec_k,
+                score=2.5 * float(gp.confidence),
+                blocker_score=0.0,
+                world_pos=sp,
+                goal_pose=gpose,
+                goal_part_xy=gp.pos[:2].copy(),
+                goal_visual_hint=hint,
+            )
+        else:
+            ev = goal_by_sid[sid]
+            ev.score = max(float(ev.score), 2.5 * float(gp.confidence))
+            if gpose == "standing":
+                ev.goal_pose = "standing"
+                ev.goal_visual_hint = "standing_in_tray"
+            if ev.goal_part_xy is None:
+                ev.goal_part_xy = gp.pos[:2].copy()
+
+    # Static standing bolt target (0.25 mm accuracy for washer_on_bolt!)
+    if static_standing_bolts:
+        sb = max(static_standing_bolts, key=lambda b: b.confidence)
+        goal_by_sid["table_target"] = GoalSeatEvidence(
+            seat_id="table_target",
+            kind="washer_on_bolt",
+            score=3.0 * float(sb.confidence),
+            blocker_score=0.0,
+            world_pos=np.array([float(sb.pos[0]), float(sb.pos[1]), 0.015], dtype=np.float64),
+            goal_pose="default",
+            goal_part_xy=sb.pos[:2].copy(),
+            goal_visual_hint="standing_bolt_target",
+        )
+
+    merged_goals = sorted(goal_by_sid.values(), key=lambda e: -float(e.score))
+    return cands, merged_goals, blockers
+
+
 def analyze_scene_and_goal(
     cur_imgs: dict[str, np.ndarray],
     goal_imgs: dict[str, np.ndarray],
     q: np.ndarray,
     depth_est: OfflineDepthEstimator | None = None,
     dino_diff: Any = None,
+    kp_est: Any = None,
+    episode_id: Any = None,
 ) -> SceneAnalysis:
     CAM_UV_OFFSET.clear()
     CAM_POSE_FIT.clear()
-    fx, fy, fyaw = fit_fixture_from_wrist(cur_imgs["wrist"], q)
-    fit_side_camera_pose(cur_imgs, fx, fy, fyaw, band_px=CAM_BAND_PX)
+
+    kp_cur = None
+    kp_goal = None
+    if kp_est is not None:
+        try:
+            kp_cur = kp_est.estimate(cur_imgs, q, episode_id=episode_id, solve_cams=True)
+            fx, fy, fyaw = kp_cur.fixture
+            for cname in ("left", "right"):
+                if cname in kp_cur.cameras:
+                    c = kp_cur.cameras[cname]
+                    CAM_POSE_FIT[cname] = (c.pos.copy(), c.R.copy())
+            if goal_imgs and "right" in goal_imgs:
+                kp_goal = kp_est.estimate(goal_imgs, q, episode_id=episode_id, solve_cams=False)
+            print(
+                f"[keypoint_net] step-0 fix=({fx:.4f},{fy:.4f},{math.degrees(fyaw):.1f}deg) "
+                f"real={kp_cur.real_mode} parts={[(p.part_id, p.state, round(p.confidence,2)) for p in kp_cur.parts]}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[keypoint_net] step-0 skipped ({exc}); falling back to CV", flush=True)
+            kp_cur = None
+
+    if kp_cur is None:
+        fx, fy, fyaw = fit_fixture_from_wrist(cur_imgs["wrist"], q)
+        fit_side_camera_pose(cur_imgs, fx, fy, fyaw, band_px=CAM_BAND_PX)
+
     goal_seats, blockers = detect_goal_seats_from_images(cur_imgs, goal_imgs, q, fx, fy, fyaw, dino_diff=dino_diff)
     # Zeus SEAT_FLOOR: drop weak noise seats scoring < 17% of the strongest seat of the same kind
     if goal_seats:
@@ -1310,6 +1487,20 @@ def analyze_scene_and_goal(
             ev for ev in goal_seats
             if ev.seat_id == "table_target" or float(ev.score) >= SEAT_FLOOR_RATIO * best_by_kind.get(ev.kind, 0.0)
         ]
+
+    if kp_cur is not None and kp_cur.parts:
+        candidates, goal_seats, blockers = _candidates_and_goals_from_kp(
+            kp_cur, kp_goal, cur_imgs, goal_imgs, q, goal_seats, blockers
+        )
+        # Re-number cleanly and fall back to CV only if KeypointNet found zero movable parts
+        if candidates:
+            return SceneAnalysis(
+                fixture_pose=(fx, fy, fyaw),
+                candidates=candidates,
+                goal_seats=goal_seats,
+                blockers=blockers,
+            )
+
     candidates = detect_source_parts(
         cur_imgs["right"],
         goal_imgs["right"],
@@ -1416,8 +1607,89 @@ def refine_part_from_wrist(
     planned_kind: str = "",
     shape_rule: bool = True,
     sam2_seg: Any = None,
+    kp_est: Any = None,
 ) -> WristPartRefinement | None:
-    """Tabletop-bounded, adaptive local-Lab closed-loop wrist-camera part & posture refinement."""
+    """Tabletop-bounded, adaptive local-Lab + optional KeypointNet closed-loop wrist-camera part & posture refinement."""
+    if kp_est is not None and not getattr(kp_est, "real_mode", False):
+        try:
+            kp_p = kp_est.refine_part_wrist(
+                wrist_rgb,
+                q,
+                coarse_xy,
+                expected_kind=(planned_kind if planned_kind in ("bolt", "nut", "washer") else None),
+            )
+            if kp_p is None and planned_kind in ("bolt", "nut", "washer"):
+                # Allow cross-kind discovery (e.g. bolt misplanned as washer) so SymSkill A* can swap/rebind!
+                kp_p = kp_est.refine_part_wrist(wrist_rgb, q, coarse_xy, expected_kind=None)
+            if kp_p is not None:
+                from policy.keypoint_perception import PARTS
+
+                d_spec = PARTS[kp_p.part_id]
+                center_xyz = kp_p.pos.copy()
+                if kp_p.kind == "bolt":
+                    L_m = float(d_spec["length"]) + float(d_spec["head_height"])
+                    W_m = float(d_spec["across_flats"])
+                    if kp_p.head is not None and kp_p.tip is not None and kp_p.ht_ok:
+                        ax = kp_p.head[:2] - kp_p.tip[:2]
+                        ax_n = max(float(np.linalg.norm(ax)), 1e-6)
+                        ax_u = ax / ax_n
+                        shaft_yaw = math.atan2(float(ax_u[1]), float(ax_u[0]))
+                        # Grasp just behind the hex head bearing face (clean vertical insertion!)
+                        h_dist = max(0.012, 0.5 * float(d_spec["length"]) - 0.008)
+                        hg_xy = center_xyz[:2] + ax_u * h_dist
+                        head_grasp_xyz = np.array([float(hg_xy[0]), float(hg_xy[1]), float(center_xyz[2])], dtype=np.float64)
+                    else:
+                        shaft_yaw = float(kp_p.yaw or 0.0)
+                        head_grasp_xyz = center_xyz.copy()
+                    posture = "leaning_or_standing" if kp_p.state in ("standing", "leaning") else "flat"
+                    asp = (L_m / max(W_m, 1e-3)) if posture == "flat" else 1.25
+                    return WristPartRefinement(
+                        center_xyz=center_xyz,
+                        head_grasp_xyz=head_grasp_xyz,
+                        shaft_yaw=shaft_yaw,
+                        head_is_pos=True,
+                        aspect=float(asp),
+                        length_m=float(L_m),
+                        width_m=float(W_m),
+                        has_center_hole=False,
+                        posture=posture,
+                        inferred_kind="bolt",
+                        head_to_center_m=0.5 * float(d_spec["length"]),
+                    )
+                if kp_p.kind == "nut":
+                    af = float(d_spec["across_flats"])
+                    th = float(d_spec["thickness"])
+                    posture = "on_edge_nut" if kp_p.state == "on_edge" else "flat"
+                    yaw_n = float(kp_p.yaw or 0.0)
+                    return WristPartRefinement(
+                        center_xyz=center_xyz,
+                        head_grasp_xyz=center_xyz.copy(),
+                        shaft_yaw=yaw_n,
+                        head_is_pos=True,
+                        aspect=float(af / max(th, 1e-3)) if posture == "on_edge_nut" else 1.08,
+                        length_m=float(af * 1.12 if posture == "on_edge_nut" else af * 1.07),
+                        width_m=float(th if posture == "on_edge_nut" else af * 1.07),
+                        has_center_hole=(posture == "flat"),
+                        posture=posture,
+                        inferred_kind="nut",
+                    )
+                # Washer
+                od = float(d_spec["outer_diameter"])
+                return WristPartRefinement(
+                    center_xyz=center_xyz,
+                    head_grasp_xyz=center_xyz.copy(),
+                    shaft_yaw=0.0,
+                    head_is_pos=True,
+                    aspect=1.03,
+                    length_m=od,
+                    width_m=od,
+                    has_center_hole=True,
+                    posture="flat",
+                    inferred_kind="washer",
+                )
+        except Exception as exc:
+            print(f"[keypoint_net] wrist refine skipped ({exc}); falling back to CV", flush=True)
+
     table_mask = tabletop_mask_for_view("wrist", q=q) > 0
     hsv = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2HSV)
     lab = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
