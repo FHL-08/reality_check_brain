@@ -1523,7 +1523,7 @@ class LocalVLMReasoner:
             ref_agrees = bool(ref_valid and self._plan_sig(steps) == self._plan_sig(ref_steps))
             need_verify = (
                 False
-                if (verify_mode.strip().lower() in ("referee", "auto") and ref_agrees and attempt == 0)
+                if (verify_mode.strip().lower() in ("referee", "auto") and ref_agrees and not ref_has_neg and attempt == 0)
                 else self._should_verify_plan(
                     "1" if verify_mode.strip().lower() == "referee" else verify_mode,
                     steps,
