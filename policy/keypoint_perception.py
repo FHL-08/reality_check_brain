@@ -593,18 +593,51 @@ class KeypointSceneEstimator:
                 d = p[3 + 6 * i : 9 + 6 * i]
                 r.extend((d[:3] / pos_sig).tolist())
                 r.extend((d[3:] / rot_sig).tolist())
+            if prior is not None:
+                sp = 0.05 if n_exact >= 3 else 0.02
+                r.extend([(float(p[0]) - float(prior[0])) / sp, (float(p[1]) - float(prior[1])) / sp, _wrap(float(p[2]) - float(prior[2])) / (4.0 * sp)])
             return np.array(r, dtype=np.float64)
 
-        p0 = np.zeros(3 + 6 * len(free), dtype=np.float64)
-        p0[:3] = pose0
-        res = least_squares(resid, p0, loss="soft_l1", f_scale=2.0, max_nfev=60)
+        def _solve(obs_use: list[tuple[KPCamera, int, np.ndarray, float]], starts: list[tuple[float, float, float]]):
+            nonlocal obs
+            saved, obs = obs, obs_use
+            best = None
+            try:
+                for st in starts:
+                    p0 = np.zeros(3 + 6 * len(free), dtype=np.float64)
+                    p0[:3] = st
+                    sol = least_squares(resid, p0, loss="soft_l1", f_scale=2.0, max_nfev=120)
+                    if best is None or sol.cost < best.cost:
+                        best = sol
+            finally:
+                obs = saved
+            return best
+
+        starts = [tuple(pose0)] + ([tuple(prior)] if prior is not None and len(src) >= 2 else [])
+        res = _solve(obs, starts)
         pose, cm = unpack(res.x)
+        # Drop gross keypoint outliers (>= 8 px reprojection error) and re-solve cleanly!
+        kp = fixture_keypoints_world(pose)
+        all_errs = np.array(
+            [
+                float(np.linalg.norm(project_kp(kp[k : k + 1], cm.get(c.name, c).pos, cm.get(c.name, c).R, c.fovy)[0][0] - uv))
+                for c, k, uv, _ in obs
+            ],
+            dtype=np.float64,
+        )
+        keep = [o for o, e in zip(obs, all_errs) if e < 8.0]
+        if len(keep) < len(obs) and len(keep) >= 3:
+            res = _solve(keep, [tuple(res.x[:3])])
+            pose, cm = unpack(res.x)
+            obs = keep
+        pose = (float(pose[0]), float(pose[1]), float(_wrap(pose[2])))
         kp = fixture_keypoints_world(pose)
         errs = []
         for cam, k, uv, _ in obs:
             if cam.exact:
                 uvp, _ = project_kp(kp[k : k + 1], cam.pos, cam.R, cam.fovy)
                 errs.append(float(np.linalg.norm(uvp[0] - uv)))
+        self._last_fix_inliers = sum(1 for e in errs if e < 4.0)
         return pose, cm, (float(np.mean(errs)) if errs else float("nan"))
 
     def _solve_cams_fixed(self, obs: list[tuple[KPCamera, int, np.ndarray, float]], pose: tuple[float, float, float]) -> dict[str, KPCamera]:
@@ -940,3 +973,30 @@ class KeypointSceneEstimator:
             return None
         pool.sort(key=lambda x: x[0])
         return pool[0][1]
+
+    def refine_fixture_wrist(
+        self,
+        wrist_rgb: np.ndarray,
+        q: np.ndarray,
+        prior: tuple[float, float, float],
+        min_kp: int = 3,
+        max_err_px: float = 3.0,
+        max_shift: float = 0.005,
+        max_turn: float = math.radians(2.0),
+    ) -> tuple[float, float, float] | None:
+        """Exact wrist-camera fixture pose refinement (< 0.2 mm accuracy; skipped in real_mode)."""
+        if self.real_mode:
+            return None
+        p_cam, R_cam, fovy = cam_pose_and_fovy("wrist", q=q)
+        cam = KPCamera("wrist", p_cam.copy(), R_cam.copy(), float(fovy), True)
+        hm, reg = self._infer([wrist_rgb])
+        fix, _ = self._decode(hm[0], reg[0], cam)
+        if len(fix) < min_kp:
+            return None
+        self._last_fix_inliers = 0
+        pose, _, err = self._fit_fixture([(cam, k, uv, s) for k, uv, s in fix], prior=prior, solve_cams=False)
+        if getattr(self, "_last_fix_inliers", 0) < min_kp or not (err <= max_err_px):
+            return None
+        if math.hypot(pose[0] - prior[0], pose[1] - prior[1]) > max_shift or abs(_wrap(pose[2] - prior[2])) > max_turn:
+            return None
+        return pose

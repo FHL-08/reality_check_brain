@@ -40,7 +40,6 @@ from policy.kinematics_safety import (
     set_speed_caps,
     ur12e_fk_world,
 )
-from policy.foundation_vision import OfflineDINOv2Diff, OfflineSAM2Segmenter
 from policy.keypoint_perception import PARTS as KP_PARTS, KeypointSceneEstimator, part_metric_size_m
 from policy.local_vlm import (
     LocalVLMReasoner,
@@ -50,7 +49,6 @@ from policy.local_vlm import (
 )
 from policy.perception import (
     DetectedCandidate,
-    OfflineDepthEstimator,
     SceneAnalysis,
     analyze_scene_and_goal,
     decode_rgb,
@@ -129,36 +127,6 @@ def _apply_standing_pose_policy(
         if (not allow_standing) or placement.seat_kind != "tray":
             placement.goal_pose = "default"
     return plan
-
-
-class ActDeadline:
-    """Response-time guard: runs `/act` in a worker thread with a soft deadline, holding current gripper if slow."""
-
-    def __init__(self, seconds: float = 12.0) -> None:
-        from concurrent.futures import ThreadPoolExecutor
-
-        self.seconds = seconds
-        self.pool = ThreadPoolExecutor(max_workers=1)
-        self.busy: Any = None
-        self.grip: float = 1.0
-
-    def call(self, fn: Any, obs: dict[str, Any]) -> dict[str, Any]:
-        from concurrent.futures import TimeoutError as Late
-
-        hold = {"type": "joint_delta", "values": [0.0] * 6, "gripper": self.grip}
-        if self.busy is not None and not self.busy.done():
-            return hold
-        fut = self.pool.submit(fn, obs)
-        try:
-            out = fut.result(timeout=self.seconds)
-        except Late:
-            self.busy = fut
-            print(f"[policy] /act passed {self.seconds:g} s at step {obs.get('step')}; holding grip={self.grip:.2f}", flush=True)
-            return hold
-        acts = out.get("actions") or [out]
-        if acts and "gripper" in acts[-1]:
-            self.grip = float(acts[-1]["gripper"])
-        return out
 
 
 def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
@@ -412,30 +380,21 @@ class _BlindZoneScanExecutor:
 
 
 class RealityCheckPolicy(Policy):
-    """Full offline local VLM + DepthAnythingV2 + multi-view CV + SymSkill LPV-DS/A* + VPP-VC safety policy."""
+    """Full offline local Qwen3-VL + KeypointNet + SymSkill LPV-DS/A* + VPP-VC safety policy."""
 
     def __init__(self) -> None:
         self.safety = SafetyController()
         self.vlm = LocalVLMReasoner()
-        self.depth = OfflineDepthEstimator()
-        self.dino = OfflineDINOv2Diff()
-        self.sam2 = OfflineSAM2Segmenter()
         self.kp_est: KeypointSceneEstimator | None = None
         self.symskill = SymSkillLibraryRuntime()
         self._episodes: dict[str, Any] = {}
         self._last_grip: float = 1.0
-        self._deadline: ActDeadline | None = None
 
     def load(self) -> None:
-        """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-8B + KeypointNet + DepthAnythingV2."""
+        """Load offline SCA/ECA viability + SymSkill LPV-DS + Qwen3-VL-8B + KeypointNet."""
         wdir = resolve_weights_dir()
         self.safety.load(wdir)
         self.kp_est = KeypointSceneEstimator.load(wdir)
-        self.depth.load(wdir)
-        if os.environ.get("RC_ENABLE_DINOV2", "0").strip().lower() in ("1", "true", "yes"):
-            self.dino.load(wdir)
-        if os.environ.get("RC_ENABLE_SAM2", "0").strip().lower() in ("1", "true", "yes"):
-            self.sam2.load(wdir)
         self.vlm.load(wdir)
         self.symskill.load(wdir)
         if not self.symskill.available:
@@ -459,7 +418,6 @@ class RealityCheckPolicy(Policy):
             analysis,
             plan,
             self.symskill,
-            sam2_seg=self.sam2,
             kp_est=self.kp_est,
             instruction=inst_str,
         )
@@ -476,8 +434,6 @@ class RealityCheckPolicy(Policy):
                 cur_imgs,
                 goal_imgs,
                 q0,
-                depth_est=self.depth,
-                dino_diff=self.dino,
                 kp_est=self.kp_est,
                 episode_id=ep_id,
             )

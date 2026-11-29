@@ -26,7 +26,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-import torch
 from PIL import Image
 from scipy.optimize import minimize
 
@@ -87,53 +86,6 @@ _TABLE_POLY_WORLD = np.array(
 def decode_rgb(b64_jpeg: str) -> np.ndarray:
     img = Image.open(io.BytesIO(base64.b64decode(b64_jpeg))).convert("RGB")
     return np.asarray(img, dtype=np.uint8)
-
-
-class OfflineDepthEstimator:
-    """Optional offline Depth-Anything-V2-Small (`Apache-2.0`, ~99 MB) loaded from `/weights/depth_anything/`."""
-
-    def __init__(self) -> None:
-        self.model: Any = None
-        self.processor: Any = None
-        self.available: bool = False
-
-    def load(self, weights_dir: Path | None = None) -> None:
-        wdir = weights_dir or resolve_weights_dir()
-        cand = next((wdir / s for s in ("depth_anything", "depth_anything_v2") if (wdir / s / "config.json").is_file()), None)
-        if cand is None:
-            return
-        try:
-            t0 = time.perf_counter()
-            from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-
-            self.processor = AutoImageProcessor.from_pretrained(str(cand), local_files_only=True)
-            self.model = AutoModelForDepthEstimation.from_pretrained(str(cand), local_files_only=True)
-            if torch.cuda.is_available():
-                self.model = self.model.to("cuda")
-            self.model.eval()
-            self.available = True
-            print(f"[perception] loaded offline DepthAnythingV2 from {cand} in {time.perf_counter() - t0:.2f}s", flush=True)
-        except Exception as exc:
-            print(f"[perception] DepthAnythingV2 skipped ({exc}); using calibrated multi-view ray geometry", flush=True)
-
-    def predict_relative_depth(self, rgb: np.ndarray) -> np.ndarray | None:
-        """Return normalized `(H, W)` inverse depth map (higher = closer to camera), or `None` if unavailable."""
-        if not self.available or self.model is None or self.processor is None:
-            return None
-        try:
-            pil = Image.fromarray(rgb, mode="RGB")
-            inputs = self.processor(images=pil, return_tensors="pt")
-            if torch.cuda.is_available():
-                inputs = {k: v.to("cuda") for k, v in inputs.items()}
-            with torch.inference_mode():
-                out = self.model(**inputs).predicted_depth
-            d = torch.nn.functional.interpolate(
-                out.unsqueeze(1), size=(rgb.shape[0], rgb.shape[1]), mode="bicubic", align_corners=False
-            ).squeeze().detach().cpu().numpy().astype(np.float32)
-            lo, hi = float(np.percentile(d, 2)), float(np.percentile(d, 98))
-            return np.clip((d - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-        except Exception:
-            return None
 
 
 def tabletop_mask_for_view(view: str, q: np.ndarray | None = None, w: int = CAM_W, h: int = CAM_H) -> np.ndarray:
@@ -334,43 +286,16 @@ def detect_goal_seats_from_images(
     fx: float,
     fy: float,
     fyaw: float,
-    dino_diff: Any = None,
 ) -> tuple[list[GoalSeatEvidence], list[GoalSeatEvidence]]:
-    """Detect exact target seats & blockers strictly from multi-view static cameras (`right` + `left` + static `wrist`),
-    optionally fused with shadow-invariant DINOv2-Large patch cosine diff (`dino_diff`)."""
+    """Detect exact target seats & blockers strictly from multi-view static cameras (`right` + `left` + static `wrist`)."""
     cur_r, goal_r = cur_imgs["right"], goal_imgs["right"]
     has_left = "left" in cur_imgs and "left" in goal_imgs
     has_wrist = "wrist" in cur_imgs and "wrist" in goal_imgs
 
-    # Single batched GPU DINOv2-Large semantic change pass (~12 ms) across all available cameras!
-    dm_r: np.ndarray | None = None
-    dm_l: np.ndarray | None = None
-    dm_w: np.ndarray | None = None
-    if dino_diff is not None and getattr(dino_diff, "available", False):
-        pairs: list[tuple[np.ndarray, np.ndarray]] = [(cur_r, goal_r)]
-        keys: list[str] = ["right"]
-        if has_left:
-            pairs.append((cur_imgs["left"], goal_imgs["left"]))
-            keys.append("left")
-        if has_wrist:
-            pairs.append((cur_imgs["wrist"], goal_imgs["wrist"]))
-            keys.append("wrist")
-        maps = dino_diff.semantic_diff_maps(pairs)
-        for k, mp in zip(keys, maps):
-            if k == "right":
-                dm_r = mp
-            elif k == "left":
-                dm_l = mp
-            elif k == "wrist":
-                dm_w = mp
-
     de_r = _lab_delta_e(goal_r, cur_r)
     hsv_cr = cv2.cvtColor(cur_r, cv2.COLOR_RGB2HSV)
     hsv_gr = cv2.cvtColor(goal_r, cv2.COLOR_RGB2HSV)
-    if dm_r is not None:
-        chg_r = (((de_r > 18.0) & (dm_r > 0.14)) | ((dm_r > 0.30) & (de_r > 10.0))) & (~_is_cyan_mask(hsv_gr))
-    else:
-        chg_r = (de_r > 18.0) & (~_is_cyan_mask(hsv_gr))
+    chg_r = (de_r > 18.0) & (~_is_cyan_mask(hsv_gr))
 
     chg_l: np.ndarray | None = None
     hsv_cl: np.ndarray | None = None
@@ -380,10 +305,7 @@ def detect_goal_seats_from_images(
         de_l = _lab_delta_e(goal_l, cur_l)
         hsv_cl = cv2.cvtColor(cur_l, cv2.COLOR_RGB2HSV)
         hsv_gl = cv2.cvtColor(goal_l, cv2.COLOR_RGB2HSV)
-        if dm_l is not None:
-            chg_l = (((de_l > 18.0) & (dm_l > 0.14)) | ((dm_l > 0.30) & (de_l > 10.0))) & (~_is_cyan_mask(hsv_gl))
-        else:
-            chg_l = (de_l > 18.0) & (~_is_cyan_mask(hsv_gl))
+        chg_l = (de_l > 18.0) & (~_is_cyan_mask(hsv_gl))
 
     # Fuse `goal.wrist` automatically when captured from the same arm pose (`mean_diff < 10.0`)
     wrist_static = False
@@ -394,10 +316,7 @@ def detect_goal_seats_from_images(
             wrist_static = True
             hsv_cw = cv2.cvtColor(cur_imgs["wrist"], cv2.COLOR_RGB2HSV)
             hsv_gw = cv2.cvtColor(goal_imgs["wrist"], cv2.COLOR_RGB2HSV)
-            if dm_w is not None:
-                dw_hit = ((dw > 22) & (dm_w > 0.14)) | ((dm_w > 0.28) & (dw > 12))
-            else:
-                dw_hit = dw > 22
+            dw_hit = dw > 22
             dest_mask_w = (dw_hit & (~_is_cyan_mask(hsv_gw)) & _part_pixel_mask(hsv_gw, v_min=72) & (~_part_pixel_mask(hsv_cw, v_min=72))).astype(np.uint8) * 255
             dest_mask_w[230:, :] = 0
 
@@ -800,7 +719,6 @@ def detect_source_parts(
     fyaw: float,
     cur_left: np.ndarray | None = None,
     goal_left: np.ndarray | None = None,
-    depth_est: OfflineDepthEstimator | None = None,
     robot_q: np.ndarray | None = None,
     exclude_fixture_3d: bool = False,
 ) -> list[DetectedCandidate]:
@@ -822,9 +740,6 @@ def detect_source_parts(
     pick_mask_r[:95, :] = 0
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     pick_mask_r = cv2.morphologyEx(pick_mask_r, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-
-    # Optional DepthAnythingV2 relative height map on right view for leaning/standing detection
-    depth_r = depth_est.predict_relative_depth(cur_right) if (depth_est is not None and depth_est.available) else None
 
     # Left-camera foreground change map for 3D multi-view ghost rejection, low-angle physical height, & out-of-right-FOV parts!
     # Tuple: (pl_z015, area_l, asp_l, sz_l, h_est_l)
@@ -908,10 +823,6 @@ def detect_source_parts(
                 est_height_m = float(nearest_lh[4])
 
         depth_tall = False
-        if depth_r is not None and dist_fix < 0.24 and h_box >= 22 and h_box > int(1.10 * w_box):
-            d_top = float(np.median(depth_r[max(0, y0) : min(CAM_H, y0 + max(4, h_box // 4)), x0 : x0 + w_box]))
-            d_bot = float(np.median(depth_r[max(0, y0 + (3 * h_box) // 4) : min(CAM_H, y0 + h_box), x0 : x0 + w_box]))
-            depth_tall = (d_top - d_bot) > 0.075
         is_tall = (
             ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22))
             or (depth_tall and (w_box >= 14))
@@ -1462,8 +1373,6 @@ def analyze_scene_and_goal(
     cur_imgs: dict[str, np.ndarray],
     goal_imgs: dict[str, np.ndarray],
     q: np.ndarray,
-    depth_est: OfflineDepthEstimator | None = None,
-    dino_diff: Any = None,
     kp_est: Any = None,
     episode_id: Any = None,
 ) -> SceneAnalysis:
@@ -1495,7 +1404,7 @@ def analyze_scene_and_goal(
         fx, fy, fyaw = fit_fixture_from_wrist(cur_imgs["wrist"], q)
         fit_side_camera_pose(cur_imgs, fx, fy, fyaw, band_px=CAM_BAND_PX)
 
-    goal_seats, blockers = detect_goal_seats_from_images(cur_imgs, goal_imgs, q, fx, fy, fyaw, dino_diff=dino_diff)
+    goal_seats, blockers = detect_goal_seats_from_images(cur_imgs, goal_imgs, q, fx, fy, fyaw)
     # Zeus SEAT_FLOOR: drop weak noise seats scoring < 17% of the strongest seat of the same kind
     if goal_seats:
         best_by_kind: dict[str, float] = {}
@@ -1530,7 +1439,6 @@ def analyze_scene_and_goal(
         fyaw,
         cur_left=cur_imgs.get("left"),
         goal_left=goal_imgs.get("left"),
-        depth_est=depth_est,
         robot_q=q,
     )
     return SceneAnalysis(
@@ -1628,7 +1536,6 @@ def refine_part_from_wrist(
     allow_small_part: bool = False,
     planned_kind: str = "",
     shape_rule: bool = True,
-    sam2_seg: Any = None,
     kp_est: Any = None,
 ) -> WristPartRefinement | None:
     """Tabletop-bounded, adaptive local-Lab + optional KeypointNet closed-loop wrist-camera part & posture refinement."""
@@ -1817,72 +1724,16 @@ def refine_part_from_wrist(
                 best = b_item
                 break
 
-    # SAM 2.1 Large precision segmentation for compact washers & nuts ONLY:
-    # Eliminates wood-grain streak welding & boosts nut/washer centering precision (`b2 Q=0.39->0.99`, `a1 Q=0.68->0.80`),
-    # while NEVER letting a single point prompt split a 2-piece lying bolt (hex head vs threaded shank)!
-    sam_mask_bool: np.ndarray | None = None
-    if (
-        sam2_seg is not None
-        and getattr(sam2_seg, "available", False)
-        and (not was_tall_hint)
-        and planned_kind in ("washer", "nut")
-    ):
-        seed_uv: tuple[float, float] | None = None
-        if best is not None:
-            seed_uv = (float(best["u"]), float(best["v"]))
-        else:
-            # Find brightest non-cyan foreground pixel inside 45 px of projected coarse_xy as SAM 2.1 seed!
-            local_fg = valid_tbl & is_part_adaptive & (r2 <= 45**2)
-            if int(local_fg.sum()) >= 12:
-                ys_s, xs_s = np.nonzero(local_fg)
-                vals_s = hsv[ys_s, xs_s, 2]
-                top_i = int(np.argmax(vals_s))
-                seed_uv = (float(xs_s[top_i]), float(ys_s[top_i]))
-        if seed_uv is not None:
-            neg_uvs: list[tuple[float, float]] = []
-            for du, dv in ((-56, 0), (56, 0), (0, -56), (0, 56)):
-                nu, nv = int(round(seed_uv[0] + du)), int(round(seed_uv[1] + dv))
-                if 16 <= nu < CAM_W - 16 and 16 <= nv < 260 and valid_tbl[nv, nu] and not is_part_adaptive[nv, nu]:
-                    neg_uvs.append((float(nu), float(nv)))
-            sam_u8 = sam2_seg.segment_part_at_point(
-                wrist_rgb, seed_uv, neg_uvs, valid_tbl, min_area=min_area, max_area=6500
-            )
-            if sam_u8 is not None:
-                ys_m, xs_m = np.nonzero(sam_u8 > 0)
-                if len(xs_m) >= min_area:
-                    mu, mv = float(xs_m.mean()), float(ys_m.mean())
-                    pt_m_arr = batch_pixels_to_plane_z(np.array([mu]), np.array([mv]), p_cam, R_cam, fovy, expected_z)
-                    pt_m = pt_m_arr[0] if len(pt_m_arr) else None
-                    if pt_m is not None and math.hypot(float(pt_m[0] - coarse_xy[0]), float(pt_m[1] - coarse_xy[1])) < 0.13:
-                        step_m = max(1, len(xs_m) // 180)
-                        pts_m = batch_pixels_to_plane_z(xs_m[::step_m], ys_m[::step_m], p_cam, R_cam, fovy, expected_z)[:, :2]
-                        asp_m = 1.0
-                        if len(pts_m) >= 12:
-                            ev_m = np.linalg.eigvalsh(np.cov(pts_m.T))
-                            asp_m = math.sqrt(max(float(ev_m[1]), 1e-8) / max(float(ev_m[0]), 1e-8))
-                        if (not shape_rule) or refine_shape_ok(asp_m, planned_kind):
-                            sam_mask_bool = sam_u8 > 0
-                            bw_m = int(xs_m.max() - xs_m.min() + 1)
-                            bh_m = int(ys_m.max() - ys_m.min() + 1)
-                            best = {
-                                "lbl": -1,
-                                "pt": pt_m,
-                                "area": int(len(xs_m)),
-                                "u": int(round(mu)),
-                                "v": int(round(mv)),
-                                "min_dim": min(bw_m, bh_m),
-                            }
-
     if best is None:
         return None
 
-    # Check dark center hole on the UN-CLOSED `grey_open` mask (NOT SAM 2.1's filled object mask, which closes holes!)
+    # Check dark center hole on the UN-CLOSED `grey_open` mask
     cu, cv_i = best["u"], best["v"]
     pr = max(2, min(5, int(round(0.16 * best["min_dim"]))))
     patch_raw = grey_open[max(0, cv_i - pr) : min(CAM_H, cv_i + pr + 1), max(0, cu - pr) : min(CAM_W, cu + pr + 1)] > 0
     has_center_hole = bool(patch_raw.size > 0 and float(patch_raw.mean()) < 0.45)
 
-    part_mask_bool = sam_mask_bool if sam_mask_bool is not None else (labels == best["lbl"])
+    part_mask_bool = labels == best["lbl"]
     ys, xs = np.nonzero(part_mask_bool)
     step_s = max(1, len(xs) // 450)
     arr = batch_pixels_to_plane_z(xs[::step_s], ys[::step_s], p_cam, R_cam, fovy, expected_z)[:, :2]
