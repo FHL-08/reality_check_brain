@@ -80,6 +80,17 @@ def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
 
 
+def _nearest_press_yaw(cur_R: np.ndarray) -> float:
+    """Choose shortest feasible downward press yaw in {0, pi} (identical closed-jaw symmetry; cuts 180->90 deg)."""
+    best_y = 0.0
+    best_ang = 1e9
+    for y in (0.0, math.pi):
+        ang = float(np.linalg.norm(log_so3(cur_R.T @ R_down_with_yaw(y))))
+        if ang < best_ang:
+            best_ang, best_y = ang, y
+    return best_y
+
+
 def _nut_across_flats(pb: "PartBelief") -> float:
     """Exact hex nut across-flats height (m) when standing on edge (NEVER thickness!)."""
     if pb.kp_part_id:
@@ -554,10 +565,19 @@ def plan_ordered_stages(
     goal_stages: list[frozenset[Atom]],
     grounded_ops: list[GroundedOp],
 ) -> list[GroundedOp]:
-    """Plan chronologically ordered goal stages `[G_1, G_2, ...]` via sequential A* search."""
+    """Plan chronologically ordered goal stages `[G_1, G_2, ...]` via sequential A* search.
+
+    Distinguishes three per-stage outcomes:
+      1) Already satisfied (`stage_goal <= cur_state`): no operators needed, advance to next stage.
+      2) Executable (`plan_astar_stage` returns a valid path): append operators and advance `cur_state`.
+      3) Blocked (`plan_astar_stage` returns None even after FitsSeat relaxation): STOP at the first
+         blocked prerequisite so a later stage is NEVER emitted while an earlier stage is unsolved!
+    """
     cur_state = init_state
     full_plan: list[GroundedOp] = []
     for stage_goal in goal_stages:
+        if stage_goal.issubset(cur_state):
+            continue
         res = plan_astar_stage(cur_state, stage_goal, grounded_ops)
         if res is None:
             # Relax `FitsSeat` size guard if a stage is temporarily unsolvable with noisy step-0 estimate
@@ -567,9 +587,11 @@ def plan_ordered_stages(
                 if len(g) == 3 and g[0] in ("InSeat", "FlushInSeat")
             )
             res = plan_astar_stage(relaxed_state, stage_goal, grounded_ops)
-        if res is not None:
-            step_ops, cur_state = res
-            full_plan.extend(step_ops)
+        if res is None:
+            # Blocked prerequisite: stop immediately instead of skipping ahead to later stages!
+            break
+        step_ops, cur_state = res
+        full_plan.extend(step_ops)
     return full_plan
 
 
@@ -693,8 +715,8 @@ class SymSkillEpisodeExecutor:
         self.imp_phase: int = 0       # 0=axis-1 ramp, 1=open+rotate-90+descend, 2=axis-2 ramp, 3=locked settle
         self.imp_phase_steps: int = 0
         self.imp_open_g: float = 0.58
-        self.nut_c6_yaw: float | None = None
-        self.nut_c6_for_op: int = -1
+        self.press_yaw: float | None = None
+        self.press_yaw_for_op: int = -1
 
         self._init_belief_and_goals(analysis, initial_placements)
         self._replan_from_current_stage()
@@ -1236,6 +1258,23 @@ class SymSkillEpisodeExecutor:
                 if live_c is not None and all(math.hypot(float(live_c.pos_world[0] - ox[0]), float(live_c.pos_world[1] - ox[1])) > 0.045 for ox in other_xy):
                     live_pos = live_c.pos_world.copy()
             if live_pos is not None:
+                prev_stage_idx = self.goal_stage_idx
+                prev_pos = pb.pos.copy()
+                prev_posture = pb.posture
+                prev_refined = pb.refined
+                prev_refined_twice = pb.refined_twice
+                prev_refine_looks = pb.refine_looks
+                prev_sigma = pb.attempt_sigma
+                prev_occ = sb.occupied_by
+                prev_press = sb.needs_head_press_by
+                prev_has_w = sb.has_washer
+                prev_w_th = sb.washer_thickness_m
+                prev_holding = self.holding
+                prev_thin = self.thin_hold_grip
+                prev_resample = self.resample_offset.copy()
+                prev_plan = self.plan
+                prev_op_idx = self.op_idx
+
                 pb.pos = live_pos
                 pb.posture = "flat"
                 pb.refined = False
@@ -1255,7 +1294,26 @@ class SymSkillEpisodeExecutor:
                 self.resample_offset = np.array([rad_e * math.cos(ang_e), rad_e * math.sin(ang_e), 0.0])
                 print(f"[symskill] persistent 2-view critic saw {sid} unmatched & {pid} at {pb.pos[:2].round(3)} -> replanning A*!", flush=True)
                 self._replan_from_current_stage()
-                return True
+                if self.op_idx < len(self.plan):
+                    return True
+                # Recovery replanning produced 0 executable operators -> restore state and stay safely idle (no IndexError!)
+                print(f"[symskill] recovery replan for {pid} -> {sid} produced 0 operators; keeping safe idle state", flush=True)
+                self.goal_stage_idx = prev_stage_idx
+                pb.pos = prev_pos
+                pb.posture = prev_posture
+                pb.refined = prev_refined
+                pb.refined_twice = prev_refined_twice
+                pb.refine_looks = prev_refine_looks
+                pb.attempt_sigma = prev_sigma
+                sb.occupied_by = prev_occ
+                sb.needs_head_press_by = prev_press
+                sb.has_washer = prev_has_w
+                sb.washer_thickness_m = prev_w_th
+                self.holding = prev_holding
+                self.thin_hold_grip = prev_thin
+                self.resample_offset = prev_resample
+                self.plan = prev_plan
+                self.op_idx = prev_op_idx
         self.goal_stage_idx = len(self.goal_stages)
         return False
 
@@ -1552,7 +1610,11 @@ class SymSkillEpisodeExecutor:
             # closed-pad extension): drives hex corners evenly into the 45-deg self-centering chamfer for ~0 deg tilt!
             z_press_rel = head_h - head_sink + w_th - 0.0025 + 0.0055
             att_off[2] += (z_press_rel - 0.0200)
-            return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
+            if self.press_yaw_for_op != self.op_idx or self.press_yaw is None:
+                _, cur_R_p, _ = ur12e_fk_world(self.q_target, tcp_z=PAD_PINCH_Z)
+                self.press_yaw = _nearest_press_yaw(cur_R_p)
+                self.press_yaw_for_op = self.op_idx
+            return ref_p, ref_R, R_down_with_yaw(self.press_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
             # Keep wrist inside open tabletop: flip approach_yaw to +pi/2 whenever tray sits on the +Y half!
             side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.03 else (-math.pi * 0.5)
@@ -1577,29 +1639,12 @@ class SymSkillEpisodeExecutor:
             att_off[2] += 0.008
             return ref_p, ref_R, R_tray_lay_bolt(fyaw, ref_p, tilt_deg=26.0), att_off, side_yaw
         if sname == "SeatNutPocket":
-            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492),
-            # plus exact C6 (60-deg) shortest-rotation hex symmetry relative to current wrist yaw!
+            # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
             r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
             if r_norm > 1e-4:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
                 att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
-            if self.nut_c6_for_op != self.op_idx or self.nut_c6_yaw is None:
-                _, cur_R_n, _ = ur12e_fk_world(self.q_target, tcp_z=PAD_PINCH_Z)
-                cur_yaw = math.atan2(float(cur_R_n[1, 0]), float(cur_R_n[0, 0]))
-                base_y = fyaw + math.pi * 0.5
-                best_y = base_y
-                best_d = 1e9
-                # Use C2 bore-clearing hex symmetry (k in {0, 3}: fyaw +/- pi/2) so opening jaws ALWAYS point
-                # perpendicular to the fixture's bore-to-pocket line (never brushing an adjacent seated bolt!)
-                # while still eliminating >90 deg wrist rotations!
-                for k in (0, 3):
-                    cy = base_y + k * (math.pi / 3.0)
-                    diff = abs(((cy - cur_yaw + math.pi) % (2.0 * math.pi)) - math.pi)
-                    if diff < best_d:
-                        best_d, best_y = diff, cy
-                self.nut_c6_yaw = best_y
-                self.nut_c6_for_op = self.op_idx
-            return ref_p, ref_R, R_down_with_yaw(self.nut_c6_yaw), att_off, side_yaw
+            return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
         if sname == "PlaceFlatBoltInTray":
             # Dedicated learned `place_flat_bolt_tray` LPV-DS (attractor z_rel=+12mm learned in safetensors!):
             # keep long bolts centered (`|ly| <= 14 mm`) with C2-wrapped tray yaw so both head & tip stay well inside the lip!
@@ -1668,7 +1713,12 @@ class SymSkillEpisodeExecutor:
         if self.op_idx >= len(self.plan):
             self.idle_settle_ticks += 1
             # Persistent 2-view goal-image critic: continuously audits every 8 ticks across the full horizon!
-            if self.idle_settle_ticks >= 8 and (self.idle_settle_ticks % 8 == 0) and self._run_post_plan_audit(obs):
+            if (
+                self.idle_settle_ticks >= 8
+                and (self.idle_settle_ticks % 8 == 0)
+                and self._run_post_plan_audit(obs)
+                and self.op_idx < len(self.plan)
+            ):
                 self.idle_settle_ticks = 0
                 # Fall through immediately into the newly planned recovery operator!
             else:
@@ -1917,8 +1967,8 @@ class SymSkillEpisodeExecutor:
 
                         d_n = PARTS.get(pb.kp_part_id)
                         if d_n is not None and d_n["kind"] == "nut":
-                            # Exact upper-face centroid height removes wrist-camera +110 mm Y parallax bias (~0.8-1.0 mm)!
-                            exp_z = 0.72 * float(d_n["thickness"])
+                            # True mid-height centroid for CV fallback removes wrist-camera Y parallax bias!
+                            exp_z = 0.50 * float(d_n["thickness"])
                     allow_small = (pb.kind == "washer") or (pb.est_size_mm < 42.0) or (sname == "PickWasher")
                     planned_k = "washer" if (pb.kind == "washer" or sname == "PickWasher") else ("nut" if (pb.kind == "nut" or sname in ("PickFlatNutC6", "PickOnEdgeNut")) else "bolt")
                     ref_kw = dict(
@@ -1932,7 +1982,9 @@ class SymSkillEpisodeExecutor:
                     ref = refine_part_from_wrist(w_rgb, q_meas, pb.pos[:2], **ref_kw)
                     repicks = self.retries_per_stage.get(self.goal_stage_idx, 0) + self.grasp_misses_per_stage.get(self.goal_stage_idx, 0)
                     if ref is None and nearest_blob_fallback(planned_k, pb.refine_looks, repicks):
-                        ref = refine_part_from_wrist(w_rgb, q_meas, pb.pos[:2], shape_rule=False, **ref_kw)
+                        # KeypointNet already ran once on this exact frame and returned None (independent of shape_rule):
+                        # skip redundant KeypointNet re-inference during relaxed CV blob selection!
+                        ref = refine_part_from_wrist(w_rgb, q_meas, pb.pos[:2], shape_rule=False, **{**ref_kw, "kp_est": None})
                     if ref is None and pb.refine_looks < 2:
                         pb.refine_looks += 1  # look again 4 steps lower (up to 3 looks)
                     elif ref is None:
@@ -2158,8 +2210,7 @@ class SymSkillEpisodeExecutor:
             # Compliant full-C6 (+/-31.5 deg) hex-alignment yaw sweep on SeatNutPocket whenever physical contact stalls above rim!
             if sname == "SeatNutPocket" and (lyap_jammed or (lyap_settled and self.sub_steps > 22)) and float(tcp_meas[2]) > z_goal_w + 0.005:
                 dither_yaw = 0.55 * math.sin(0.42 * float(self.sub_steps))
-                base_c6 = self.nut_c6_yaw if self.nut_c6_yaw is not None else (self.fixture_pose[2] + math.pi * 0.5)
-                goal_R_eval = R_down_with_yaw(base_c6 + dither_yaw)
+                goal_R_eval = R_down_with_yaw(self.fixture_pose[2] + math.pi * 0.5 + dither_yaw)
 
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
                 tcp_pos, tcp_R, ref_p, ref_R,
@@ -2499,7 +2550,7 @@ class SymSkillEpisodeExecutor:
                         done_retract = False
                     else:
                         target_p = np.array([ref_p[0], ref_p[1], 0.27], dtype=np.float64)
-                        target_R = R_down_with_yaw(0.0)
+                        target_R = R_down_with_yaw(_nearest_press_yaw(goal_R))
                         gripper = 1.0
                         done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
                 elif sname == "InsertBoltBore":
@@ -2514,7 +2565,7 @@ class SymSkillEpisodeExecutor:
                         done_retract = False
                     else:
                         target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.095], dtype=np.float64)
-                        target_R = R_down_with_yaw(0.0)
+                        target_R = R_down_with_yaw(_nearest_press_yaw(goal_R))
                         gripper = 0.0
                         done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.072) or self.sub_steps > 24
                 elif self.sub_steps < 18:
@@ -2529,7 +2580,7 @@ class SymSkillEpisodeExecutor:
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
             elif sname == "PressBoltHeadFlush":
                 target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
-                target_R = R_down_with_yaw(0.0)
+                target_R = R_down_with_yaw(self.press_yaw if self.press_yaw is not None else 0.0)
                 gripper = 1.0
                 done_retract = float(tcp_pos[2]) >= 0.175 or self.sub_steps > 16
             elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):

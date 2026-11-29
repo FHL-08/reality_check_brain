@@ -51,10 +51,10 @@ MAX_ELBOW_SPEED_MPS = 0.42
 
 
 def set_speed_caps(fast_approach: bool) -> None:
-    """Switch speed caps per step: crisp free-space air transit (<= 0.49 m/s flange keeps real peak <= 0.51 m/s under 0.60 m/s SafetyBox stop), gentle precision caps near contact."""
+    """Switch speed caps per step: crisp free-space air transit (<= 0.52 m/s flange keeps real peak comfortably under 0.60 m/s SafetyBox stop), gentle precision caps near contact."""
     global MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS
     MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS = (
-        (0.049, 0.49, 0.70, 0.70) if fast_approach else (0.044, 0.29, 0.42, 0.42)
+        (0.049, 0.52, 0.70, 0.70) if fast_approach else (0.044, 0.29, 0.42, 0.42)
     )
 # SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22-35 mm safety margin:
 # real stops: bottom >= -0.20, left <= +0.45, right >= -0.60, back >= -0.50, front <= +0.95
@@ -498,6 +498,36 @@ def intersect_plane_z(origin: np.ndarray, ray: np.ndarray, z_plane: float) -> np
     if t <= 0.0:
         return None
     return origin + t * ray
+
+
+def batch_pixels_to_plane_z(
+    us: np.ndarray,
+    vs: np.ndarray,
+    p_cam: np.ndarray,
+    R_cam: np.ndarray,
+    fovy_deg: float,
+    z_plane: float,
+    w: int = CAM_W,
+    h: int = CAM_H,
+) -> np.ndarray:
+    """Vectorized ray-plane intersection matching `cam_ray_world` + `intersect_plane_z` to float64 precision."""
+    us_f = np.asarray(us, dtype=np.float64)
+    vs_f = np.asarray(vs, dtype=np.float64)
+    if us_f.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    fy = (h / 2.0) / math.tan(math.radians(fovy_deg) / 2.0)
+    cx, cy = w / 2.0, h / 2.0
+    d_cam = np.stack([(us_f - cx) / fy, (cy - vs_f) / fy, np.full_like(us_f, -1.0)], axis=1)
+    d_cam /= (np.linalg.norm(d_cam, axis=1, keepdims=True) + 1e-12)
+    rays = d_cam @ R_cam.T
+    rz = rays[:, 2]
+    valid = np.abs(rz) >= 1e-6
+    t = np.zeros_like(rz)
+    t[valid] = (z_plane - float(p_cam[2])) / rz[valid]
+    valid &= t > 0.0
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64)
+    return p_cam[None, :] + t[valid, None] * rays[valid]
 
 
 # ---------------------------------------------------------------------------

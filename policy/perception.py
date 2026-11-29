@@ -40,6 +40,7 @@ from policy.kinematics_safety import (
     FIXTURE_NOMINAL_YAW,
     FIXTURE_SEATS_LOCAL,
     WRIST_CAM_FOVY,
+    batch_pixels_to_plane_z,
     cam_pose_and_fovy,
     cam_ray_world,
     intersect_plane_z,
@@ -1633,15 +1634,14 @@ def refine_part_from_wrist(
     """Tabletop-bounded, adaptive local-Lab + optional KeypointNet closed-loop wrist-camera part & posture refinement."""
     if kp_est is not None and not getattr(kp_est, "real_mode", False):
         try:
+            exp_k = planned_kind if planned_kind in ("bolt", "nut", "washer") else None
             kp_p = kp_est.refine_part_wrist(
                 wrist_rgb,
                 q,
                 coarse_xy,
-                expected_kind=(planned_kind if planned_kind in ("bolt", "nut", "washer") else None),
+                expected_kind=exp_k,
+                allow_cross_kind=(exp_k is not None),
             )
-            if kp_p is None and planned_kind in ("bolt", "nut", "washer"):
-                # Allow cross-kind discovery (e.g. bolt misplanned as washer) so SymSkill A* can swap/rebind!
-                kp_p = kp_est.refine_part_wrist(wrist_rgb, q, coarse_xy, expected_kind=None)
             if kp_p is not None:
                 from policy.keypoint_perception import PARTS
 
@@ -1766,24 +1766,40 @@ def refine_part_from_wrist(
     in_range: list[tuple[float, dict[str, Any]]] = []
     min_area = 65 if allow_small_part else 160
     min_side = 9 if allow_small_part else 13
+    cand_lbls: list[tuple[int, int, int, int, float, float]] = []
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         if area < min_area or area > 6500 or min(bw, bh) < min_side:
             continue
-        u, v = float(centroids[lbl, 0]), float(centroids[lbl, 1])
-        orig, ray = cam_ray_world("wrist", u, v, q=q)
-        pt = intersect_plane_z(orig, ray, expected_z)
-        if pt is None:
-            continue
-        d = math.hypot(float(pt[0] - coarse_xy[0]), float(pt[1] - coarse_xy[1]))
-        if d < 0.13:
-            item = {"lbl": lbl, "pt": pt, "area": area, "u": int(round(u)), "v": int(round(v)), "min_dim": min(bw, bh)}
-            in_range.append((d, item))
-            if d < best_dist:
-                best_dist = d
-                best = item
+        cand_lbls.append((lbl, area, bw, bh, float(centroids[lbl, 0]), float(centroids[lbl, 1])))
+    if cand_lbls:
+        c_us = np.array([c[4] for c in cand_lbls], dtype=np.float64)
+        c_vs = np.array([c[5] for c in cand_lbls], dtype=np.float64)
+        c_pts = batch_pixels_to_plane_z(c_us, c_vs, p_cam, R_cam, fovy, expected_z)
+        if len(c_pts) == len(cand_lbls):
+            for (lbl, area, bw, bh, u, v), pt in zip(cand_lbls, c_pts):
+                d = math.hypot(float(pt[0] - coarse_xy[0]), float(pt[1] - coarse_xy[1]))
+                if d < 0.13:
+                    item = {"lbl": lbl, "pt": pt, "area": area, "u": int(round(u)), "v": int(round(v)), "min_dim": min(bw, bh)}
+                    in_range.append((d, item))
+                    if d < best_dist:
+                        best_dist = d
+                        best = item
+        else:
+            for lbl, area, bw, bh, u, v in cand_lbls:
+                pt_arr = batch_pixels_to_plane_z(np.array([u]), np.array([v]), p_cam, R_cam, fovy, expected_z)
+                if len(pt_arr) == 0:
+                    continue
+                pt = pt_arr[0]
+                d = math.hypot(float(pt[0] - coarse_xy[0]), float(pt[1] - coarse_xy[1]))
+                if d < 0.13:
+                    item = {"lbl": lbl, "pt": pt, "area": area, "u": int(round(u)), "v": int(round(v)), "min_dim": min(bw, bh)}
+                    in_range.append((d, item))
+                    if d < best_dist:
+                        best_dist = d
+                        best = item
 
     if shape_rule and in_range and not was_tall_hint:
         in_range.sort(key=lambda t: t[0])
@@ -1791,15 +1807,9 @@ def refine_part_from_wrist(
         for _, b_item in in_range:
             ys_b, xs_b = np.nonzero(labels == b_item["lbl"])
             step_b = max(1, len(xs_b) // 150)
-            pts_b = []
-            for k in range(0, len(xs_b), step_b):
-                o_b, r_b = cam_ray_world("wrist", float(xs_b[k]), float(ys_b[k]), q=q)
-                pw_b = intersect_plane_z(o_b, r_b, expected_z)
-                if pw_b is not None:
-                    pts_b.append(pw_b[:2])
+            pts_b = batch_pixels_to_plane_z(xs_b[::step_b], ys_b[::step_b], p_cam, R_cam, fovy, expected_z)[:, :2]
             if len(pts_b) >= 12:
-                arr_b = np.asarray(pts_b, dtype=np.float64)
-                ev = np.linalg.eigvalsh(np.cov(arr_b.T))
+                ev = np.linalg.eigvalsh(np.cov(pts_b.T))
                 asp_b = math.sqrt(max(float(ev[1]), 1e-8) / max(float(ev[0]), 1e-8))
             else:
                 asp_b = 1.0
@@ -1841,20 +1851,14 @@ def refine_part_from_wrist(
                 ys_m, xs_m = np.nonzero(sam_u8 > 0)
                 if len(xs_m) >= min_area:
                     mu, mv = float(xs_m.mean()), float(ys_m.mean())
-                    o_m, r_m = cam_ray_world("wrist", mu, mv, q=q)
-                    pt_m = intersect_plane_z(o_m, r_m, expected_z)
+                    pt_m_arr = batch_pixels_to_plane_z(np.array([mu]), np.array([mv]), p_cam, R_cam, fovy, expected_z)
+                    pt_m = pt_m_arr[0] if len(pt_m_arr) else None
                     if pt_m is not None and math.hypot(float(pt_m[0] - coarse_xy[0]), float(pt_m[1] - coarse_xy[1])) < 0.13:
                         step_m = max(1, len(xs_m) // 180)
-                        pts_m = []
-                        for k in range(0, len(xs_m), step_m):
-                            o_k, r_k = cam_ray_world("wrist", float(xs_m[k]), float(ys_m[k]), q=q)
-                            pw_k = intersect_plane_z(o_k, r_k, expected_z)
-                            if pw_k is not None:
-                                pts_m.append(pw_k[:2])
+                        pts_m = batch_pixels_to_plane_z(xs_m[::step_m], ys_m[::step_m], p_cam, R_cam, fovy, expected_z)[:, :2]
                         asp_m = 1.0
                         if len(pts_m) >= 12:
-                            arr_m = np.asarray(pts_m, dtype=np.float64)
-                            ev_m = np.linalg.eigvalsh(np.cov(arr_m.T))
+                            ev_m = np.linalg.eigvalsh(np.cov(pts_m.T))
                             asp_m = math.sqrt(max(float(ev_m[1]), 1e-8) / max(float(ev_m[0]), 1e-8))
                         if (not shape_rule) or refine_shape_ok(asp_m, planned_kind):
                             sam_mask_bool = sam_u8 > 0
@@ -1881,17 +1885,10 @@ def refine_part_from_wrist(
     part_mask_bool = sam_mask_bool if sam_mask_bool is not None else (labels == best["lbl"])
     ys, xs = np.nonzero(part_mask_bool)
     step_s = max(1, len(xs) // 450)
-    w_pts = []
-    for k in range(0, len(xs), step_s):
-        o, r = cam_ray_world("wrist", float(xs[k]), float(ys[k]), q=q)
-        pw = intersect_plane_z(o, r, expected_z)
-        if pw is not None:
-            w_pts.append(pw[:2])
-    if len(w_pts) < 12:
+    arr = batch_pixels_to_plane_z(xs[::step_s], ys[::step_s], p_cam, R_cam, fovy, expected_z)[:, :2]
+    if len(arr) < 12:
         c = np.array([best["pt"][0], best["pt"][1], expected_z], dtype=np.float64)
         return WristPartRefinement(c, c.copy(), 0.0, True, 1.0, 0.04, 0.04, has_center_hole, "flat", "unknown")
-
-    arr = np.asarray(w_pts, dtype=np.float64)
     center_xy = arr.mean(axis=0)
     centered = arr - center_xy
     # Perspective-area-weighted unbiased tabletop centroid for compact washers & nuts (eliminates 3-12 mm camera-pull bias!)

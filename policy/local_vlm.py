@@ -871,6 +871,30 @@ def resolve_lora_dir(weights_dir: Path, model_dir: Path | None = None) -> Path |
     return next((c for c in cands if _is_adapter(c)), None)
 
 
+def _problems_suggest_missing_evidence(problems: list[str]) -> bool:
+    """Return True only when validation problems plausibly stem from an unseen/blind-zone part."""
+    for p in problems:
+        pl = p.lower()
+        if any(
+            tok in pl
+            for tok in (
+                "does not exist",
+                "already used by step",
+                "looks like a",
+                "which only fits",
+                "there is no m12/m16/m20 hex pocket",
+                "falls into",
+                "cannot fit over standing",
+                "tiny clutter",
+                "missing step:",
+                "non-empty steps list",
+                "has no step",
+            )
+        ):
+            return True
+    return False
+
+
 class LocalVLMReasoner:
     """Offline local Qwen3-VL reasoner with strict geometric cross-validation and deterministic fallback."""
 
@@ -880,6 +904,10 @@ class LocalVLMReasoner:
         self.model_dir: Path | None = None
         self.lora_dir: Path | None = None
         self.is_neural_vlm: bool = False
+        self.last_plan_source: str = "composer"
+        self.last_vlm_had_problems: bool = False
+        self.last_vlm_missing_evidence: bool = False
+        self._cached_image_ctx: dict[str, Any] | None = None
 
     def load(self, weights_dir: Path | None = None) -> None:
         """Load offline Qwen3-VL from `/weights/qwen3_vl` (or `/weights/vlm`) if present."""
@@ -1111,6 +1139,39 @@ class LocalVLMReasoner:
             )
         return steps_clean
 
+    def _prepare_image_cache(self, images: list[Image.Image]) -> dict[str, Any] | None:
+        """Process PIL images once per episode planning call and reuse tensors across repair/verify passes."""
+        if not images or self.processor is None or self.model is None:
+            return None
+        proc = self.processor
+        if not (hasattr(proc, "_process_images") and hasattr(proc, "get_text_with_replacements") and hasattr(proc, "tokenizer")):
+            return None
+        try:
+            merged_kwargs = proc._merge_kwargs(
+                tokenizer_init_kwargs=proc.tokenizer.init_kwargs if hasattr(proc, "tokenizer") else {},
+                padding=True,
+                return_tensors="pt",
+            )
+            processed_images, images_replacements = proc._process_images(images, **merged_kwargs["images_kwargs"])
+            dev = self.model.device
+            processed_dev: dict[str, Any] = {}
+            for k, v in processed_images.items():
+                if k in getattr(proc, "unused_input_names", ()):
+                    continue
+                if isinstance(v, torch.Tensor):
+                    processed_dev[k] = v.to(dev)
+                elif isinstance(v, (list, np.ndarray)):
+                    processed_dev[k] = torch.as_tensor(v, device=dev)
+                else:
+                    processed_dev[k] = v
+            return {
+                "images": images,
+                "processed_images": processed_dev,
+                "replacements": images_replacements,
+            }
+        except Exception:
+            return None
+
     def _generate(
         self,
         messages: list[dict[str, Any]],
@@ -1118,19 +1179,83 @@ class LocalVLMReasoner:
         max_new: int,
     ) -> str:
         text_in = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = self.processor(
-            text=[text_in],
-            images=images,
-            padding=True,
-            return_tensors="pt",
-        ).to(self.model.device)
+        ctx = self._cached_image_ctx
+        inputs: Any = None
+        if ctx is not None and ctx.get("images") is images:
+            try:
+                proc = self.processor
+                merged_kwargs = proc._merge_kwargs(
+                    tokenizer_init_kwargs=proc.tokenizer.init_kwargs if hasattr(proc, "tokenizer") else {},
+                    padding=True,
+                    return_tensors="pt",
+                )
+                text_kw = dict(merged_kwargs["text_kwargs"])
+                return_mm_tt = text_kw.pop("return_mm_token_type_ids", merged_kwargs["return_mm_token_type_ids"])
+                text_kw.pop("return_text_replacement_offsets", None)
+                expanded_text, _ = proc.get_text_with_replacements([text_in], ctx["replacements"], [], [])
+                text_inputs = proc.tokenizer(expanded_text, **text_kw)
+                if return_mm_tt and hasattr(proc, "create_mm_token_type_ids"):
+                    text_inputs["mm_token_type_ids"] = proc.create_mm_token_type_ids(text_inputs["input_ids"])
+                dev = self.model.device
+                inputs = {
+                    k: (v.to(dev) if isinstance(v, torch.Tensor) else v)
+                    for k, v in text_inputs.items()
+                    if k not in getattr(proc, "unused_input_names", ())
+                }
+                inputs.update(ctx["processed_images"])
+            except Exception:
+                inputs = None
+        if inputs is None:
+            inputs = self.processor(
+                text=[text_in],
+                images=images,
+                padding=True,
+                return_tensors="pt",
+            ).to(self.model.device)
         with torch.inference_mode():
             out_ids = self.model.generate(**inputs, max_new_tokens=max_new, do_sample=False)
         gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
         raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
         return raw_text
+
+    @staticmethod
+    def _should_verify_plan(
+        verify_mode: str,
+        steps: list[dict[str, Any]],
+        analysis: SceneAnalysis,
+        instruction: str,
+        repaired: bool,
+    ) -> bool:
+        """Decide whether to run the second-pass VLM verification (supports '1'/'always' vs 'auto'/'gated')."""
+        mode = verify_mode.strip().lower()
+        if mode in ("0", "false", "no", "off"):
+            return False
+        if mode not in ("auto", "gated"):
+            return True
+        # Confidence-gated verification ('auto'): always verify multi-step, ordered, standing, repaired, or ambiguous scenes;
+        # skip redundant 2nd pass only for clean 1-step plans unanimously confirmed by KeypointNet/single candidate.
+        if repaired or len(steps) != 1:
+            return True
+        if _wants_standing_bolt_goal(instruction) or bool(_detect_instruction_seat_order(instruction)):
+            return True
+        if len(analysis.candidates) <= 1:
+            return False
+        st0 = steps[0]
+        seat0 = st0.get("goal_seat")
+        cand0 = next((c for c in analysis.candidates if c.mark_id == st0.get("part_mark")), None)
+        if cand0 is None:
+            return True
+        # Unambiguous when only one candidate has that kind AND KeypointNet/CV goal evidence matches the seat
+        same_kind = [c for c in analysis.candidates if _candidate_geom_kind(c) == st0.get("kind")]
+        if len(same_kind) == 1:
+            kp_goal = _kp_fixture_seat_map(getattr(analysis, "kp_goal_parts", None) or [], analysis.fixture_pose, min_conf=0.75)
+            kp_cur_occ = {s for _, _, s in _kp_fixture_seat_map(getattr(analysis, "kp_parts", None) or [], analysis.fixture_pose, min_conf=0.65)}
+            new_kp_seats = [s for _, _, s in kp_goal if s not in kp_cur_occ]
+            if seat0 == "T" and not new_kp_seats:
+                return False
+            if seat0 and new_kp_seats == [seat0]:
+                return False
+        return True
 
     def _query_neural_vlm(
         self,
@@ -1140,31 +1265,33 @@ class LocalVLMReasoner:
         instruction: str,
     ) -> list[dict[str, Any]] | None:
         self.last_vlm_had_problems = False
+        self.last_vlm_missing_evidence = False
         if not self.is_neural_vlm:
             return None
         if "right" not in cur_imgs or "right" not in goal_imgs or not analysis.candidates:
             return None
 
         max_new = min(640, 128 + 112 * max(len(analysis.candidates), 1))
-        # Progress-monotone adaptive repair: continue ONLY while Qwen's validation problems are genuinely changing
-        # and not diverging — zero hardcoded retry counts AND zero arbitrary wall-clock timer cutoffs!
+        # Bounded progress-monotone adaptive repair: stop on repeated/diverging problems OR default round cap (3),
+        # overridable via RC_VLM_REPAIR_ROUNDS — zero arbitrary wall-clock timer cutoffs!
         explicit_rounds_env = os.environ.get("RC_VLM_REPAIR_ROUNDS")
-        explicit_rounds: int | None = None
+        max_repair_rounds = 3
         if explicit_rounds_env is not None and explicit_rounds_env.strip() != "":
             try:
-                explicit_rounds = max(0, int(explicit_rounds_env))
+                max_repair_rounds = max(0, int(explicit_rounds_env))
             except ValueError:
-                explicit_rounds = None
+                max_repair_rounds = 3
         seen_problem_sigs: set[tuple[str, ...]] = set()
         best_prob_count: int | None = None
         last_steps: list[dict[str, Any]] = []
         raw_text = ""
         sub_instructions: list[str] = []
         steps: list[dict[str, Any]] = []
+        attempt = 0
 
         try:
             messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction)
-            attempt = 0
+            self._cached_image_ctx = self._prepare_image_cache(images)
             while True:
                 raw_text = self._generate(messages, images, max_new)
                 parsed = _extract_json_object(raw_text)
@@ -1188,9 +1315,10 @@ class LocalVLMReasoner:
                 diverging = (best_prob_count is not None) and (len(problems) > best_prob_count) and (attempt >= 2)
                 seen_problem_sigs.add(prob_sig)
                 best_prob_count = len(problems) if best_prob_count is None else min(best_prob_count, len(problems))
-                hit_explicit_cap = explicit_rounds is not None and attempt >= explicit_rounds
-                if no_progress or diverging or hit_explicit_cap:
+                hit_round_cap = attempt >= max_repair_rounds
+                if no_progress or diverging or hit_round_cap:
                     self.last_vlm_had_problems = True
+                    self.last_vlm_missing_evidence = _problems_suggest_missing_evidence(problems)
                     salvaged = _salvage_valid_vlm_steps(last_steps, analysis)
                     why = "no progress" if no_progress else ("diverging" if diverging else "repair cap")
                     print(
@@ -1208,65 +1336,74 @@ class LocalVLMReasoner:
                     + "\nLook at the images again and return the full corrected JSON."
                 )
                 messages.append({"role": "user", "content": [{"type": "text", "text": repair_prompt}]})
+
+            steps = _order_vlm_steps_by_clause(steps)
+            verify_mode = os.environ.get("RC_VLM_VERIFY", "1")
+            if self._should_verify_plan(verify_mode, steps, analysis, instruction, repaired=(attempt > 0)):
+                try:
+                    messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
+                    plan_lines = []
+                    for step_number, step in enumerate(steps, start=1):
+                        clause = step.get("clause", 0)
+                        sub_instruction = (
+                            sub_instructions[clause - 1]
+                            if isinstance(clause, int) and 1 <= clause <= len(sub_instructions)
+                            else "unmapped sub-instruction"
+                        )
+                        destination = step.get("goal_seat") or step.get("target_type")
+                        plan_lines.append(
+                            f"Step {step_number} ({sub_instruction}): move mark [{step['part_mark']}] "
+                            f"({step['kind']}) to {destination}, pose {step['goal_pose']}"
+                        )
+                    verification_prompt = (
+                        "Here is your plan:\n"
+                        + "\n".join(plan_lines)
+                        + "\nCheck every step against the instruction and the GOAL images: right part, right destination, "
+                        "right order, nothing missing, nothing extra. Return the same JSON if it is correct, otherwise "
+                        "the corrected JSON."
+                    )
+                    messages.append({"role": "user", "content": [{"type": "text", "text": verification_prompt}]})
+                    verified_text = self._generate(messages, images, max_new)
+                    verified = _extract_json_object(verified_text)
+                    verified_sub_instructions = verified.get("sub_instructions", []) if verified else []
+                    if not isinstance(verified_sub_instructions, list) or not verified_sub_instructions or not all(
+                        isinstance(text, str) and text.strip() for text in verified_sub_instructions
+                    ):
+                        verified_sub_instructions = []
+                        verified_steps = []
+                    else:
+                        verified_steps = self._clean_vlm_steps(verified, analysis, len(verified_sub_instructions))
+                    # CRITICAL: pass full instruction + revised sub_instructions so verifier can NEVER undo
+                    # explicit seat order, upright goal_pose='standing', or comparative size constraints!
+                    verify_problems = _validate_vlm_steps(
+                        verified_steps,
+                        analysis,
+                        len(verified_sub_instructions),
+                        instruction=instruction,
+                        sub_instructions=verified_sub_instructions,
+                    )
+                    if verify_problems:
+                        print(f"[local_vlm] verify: unchanged (rejected invalid revision: {'; '.join(verify_problems)})", flush=True)
+                    else:
+                        verified_steps = _order_vlm_steps_by_clause(verified_steps)
+                        if verified_steps == steps:
+                            print("[local_vlm] verify: unchanged", flush=True)
+                        else:
+                            steps = verified_steps
+                            print("[local_vlm] verify: changed", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[local_vlm] verify: unchanged ({exc})", flush=True)
+            else:
+                print("[local_vlm] verify: skipped (high-confidence 1-step plan)", flush=True)
         except Exception as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self.last_vlm_had_problems = True
+            self.last_vlm_missing_evidence = False
             print(f"[local_vlm] neural VLM exception ({exc})", flush=True)
             return []
-
-        steps = _order_vlm_steps_by_clause(steps)
-        verify_enabled = os.environ.get("RC_VLM_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
-        if verify_enabled:
-            try:
-                messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
-                plan_lines = []
-                for step_number, step in enumerate(steps, start=1):
-                    clause = step.get("clause", 0)
-                    sub_instruction = (
-                        sub_instructions[clause - 1]
-                        if isinstance(clause, int) and 1 <= clause <= len(sub_instructions)
-                        else "unmapped sub-instruction"
-                    )
-                    destination = step.get("goal_seat") or step.get("target_type")
-                    plan_lines.append(
-                        f"Step {step_number} ({sub_instruction}): move mark [{step['part_mark']}] "
-                        f"({step['kind']}) to {destination}, pose {step['goal_pose']}"
-                    )
-                verification_prompt = (
-                    "Here is your plan:\n"
-                    + "\n".join(plan_lines)
-                    + "\nCheck every step against the instruction and the GOAL images: right part, right destination, "
-                    "right order, nothing missing, nothing extra. Return the same JSON if it is correct, otherwise "
-                    "the corrected JSON."
-                )
-                messages.append({"role": "user", "content": [{"type": "text", "text": verification_prompt}]})
-                verified_text = self._generate(messages, images, max_new)
-                verified = _extract_json_object(verified_text)
-                verified_sub_instructions = verified.get("sub_instructions", []) if verified else []
-                if not isinstance(verified_sub_instructions, list) or not verified_sub_instructions or not all(
-                    isinstance(text, str) and text.strip() for text in verified_sub_instructions
-                ):
-                    verified_sub_instructions = []
-                    verified_steps = []
-                else:
-                    verified_steps = self._clean_vlm_steps(verified, analysis, len(verified_sub_instructions))
-                verify_problems = _validate_vlm_steps(
-                    verified_steps,
-                    analysis,
-                    len(verified_sub_instructions),
-                )
-                if verify_problems:
-                    print("[local_vlm] verify: unchanged", flush=True)
-                else:
-                    verified_steps = _order_vlm_steps_by_clause(verified_steps)
-                    if verified_steps == steps:
-                        print("[local_vlm] verify: unchanged", flush=True)
-                    else:
-                        steps = verified_steps
-                        print("[local_vlm] verify: changed", flush=True)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[local_vlm] verify: unchanged ({exc})", flush=True)
+        finally:
+            self._cached_image_ctx = None
 
         print(f"[local_vlm] semantic plan={steps}", flush=True)
         return steps

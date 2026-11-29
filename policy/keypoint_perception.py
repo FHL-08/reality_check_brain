@@ -909,8 +909,13 @@ class KeypointSceneEstimator:
         near_xy: np.ndarray,
         expected_kind: str | None = None,
         radius_m: float = 0.085,
+        allow_cross_kind: bool = False,
     ) -> KPPartEstimate | None:
-        """Single-view high-resolution wrist refinement (< 0.3 mm in sim; skipped in real_mode!)."""
+        """Single-view high-resolution wrist refinement (< 0.3 mm in sim; skipped in real_mode!).
+
+        Runs KeypointNet inference ONCE per frame and reuses the decoded detections for both
+        kind-matched and optional cross-kind selection.
+        """
         if self.real_mode:
             return None
         p_cam, R_cam, fovy = cam_pose_and_fovy("wrist", q=q)
@@ -920,15 +925,18 @@ class KeypointSceneEstimator:
         if not dets:
             return None
         cams = {"wrist": cam}
-        cands: list[tuple[float, KPPartEstimate]] = []
+        same_kind: list[tuple[float, KPPartEstimate]] = []
+        any_kind: list[tuple[float, KPPartEstimate]] = []
         for d in dets:
             est = self._part_from_cluster([d], cams)
-            if expected_kind and est.kind != expected_kind:
-                continue
             dist = float(np.linalg.norm(est.pos[:2] - near_xy[:2]))
-            if dist <= radius_m and est.confidence >= 0.25:
-                cands.append((dist, est))
-        if not cands:
+            if dist > radius_m or est.confidence < 0.25:
+                continue
+            any_kind.append((dist, est))
+            if (not expected_kind) or est.kind == expected_kind:
+                same_kind.append((dist, est))
+        pool = same_kind if same_kind else (any_kind if (allow_cross_kind and expected_kind) else [])
+        if not pool:
             return None
-        cands.sort(key=lambda x: x[0])
-        return cands[0][1]
+        pool.sort(key=lambda x: x[0])
+        return pool[0][1]
