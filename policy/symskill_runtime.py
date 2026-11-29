@@ -18,6 +18,7 @@ import heapq
 import itertools
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,23 @@ from policy.perception import (
 # Verified physical closed-loop control constants in SymSkill runtime:
 EMPTY_GRASP_MAX = 0.102       # Empty closed 2F-140 reads ~0.073; standard bolt/nut reads >= 0.16
 EMPTY_GRASP_MAX_THIN = 0.078  # Empty jaws read ~0.073; pinched M12 nut (18 mm AF) reads ~0.083-0.11, thin washers >= 0.14
+
+# BRAIN_FAST_DESCENT: two-phase pick/place descent. Above FAST_DESCENT_BAND_M over the contact height the learned field's
+# speed is raised to FAST_DESCENT_GAIN x (height over the band), at most FAST_DESCENT_VMAX; inside the band (and wherever
+# the field is already faster) nothing changes, so the last 30 mm, the final pose and the contact speed are the base ones.
+FAST_DESCENT_BAND_M = 0.030
+FAST_DESCENT_GAIN = 10.0
+FAST_DESCENT_VMAX = 0.36
+FAST_DESCENT_OPS = frozenset((
+    "PickFlatBoltHead", "PickFlatNutC6", "PickStandingBolt", "PickLeaningBolt", "PickOnEdgeNut", "PickBoltAcrossHead",
+    "PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "StandBoltInTrayFromFlat",
+))
+
+
+def _fast_switch(name: str) -> bool:
+    """Speed switches `BRAIN_FAST_<NAME>` are read per call and are off unless set to a true value."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
 BELIEF_PRUNE_THRESHOLD = 0.30 # Bayesian posterior below which a phantom/ungraspable candidate is pruned
 UNWIND_MIN_TURN_RAD = math.radians(140.0)
 UNWIND_MAX_STEP_RAD = 0.60
@@ -2454,6 +2472,22 @@ class SymSkillEpisodeExecutor:
                 floor_gain=(6.0 if _fast_tail else 3.8),
                 floor_min_err=(0.004 if _fast_tail else 0.008),
             )
+            if (
+                _fast_switch("BRAIN_FAST_DESCENT")
+                and sname in FAST_DESCENT_OPS
+                and not is_delicate_washer
+                and not small_nut_pre
+                and self.thin_hold_grip == 0.0
+                and skill.spiral_amp == 0.0
+                and float(v_lpv[2]) < 0.0
+                and ori_err < 0.10
+                and math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1]))) < 0.008
+            ):
+                # Aligned and still high over the contact height: only the speed of the same straight-down field changes.
+                v_now = float(np.linalg.norm(v_lpv))
+                v_high = min(FAST_DESCENT_VMAX, FAST_DESCENT_GAIN * (float(tcp_pos[2]) - z_goal_w - FAST_DESCENT_BAND_M))
+                if v_now > 1e-6 and v_high > v_now:
+                    v_lpv = v_lpv * (v_high / v_now)
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname in ("InsertBoltBore", "InsertBoltByHead"):
                 xy_err = math.hypot(float(tcp_pos[0] - (ref_p[0] + att_off[0])), float(tcp_pos[1] - (ref_p[1] + att_off[1])))

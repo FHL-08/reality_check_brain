@@ -1,0 +1,144 @@
+"""BRAIN_FAST_DESCENT / BRAIN_FAST_DWELL / BRAIN_FAST_FINAL_RETRACT: each off by default; on = same poses and
+gripper commands in fewer steps. Drives the real learned-skill executor against a kinematic stub (commanded joints are
+reached exactly; the finger reading moves at a fixed rate and stops on the part). Skipped without the skill library."""
+import base64
+import io
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from policy.kinematics_safety import HOME_Q, PAD_PINCH_Z, SafetyController, ur12e_fk_world
+
+SWITCHES = ("BRAIN_FAST_DESCENT", "BRAIN_FAST_DWELL", "BRAIN_FAST_FINAL_RETRACT")
+PART_READING = 0.30  # finger reading with a part between the pads (empty closed jaws read about 0.073)
+FINGER_RATE = 0.09   # reading change per 50 ms step
+
+
+def _weights():
+    for c in (os.environ.get("SYMSKILL_TEST_WEIGHTS", ""), "/weights", str(Path.home() / "work/rc-team/symskill-learn/weights")):
+        if c and (Path(c) / "symskill_rc_lpvds.safetensors").exists():
+            return Path(c)
+    pytest.skip("no symskill weights on disk")
+
+
+def _img():
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(np.full((360, 640, 3), 90, dtype=np.uint8)).save(buf, format="JPEG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _run(monkeypatch, on=(), kind="bolt", seat_id="tray", seat_kind="tray", tall=False, pose="default", max_chunks=500):
+    """Run one stubbed pick and place; return per-step records (op, subphase, gripper command, tcp xyz, joints)."""
+    from policy.local_vlm import PlannedPlacement
+    from policy.perception import DetectedCandidate, SceneAnalysis
+    from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
+
+    for s in SWITCHES:
+        monkeypatch.delenv(s, raising=False)
+    for s in on:
+        monkeypatch.setenv(s, "1")
+    lib = SymSkillLibraryRuntime()
+    assert lib.load(_weights())
+    xy = (0.45, -0.30)
+    cand = DetectedCandidate(mark_id=1, pos_world=np.array([xy[0], xy[1], 0.012]), bbox_right=(300, 200, 30, 20), area_px=600,
+                             aspect=2.0, is_tall=tall, est_kind="bolt" if kind == "bolt" else "nut_or_washer", dist_to_fixture=0.3)
+    pl = PlannedPlacement(mark_id=1, pick_pos=np.array([xy[0], xy[1], 0.01]), is_tall=tall, est_kind=kind, seat_id=seat_id,
+                          seat_pos=np.array([0.60, 0.02, 0.03]), seat_kind=seat_kind, fixture_yaw=0.0, goal_pose=pose)
+    q = np.array(HOME_Q, dtype=np.float64)
+    exe = SymSkillEpisodeExecutor("stub", q, SceneAnalysis((0.60, 0.0, 0.0), [cand], [], []), [pl], lib)
+    safety = SafetyController()
+    img = _img()
+    grip, rec, step = 1.0, [], 0
+    for _ in range(max_chunks):
+        if exe.op_idx >= len(exe.plan):
+            break
+        op_i, name, sub = exe.op_idx, exe.plan[exe.op_idx].schema.name, exe.subphase
+        obs = {"episode_id": "stub", "step": step, "instruction": "", "images": {k: img for k in ("wrist", "left", "right")},
+               "goal": {k: img for k in ("wrist", "left", "right")}, "proprio": {"joint_pos": [float(x) for x in q], "gripper": grip}}
+        out = exe.step(obs, safety)
+        for a in (out["actions"] if out["type"] == "action_chunk" else [out]):
+            d = np.asarray(a["values"], dtype=np.float64)
+            assert float(np.abs(d).max()) <= 0.05
+            p0, _, _ = ur12e_fk_world(q, tcp_z=PAD_PINCH_Z)
+            q = q + d
+            p1, _, _ = ur12e_fk_world(q, tcp_z=PAD_PINCH_Z)
+            assert float(np.linalg.norm(p1 - p0)) / 0.05 <= 0.60  # tool speed stays under the protective stop
+            cmd = float(a["gripper"])
+            floor = PART_READING if exe.holding is not None or (name.startswith("Pick") and sub in ("HOLD_GRIP", "POST_RETRACT")) else 0.073
+            grip = max(floor, grip - FINGER_RATE) if cmd < grip else min(cmd, grip + FINGER_RATE)
+            rec.append((op_i, name, sub, cmd, p1.copy(), q.copy()))
+            step += 1
+    assert exe.op_idx >= len(exe.plan), "stubbed plan did not finish"
+    return rec
+
+
+def _counts(rec):
+    out = {}
+    for op_i, name, sub, *_ in rec:
+        out[(op_i, name, sub)] = out.get((op_i, name, sub), 0) + 1
+    return out
+
+
+def _phase_end(rec, sub):
+    """Last tool position and gripper command of each operator's `sub` phase."""
+    out = {}
+    for op_i, name, s, cmd, p, _ in rec:
+        if s == sub:
+            out[(op_i, name)] = (p, cmd)
+    return out
+
+
+def _digest(rec):
+    import hashlib
+
+    h = hashlib.sha256()
+    for op_i, name, sub, cmd, _, q in rec:
+        h.update(repr((op_i, name, sub, round(cmd, 6), [round(float(x), 5) for x in q])).encode())
+    return len(rec), h.hexdigest()[:16]
+
+
+# Step count and digest of the action sequence of the unmodified base (313c52b) on the same stub.
+BASE = {"bolt": (160, "c465a856d890542a"), "nut": (120, "e0bf5281c1691797")}
+CASES = {"bolt": {}, "nut": {"kind": "nut"}}
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_switches_off_is_the_base_action_sequence(monkeypatch, case):
+    assert _digest(_run(monkeypatch, **CASES[case])) == BASE[case]
+
+
+def _same_grasp_and_release(off, on, tol=0.0015):
+    """Same operators in the same order, and the same tool position and gripper command where each contact phase ends."""
+    assert [k[:2] for k in _counts(off)] == [k[:2] for k in _counts(on)]
+    for sub in ("LPVDS_EXEC", "HOLD_GRIP"):
+        a, b = _phase_end(off, sub), _phase_end(on, sub)
+        assert a.keys() == b.keys()
+        for k in a:
+            assert float(np.linalg.norm(a[k][0] - b[k][0])) <= tol and a[k][1] == b[k][1], (sub, k, a[k], b[k])
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_fast_descent_same_contact_fewer_steps(monkeypatch, case):
+    off = _run(monkeypatch, **CASES[case])
+    on = _run(monkeypatch, on=("BRAIN_FAST_DESCENT",), **CASES[case])
+    _same_grasp_and_release(off, on)
+    c_off, c_on = _counts(off), _counts(on)
+    for k in c_off:
+        if k[2] == "LPVDS_EXEC":
+            assert c_on[k] < c_off[k], k
+        else:
+            assert c_on[k] == c_off[k], k
+    # The last 30 mm above the pick contact height are no faster than the base descent.
+    for rec in (off, on):
+        z_end = _phase_end(rec, "LPVDS_EXEC")[(0, rec[0][1])][0][2]
+        prev, peak = None, 0.0
+        for op_i, _, sub, _, p, _ in rec:
+            if op_i == 0 and sub == "LPVDS_EXEC" and prev is not None and p[2] < z_end + 0.030:
+                peak = max(peak, float(np.linalg.norm(p - prev)) / 0.05)
+            prev = p
+        rec.append(peak)
+    assert on.pop() <= off.pop() + 1e-3
