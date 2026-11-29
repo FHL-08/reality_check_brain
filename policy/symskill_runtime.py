@@ -107,9 +107,12 @@ def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
 
 
+_FIX_DEFAULT_ON = ("BORE_SIDE", "FIXTURE_BIAS", "KNOWN_Z")  # Zeus 29 Nov 11:33Z: paired v15.31 run, 7 tasks, no rep lost
+
+
 def _fix(name: str) -> bool:
-    """Opt-in behaviour switch `BRAIN_FIX_<NAME>` (default off)."""
-    return os.environ.get(f"BRAIN_FIX_{name}", "").strip().lower() in ("1", "true", "yes")
+    """Behaviour switch `BRAIN_FIX_<NAME>`: the three above default on, the rest off; set the env var to 0/1 to override."""
+    return os.environ.get(f"BRAIN_FIX_{name}", "1" if name in _FIX_DEFAULT_ON else "").strip().lower() in ("1", "true", "yes")
 
 
 # Where a top-down-grasped flat nut/washer sits in the hand relative to the FK pinch point, tool_mount X/Y (m).

@@ -971,7 +971,7 @@ class KeypointSceneEstimator:
                 if os.environ.get("BRAIN_FIX_PREC_DIAG") == "1":
                     sh = (xy_geo[:2] - est.pos[:2]) * 1000.0
                     print(f"[prec] wrist look {est.part_id} z_reg={d.z * 1000.0:.2f} z_geo={z_geo * 1000.0:.2f}mm known-z shift=({sh[0]:+.2f},{sh[1]:+.2f})mm on_table={int(on_table)}", flush=True)
-                if on_table and os.environ.get("BRAIN_FIX_KNOWN_Z") == "1":
+                if on_table and os.environ.get("BRAIN_FIX_KNOWN_Z", "1") == "1":  # default on (Zeus 29 Nov)
                     est.pos = xy_geo
             dist = float(np.linalg.norm(est.pos[:2] - near_xy[:2]))
             if dist > radius_m or est.confidence < 0.25:
