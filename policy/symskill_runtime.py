@@ -1738,8 +1738,8 @@ class SymSkillEpisodeExecutor:
             bolt_od_m = 0.030 if top_z > 0.10 else (0.024 if top_z > 0.07 else 0.016)
             bolt_head_h = 0.0187 if top_z > 0.10 else (0.0150 if top_z > 0.07 else 0.0100)
             if top_z <= 0.095 and w_hole_m >= bolt_od_m + 0.004:
-                # Short/medium shanks (M16x50, M24x70): release 9 mm above hex head bearing face -> lands flat & centered!
-                z_target_w = bolt_head_h + 0.009
+                # Short/medium shanks (M16x50, M24x70): release 15 mm above hex head bearing face -> lands flat & centered!
+                z_target_w = bolt_head_h + 0.015
             elif w_hole_m >= bolt_od_m + 0.008:
                 z_target_w = 0.034
             else:
@@ -2213,9 +2213,9 @@ class SymSkillEpisodeExecutor:
                 # Exact part-parametric pre-close gap (`width + 24 mm`) on PickWasher & small nuts:
                 # eliminates the 18 mm 2F-140 four-bar sweep while ensuring clean clearance around M33 washers (`0.68`) & M12 nuts (`0.40`)!
                 w_pre = _part_width_for_grasp(pb)
-                small_nut_pre = (sname == "PickFlatNutC6" and (pb.refined or pb.kp_part_id) and w_pre < 0.033)
+                flat_nut_pre = (sname == "PickFlatNutC6" and (pb.refined or pb.kp_part_id))
                 edge_nut_pre = (sname == "PickOnEdgeNut")
-                gripper = g2f_cmd_for_gap(w_pre + 0.024) if (sname == "PickWasher" or small_nut_pre or edge_nut_pre) else 1.0
+                gripper = g2f_cmd_for_gap(w_pre + 0.024) if (sname == "PickWasher" or flat_nut_pre or edge_nut_pre) else 1.0
                 allow_fix, allow_tbl = False, False
                 rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
                 xy_srv_err = math.hypot(float(tcp_pos[0] - target_p[0]), float(tcp_pos[1] - target_p[1]))
@@ -2593,10 +2593,13 @@ class SymSkillEpisodeExecutor:
                     gripper = 0.0
                     max_lin = 0.14
                 else:
-                    target_p = np.array([ref_p[0], ref_p[1], 0.225], dtype=np.float64)
+                    is_final_op = (self.op_idx + 1 >= len(self.plan))
+                    z_nut_ret = 0.175 if is_final_op else 0.225
+                    target_p = np.array([ref_p[0], ref_p[1], z_nut_ret], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
-                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.20) or self.sub_steps > 36
+                is_final_op = (self.op_idx + 1 >= len(self.plan))
+                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= (0.160 if is_final_op else 0.20)) or self.sub_steps > 36
             elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                 # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~45 steps/lay-flat!),
                 # with singularity-safe joint-blend fallback ONLY if wrist_2 is near 0 rad!
@@ -2671,10 +2674,12 @@ class SymSkillEpisodeExecutor:
                     gripper = 1.0
                     done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
             elif sname == "PressBoltHeadFlush":
-                target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
+                is_final_op = (self.op_idx + 1 >= len(self.plan))
+                z_pr_ret = 0.170 if is_final_op else 0.185
+                target_p = np.array([ref_p[0], ref_p[1], z_pr_ret], dtype=np.float64)
                 target_R = R_down_with_yaw(self.press_yaw if self.press_yaw is not None else 0.0)
                 gripper = 1.0
-                done_retract = float(tcp_pos[2]) >= 0.175 or self.sub_steps > 16
+                done_retract = float(tcp_pos[2]) >= (0.155 if is_final_op else 0.175) or self.sub_steps > 16
             elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                 target_p = np.array([float(tcp_pos[0]), float(tcp_pos[1]), 0.19], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
@@ -2710,7 +2715,8 @@ class SymSkillEpisodeExecutor:
             ):
                 # Straight-up gentle clearance lift (+45 mm at 0.14 m/s) while keeping jaws at minimal ramped gap
                 # (`self.imp_open_g`), then open wide & retract to transit height (eliminates four-bar washer fling!).
-                z_ret = 0.275 if sname == "ThreadWasherOnBolt" else 0.255
+                is_final_op = (self.op_idx + 1 >= len(self.plan))
+                z_ret = 0.275 if sname == "ThreadWasherOnBolt" else (0.175 if is_final_op else 0.255)
                 z_clear = float(ref_p[2] + skill.pos_attractor[2] + att_off[2]) + 0.048
                 if self.sub_steps < 10 and float(tcp_pos[2]) < z_clear:
                     target_p = np.array([ref_p[0], ref_p[1], z_clear], dtype=np.float64)
