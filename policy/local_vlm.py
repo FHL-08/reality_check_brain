@@ -942,11 +942,11 @@ class LocalVLMReasoner:
                 wob = next((e for e in analysis.goal_seats if e.kind == "washer_on_bolt"), None)
                 if wob is not None:
                     return wob.seat_id, wob.world_pos.copy(), "washer_on_bolt"
-                bolts = [c for c in analysis.candidates if _candidate_geom_kind(c) == "bolt"]
-                standing = [c for c in bolts if c.is_tall]
-                target_bolt = standing[0] if len(standing) == 1 else bolts[0] if len(bolts) == 1 else None
-                if target_bolt is not None:
-                    return "table_target", target_bolt.pos_world.copy(), "washer_on_bolt"
+                standing = [
+                    c for c in analysis.candidates if c.is_tall and _candidate_geom_kind(c) == "bolt"
+                ]
+                if len(standing) == 1:
+                    return "table_target", standing[0].pos_world.copy(), "washer_on_bolt"
             return "tray", seat_world_pos(fx, fy, fyaw, "tray"), "tray"
         else:
             cv_kind = "tray"
@@ -1015,7 +1015,16 @@ class LocalVLMReasoner:
         if pref_ok and cv_kind in ("hole_vertical", "hex_pocket"):
             return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if cv_kind == "hole_vertical":
-            if size_hint == "large":
+            explicit_size = size_hint in ("small", "medium", "large")
+            if (
+                not explicit_size
+                and re.search(r"\bm30\b", instruction_low)
+                and ("bore_m30", out_kind) not in used_seat_pairs
+            ):
+                order = ("bore_m30", "bore_m24", "bore_m16")
+            elif not explicit_size and re.search(r"\bm24\b", instruction_low):
+                order = ("bore_m24", "bore_m16", "bore_m30")
+            elif size_hint == "large":
                 order = ("bore_m30", "bore_m24", "bore_m16")
             elif size_hint == "medium":
                 order = ("bore_m24", "bore_m16", "bore_m30")
@@ -1023,7 +1032,12 @@ class LocalVLMReasoner:
                 order = ("bore_m16", "bore_m24", "bore_m30")
             sid = next((s for s in order if (s, out_kind) not in used_seat_pairs), order[0])
         elif cv_kind == "hex_pocket":
-            if size_hint == "large":
+            explicit_size = size_hint in ("small", "medium", "large")
+            if not explicit_size and re.search(r"\bm36\b", instruction_low):
+                order = ("hex_m36", "hex_m30", "hex_m24")
+            elif not explicit_size and re.search(r"\bm24\b", instruction_low):
+                order = ("hex_m24", "hex_m30", "hex_m36")
+            elif size_hint == "large":
                 order = ("hex_m36", "hex_m30", "hex_m24")
             elif size_hint == "small":
                 order = ("hex_m24", "hex_m30", "hex_m36")
