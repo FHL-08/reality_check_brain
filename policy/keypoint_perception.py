@@ -17,7 +17,8 @@ Architecture:
     * Detects real UR12e cell frames (`P(real) > 0.99` across >= 2 cameras) and switches to real-arm mode:
       solves side cameras against the fixture's 16 keypoints, fuses side-view rays with ghost filtering, and
       avoids biased wrist-bracket FK on real hardware.
-- Zero pickle: loads exclusively from `.safetensors` + `.json` offline inside `/weights/keypoint_net/`.
+- Offline weights: `astro_keypoint_detector.safetensors` and `astro_keypoint_detector.json`
+  in `/weights/keypoint_net/`.
 """
 from __future__ import annotations
 
@@ -399,21 +400,25 @@ class KeypointSceneEstimator:
         self.domain_size = domain_size
         self.real_mode = False
         self._mode_episode: Any = None
+        self._mode_decided = False
         self.last_real_probs: dict[str, float] = {}
         self.last_cameras: dict[str, KPCamera] = {}
 
     @classmethod
-    def load(cls, weights_dir: str | Path, device: str | None = None) -> "KeypointSceneEstimator | None":
+    def load(cls, weights_dir: str | Path, device: str | None = None) -> "KeypointSceneEstimator":
         root = Path(weights_dir)
         if (root / "keypoint_net").is_dir():
             root = root / "keypoint_net"
-        # Team Astro's own detector (trained from ImageNet ConvNeXt-tiny on our renders); legacy names as fallback.
-        sf_path, cfg_path = root / "astro_keypoint_detector.safetensors", root / "astro_keypoint_detector.json"
-        if not (sf_path.exists() and cfg_path.exists()):
-            sf_path, cfg_path = root / "keypoint_net.safetensors", root / "config.json"
-        print(f"[keypoint_net] detector file: {sf_path.name}", flush=True)
-        if not sf_path.exists() or not cfg_path.exists():
-            return None
+        sf_path = root / "astro_keypoint_detector.safetensors"
+        cfg_path = root / "astro_keypoint_detector.json"
+        domain_weights = root / "astro_realcell_detector.safetensors"
+        domain_config = root / "astro_realcell_detector.json"
+        missing = [path.name for path in (sf_path, cfg_path, domain_weights, domain_config) if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Astro perception weights missing from {root}: {', '.join(missing)}")
+
+        import timm
+
         t0 = time.perf_counter()
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -424,28 +429,17 @@ class KeypointSceneEstimator:
         if dev.type == "cuda":
             net = net.to(memory_format=torch.channels_last)
 
-        dnet = None
-        dsize = (224, 128)
-        dom_sf = root / "astro_realcell_detector.safetensors"
-        dom_cfg = root / "astro_realcell_detector.json"
-        if not (dom_sf.exists() and dom_cfg.exists()):
-            dom_sf = root / "domain_cls.safetensors"
-            dom_cfg = root / "domain.json"
-        if dom_sf.exists() and dom_cfg.exists():
-            import timm
+        dcfg = json.loads(domain_config.read_text(encoding="utf-8"))
+        domain = timm.create_model(str(dcfg["arch"]), pretrained=False, num_classes=1)
+        domain.load_state_dict(safetensors_load_file(str(domain_weights), device="cpu"), strict=True)
+        domain.eval().to(dev)
+        domain_size = (int(dcfg["w"]), int(dcfg["h"]))
 
-            dcfg = json.loads(dom_cfg.read_text(encoding="utf-8"))
-            dnet = timm.create_model(str(dcfg["arch"]), pretrained=False, num_classes=1)
-            dsd = safetensors_load_file(str(dom_sf), device="cpu")
-            dnet.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in dsd.items()}, strict=True)
-            dnet.eval().to(dev)
-            dsize = (int(dcfg.get("w", 224)), int(dcfg.get("h", 128)))
-
-        est = cls(net, dev, domain_net=dnet, domain_size=dsize)
+        est = cls(net, dev, domain_net=domain, domain_size=domain_size)
         est._warmup()
         print(
             f"[keypoint_net] loaded {cfg.get('backbone')} safetensors from {root} "
-            f"(realcell_detector={'on' if dnet is not None else 'off'}) in {time.perf_counter() - t0:.2f}s",
+            f"(realcell_detector=on) in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
         return est
@@ -848,16 +842,22 @@ class KeypointSceneEstimator:
         return sum(1 for v in probs.values() if v > self.REAL_THR) >= 2
 
     def estimate(self, images: dict[str, np.ndarray], q: np.ndarray, episode_id: Any = None, solve_cams: bool = True) -> KPScene:
-        if episode_id is not None and episode_id != self._mode_episode:
-            self._mode_episode = episode_id
-            self.real_mode = self._detect_real(images, q)
-            if self.real_mode or max(self.last_real_probs.values(), default=0.0) > 0.5:
-                print(
-                    f"[keypoint_net] ep={episode_id} real_mode={self.real_mode} "
-                    f"p_real={ {k: round(v, 3) for k, v in self.last_real_probs.items()} }",
-                    flush=True,
-                )
-        elif episode_id is None and self._mode_episode is None and len(images) >= 2:
+        if episode_id is not None:
+            if episode_id != self._mode_episode:
+                self._mode_episode = episode_id
+                self._mode_decided = False
+                self.real_mode = False
+                self.last_real_probs = {}
+            if solve_cams and not self._mode_decided:
+                self.real_mode = self._detect_real(images, q)
+                self._mode_decided = "left" in images and "right" in images
+                if self.real_mode or max(self.last_real_probs.values(), default=0.0) > 0.5:
+                    print(
+                        f"[keypoint_net] ep={episode_id} real_mode={self.real_mode} "
+                        f"p_real={ {k: round(v, 3) for k, v in self.last_real_probs.items()} }",
+                        flush=True,
+                    )
+        elif self._mode_episode is None and solve_cams and len(images) >= 2:
             self.real_mode = self._detect_real(images, q)
 
         t0 = time.perf_counter()
