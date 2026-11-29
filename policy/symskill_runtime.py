@@ -18,6 +18,7 @@ import heapq
 import itertools
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,6 +79,24 @@ def g2f_cmd_for_gap(gap_m: float) -> float:
 
 def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
+
+
+def _fix(name: str) -> bool:
+    """Opt-in behaviour switch `BRAIN_FIX_<NAME>` (default off)."""
+    return os.environ.get(f"BRAIN_FIX_{name}", "").strip().lower() in ("1", "true", "yes")
+
+
+# Where a top-down-grasped flat nut/washer sits in the hand relative to the FK pinch point, tool_mount X/Y (m).
+# Measured from sim final_offsets minus the step-0 fixture-fit error (v15.19-v15.24 seat tasks): the jaws centre
+# the part +X of the FK axis, and the wrist-camera pick leaves it -Y (the axis the jaws do not self-centre).
+INHAND_BIAS_TOOL_XY = (0.00072, -0.00087)
+# KeypointNet step-0 fixture fit sits this far along fixture +x from the engine's true pose (m), sim only.
+FIXTURE_FIT_BIAS_X = -0.0003
+
+
+def inhand_bias_world(tool_yaw: float) -> np.ndarray:
+    """World-frame offset of the held flat part from the pinch point for a `R_down_with_yaw(tool_yaw)` grasp."""
+    return R_down_with_yaw(tool_yaw) @ np.array([INHAND_BIAS_TOOL_XY[0], INHAND_BIAS_TOOL_XY[1], 0.0])
 
 
 def _nearest_press_yaw(cur_R: np.ndarray) -> float:
@@ -658,6 +677,12 @@ class SymSkillEpisodeExecutor:
         self.episode_id = episode_id
         self.q_target = q0.copy()
         self.fixture_pose = analysis.fixture_pose
+        # Sim-measured calibrations never apply to the real cell (biased wrist-bracket FK, different pads).
+        self.sim_calib = kp_est is not None and not getattr(kp_est, "real_mode", False)
+        if self.sim_calib and _fix("FIXTURE_BIAS"):
+            # shortcut: assumes the KeypointNet fit produced this pose; skip if the CV fallback ever becomes common.
+            fx0, fy0, fyaw0 = self.fixture_pose
+            self.fixture_pose = (fx0 - FIXTURE_FIT_BIAS_X * math.cos(fyaw0), fy0 - FIXTURE_FIT_BIAS_X * math.sin(fyaw0), fyaw0)
         self.library = library
         self.sam2_seg = sam2_seg
         self.kp_est = kp_est
@@ -1659,7 +1684,10 @@ class SymSkillEpisodeExecutor:
         if sname == "SeatNutPocket":
             # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
             r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
-            if r_norm > 1e-4:
+            if self.sim_calib and _fix("INHAND_BIAS"):
+                # The radial 0.5 mm was tuned at the nominal fixture yaw; the offset it hides is fixed in the tool frame.
+                att_off -= inhand_bias_world(fyaw + math.pi * 0.5)
+            elif r_norm > 1e-4:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
                 att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
             return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
@@ -1717,6 +1745,8 @@ class SymSkillEpisodeExecutor:
             w_od = _part_width_for_grasp(pb_w) if pb_w is not None else 0.045
             z_pinch_rel = 0.0012 + g2f_tip_below_pinch(w_od)
             att_off[2] += (z_pinch_rel - 0.0080)
+            if self.sim_calib and _fix("INHAND_BIAS"):
+                att_off -= inhand_bias_world(0.0)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
 
@@ -2292,6 +2322,17 @@ class SymSkillEpisodeExecutor:
 
             tray_touch = (sname == "PlaceLeaningBoltInTray") and lyap_jammed and (xy_seat_err < 0.015) and (float(tcp_meas[2]) < z_goal_w + 0.045)
             if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety or tray_touch:
+                if _fix("PREC_DIAG") and not is_pick:
+                    ex_d = float(tcp_meas[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0]))
+                    ey_d = float(tcp_meas[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1]))
+                    cf_d, sf_d = math.cos(self.fixture_pose[2]), math.sin(self.fixture_pose[2])
+                    print(
+                        f"[prec] {sname} ref={b.get(op.schema.ref_var, '')} release sub={self.sub_steps} "
+                        f"meas-goal fixture_xy=({(cf_d * ex_d + sf_d * ey_d) * 1e3:+.2f},{(-sf_d * ex_d + cf_d * ey_d) * 1e3:+.2f})mm "
+                        f"dz={(float(tcp_meas[2]) - z_goal_w) * 1e3:+.2f}mm cmd_err={pos_err * 1e3:.2f}mm "
+                        f"settled={int(lyap_settled)} stalled={int(stalled_safety)} fix=({self.fixture_pose[0]:.4f},{self.fixture_pose[1]:.4f},{math.degrees(self.fixture_pose[2]):.2f})",
+                        flush=True,
+                    )
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
                 self.bore_search_call = 0
                 self.bore_prev_z = None
