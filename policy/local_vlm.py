@@ -279,8 +279,13 @@ def _clean_clause_text(clause: str) -> str:
     return c
 
 
+def _part_kind_for_match(match: re.Match[str]) -> str:
+    kind = match.group(1).rstrip("s")
+    return "bolt" if kind == "screw" else kind
+
+
 def _part_kinds_in(text: str) -> set[str]:
-    return {"bolt" if match.group(1).startswith("screw") else match.group(1).rstrip("s") for match in _PART_KIND_RE.finditer(text)}
+    return {_part_kind_for_match(match) for match in _PART_KIND_RE.finditer(text)}
 
 
 def _clause_is_atomic(clause: str) -> bool:
@@ -330,13 +335,17 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
     c = _clean_clause_text(clause)
     exp: dict[str, str] = {}
-    first = _PART_KIND_RE.search(c)
-    first_kind = first.group(1).rstrip("s") if first else None
-    if first_kind == "screw":
-        first_kind = "bolt"
+    part_matches = list(_PART_KIND_RE.finditer(c))
     prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
     moving = _part_kinds_in(c[: prep.start()] if prep else c)
-    kind = first_kind if first_kind in moving else None
+    if moving:
+        first = next((match for match in part_matches if _part_kind_for_match(match) in moving), None)
+    else:
+        first = next(
+            (match for match in part_matches if not re.match(r"['’]s\b", c[match.end() :])),
+            None,
+        )
+    kind = _part_kind_for_match(first) if first else None
     if first and kind is not None and len(moving) <= 1:
         exp["kind"] = kind
     ttype: str | None = None
