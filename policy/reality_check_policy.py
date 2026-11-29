@@ -367,6 +367,8 @@ class _BlindZoneScanExecutor:
                     kp_scan = self.policy.kp_est.estimate({"wrist": w_rgb}, q_meas, episode_id=None, solve_cams=False)
                     self.analysis, n_add = _merge_blind_zone_parts(self.analysis, kp_scan.parts)
                     if n_add > 0:
+                        self.analysis.scan_wrist_rgb = w_rgb
+                        self.analysis.scan_wrist_q = q_meas.copy()
                         print(
                             f"[active_scan] wrist blind-zone scan discovered {n_add} part(s): "
                             f"{[(c.mark_id, c.kp_part_id, c.kp_state, c.pos_world[:2].round(3).tolist()) for c in self.analysis.candidates[-n_add:]]}",

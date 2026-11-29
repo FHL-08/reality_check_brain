@@ -66,9 +66,39 @@ def render_som_cur_right(cur_right: np.ndarray, candidates: list[DetectedCandida
     """Draw crisp numbered Set-of-Mark `[1]..[K]` boxes on `images.right` for exact VLM grounding."""
     img = cur_right.copy()
     for c in candidates:
+        if getattr(c, "source_views", "") == "wrist_scan":
+            continue  # Blind-zone parts sit outside right camera; shown on dedicated wrist-scan SoM image!
         x, y, w, h = c.bbox_right
         x0, y0 = max(0, x - 4), max(0, y - 4)
         x1, y1 = min(CAM_W - 1, x + w + 4), min(CAM_H - 1, y + h + 4)
+        color = (255, 200, 0) if c.est_kind == "bolt" else (0, 235, 255)
+        cv2.rectangle(img, (x0, y0), (x1, y1), color, 2)
+        tag = f"[{c.mark_id}]"
+        ty = max(18, y0 - 4)
+        cv2.rectangle(img, (x0, ty - 16), (x0 + 30, ty + 2), color, -1)
+        cv2.putText(img, tag, (x0 + 2, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (10, 10, 10), 1, cv2.LINE_AA)
+    return Image.fromarray(img, mode="RGB")
+
+
+def render_som_scan_wrist(
+    scan_wrist: np.ndarray,
+    scan_q: np.ndarray,
+    candidates: list[DetectedCandidate],
+) -> Image.Image:
+    """Draw numbered Set-of-Mark boxes `[k]` on the overhead wrist-scan image for blind-zone parts."""
+    img = scan_wrist.copy()
+    p_w, R_w, fovy_w = cam_pose_and_fovy("wrist", scan_q)
+    f_w = (CAM_H * 0.5) / math.tan(math.radians(fovy_w) * 0.5)
+    for c in candidates:
+        uv = project_world_to_cam(c.pos_world[None, :], p_w, R_w, fovy_w)[0]
+        u, v = float(uv[0]), float(uv[1])
+        if not (-20.0 <= u <= CAM_W + 20.0 and -20.0 <= v <= CAM_H + 20.0):
+            continue
+        dist = max(0.12, float(np.linalg.norm(c.pos_world - p_w)))
+        rad = max(0.015, 0.55 * float(c.est_size_m))
+        r_px = int(np.clip(round(f_w * rad / dist), 12, 60))
+        x0, y0 = max(0, int(round(u)) - r_px), max(0, int(round(v)) - r_px)
+        x1, y1 = min(CAM_W - 1, int(round(u)) + r_px), min(CAM_H - 1, int(round(v)) + r_px)
         color = (255, 200, 0) if c.est_kind == "bolt" else (0, 235, 255)
         cv2.rectangle(img, (x0, y0), (x1, y1), color, 2)
         tag = f"[{c.mark_id}]"
@@ -314,6 +344,7 @@ def _validate_vlm_steps(
     analysis: SceneAnalysis,
     n_sub_instructions: int,
     instruction: str = "",
+    sub_instructions: list[str] | None = None,
 ) -> list[str]:
     if not steps:
         return [
@@ -391,7 +422,17 @@ def _validate_vlm_steps(
                             )
                     else:
                         req_seat = _KP_EXACT_SEAT.get(kp_id)
-                        if req_seat is not None and seat_label != req_seat:
+                        # Single top-down wrist-scan views foreshorten standing/leaning bolt length (M30 vs M24):
+                        # allow goal-confirmed bore seat when candidate came solely from a top-down wrist scan!
+                        goal_occ_now = {SEAT_SHORT.get(ev.seat_id, ev.seat_id) for ev in analysis.goal_seats if ev.seat_id in SEAT_SHORT}
+                        goal_occ_now |= {s for _, _, s in _kp_fixture_seat_map(getattr(analysis, "kp_goal_parts", None) or [], analysis.fixture_pose, min_conf=0.65)}
+                        wrist_standing_bolt = (
+                            getattr(candidate, "source_views", "") == "wrist_scan"
+                            and getattr(candidate, "kp_state", "") in ("standing", "leaning")
+                            and kp_id.startswith("bolt_")
+                            and seat_label in goal_occ_now
+                        )
+                        if req_seat is not None and seat_label != req_seat and not wrist_standing_bolt:
                             problems.append(
                                 f"Step {step_number}: mark [{mark}] is {kp_id} which only fits {req_seat}, "
                                 f"NOT {seat_label}. Re-check both part_mark and goal_seat against the goal images."
@@ -422,9 +463,21 @@ def _validate_vlm_steps(
                     else:
                         used_seats[seat_label] = [(step_number, target_type)]
 
-        # KeypointNet comparative size-rank check: if Qwen explicitly gave size='small'|'medium'|'large'
-        # among >=2 same-kind candidates with known KeypointNet metric sizes, catch rank contradictions!
+        # KeypointNet comparative size-rank check: check BOTH explicit step['size'] AND size words in the step's
+        # sub-instruction (e.g. "middle-sized nut" on a tray target where step['size'] is 'any'!)
         step_sz_cmp = step.get("size", "any")
+        clause_txt = ""
+        if sub_instructions and isinstance(clause, int) and 1 <= clause <= len(sub_instructions):
+            clause_txt = sub_instructions[clause - 1].lower()
+        elif instruction and len(steps) == 1:
+            clause_txt = _strip_negated_clauses(instruction.lower())
+        if step_sz_cmp not in ("small", "medium", "large") and clause_txt:
+            if re.search(r"\b(?:middle-sized|mid-sized|median|medium)\b", clause_txt):
+                step_sz_cmp = "medium"
+            elif re.search(r"\b(?:smallest|shortest|smaller|shorter|small|short)\b", clause_txt) and not re.search(r"\b(?:largest|biggest|longest|larger|longer|large|long)\b", clause_txt):
+                step_sz_cmp = "small"
+            elif re.search(r"\b(?:largest|biggest|longest|larger|longer|large|long)\b", clause_txt) and not re.search(r"\b(?:smallest|shortest|smaller|shorter|small|short)\b", clause_txt):
+                step_sz_cmp = "large"
         if candidate is not None and step_sz_cmp in ("small", "medium", "large") and getattr(candidate, "kp_part_id", None):
             from policy.keypoint_perception import part_metric_size_m as _kp_sz_m
 
@@ -453,6 +506,27 @@ def _validate_vlm_steps(
                 hint = ", ".join(f"[{c.mark_id}] ({c.kp_part_id})" for c in lg_cands[:2])
                 problems.append(
                     f"Step {step_number}: mark [{mark}] is {candidate.kp_part_id} (smallest {kind}), NOT size='large'. Use {hint}."
+                )
+
+        # Clutter-nut tray check: if Qwen picked a tiny clutter nut (nut_m12/16/20) for the tray while an unused
+        # full-size nut (nut_m24/30/36) is on the table and the instruction did NOT ask for a small/smaller nut!
+        if (
+            candidate is not None
+            and kind == "nut"
+            and target_type == "tray"
+            and (getattr(candidate, "kp_part_id", None) or "") in _KP_SMALL_NUTS_NO_POCKET
+            and step_sz_cmp != "small"
+        ):
+            unused_full_nuts = [
+                c for mk_u, c in candidates.items()
+                if mk_u not in {int(s.get("part_mark", -1)) for s in steps}
+                and (getattr(c, "kp_part_id", None) or "") in ("nut_m24", "nut_m30", "nut_m36")
+            ]
+            if unused_full_nuts:
+                hint = ", ".join(f"[{c.mark_id}] ({c.kp_part_id})" for c in unused_full_nuts[:2])
+                problems.append(
+                    f"Step {step_number}: mark [{mark}] is tiny clutter {candidate.kp_part_id}; "
+                    f"unused full-size nut {hint} is on the table. Re-check the goal tray image and use {hint} if it is the target nut!"
                 )
 
         # Standing-bolt-in-tray consistency check when instruction explicitly asks to stand bolt head-down/upright
@@ -515,7 +589,7 @@ def _validate_vlm_steps(
                     f"mark {mk_hint} is on the table. Include a sub_instruction and step for {g_seat}!"
                 )
 
-    # Explicit instruction seat-order check (e.g. "Fill the small pocket, small bore, large pocket, and large bore in that order"):
+    # Explicit instruction seat-order check (both exact seat sequence like rt_25 AND relative same-kind size order like x_sort_all):
     if instruction and len(steps) >= 2 and re.search(
         r"\b(?:in that order|first|then|before|after|followed by|next|last|finally|start with|from largest|from smallest)\b",
         instruction.lower(),
@@ -536,6 +610,23 @@ def _validate_vlm_steps(
                 f"but your steps are ordered {' -> '.join(str(g) for g in got_shorts)}. "
                 f"Reorder sub_instructions and steps (with matching part_mark, goal_seat, clause) to match {' -> '.join(want_shorts)}!"
             )
+        else:
+            # Relative same-kind size order check (e.g. "smaller bolt ... then larger bolt" where seats are B16 & B24!)
+            _sz_num = {"B16": 16, "B24": 24, "B30": 30, "H24": 24, "H30": 30, "H36": 36}
+            for prefix, kind_lbl in (("B", "bolt"), ("H", "nut")):
+                want_k = [_sz_num[s] for s in want_shorts if s.startswith(prefix) and s in _sz_num]
+                got_k_steps = [st for st in ordered_steps if (st.get("goal_seat") or "").startswith(prefix) and st.get("goal_seat") in _sz_num]
+                got_k = [_sz_num[st["goal_seat"]] for st in got_k_steps]
+                if len(want_k) == len(got_k) >= 2 and len(set(want_k)) == len(want_k) and len(set(got_k)) == len(got_k):
+                    want_asc = [want_k[i] < want_k[i + 1] for i in range(len(want_k) - 1)]
+                    got_asc = [got_k[i] < got_k[i + 1] for i in range(len(got_k) - 1)]
+                    if want_asc != got_asc:
+                        dir_str = "smallest to largest" if all(want_asc) else ("largest to smallest" if not any(want_asc) else "the exact instruction order")
+                        got_lbls = " -> ".join(str(st.get("goal_seat")) for st in got_k_steps)
+                        problems.append(
+                            f"Step order mismatch: instruction orders {kind_lbl}s from {dir_str}, "
+                            f"but your plan has {got_lbls}. Reorder sub_instructions and steps to match!"
+                        )
     return problems
 
 
@@ -691,12 +782,12 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
     has_pocket_word = bool(re.search(r"\b(?:pockets?|hex|hexagonal)\b", inst_dest))
     has_bore_word = bool(re.search(r"\b(?:holes?|bores?)\b", inst_dest))
     patterns: list[tuple[str, str, str]] = [
-        (r"\b(?:m36|largest|biggest)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m36", "hex_pocket"),
-        (r"\b(?:m24|smallest|small)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m24", "hex_pocket"),
-        (r"\b(?:m30|medium)\s+(?:hex\s+)?(?:nuts?|pockets?)\b", "hex_m30", "hex_pocket"),
-        (r"\b(?:smaller|shorter|small|m16)\s+(?:of\s+the\s+two\s+)?(?:bolts?|holes?|bores?)\b", "bore_m16", "hole_vertical"),
-        (r"\b(?:m24|medium|middle)\s+(?:bolts?|holes?|bores?)\b", "bore_m24", "hole_vertical"),
-        (r"\b(?:m30|larger|longer|big|biggest|largest)\s+(?:bolts?|holes?|bores?)\b", "bore_m30", "hole_vertical"),
+        (r"\b(?:m36|largest|biggest|larger|large|big)\s+(?:hex\s+)?(?:nuts?|pockets?|recess(?:es)?)\b", "hex_m36", "hex_pocket"),
+        (r"\b(?:m24|smallest|smaller|small)\s+(?:hex\s+)?(?:nuts?|pockets?|recess(?:es)?)\b", "hex_m24", "hex_pocket"),
+        (r"\b(?:m30|medium|mid-sized|middle-sized|median|middle)\s+(?:hex\s+)?(?:nuts?|pockets?|recess(?:es)?)\b", "hex_m30", "hex_pocket"),
+        (r"\b(?:smaller|shorter|smallest|shortest|small|short|m16)\s+(?:of\s+the\s+two\s+)?(?:bolts?|holes?|bores?)\b", "bore_m16", "hole_vertical"),
+        (r"\b(?:m24|medium|mid-sized|middle-sized|middle)\s+(?:bolts?|holes?|bores?)\b", "bore_m24", "hole_vertical"),
+        (r"\b(?:m30|larger|longer|large|long|big|biggest|largest|longest|widest)\s+(?:bolts?|holes?|bores?)\b", "bore_m30", "hole_vertical"),
         (r"\btray\b", "tray", "tray"),
     ]
     seen_pairs: set[tuple[str, str]] = {(s, k) for _, s, k in mentions}
@@ -803,9 +894,18 @@ class LocalVLMReasoner:
             images.append(img)
 
         _add(
-            f"Image 1 - CURRENT scene, right camera. Every movable part has a numbered box [1]..[{len(analysis.candidates)}].",
+            f"Image 1 - CURRENT scene, right camera. Visible movable parts have numbered boxes.",
             render_som_cur_right(cur_imgs["right"], analysis.candidates),
         )
+        scan_rgb = getattr(analysis, "scan_wrist_rgb", None)
+        scan_q = getattr(analysis, "scan_wrist_q", None)
+        if scan_rgb is not None and scan_q is not None and any(getattr(c, "source_views", "") == "wrist_scan" for c in analysis.candidates):
+            scan_marks = [c.mark_id for c in analysis.candidates if getattr(c, "source_views", "") == "wrist_scan"]
+            _add(
+                f"Image {len(images) + 1} - CURRENT scene, overhead wrist camera scan of the far tabletop corner "
+                f"(outside Image 1), showing discovered mark(s) {', '.join(f'[{m}]' for m in scan_marks)}.",
+                render_som_scan_wrist(scan_rgb, scan_q, analysis.candidates),
+            )
         for view in GOAL_VIEW_ORDER:
             if view not in goal_imgs:
                 continue
@@ -1006,7 +1106,9 @@ class LocalVLMReasoner:
                     steps = self._clean_vlm_steps(parsed, analysis, len(sub_instructions))
                 if steps:
                     last_steps = steps
-                problems = _validate_vlm_steps(steps, analysis, len(sub_instructions), instruction=instruction)
+                problems = _validate_vlm_steps(
+                    steps, analysis, len(sub_instructions), instruction=instruction, sub_instructions=sub_instructions
+                )
                 if not problems:
                     break
                 prob_sig = tuple(sorted(problems))

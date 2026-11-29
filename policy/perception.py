@@ -197,6 +197,8 @@ class SceneAnalysis:
     blockers: list[GoalSeatEvidence]
     kp_parts: list[Any] | None = None
     kp_goal_parts: list[Any] | None = None
+    scan_wrist_rgb: np.ndarray | None = None
+    scan_wrist_q: np.ndarray | None = None
 
 
 def fit_fixture_from_wrist(wrist_rgb: np.ndarray, q: np.ndarray) -> tuple[float, float, float]:

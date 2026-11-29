@@ -1371,6 +1371,18 @@ class SymSkillEpisodeExecutor:
             if sname == "PickOnEdgeNut":
                 ry = float(pb.shaft_yaw) + math.pi * 0.5 + self.pick_retry_yaw_off
                 yaw = ((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                # If an on-edge nut sits right next to the cyan fixture block (e.g. x_three_nuts), orient fingers
+                # tangent to the nearest fixture wall so V_eca never blocks descent into the nut!
+                cf, sf = math.cos(fyaw), math.sin(fyaw)
+                dx_f, dy_f = float(pb.pos[0] - fx), float(pb.pos[1] - fy)
+                lx, ly = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
+                cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
+                d_wall = math.hypot(lx - cx, ly - cy)
+                if 1e-4 < d_wall < 0.085:
+                    nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
+                    nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
+                    raw_t = math.atan2(ny_w, nx_w) + math.pi * 0.5
+                    yaw = ((raw_t + math.pi * 0.5) % math.pi) - math.pi * 0.5
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickWasher":
@@ -1616,6 +1628,7 @@ class SymSkillEpisodeExecutor:
             (not is_delicate_washer)
             and (
                 (self.subphase == "PRE_APPROACH" and is_pick)
+                or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
                 or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 8 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
                 or (
                     self.subphase == "PRE_APPROACH"
@@ -1708,15 +1721,15 @@ class SymSkillEpisodeExecutor:
                             self.lyap.reset()
 
         elif self.subphase == "UNWIND_YAW":
-            # Smoothly unwind held bolt yaw around vertical +Z (0.6 rad/step) until tool +X aligns near world +x,
-            # so pitching to `R_side_bolt_insert` is a clean 90-deg turn instead of a 140-180 deg singularity swing!
+            # Smoothly unwind held bolt yaw around vertical +Z WHILE transiting toward `[ref_p.x, ref_p.y, 0.27]`
+            # so pitching to `R_side_bolt_insert` is a clean 90-deg turn without wasting 45+ stationary steps!
             yaw_now = math.atan2(float(tcp_R[1, 0]), float(tcp_R[0, 0]))
             yaw_step = max(-UNWIND_MAX_STEP_RAD, min(UNWIND_MAX_STEP_RAD, yaw_now))
-            target_p = np.array([float(tcp_pos[0]), float(tcp_pos[1]), 0.27], dtype=np.float64)
+            target_p = np.array([ref_p[0], ref_p[1], 0.27], dtype=np.float64)
             target_R = R_down_with_yaw(yaw_now - yaw_step)
             gripper = carry_grip
             allow_fix, allow_tbl = False, False
-            if abs(yaw_now) < 0.12 or self.sub_steps > 70:
+            if abs(yaw_now) < 0.14 or self.sub_steps > 55:
                 self.subphase, self.sub_steps = "PRE_APPROACH", 0
 
         elif self.subphase == "SERVO":
@@ -1902,7 +1915,8 @@ class SymSkillEpisodeExecutor:
                 # eliminates the 18 mm 2F-140 four-bar sweep while ensuring clean clearance around M33 washers (`0.68`) & M12 nuts (`0.40`)!
                 w_pre = _part_width_for_grasp(pb)
                 small_nut_pre = (sname == "PickFlatNutC6" and (pb.refined or pb.kp_part_id) and w_pre < 0.033)
-                gripper = g2f_cmd_for_gap(w_pre + 0.024) if (sname == "PickWasher" or small_nut_pre) else 1.0
+                edge_nut_pre = (sname == "PickOnEdgeNut")
+                gripper = g2f_cmd_for_gap(w_pre + 0.024) if (sname == "PickWasher" or small_nut_pre or edge_nut_pre) else 1.0
                 allow_fix, allow_tbl = False, False
                 rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
                 xy_srv_err = math.hypot(float(tcp_pos[0] - target_p[0]), float(tcp_pos[1] - target_p[1]))
@@ -2004,13 +2018,15 @@ class SymSkillEpisodeExecutor:
             pb_lpv = self.parts.get(b[op.schema.ref_var]) if op.schema.ref_var in b else None
             w_pre_lpv = _part_width_for_grasp(pb_lpv) if pb_lpv is not None else 0.040
             small_nut_pre = (sname == "PickFlatNutC6" and pb_lpv is not None and (pb_lpv.refined or pb_lpv.kp_part_id) and w_pre_lpv < 0.033)
+            edge_nut_pre = (sname == "PickOnEdgeNut")
             if sname in ("PressBoltHeadFlush", "PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
                 gripper = 0.0
             else:
-                gripper = g2f_cmd_for_gap(w_pre_lpv + 0.024) if (sname == "PickWasher" or small_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
+                gripper = g2f_cmd_for_gap(w_pre_lpv + 0.024) if (sname == "PickWasher" or small_nut_pre or edge_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
+            is_lay_flat = sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
             tol_pos = (
                 0.0014 if sname in ("PlaceWasherOnBore", "PickWasher")
-                else (0.0018 if small_nut_pre else (0.0025 if sname == "PressBoltHeadFlush" else (0.0030 if sname == "SeatNutPocket" else (0.0045 if is_pick else 0.006))))
+                else (0.0018 if small_nut_pre else (0.0025 if sname == "PressBoltHeadFlush" else (0.0030 if sname == "SeatNutPocket" else (0.016 if is_lay_flat else (0.0045 if is_pick else 0.006)))))
             )
             # Pre-release / pre-grasp real-time alignment gate: NEVER close above thin washers/small nuts or release off-center!
             xy_seat_err = math.hypot(float(tcp_meas[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_meas[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
@@ -2158,7 +2174,12 @@ class SymSkillEpisodeExecutor:
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
                     self.lyap.reset()
             else:
-                eff_hold = min(skill.hold_steps, 11) if (len(self.goal_stages) >= 3 and sname in ("PickFlatBoltHead", "PickFlatNutC6")) else skill.hold_steps
+                if sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
+                    eff_hold = 6
+                elif len(self.goal_stages) >= 3 and sname in ("PickFlatBoltHead", "PickFlatNutC6"):
+                    eff_hold = min(skill.hold_steps, 11)
+                else:
+                    eff_hold = skill.hold_steps
                 if self.sub_steps >= eff_hold:
                     self.washer_ortho_step = 0
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
