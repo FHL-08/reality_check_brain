@@ -320,6 +320,10 @@ def _seat_label_size(short: str) -> str | None:
     return None
 
 
+def _order_vlm_steps_by_clause(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(steps, key=lambda step: (step.get("clause", 0) == 0, step.get("clause", 0)))
+
+
 def _wants_standing_bolt_goal(instruction: str) -> bool:
     """Detect instructions asking to stand a bolt upright on its head (shank pointing UP, Zeus STANDING_ASKED)."""
     inst = instruction.lower()
@@ -724,6 +728,7 @@ class LocalVLMReasoner:
             print(f"[local_vlm] neural VLM step skipped ({exc}); using geometric composer", flush=True)
             return None
 
+        steps = _order_vlm_steps_by_clause(steps)
         verify_enabled = os.environ.get("RC_VLM_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
         if verify_enabled:
             try:
@@ -764,11 +769,15 @@ class LocalVLMReasoner:
                     analysis,
                     len(verified_sub_instructions),
                 )
-                if verify_problems or verified_steps == steps:
+                if verify_problems:
                     print("[local_vlm] verify: unchanged", flush=True)
                 else:
-                    steps = verified_steps
-                    print("[local_vlm] verify: changed", flush=True)
+                    verified_steps = _order_vlm_steps_by_clause(verified_steps)
+                    if verified_steps == steps:
+                        print("[local_vlm] verify: unchanged", flush=True)
+                    else:
+                        steps = verified_steps
+                        print("[local_vlm] verify: changed", flush=True)
             except Exception as exc:  # noqa: BLE001
                 print(f"[local_vlm] verify: unchanged ({exc})", flush=True)
 

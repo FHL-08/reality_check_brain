@@ -279,6 +279,44 @@ def test_invalid_verification_keeps_preverification_plan(monkeypatch: Any) -> No
     assert steps[0]["part_mark"] == 1
 
 
+def test_steps_follow_clause_order_before_and_after_verification(monkeypatch: Any) -> None:
+    analysis = _analysis(["bolt_m30x100", "nut_m36"], [])
+    reasoner = local_vlm.LocalVLMReasoner()
+    calls = _fake_generate(
+        monkeypatch,
+        reasoner,
+        [
+            _reply(
+                [
+                    _step(mark=1, kind="bolt", target="bore", seat="B30", size="large", clause=2),
+                    _step(mark=2, kind="nut", target="hex_pocket", seat="H36", size="large", clause=1),
+                ],
+                ["Fit the nut.", "Slide the bolt."],
+            ),
+            _reply(
+                [
+                    _step(mark=1, kind="bolt", target="tray", seat="T", clause=2),
+                    _step(mark=2, kind="nut", target="hex_pocket", seat="H36", size="large", clause=1),
+                ],
+                ["Fit the nut.", "Slide the bolt."],
+            ),
+        ],
+        verify="1",
+        repair_rounds="0",
+    )
+
+    steps = reasoner._query_neural_vlm({"right": None}, {"right": None}, analysis, "Move both parts.")
+
+    assert steps is not None
+    assert [(step["clause"], step["part_mark"], step["target_type"]) for step in steps] == [
+        (1, 2, "hex_pocket"),
+        (2, 1, "tray"),
+    ]
+    verify_text = calls[1]["messages"][-1]["content"][0]["text"]
+    assert "Step 1 (Fit the nut.): move mark [2] (nut) to H36, pose default" in verify_text
+    assert "Step 2 (Slide the bolt.): move mark [1] (bolt) to B30, pose default" in verify_text
+
+
 def test_flat_disc_tray_plan_is_not_overridden_by_hole_word(monkeypatch: Any) -> None:
     analysis = _analysis(["washer_m33"], [])
     reasoner = local_vlm.LocalVLMReasoner()
