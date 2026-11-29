@@ -1934,10 +1934,11 @@ class SymSkillEpisodeExecutor:
                         self.bore_search_call += 1
                         return self._emit_safe_chunk(q_cur, np.array([ref_p[0] + ox_s, ref_p[1] + oy_s, z_s]), goal_R, carry_grip, safety, BOLT_PINCH_Z, 0.16, True, False)
 
-            # Expanding compliant micro-spiral (1.0 -> 3.6 mm) on ThreadWasherOnBolt if washer contacts bolt tip above z_goal_w!
-            if sname == "ThreadWasherOnBolt" and float(tcp_meas[2]) > z_goal_w + 0.003 and (lyap_jammed or self.sub_steps > 22):
-                ang_w = 0.60 * float(self.sub_steps)
-                r_w = min(0.0036, 0.0010 + 0.00010 * max(0.0, float(self.sub_steps - 22)))
+            # Expanding compliant micro-spiral (1.2 -> 7.5 mm) on ThreadWasherOnBolt whenever washer contacts bolt tip
+            # above z_goal_w; stops spiraling the moment it slips down onto the shank so it NEVER nudges the standing bolt!
+            if sname == "ThreadWasherOnBolt" and float(tcp_meas[2]) > z_goal_w + 0.012 and (lyap_jammed or self.sub_steps > 20):
+                ang_w = 0.45 * float(self.sub_steps)
+                r_w = min(0.0075, 0.0012 + 0.00014 * max(0.0, float(self.sub_steps - 20)))
                 sp_off[0] += r_w * math.cos(ang_w)
                 sp_off[1] += r_w * math.sin(ang_w)
 
