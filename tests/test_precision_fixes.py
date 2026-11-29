@@ -25,3 +25,13 @@ def test_soft_tamp_stops_above_a_seated_nut():
     # nut thickness minus pocket depth: every seated nut stands proud of the block top, well above the old +6 mm tamp.
     tops = {sid: seated_nut_top_rel(sid) for sid in ("hex_m24", "hex_m30", "hex_m36")}
     assert np.allclose([tops["hex_m24"], tops["hex_m30"], tops["hex_m36"]], [0.0115, 0.0126, 0.0160], atol=1e-4)
+
+
+def test_m30_inhand_shift_points_along_world_x_and_y_for_the_default_side_insert():
+    from policy.kinematics_safety import R_side_bolt_insert
+    from policy.symskill_runtime import bolt_m30_inhand_world
+
+    # Default side insert (approach -pi/2, head up): tool X is world +x and tool Z is world -y, so a bolt that
+    # hangs +0.77 mm in tool X and -1.2 mm in tool Z sits at world (+0.77, +1.2) mm from the pinch.
+    off = bolt_m30_inhand_world(R_side_bolt_insert(head_was_pos_y=True, approach_yaw=-math.pi * 0.5))
+    assert np.allclose(off, [0.00077, 0.0012, 0.0], atol=1e-9)

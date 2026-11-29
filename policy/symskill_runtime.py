@@ -92,6 +92,9 @@ def _fix(name: str) -> bool:
 INHAND_BIAS_TOOL_XY = (0.00072, -0.00087)
 # KeypointNet step-0 fixture fit sits this far along fixture +x from the engine's true pose (m), sim only.
 FIXTURE_FIT_BIAS_X = -0.0003
+# Where a lying M30 bolt picked by its head hangs relative to the FK pinch in the side-insert grasp, tool_mount
+# X (closing axis, the same pad bias as the nuts) and Z (m). Six v15.24 seated bolts: (+0.77, -1.29) mm, std 0.11 / 0.33.
+BOLT_M30_INHAND_TOOL_XZ = (0.00077, -0.0012)
 
 
 def seated_nut_top_rel(seat_id: str) -> float:
@@ -105,6 +108,11 @@ def seated_nut_top_rel(seat_id: str) -> float:
 def inhand_bias_world(tool_yaw: float) -> np.ndarray:
     """World-frame offset of the held flat part from the pinch point for a `R_down_with_yaw(tool_yaw)` grasp."""
     return R_down_with_yaw(tool_yaw) @ np.array([INHAND_BIAS_TOOL_XY[0], INHAND_BIAS_TOOL_XY[1], 0.0])
+
+
+def bolt_m30_inhand_world(R_ins: np.ndarray) -> np.ndarray:
+    """World-frame offset of a side-held M30 bolt's axis from the pinch point (`R_side_bolt_insert`: tool Y is vertical)."""
+    return R_ins @ np.array([BOLT_M30_INHAND_TOOL_XZ[0], 0.0, BOLT_M30_INHAND_TOOL_XZ[1]])
 
 
 def _nearest_press_yaw(cur_R: np.ndarray) -> float:
@@ -688,6 +696,7 @@ class SymSkillEpisodeExecutor:
         self.q_target = q0.copy()
         self.fixture_pose = analysis.fixture_pose
         self.fixture_refined: bool = False
+        self.robot_laid: set[str] = set()  # bolts this episode laid flat itself: their in-hand offset differs
         # Sim-measured calibrations never apply to the real cell (biased wrist-bracket FK, different pads).
         self.sim_calib = kp_est is not None and not getattr(kp_est, "real_mode", False)
         if self.sim_calib and _fix("FIXTURE_BIAS"):
@@ -1668,9 +1677,26 @@ class SymSkillEpisodeExecutor:
         ref_R = np.eye(3, dtype=np.float64)
         att_off = self.resample_offset.copy()
         side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.095 else (-math.pi * 0.5)
+        if _fix("BORE_SIDE") and sname in ("InsertBoltBore", "InsertBoltByHead") and 0.045 < float(ref_p[1]) <= 0.095:
+            # With approach_yaw=-pi/2 the wrist sits on the +Y side of the bore and the left SafetyBox plane
+            # (y <= 0.415) stops it short of any bore at y > ~0.037 (22 mm short at y=0.059), so the bolt is released
+            # off the bore. Swing the approach just far enough (16-34 deg) that the wrist stays inside the plane; a
+            # full flip to +pi/2 can trap the wrist on the way from the pick. (Port of e123f69.)
+            swing = math.acos(max(-1.0, min(1.0, (0.410 - float(ref_p[1])) / 0.380)))
+            # Wrist goes to the far (+X) side unless that would near the front plane (x <= 0.928).
+            side_yaw = (-math.pi * 0.5 - swing) if (float(ref_p[0]) + 0.380 * math.sin(swing)) <= 0.90 else (-math.pi * 0.5 + swing)
 
         if sname == "InsertBoltBore":
-            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
+            R_ins = R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw)
+            if (
+                self.sim_calib and _fix("BOLT_INHAND") and sb.seat_id == "bore_m30"
+                and b.get(op.schema.target_var) not in self.robot_laid and not np.any(self.resample_offset)
+            ):
+                # The M30 head has no chamfer to centre it (sink 0), so the bolt stays where it is dropped. A bore
+                # the contact search found keeps its own offset.
+                # shortcut: M30 picked as it lay only; bolts the robot laid flat hang differently (3 samples), measure before adding.
+                att_off -= bolt_m30_inhand_world(R_ins)
+            return ref_p, ref_R, R_ins, att_off, side_yaw
         if sname == "InsertBoltByHead":
             # Vertical head-grip insertion through seated washer: bearing face sits 14.5 mm below TCP pinch,
             # pad bottom sits 13.5 mm below TCP pinch -> targeting `w_th + 0.0170` puts bearing face +2.5 mm over washer!
@@ -2877,6 +2903,7 @@ class SymSkillEpisodeExecutor:
             self.insert_jams_for_op = 0
         elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
             pid = b[op.schema.target_var]
+            self.robot_laid.add(pid)
             pb = self.parts[pid]
             spot = self.open_table_spot if self.open_table_spot is not None else np.array([0.76, -0.36, 0.015])
             pb.pos = np.array([float(spot[0]), float(spot[1]), 0.015], dtype=np.float64)
