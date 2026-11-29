@@ -1717,41 +1717,49 @@ class SymSkillEpisodeExecutor:
                 self.press_yaw_for_op = self.op_idx
             return ref_p, ref_R, R_down_with_yaw(self.press_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
-            # Clamp target strictly inside tray interior (`lx=-0.0735`, `|ly|<=0.055`) AND choose horizontal approach
-            # `side_yaw` that keeps the gripper body & wrist 100% clear of the 115 mm tall cyan fixture block so
-            # V_eca NEVER repels the standing bolt past the tray lip (fixes a4_bolt_standing_in_tray s=2!).
+            # Exact 360-deg geometric clearance optimizer for StandBoltInTrayFromFlat:
+            # places bolt cleanly inside the 95 mm tray (`lx=-0.080`, 54 mm clear of the 115 mm tall cyan block
+            # and 41 mm inside outer lip) and chooses horizontal `side_yaw` maximizing simultaneous margin inside
+            # the real UR12e safety box (`x<=0.90, y in [-0.55,+0.41], r in [0.26,0.94]`) AND clearance of the
+            # gripper/wrist (`-0.14/-0.26/-0.36 m`) + fingertips (`+0.04 m`) from the 115 mm tall cyan fixture block!
             cf_s, sf_s = math.cos(fyaw), math.sin(fyaw)
             dx_t, dy_t = float(ref_p[0] - fx), float(ref_p[1] - fy)
             lx_t, ly_t = cf_s * dx_t + sf_s * dy_t, -sf_s * dx_t + cf_s * dy_t
-            lx_c = float(np.clip(lx_t, -0.088, -0.060))
-            ly_c = float(np.clip(ly_t, -0.055, 0.055))
+            lx_c = -0.080
+            ly_c = float(np.clip(ly_t, -0.045, 0.045))
             ref_p[0] = fx + cf_s * lx_c - sf_s * ly_c
             ref_p[1] = fy + sf_s * lx_c + cf_s * ly_c
 
-            def _d_tall_block(px: float, py: float) -> float:
+            def _d_block(px: float, py: float) -> float:
                 lxi = cf_s * (px - fx) + sf_s * (py - fy)
                 lyi = -sf_s * (px - fx) + cf_s * (py - fy)
                 cxi, cyi = float(np.clip(lxi, -0.026, 0.125)), float(np.clip(lyi, -0.115, 0.115))
                 return math.hypot(lxi - cxi, lyi - cyi)
 
-            best_sy = (math.pi * 0.5) if float(ref_p[1]) > 0.03 else (-math.pi * 0.5)
-            best_sc = (-1, -1e9)
-            for cand_ay in (fyaw, fyaw + math.pi * 0.5, fyaw - math.pi * 0.5, -math.pi * 0.5, math.pi * 0.5):
-                ay_w = ((cand_ay + math.pi) % (2.0 * math.pi)) - math.pi
-                ca, sa = math.cos(ay_w), math.sin(ay_w)
-                # Wrist & forearm lie behind the fingertips along `-z_ax = (-ca, -sa)`
-                w1x, w1y = float(ref_p[0]) - 0.12 * ca, float(ref_p[1]) - 0.12 * sa
-                w2x, w2y = float(ref_p[0]) - 0.22 * ca, float(ref_p[1]) - 0.22 * sa
-                d_clr = min(_d_tall_block(w1x, w1y), _d_tall_block(w2x, w2y))
-                r_w2 = math.hypot(w2x, w2y)
-                in_box = 1 if (0.18 <= w2x <= 0.88 and abs(w2y) <= 0.52 and r_w2 <= 0.94) else 0
-                sc_ay = (in_box, (1.0 if d_clr >= 0.085 else 0.0) + d_clr - 0.18 * r_w2)
-                if sc_ay > best_sc:
-                    best_sc, best_sy = sc_ay, ay_w
+            best_sy, best_sc = -math.pi * 0.5, -1e9
+            for deg in range(-180, 180, 15):
+                ay = math.radians(deg)
+                ca, sa = math.cos(ay), math.sin(ay)
+                pts_back = [(float(ref_p[0]) - d * ca, float(ref_p[1]) - d * sa) for d in (0.14, 0.26, 0.36)]
+                tip_pt = (float(ref_p[0]) + 0.04 * ca, float(ref_p[1]) + 0.04 * sa)
+                box_m = min(
+                    min(0.90 - px, 0.41 - py, py - (-0.55), math.hypot(px, py) - 0.26, 0.94 - math.hypot(px, py))
+                    for px, py in pts_back
+                )
+                blk_m = min([_d_block(px, py) for px, py in pts_back] + [_d_block(*tip_pt) + 0.02])
+                sc = min(box_m, blk_m) + 0.15 * blk_m
+                if sc > best_sc:
+                    best_sc, best_sy = sc, ay
             side_yaw = best_sy
             pb = self.parts[b["?b"]]
-            # Adjust relative Z offset from tray `top_z=0.022` to `0.004 + max(0.044, 0.52*L) + 0.004`
-            z_want = 0.004 + max(0.044, 0.52 * pb.length_m) + 0.004
+            bolt_total_l = float(pb.length_m)
+            if pb.kp_part_id:
+                from policy.keypoint_perception import PARTS
+
+                d_sb = PARTS.get(pb.kp_part_id)
+                if d_sb is not None and d_sb["kind"] == "bolt":
+                    bolt_total_l = float(d_sb["length"]) + float(d_sb["head_height"])
+            z_want = 0.004 + max(0.036, 0.58 * bolt_total_l) + 0.016
             att_off[2] += (z_want - float(ref_p[2]) - 0.052)
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "StandBoltInTrayFromStanding":
@@ -1941,6 +1949,7 @@ class SymSkillEpisodeExecutor:
                 "PlaceLeaningBoltInTray",
                 "PlaceNutInTray",
                 "PlaceWasherInTray",
+                "StandBoltInTrayFromFlat",
                 "LayStandingBoltFlat",
                 "LayLeaningBoltFlat",
                 "LayNutFlat",
@@ -1997,7 +2006,7 @@ class SymSkillEpisodeExecutor:
                 rot_err_init = float(np.linalg.norm(log_so3(goal_R @ tcp_R.T)))
                 if is_side and sname in ("InsertBoltBore", "InsertBoltByHead", "StandBoltInTrayFromFlat") and self.unwind_checked_for_op != self.op_idx:
                     self.unwind_checked_for_op = self.op_idx
-                    if rot_err_init > UNWIND_MIN_TURN_RAD and float(tcp_R[2, 2]) < -0.80:
+                    if (rot_err_init > UNWIND_MIN_TURN_RAD or abs(float(q_cur[5])) > 3.4) and float(tcp_R[2, 2]) < -0.80:
                         self.subphase, self.sub_steps = "UNWIND_YAW", 0
                         return self._emit_safe_chunk(q_cur, np.array([tcp_pos[0], tcp_pos[1], 0.27]), tcp_R, carry_grip, safety, PAD_PINCH_Z, 0.35, False, False)
 
@@ -2037,7 +2046,15 @@ class SymSkillEpisodeExecutor:
                     z_pre = 0.18
                 elif sname == "StandBoltInTrayFromFlat":
                     pb_b = self.parts[b["?b"]]
-                    z_pre = max(0.18, 0.06 + 0.55 * pb_b.length_m + 0.08)
+                    bl_pre = float(pb_b.length_m)
+                    if pb_b.kp_part_id:
+                        from policy.keypoint_perception import PARTS
+
+                        d_pre = PARTS.get(pb_b.kp_part_id)
+                        if d_pre is not None and d_pre["kind"] == "bolt":
+                            bl_pre = float(d_pre["length"]) + float(d_pre["head_height"])
+                    # Keep the vertically-held bolt bottom AND horizontal 2F-140 body >= 60 mm above the 115 mm cyan block during transit!
+                    z_pre = max(0.235, 0.115 + 0.65 * bl_pre + 0.055)
                 elif sname == "SeatNutPocket":
                     z_pre = 0.195
                 elif sname == "StandBoltInTrayFromStanding":
@@ -2099,6 +2116,21 @@ class SymSkillEpisodeExecutor:
                             self.lyap.reset()
 
         elif self.subphase == "UNWIND_YAW":
+            # If wrist_3 (`q5`) wound past +/-3.4 rad (near +/-2*pi UR12e joint limit!), unwind `q5` directly in joint space
+            # while holding the bolt safely upright/vertical so IK never slams into the +/-2*pi stop!
+            if abs(float(q_cur[5])) > 2.6:
+                q_goal_u = q_cur.copy()
+                q_goal_u[5] = float(q_cur[5]) - math.copysign(2.0 * math.pi, float(q_cur[5]))
+                chunk_actions = []
+                for _ in range(2):
+                    dq = safety.compute_safe_joint_blend_delta(q_cur, q_goal_u, gain=0.25, fixture_pose=self.fixture_pose)
+                    q_cur = q_cur + dq
+                    self.sub_steps += 1
+                    chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": round(float(carry_grip), 4)})
+                self.q_target = q_cur
+                if abs(float(q_cur[5])) <= 2.6 or self.sub_steps > 55:
+                    self.subphase, self.sub_steps = "PRE_APPROACH", 0
+                return {"type": "action_chunk", "actions": chunk_actions}
             # Smoothly unwind held bolt yaw around vertical +Z WHILE transiting toward `[ref_p.x, ref_p.y, 0.27]`
             # so pitching to `R_side_bolt_insert` is a clean 90-deg turn without wasting 45+ stationary steps!
             yaw_now = math.atan2(float(tcp_R[1, 0]), float(tcp_R[0, 0]))
@@ -2482,13 +2514,22 @@ class SymSkillEpisodeExecutor:
                     return self._emit_safe_chunk(q_cur, np.array([float(tcp_meas[0]), float(tcp_meas[1]), float(tcp_meas[2]) + 0.07]), goal_R, carry_grip, safety, use_tcp_z, 0.28, False, False)
 
             tray_touch = (sname == "PlaceLeaningBoltInTray") and lyap_jammed and (xy_seat_err < 0.015) and (float(tcp_meas[2]) < z_goal_w + 0.045)
+            stand_touch = (
+                sname == "StandBoltInTrayFromFlat"
+                and (xy_seat_err < 0.014)
+                and (ori_err < 0.12)
+                and (
+                    (float(tcp_meas[2]) < z_goal_w + 0.008)
+                    or ((float(obs["proprio"]["gripper"]) > float(carry_grip) + 0.012) and (float(tcp_meas[2]) < z_goal_w + 0.035))
+                )
+            )
             tray_drop = (
                 sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray")
                 and xy_seat_err < 0.011
                 and float(tcp_meas[2]) < z_goal_w + 0.012
                 and ori_err < 0.14
             )
-            if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety or tray_touch or tray_drop:
+            if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety or tray_touch or stand_touch or tray_drop:
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
                 self.bore_search_call = 0
                 self.bore_prev_z = None
@@ -2728,7 +2769,7 @@ class SymSkillEpisodeExecutor:
                     target_R = goal_R
                     gripper = 1.0
                     done_retract = False
-                elif abs(float(q_cur[4])) > 0.25:
+                elif abs(float(q_cur[4])) > 0.25 and abs(float(q_cur[5])) < 2.2:
                     target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
@@ -2736,13 +2777,13 @@ class SymSkillEpisodeExecutor:
                 else:
                     chunk_actions = []
                     for _ in range(2):
-                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.22, fixture_pose=self.fixture_pose)
+                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.28, fixture_pose=self.fixture_pose)
                         q_cur = q_cur + dq
                         self.sub_steps += 1
                         chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
                     self.q_target = q_cur
                     _, R_now, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
-                    if float(R_now[2, 2]) < -0.92 or self.sub_steps >= 26:
+                    if (float(R_now[2, 2]) < -0.92 and abs(float(q_cur[5])) < 2.2) or self.sub_steps >= 28:
                         self._commit_operator_effects(op, obs)
                     return {"type": "action_chunk", "actions": chunk_actions}
             elif is_side:
