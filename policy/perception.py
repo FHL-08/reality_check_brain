@@ -901,6 +901,7 @@ def detect_source_parts(
         is_tall = (
             ((h_box > int(1.18 * w_box)) and (h_box >= 22) and (dist_fix < 0.22))
             or (depth_tall and (w_box >= 14))
+            or (est_height_m >= 0.052 and h_box >= 20 and h_box > int(1.10 * w_box))
         )
 
         # Reject dim blobs whose tabletop intersection lies INSIDE the solid cyan fixture footprint
