@@ -1371,8 +1371,14 @@ class SymSkillEpisodeExecutor:
             att_off[2] += (0.044 - float(ref_p[2]) - 0.044)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         if sname == "PlaceLeaningBoltInTray":
-            # Keep vertical top-down grip centered directly over the 95x222 mm tray (`z = 0.072 m` -> bolt drops flat
-            # inside the tray without the +20 cm sideways wrist overshoot of `R_side_bolt_insert`!).
+            # Keep vertical top-down grip near tray center (`y_local -> 0.010` instead of edge slot) so a long
+            # leaning M30 bolt tipping flat falls 100% inside the 95x222 mm tray walls without overhanging!
+            cf, sf = math.cos(fyaw), math.sin(fyaw)
+            dx_t, dy_t = float(ref_p[0] - fx), float(ref_p[1] - fy)
+            lx_t, ly_t = cf * dx_t + sf * dy_t, -sf * dx_t + cf * dy_t
+            ly_clamped = float(np.clip(ly_t, -0.012, 0.012))
+            ref_p[0] = fx + cf * lx_t - sf * ly_clamped
+            ref_p[1] = fy + sf * lx_t + cf * ly_clamped
             att_off[2] += (0.072 - float(ref_p[2]) - 0.039)
             return ref_p, ref_R, R_down_with_yaw(fyaw), att_off, side_yaw
         if sname == "SeatNutPocket":
@@ -1386,15 +1392,28 @@ class SymSkillEpisodeExecutor:
             yaw = fyaw if sname == "PlaceFlatBoltInTray" else 0.0
             return ref_p, ref_R, R_down_with_yaw(yaw), att_off, side_yaw
         if sname == "ThreadWasherOnBolt":
-            # Thread the washer 5 mm DOWN over the standing bolt shank tip before opening jaws!
-            # Exact KeypointNet standing bolt top Z (`bolt_m16x50: 0.060`, `m24x70: 0.085`, `m30x100: 0.119`)
-            # + 2F-140 four-bar tip offset ensures even 0.5 mm clearance M16 washer-on-bolt threads cleanly!
+            # Thread the washer cleanly down over the standing bolt shank before opening jaws!
+            # When the washer hole has generous clearance over the shank (e.g. washer_m33 ID=34mm on bolt_m24 OD=24mm),
+            # lower gently to `z = 0.034 m` (~16 mm above the hex head) so it settles smoothly on top of the hex head
+            # instead of free-falling 70 mm and wedging past the hex chamfer!
             pb_w = self.parts.get(b.get("?w", ""))
             w_od = _part_width_for_grasp(pb_w) if pb_w is not None else 0.045
             top_z = float(sb.standing_bolt_top_z)
             if (not sb.kp_localized) and pb_w is not None and pb_w.refined and pb_w.length_m < 0.045:
                 top_z = 0.060
-            z_pinch_thread = (top_z - 0.005) + g2f_tip_below_pinch(w_od)
+            w_hole_m = 0.0
+            if pb_w is not None and pb_w.kp_part_id:
+                from policy.keypoint_perception import PARTS
+
+                d_w = PARTS.get(pb_w.kp_part_id)
+                if d_w is not None and d_w["kind"] == "washer":
+                    w_hole_m = float(d_w["hole"])
+            bolt_od_m = 0.030 if top_z > 0.10 else (0.024 if top_z > 0.07 else 0.016)
+            if w_hole_m >= bolt_od_m + 0.008:
+                z_target_w = 0.034
+            else:
+                z_target_w = top_z - 0.005
+            z_pinch_thread = z_target_w + g2f_tip_below_pinch(w_od)
             att_off[2] += (z_pinch_thread - 0.095)
             ref_p = np.array([float(sb.pos[0]), float(sb.pos[1]), 0.0], dtype=np.float64)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw

@@ -254,6 +254,50 @@ _KP_EXACT_SEAT: dict[str, str] = {
     "nut_m30": "H30",
     "nut_m36": "H36",
 }
+_KP_SMALL_NUTS_NO_POCKET = frozenset({"nut_m12", "nut_m16", "nut_m20"})
+
+
+def _summarize_kp_goal_seats(analysis: SceneAnalysis) -> list[str]:
+    """Summarize high-confidence KeypointNet detections seated inside the fixture or tray in GOAL images."""
+    kp_goal_parts = getattr(analysis, "kp_goal_parts", None) or []
+    if not kp_goal_parts:
+        return []
+    fx, fy, fyaw = analysis.fixture_pose
+    cf, sf = math.cos(fyaw), math.sin(fyaw)
+    out: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for p in kp_goal_parts:
+        if float(getattr(p, "confidence", 0.0)) < 0.70:
+            continue
+        pid = str(getattr(p, "part_id", ""))
+        st = str(getattr(p, "state", ""))
+        pos = getattr(p, "pos", None)
+        if pos is None or not pid:
+            continue
+        dx, dy = float(pos[0] - fx), float(pos[1] - fy)
+        lx, ly = cf * dx + sf * dy, -sf * dx + cf * dy
+        where: str | None = None
+        if -0.128 <= lx <= -0.022 and -0.118 <= ly <= 0.118:
+            where = "T"
+        else:
+            best_s, best_d = None, 0.042
+            for sid, sp in FIXTURE_SEATS_LOCAL.items():
+                if sid == "tray":
+                    continue
+                d = math.hypot(lx - float(sp["xy"][0]), ly - float(sp["xy"][1]))
+                if d < best_d:
+                    best_d = d
+                    best_s = SEAT_SHORT.get(sid, sid)
+            where = best_s
+        if where is None:
+            continue
+        key = (pid, where)
+        if key in seen:
+            continue
+        seen.add(key)
+        prep = "on" if pid.startswith("washer_") and where.startswith("B") else "in"
+        out.append(f"{pid} ({st}) {prep} {where}")
+    return out
 
 
 def _validate_vlm_steps(
@@ -316,15 +360,29 @@ def _validate_vlm_steps(
                         f"Step {step_number}: goal_seat '{seat_label}' is incompatible with "
                         f"target_type '{target_type}'."
                     )
-                # Physical KeypointNet part-to-seat size compatibility check (never put nut_m24 in H30/H36 or bolt_m16 in B30!):
+                # Physical KeypointNet part-to-seat size compatibility check (never put nut_m24 in H30/H36 or nut_m16 in H24!):
                 if candidate is not None and target_type in ("bore", "hex_pocket"):
-                    kp_id = getattr(candidate, "kp_part_id", None)
-                    req_seat = _KP_EXACT_SEAT.get(kp_id or "")
-                    if req_seat is not None and seat_label != req_seat:
+                    kp_id = getattr(candidate, "kp_part_id", None) or ""
+                    if target_type == "hex_pocket" and kp_id in _KP_SMALL_NUTS_NO_POCKET:
                         problems.append(
-                            f"Step {step_number}: mark [{mark}] is {kp_id} which only fits {req_seat}, "
-                            f"NOT {seat_label}. Re-check both part_mark and goal_seat against the goal images."
+                            f"Step {step_number}: mark [{mark}] is {kp_id} — there is NO M12/M16/M20 hex pocket "
+                            f"in the fixture (only H24, H30, H36 exist). Check if it belongs in T (tray) or if another mark fits {seat_label}."
                         )
+                    else:
+                        req_seat = _KP_EXACT_SEAT.get(kp_id)
+                        if req_seat is not None and seat_label != req_seat:
+                            problems.append(
+                                f"Step {step_number}: mark [{mark}] is {kp_id} which only fits {req_seat}, "
+                                f"NOT {seat_label}. Re-check both part_mark and goal_seat against the goal images."
+                            )
+                # Catch size-vs-seat self-contradictions (e.g. size='medium' with goal_seat='H24'!)
+                step_sz = step.get("size", "any")
+                lbl_sz = _seat_label_size(seat_label)
+                if step_sz in ("small", "medium", "large") and lbl_sz is not None and step_sz != lbl_sz and target_type in ("bore", "hex_pocket"):
+                    problems.append(
+                        f"Step {step_number}: size='{step_sz}' contradicts goal_seat='{seat_label}' ({lbl_sz}). "
+                        f"Pick the matching seat AND part mark for size='{step_sz}'."
+                    )
                 if seat_label != "T" and target_type not in ("tray", "table"):
                     previous = used_seats.get(seat_label)
                     if previous is not None:
@@ -588,6 +646,12 @@ class LocalVLMReasoner:
                 if lbl not in cv_seen:
                     cv_seen.append(lbl)
         goal_refs = f"Images 2-{n_goal + 1}" if n_goal > 1 else "Image 2"
+        kp_goal_lines = _summarize_kp_goal_seats(analysis)
+        kp_goal_hint = (
+            f"KeypointNet detected these exact parts seated in the GOAL images: [{', '.join(kp_goal_lines)}].\n"
+            if kp_goal_lines
+            else ""
+        )
         content.append(
             {
                 "type": "text",
@@ -598,6 +662,7 @@ class LocalVLMReasoner:
                     "then output one step per sub_instruction.\n"
                     f"Movable parts in Image 1:\n{cand_lines}\n"
                     f"Geometric check found these seats filled in the goal: [{', '.join(cv_seen) or 'unknown'}].\n"
+                    f"{kp_goal_hint}"
                     "Task: for every part that must move, look at the goal images to see WHERE that part ends up "
                     "(which labelled seat or tray, and its pose), then output one step per moved part in execution order.\n"
                     "For each step: use the 1-based index of its matching sub_instruction as clause, name the part kind, "
