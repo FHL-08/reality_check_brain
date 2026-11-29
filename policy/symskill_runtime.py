@@ -79,6 +79,9 @@ FAST_DWELL_MIN_CLOSE = 6      # steps a close is always held
 FAST_DWELL_MIN_OPEN = 6       # steps an open is always held
 FAST_DWELL_OPEN_CLEAR = 0.20  # reading gain (about 28 mm of jaw gap) that counts as released
 
+# BRAIN_FAST_FINAL_RETRACT: lift kept after the last tray drop of a plan before the arm stops.
+FAST_FINAL_LIFT_M = 0.030
+
 
 def _fast_switch(name: str) -> bool:
     """Speed switches `BRAIN_FAST_<NAME>` are read per call and are off unless set to a true value."""
@@ -747,6 +750,9 @@ class SymSkillEpisodeExecutor:
         self.dwell_g0: float = 1.0
         self.dwell_prev: float = 1.0
         self.dwell_still: int = 0
+        # BRAIN_FAST_FINAL_RETRACT: operator whose final lift is being measured, and the hand height where it began.
+        self.final_retract_op: int = -1
+        self.final_retract_z0: float = 0.0
         self.press_yaw: float | None = None
         self.press_yaw_for_op: int = -1
         self._in_fallthrough: bool = False
@@ -2965,6 +2971,18 @@ class SymSkillEpisodeExecutor:
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0
                 done_retract = float(tcp_pos[2]) >= (z_ret - 0.025) or self.sub_steps > 30
+                if (
+                    _fast_switch("BRAIN_FAST_FINAL_RETRACT")
+                    and is_final_op
+                    and sname in ("PlaceWasherInTray", "PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray")
+                ):
+                    # Nothing follows the last tray drop: stop lifting once the hand is FAST_FINAL_LIFT_M above where it
+                    # let go and the fingers measure open, instead of climbing on to the transit height. Same path, shorter.
+                    if self.final_retract_op != self.op_idx:
+                        self.final_retract_op, self.final_retract_z0 = self.op_idx, float(tcp_pos[2])
+                    grip_ret = float(obs.get("proprio", {}).get("gripper", 0.0))
+                    if float(tcp_pos[2]) >= self.final_retract_z0 + FAST_FINAL_LIFT_M and grip_ret >= min(0.95, self.dwell_g0 + FAST_DWELL_OPEN_CLEAR):
+                        done_retract = True
 
             if done_retract:
                 self._commit_operator_effects(op, obs)

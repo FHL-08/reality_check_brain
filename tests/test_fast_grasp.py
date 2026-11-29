@@ -202,3 +202,21 @@ def test_fast_dwell_keeps_the_full_dwell_on_an_empty_close(monkeypatch):
         first = subs.index("HOLD_GRIP")
         runs.append(next(i for i in range(first, len(subs)) if subs[i] != "HOLD_GRIP") - first)
     assert runs[0] == runs[1] == 16
+
+
+@pytest.mark.parametrize("case", ["bolt", "nut"])
+def test_fast_final_retract_same_release_shorter_lift(monkeypatch, case):
+    off = _run(monkeypatch, **CASES[case])
+    on = _run(monkeypatch, on=("BRAIN_FAST_FINAL_RETRACT",), **CASES[case])
+    _same_grasp_and_release(off, on, tol=1e-9)
+    c_off, c_on = _counts(off), _counts(on)
+    last = next(k for k in c_off if k[0] == 1 and k[2] == "POST_RETRACT")
+    assert c_on[last] < c_off[last] and all(c_on[k] == c_off[k] for k in c_off if k != last)
+    # Identical up to the cut: the shorter lift is a prefix of the base lift, and it ends at least 30 mm above the drop.
+    assert _digest(on[: len(on)]) == _digest(off[: len(on)])
+    assert on[-1][4][2] >= _phase_end(on, "HOLD_GRIP")[last[:2]][0][2] + 0.030 - 0.012
+    assert all(r[3] == 1.0 for r in on if r[0] == 1 and r[2] == "POST_RETRACT")
+
+
+def test_fast_final_retract_leaves_other_final_operators_alone(monkeypatch):
+    assert _digest(_run(monkeypatch, on=("BRAIN_FAST_FINAL_RETRACT",), **CASES["stand"])) == _digest(_run(monkeypatch, **CASES["stand"]))
