@@ -53,9 +53,10 @@ _SYNONYMS = [
     (r"\bflat (?:disc|ring)s?(?: with (?:a|the) hole in it)?\b|\bdiscs?\b|\brings?\b", "washer"),
     (r"\bhex(?:agonal)? nuts?\b", "nut"),
     (r"\b(?:hex(?:agonal)?|six-sided) (?:pocket|socket|recess|cavity)s?\b|\b(?:socket|recess|cavity|pocket)s?\b", "pocket"),
-    (r"\bbores?\b|\bholes?\b", "hole"),
-    (r"\btray compartment\b", "tray"),
+    (r"\b(?:round )?openings?\b|\bbores?\b|\bholes?\b", "hole"),
+    (r"\b(?:catch )?tray(?: compartment)?\b", "tray"),
     (r"\bupright\b", "standing"),
+    (r"\bsecond[- ](?:largest|biggest|longest|widest|smallest|shortest|narrowest)\b", "mid"),
     (r"\bmid-sized|middle|medium(?:-sized)?\b", "mid"),
     (r"\b(?:little|shorter|shortest|smaller|narrower|narrowest|smallest)\b", "small"),
     (r"\b(?:bigger|biggest|larger|largest|longer|longest|long|wider|widest|big|large)\b", "big"),
@@ -92,7 +93,8 @@ _SEAT = re.compile(
     r"| that match(?:es)? their sizes?)?)"
 )
 _EXCL_AFTER = re.compile(
-    r"\b(?:keep|leave|skip|without moving|do not (?:touch|use|move)|don't (?:touch|use|move)|never (?:move|touch)"
+    r"\b(?:keep|leave|skip|without moving|do not (?:touch|use|move|put|place|drop|insert|seat|pick)"
+    r"|don't (?:touch|use|move|put|place|drop|insert|seat|pick)|never (?:move|touch|put|place|drop|insert|seat|pick)"
     r"|except|apart from|other than|not)\b"
 )
 _EXCL_BEFORE = re.compile(r"^\s*(?:stays?|remains?|is left|are left|stay put|stays put)\b|^\s*(?:and [^;,]*?)?stay\b")
@@ -197,13 +199,23 @@ def _clauses(t: str) -> list[str]:
 def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]) -> list[Goal]:
     if not instruction or not parts:
         return []
+    raw_low = instruction.lower()
+    # Bail to Qwen on descending/ordered-list/generic-fixture/ambiguous-seat phrasings we should not override
+    if re.search(
+        r"\b(?:descending|largest to smallest|biggest to smallest|largest first|biggest first"
+        r"|in the fixture|into the fixture|to the fixture|on the fixture"
+        r"|comes first|extreme\s+(?:hex|bore|hole|pocket|recess)|different opening|different hole|different bore)\b",
+        raw_low,
+    ):
+        return []
     sc = _Scene(list(parts), tuple(tray_xy))
     t = _norm(instruction)
     excluded: set[str] = set()
     placements: list[tuple[int, ScenePart, str, str, str]] = []  # (order key, part, seat, on, pose)
     last_kind: str | None = None
     until_swap = bool(re.search(r"\b(?:do not|don't|never)\b[^;]*\buntil\b", t))
-    after_swap = bool(re.search(r"^\s*\w+[^;]*\bafter\b(?! that)", t)) and not until_swap
+    before_swap = bool(re.search(r"^\s*before\b", t)) and not until_swap
+    after_swap = bool(re.search(r"^\s*\w+[^;]*\bafter\b(?! that)", t)) and not until_swap and not before_swap
     key = 0
     last_seat: re.Match | None = None
     clause_last: re.Match | None = None
@@ -222,20 +234,29 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
         pos_spans = [(m.start("post"), m.end("post")) for m, _ in nps if m.group("post")]
         # "the bolt nearest the tray": that tray is a position reference, not a seat
         seats = [s for s in _SEAT.finditer(clause) if not any(a <= s.start() < b for a, b in pos_spans)]
-        seat_spans = [(s.start(), s.end()) for s in seats]
+        # Exclude the seat word itself (and any "for the <bolt>" modifier ONLY on "hole", NOT "use the tray for the bolt")
+        seat_spans = [
+            (s.start(), s.end() if s.group("seat") == "hole" else s.end("seat"))
+            for s in seats
+        ]
         clause_last = seats[-1] if seats else None
         # objects of "over the standing bolt" / "through the washer" are seats, not parts to move
         seat_spans += [(o.start(), o.end()) for o in re.finditer(
             r"\b(?:over|onto|around|on(?: top of)?|through)\s+(?:it|(?:the|that) (?:standing |m\d+ |small |big |mid )*(?:bolt|washer))\b(?!'s)", clause)]
         only = re.search(r"\bonly\b", clause) and re.search(r"\bnothing else\b", clause)
+        used_seats: set[int] = set()
         for m, kind in nps:
             if any(a <= m.start() < b for a, b in seat_spans):
                 continue  # "the hole for the small bolt": the bolt is a seat modifier, not a moved part
             before, after = clause[: m.start()], clause[m.end():]
             if re.match(r"\s*of\b", after) or re.search(r"\bof\s*$", before):
                 continue  # partitive: "the smaller of the two bolts", "two of the three bolts", "one of the ..."
-            excl = bool(re.search(r"(?:keep|leave|skip|without moving|do not (?:touch|use|move)|don't (?:touch|use|move)"
-                                  r"|never (?:move|touch)|except|apart from|other than|\bnot)\s*$", before.strip()))
+            excl = bool(re.search(
+                r"(?:keep|leave|skip|without moving|do not (?:touch|use|move|put|place|drop|insert|seat|pick)"
+                r"|don't (?:touch|use|move|put|place|drop|insert|seat|pick)"
+                r"|never (?:move|touch|put|place|drop|insert|seat|pick)|except|apart from|other than|\bnot)\s*$",
+                before.strip(),
+            ))
             excl |= bool(re.search(r"(?:keep|leave|skip)\b[^;]*?\band\s*$", before.strip()))
             excl |= bool(_EXCL_BEFORE.search(after)) or bool(re.match(r"\s*(?:and the [\w ]+? )?stay", after))
             excl |= bool(re.match(r"\s*(?:on|out of) the (?:table|tray|fixture)\b", after)) and bool(re.search(r"\b(?:keep|leave)\b", before))
@@ -247,17 +268,21 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
                 if m.group("kind") == "one" and kind is None:
                     continue
                 if m.group("det") in ("that", "its") or m.group("kind") == "one":
-                    continue
+                    return []  # unresolved anaphora/possessive ("with its bolt") -> let Qwen decide
                 return []
             # seat: first seat phrase after the reference in this clause, else the last one before it
             nxt = [s for s in seats if s.start() >= m.end()]
             prv = [s for s in seats if s.end() <= m.start()]
-            s = nxt[0] if nxt else (prv[-1] if prv else None)
+            # "Use the tray for the bolt and the matching hex recess for the nut": bind preceding "X for <part>"
+            if prv and re.search(r"\bfor\s*$", before.strip()):
+                s = prv[-1]
+            else:
+                s = nxt[0] if nxt else (prv[-1] if prv else None)
             if s is None and not seats and kind != "washer" or (s is None and re.search(r"\b(?:in|into) it\b", after)):
                 s = last_seat  # "...: the two that are not nearest the tray" / "the washer goes in it"
+            if s is not None:
+                used_seats.add(s.start())
             on, pose = "", ""
-            for p in got if definite else got[:1]:
-                pass
             if kind == "washer" and re.search(r"\b(?:over|onto|around|on(?: top of)?)\s+(?:it|the (?:standing |m\d+ )?bolt)\b(?!'s)", after) \
                     and (s is None or s.start() > m.end() + after.find("bolt") + 4):
                 bolts = [b for b in sc.of("bolt") if b.name not in [g[1].name for g in placements]]
@@ -273,7 +298,10 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
                     key += 1
                     sc.last[kind] = p
                 continue
-            through = re.search(r"\bthrough (?:it|the washer)\b|\bwith the washer under\b", after)
+            through = bool(
+                re.search(r"(?<!not )\bthrough (?:it|the washer)\b|\bwith the washer under\b", after)
+                and not re.search(r"\bnot\s+through\b", after)
+            )
             if s is None and through and kind == "bolt":
                 w = [g for g in placements if g[1].kind == "washer" and g[2].startswith("bore_")]
                 if not w:
@@ -296,7 +324,10 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
                     continue
                 return []
             seat_word, smods, spost = s.group("seat"), s.group("mods") or "", s.group("post") or ""
-            through = re.search(r"\bthrough (?:it|the washer)\b|\bwith the washer under\b", clause[m.end():])
+            through = bool(
+                re.search(r"(?<!not )\bthrough (?:it|the washer)\b|\bwith the washer under\b", clause[m.end():])
+                and not re.search(r"\bnot\s+through\b", clause[m.end():])
+            )
             for p in (got if definite else []):
                 if seat_word == "tray":
                     pose = "standing" if (p.kind == "bolt" and re.search(r"\bstand(?:ing)?\b.*\btray\b", clause)) else ""
@@ -341,6 +372,11 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
                 placements.append((key, p, seat, "", ""))
                 key += 1
                 sc.last[p.kind] = p
+        # Safety guard: if a clause explicitly named a fixture seat ("hole"/"pocket") that went completely unbound
+        # (and wasn't part of an exclusion clause), refuse to return a partial plan — let Qwen handle it!
+        if seats and not any(s.start() in used_seats for s in seats) and not _EXCL_AFTER.search(clause):
+            if any(s.group("seat") in ("hole", "pocket") for s in seats):
+                return []
 
     # merge repeats of one part (e.g. "the small bolt ... that bolt through the washer"), keep first position
     merged: dict[str, list] = {}
@@ -354,7 +390,9 @@ def parse(instruction: str, parts: list[ScenePart], tray_xy: tuple[float, float]
             continue
         merged[p.name] = [k, p, seat, on, pose]
     goals = sorted(merged.values(), key=lambda g: g[0])
-    if until_swap or after_swap:
+    if until_swap or before_swap or after_swap:
+        if len(goals) > 2:
+            return []  # >2 goals with temporal swap: let Qwen order it instead of blindly reversing all
         goals.reverse()
     # stack rule: a washer that a bolt goes through comes first
     for g in list(goals):
