@@ -871,9 +871,11 @@ class SymSkillEpisodeExecutor:
         print(f"[symskill] A* planned {len(self.plan)} operators from stage {self.goal_stage_idx}: {sigs}", flush=True)
 
     def _empty_grasp_threshold(self, pb: PartBelief | None) -> float:
-        # Compliant thin-part grasp (PickWasher & small M12/M16/M20 nuts): jaws stop at thin_hold_grip (not 0.0)
+        # Compliant thin-part grasp (PickWasher & small M12/M16/M20 nuts): jaws are commanded to `thin_hold_grip`
+        # (position-controlled, not 0.0), so normal rubber pad settling of ~15-25 mV NEVER means the part dropped!
+        # Only genuine empty full-close grasps (`< EMPTY_GRASP_MAX_THIN = 0.088`) indicate empty air.
         if self.thin_hold_grip > 0.0:
-            return max(EMPTY_GRASP_MAX_THIN, self.thin_hold_grip - 0.015)
+            return EMPTY_GRASP_MAX_THIN
         if pb is not None and (pb.kind == "washer" or (pb.kind == "nut" and _part_width_for_grasp(pb) < 0.033)):
             return EMPTY_GRASP_MAX_THIN
         # Full-close (cmd=0.0) grasps on bolts & M24/M30/M36 nuts: empty air reads ~0.073, real part reads >= 0.21
@@ -1088,7 +1090,7 @@ class SymSkillEpisodeExecutor:
             pb = self.parts.get(pid)
             if sb is None or pb is None:
                 continue
-            if sb.kind == "standing_target" or (sb.kind == "tray_slot" and n_tray_slots >= 2):
+            if sb.kind == "standing_target" or (sb.kind == "tray_slot" and (n_tray_slots >= 2 or self.kp_est is not None)):
                 continue
             seat_ok = verify_seat_occupied_visual(
                 cur_r, goal_r, sb.pos, sb.kind,
@@ -1097,11 +1099,39 @@ class SymSkillEpisodeExecutor:
             )
             if seat_ok is None or seat_ok is True:
                 continue
-            # Seat visibly does NOT match goal image! Check arm-masked live tabletop for the unseated part!
+            # Seat visibly does NOT match goal image! Check live tabletop (excluding ALL other known parts & decoys!)
             self.goal_stage_idx = st_idx
-            live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.80, exclude_other_stages=True)
-            if live_c is not None:
-                pb.pos = live_c.pos_world.copy()
+            seated_now = {s_b.occupied_by for s_b in self.seats.values() if s_b.occupied_by is not None}
+            other_xy = [
+                opb.pos[:2]
+                for opid, opb in self.parts.items()
+                if opid != pid and opid not in seated_now and opb.from_seat_id is None
+                and not is_inside_fixture_aabb(opb.pos[:2], self.fixture_pose, margin=0.010)
+            ]
+            live_pos: np.ndarray | None = None
+            if self.kp_est is not None:
+                try:
+                    cur_kp_imgs: dict[str, np.ndarray] = {"right": cur_r}
+                    if cur_l is not None:
+                        cur_kp_imgs["left"] = cur_l
+                    kp_aud = self.kp_est.estimate(cur_kp_imgs, q_meas, solve_cams=False)
+                    hits = [
+                        p for p in kp_aud.parts
+                        if p.confidence >= 0.55
+                        and (not is_inside_fixture_aabb(p.pos[:2], self.fixture_pose, margin=0.012))
+                        and ((p.part_id == pb.kp_part_id) if pb.kp_part_id else (p.kind == pb.kind))
+                        and all(math.hypot(float(p.pos[0] - ox[0]), float(p.pos[1] - ox[1])) > 0.045 for ox in other_xy)
+                    ]
+                    if hits:
+                        live_pos = min(hits, key=lambda p: math.hypot(float(p.pos[0] - pb.pos[0]), float(p.pos[1] - pb.pos[1]))).pos.copy()
+                except Exception:
+                    live_pos = None
+            else:
+                live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.80, exclude_other_stages=True)
+                if live_c is not None and all(math.hypot(float(live_c.pos_world[0] - ox[0]), float(live_c.pos_world[1] - ox[1])) > 0.045 for ox in other_xy):
+                    live_pos = live_c.pos_world.copy()
+            if live_pos is not None:
+                pb.pos = live_pos
                 pb.posture = "flat"
                 pb.refined = False
                 pb.refined_twice = False
@@ -1448,6 +1478,10 @@ class SymSkillEpisodeExecutor:
             bolt_od_m = 0.030 if top_z > 0.10 else (0.024 if top_z > 0.07 else 0.016)
             if w_hole_m >= bolt_od_m + 0.008:
                 z_target_w = 0.034
+            elif w_od >= bolt_od_m + 0.022 and top_z > 0.09:
+                # Large washer (e.g. washer_m33 OD=60mm on bolt_m30 OD=30mm -> 15mm pad clearance per side!):
+                # guide smoothly halfway down the shank (`z=0.060`) before releasing so it never hangs crooked at the tip!
+                z_target_w = 0.060
             else:
                 z_target_w = top_z - 0.005
             z_pinch_thread = z_target_w + g2f_tip_below_pinch(w_od)
@@ -2080,7 +2114,8 @@ class SymSkillEpisodeExecutor:
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
                     self.lyap.reset()
             else:
-                if self.sub_steps >= skill.hold_steps:
+                eff_hold = min(skill.hold_steps, 11) if (len(self.goal_stages) >= 3 and sname in ("PickFlatBoltHead", "PickFlatNutC6")) else skill.hold_steps
+                if self.sub_steps >= eff_hold:
                     self.washer_ortho_step = 0
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
 
@@ -2224,7 +2259,7 @@ class SymSkillEpisodeExecutor:
                         done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
                 elif sname == "InsertBoltBore":
                     # Clean retraction after bare-bore shank drop — PressBoltHeadFlush runs next as its own learned A* LPV-DS skill!
-                    if self.sub_steps < 12:
+                    if self.sub_steps < 8:
                         target_p = np.array(
                             [ref_p[0] - 0.065 * math.cos(safe_side_yaw), ref_p[1] - 0.065 * math.sin(safe_side_yaw), float(ref_p[2]) + 0.09],
                             dtype=np.float64,
@@ -2233,10 +2268,10 @@ class SymSkillEpisodeExecutor:
                         gripper = 1.0
                         done_retract = False
                     else:
-                        target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.115], dtype=np.float64)
+                        target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.105], dtype=np.float64)
                         target_R = R_down_with_yaw(0.0)
                         gripper = 0.0
-                        done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.085) or self.sub_steps > 36
+                        done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.080) or self.sub_steps > 28
                 elif self.sub_steps < 18:
                     target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
                     target_R = goal_R

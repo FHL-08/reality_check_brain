@@ -292,7 +292,7 @@ class _BlindZoneScanExecutor:
         self.cur_imgs0 = cur_imgs0
         self.goal_imgs = goal_imgs
         self.instruction = instruction
-        self.target_p = np.array([0.86, -0.32, 0.25], dtype=np.float64)
+        self.target_p = np.array([0.84, -0.40, 0.28], dtype=np.float64)
         self.target_R = R_down_with_yaw(0.0)
         self.ticks = 0
 

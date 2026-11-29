@@ -378,9 +378,10 @@ def _validate_vlm_steps(
 
                         w_spec = _KP_PARTS.get(kp_id)
                         b_diam = {"B16": 0.020, "B24": 0.028, "B30": 0.034}.get(seat_label, 0.0)
-                        if w_spec is not None and b_diam > 0.0 and float(w_spec["od"]) <= b_diam + 0.004:
+                        w_od = float(w_spec.get("outer_diameter", w_spec.get("od", 0.0))) if w_spec is not None else 0.0
+                        if w_spec is not None and b_diam > 0.0 and w_od > 0.0 and w_od <= b_diam + 0.004:
                             problems.append(
-                                f"Step {step_number}: mark [{mark}] is {kp_id} (OD={w_spec['od']*1000:.0f}mm) which falls into "
+                                f"Step {step_number}: mark [{mark}] is {kp_id} (OD={w_od*1000:.0f}mm) which falls into "
                                 f"{seat_label} ({b_diam*1000:.0f}mm bore). Pick a larger washer that spans {seat_label}!"
                             )
                     else:
@@ -445,9 +446,9 @@ def _validate_vlm_steps(
                 sl = step.get("goal_seat")
                 if sl in ("B16", "B24", "B30", "H24", "H30", "H36") and sl not in all_occ_fixture:
                     occ_str = ", ".join(sorted(all_occ_fixture | {"T"}))
+                    tray_hint = " Set target_type='tray', goal_seat='T', size='any'!" if not all_occ_fixture else " Check if this part belongs in T (set target_type='tray', goal_seat='T', size='any') or an occupied seat!"
                     problems.append(
-                        f"Step {step_number}: goal_seat '{sl}' is EMPTY in the goal images (only [{occ_str}] are occupied). "
-                        f"Check if this part belongs in T (tray) or an occupied seat!"
+                        f"Step {step_number}: goal_seat '{sl}' is EMPTY in the goal images (only [{occ_str}] are occupied).{tray_hint}"
                     )
         # 2. Completeness: if a high-conf KeypointNet fixture seat in GOAL was empty at t=0, an unused matching part exists,
         #    and Qwen completely omitted that seat (e.g. far-edge part cropped in cam_right!), ask Qwen to include it!
