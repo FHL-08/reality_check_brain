@@ -195,6 +195,7 @@ class SceneAnalysis:
     candidates: list[DetectedCandidate]
     goal_seats: list[GoalSeatEvidence]
     blockers: list[GoalSeatEvidence]
+    kp_parts: list[Any] | None = None
 
 
 def fit_fixture_from_wrist(wrist_rgb: np.ndarray, q: np.ndarray) -> tuple[float, float, float]:
@@ -1499,6 +1500,7 @@ def analyze_scene_and_goal(
                 candidates=candidates,
                 goal_seats=goal_seats,
                 blockers=blockers,
+                kp_parts=list(kp_cur.parts),
             )
 
     candidates = detect_source_parts(
