@@ -1309,9 +1309,7 @@ class SymSkillEpisodeExecutor:
             ref_R = np.eye(3, dtype=np.float64)
             side_yaw = (math.pi * 0.5) if float(spot[1]) > 0.095 else (-math.pi * 0.5)
             if sname == "LayNutFlat":
-                # Release tilted only -18 deg from dead-flat (deep inside the 59 deg hex-nut tipping cone
-                # for ALL nut sizes M24/M30/M36 so light M24 nuts never bounce back up on-edge!).
-                return ref_p, ref_R, R_side_nut_lay_flat(approach_yaw=side_yaw, tilt_rad=-math.radians(18.0)), np.zeros(3), side_yaw
+                return ref_p, ref_R, R_side_nut_lay_flat(approach_yaw=side_yaw, tilt_rad=-math.radians(42.0)), np.zeros(3), side_yaw
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), np.zeros(3), side_yaw
 
         ref_id = b[op.schema.ref_var]
@@ -1382,11 +1380,11 @@ class SymSkillEpisodeExecutor:
                 lx, ly = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
                 cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
                 d_wall = math.hypot(lx - cx, ly - cy)
-                if 1e-4 < d_wall < 0.075:
+                if 1e-4 < d_wall < 0.060:
                     nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
                     nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
                     wall_n_ang = math.atan2(ny_w, nx_w)
-                    if abs(math.cos(yaw_thick - wall_n_ang)) > 0.45:
+                    if abs(math.cos(yaw_thick - wall_n_ang)) > 0.55:
                         raw_t = wall_n_ang + math.pi * 0.5
                         yaw = ((raw_t + math.pi * 0.5) % math.pi) - math.pi * 0.5
                 self.edge_nut_diam_grasp = abs(math.sin(yaw - yaw_thick)) > 0.707
