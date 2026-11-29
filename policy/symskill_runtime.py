@@ -94,6 +94,14 @@ INHAND_BIAS_TOOL_XY = (0.00072, -0.00087)
 FIXTURE_FIT_BIAS_X = -0.0003
 
 
+def seated_nut_top_rel(seat_id: str) -> float:
+    """Height of a seated nut's top face above the block top for pocket `hex_m<size>` (m)."""
+    from policy.keypoint_perception import PARTS
+
+    spec = FIXTURE_SEATS_LOCAL[seat_id]
+    return float(PARTS["nut_" + seat_id[4:]]["thickness"]) - (float(spec["top_z"]) - float(spec["floor_z"]))
+
+
 def inhand_bias_world(tool_yaw: float) -> np.ndarray:
     """World-frame offset of the held flat part from the pinch point for a `R_down_with_yaw(tool_yaw)` grasp."""
     return R_down_with_yaw(tool_yaw) @ np.array([INHAND_BIAS_TOOL_XY[0], INHAND_BIAS_TOOL_XY[1], 0.0])
@@ -2548,11 +2556,17 @@ class SymSkillEpisodeExecutor:
                     dt_t = self.sub_steps - 8
                     yaw_dither = 0.50 * math.sin(0.65 * dt_t)
                     r_d = 0.0008 * (1.0 - dt_t / 12.0)
+                    z_tamp = 0.006
+                    if _fix("SOFT_TAMP"):
+                        # +6 mm drives the closed pads ~12 mm into a nut that is already seated, and the dithered press
+                        # drags it to the pocket wall (on_01: dy -2.3 mm, Q 0.31). Stop 1 mm above a seated nut's top, so
+                        # only a corner-caught nut (which sits high) is pressed.
+                        z_tamp = seated_nut_top_rel(self.seats[b[op.schema.ref_var]].seat_id) + g2f_tip_below_pinch(0.0) + 0.001
                     target_p = np.array(
                         [
                             ref_p[0] + r_d * math.cos(1.0 * dt_t),
                             ref_p[1] + r_d * math.sin(1.0 * dt_t),
-                            float(ref_p[2]) + 0.006,
+                            float(ref_p[2]) + z_tamp,
                         ],
                         dtype=np.float64,
                     )
