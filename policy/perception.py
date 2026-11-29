@@ -1085,12 +1085,10 @@ def find_open_tabletop_spot(
     Rz_t = rz(fyaw).T
     t_fix = np.array([fx, fy, 0.0], dtype=np.float64)
 
-    best_spot = np.array([0.72, -0.34, 0.015], dtype=np.float64)
+    best_spot = np.array([0.80, -0.38, 0.015], dtype=np.float64)
     best_cost = 1e9
-    for gx in np.linspace(0.46, 0.78, 12):
-        for gy in np.linspace(-0.38, -0.24, 6):
-            if math.hypot(float(gx), float(gy)) > 0.84:
-                continue
+    for gx in np.linspace(0.44, 0.85, 12):
+        for gy in np.linspace(-0.44, -0.28, 6):
             pt = np.array([float(gx), float(gy), 0.015], dtype=np.float64)
             # Keep BOTH the drop spot AND the sideways wrist/forearm (+0.34 m along +Y during `approach_yaw=-pi/2`!)
             # >= 25 cm from fixture center (11.5 cm half-width + 8 cm wrist radius + 5.5 cm V_eca buffer -> 0.0 mm err!).

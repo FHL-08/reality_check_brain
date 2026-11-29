@@ -1743,7 +1743,7 @@ class SymSkillEpisodeExecutor:
                 pts_back = [(float(ref_p[0]) - d * ca, float(ref_p[1]) - d * sa) for d in (0.14, 0.26, 0.36)]
                 tip_pt = (float(ref_p[0]) + 0.04 * ca, float(ref_p[1]) + 0.04 * sa)
                 box_m = min(
-                    min(0.90 - px, 0.41 - py, py - (-0.55), math.hypot(px, py) - 0.26, 0.94 - math.hypot(px, py))
+                    min(0.90 - px, 0.41 - py, py - (-0.55), math.hypot(px, py) - 0.48, 0.92 - math.hypot(px, py))
                     for px, py in pts_back
                 )
                 blk_m = min([_d_block(px, py) for px, py in pts_back] + [_d_block(*tip_pt) + 0.02])
@@ -2118,17 +2118,17 @@ class SymSkillEpisodeExecutor:
         elif self.subphase == "UNWIND_YAW":
             # If wrist_3 (`q5`) wound past +/-3.4 rad (near +/-2*pi UR12e joint limit!), unwind `q5` directly in joint space
             # while holding the bolt safely upright/vertical so IK never slams into the +/-2*pi stop!
-            if abs(float(q_cur[5])) > 2.6:
+            if abs(float(q_cur[5])) > 2.0:
                 q_goal_u = q_cur.copy()
                 q_goal_u[5] = float(q_cur[5]) - math.copysign(2.0 * math.pi, float(q_cur[5]))
                 chunk_actions = []
                 for _ in range(2):
-                    dq = safety.compute_safe_joint_blend_delta(q_cur, q_goal_u, gain=0.25, fixture_pose=self.fixture_pose)
+                    dq = safety.compute_safe_joint_blend_delta(q_cur, q_goal_u, gain=0.60, fixture_pose=self.fixture_pose)
                     q_cur = q_cur + dq
                     self.sub_steps += 1
                     chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": round(float(carry_grip), 4)})
                 self.q_target = q_cur
-                if abs(float(q_cur[5])) <= 2.6 or self.sub_steps > 55:
+                if abs(float(q_cur[5])) <= 2.0 or self.sub_steps > 55:
                     self.subphase, self.sub_steps = "PRE_APPROACH", 0
                 return {"type": "action_chunk", "actions": chunk_actions}
             # Smoothly unwind held bolt yaw around vertical +Z WHILE transiting toward `[ref_p.x, ref_p.y, 0.27]`
@@ -2444,6 +2444,7 @@ class SymSkillEpisodeExecutor:
                 "PlaceNutInTray",
                 "PlaceOnEdgeNutInTray",
                 "PlaceWasherInTray",
+                "StandBoltInTrayFromFlat",
             ) or (sname == "PickFlatNutC6" and not small_nut_pre)
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
                 tcp_pos, tcp_R, ref_p, ref_R,
@@ -2769,7 +2770,7 @@ class SymSkillEpisodeExecutor:
                     target_R = goal_R
                     gripper = 1.0
                     done_retract = False
-                elif abs(float(q_cur[4])) > 0.25 and abs(float(q_cur[5])) < 2.2:
+                elif abs(float(q_cur[4])) > 0.25:
                     target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
@@ -2777,13 +2778,13 @@ class SymSkillEpisodeExecutor:
                 else:
                     chunk_actions = []
                     for _ in range(2):
-                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.28, fixture_pose=self.fixture_pose)
+                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.22, fixture_pose=self.fixture_pose)
                         q_cur = q_cur + dq
                         self.sub_steps += 1
                         chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
                     self.q_target = q_cur
                     _, R_now, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
-                    if (float(R_now[2, 2]) < -0.92 and abs(float(q_cur[5])) < 2.2) or self.sub_steps >= 28:
+                    if float(R_now[2, 2]) < -0.92 or self.sub_steps >= 26:
                         self._commit_operator_effects(op, obs)
                     return {"type": "action_chunk", "actions": chunk_actions}
             elif is_side:
