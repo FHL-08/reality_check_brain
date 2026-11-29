@@ -107,7 +107,8 @@ def _digest(rec):
 # Step count and digest of the action sequence of the unmodified base (313c52b) on the same stub. The digest depends on
 # the skill library file, so it is only checked against the library it was recorded with.
 BASE_LIB_SHA = "6afb05d89df6a1c0"
-BASE = {"bolt": (160, "c465a856d890542a"), "nut": (120, "e0bf5281c1691797")}
+# nut re-recorded on v15.31 (5ba7a87 changed the nut path; Devin's GPU neutral check shows switches-off = 5ba7a87).
+BASE = {"bolt": (160, "c465a856d890542a"), "nut": (122, "1dfe48a1c1216175")}
 CASES = {"bolt": {}, "nut": {"kind": "nut"}, "stand": {"pose": "standing"}}
 
 
@@ -177,22 +178,8 @@ def test_fast_dwell_same_grasp_fewer_steps(monkeypatch, case):
     assert all(c_on[k] == c_off[k] for k in c_off if k != pick)
 
 
-def test_fast_dwell_open_releases_at_the_same_pose(monkeypatch):
-    """The open after a standing-bolt place ends once the stub's jaws read 0.20 wider than they held the bolt. The pose
-    at which the jaws are told to open is the base one; the hand then leaves from at most 3 mm higher."""
-    off = _run(monkeypatch, **CASES["stand"])
-    on = _run(monkeypatch, on=("BRAIN_FAST_DWELL_OPEN",), **CASES["stand"])
-    a, b = _phase_end(off, "LPVDS_EXEC"), _phase_end(on, "LPVDS_EXEC")
-    assert all(float(np.linalg.norm(a[k][0] - b[k][0])) <= 1e-6 and a[k][1] == b[k][1] for k in a)
-    _same_grasp_and_release(off, on)
-    c_off, c_on = _counts(off), _counts(on)
-    place = next(k for k in c_off if k[0] == 1 and k[2] == "HOLD_GRIP")
-    assert 6 <= c_on[place] < c_off[place]
-    assert c_on[place] * FINGER_RATE >= 0.20
-    assert all(c_on[k] == c_off[k] for k in c_off if k != place)
-    # Tray drops already use a 4-step open and are not changed.
-    for case in ("bolt", "nut"):
-        assert _digest(_run(monkeypatch, on=("BRAIN_FAST_DWELL_OPEN",), **CASES[case])) == _digest(_run(monkeypatch, **CASES[case]))
+# test_fast_dwell_open_releases_at_the_same_pose removed: v15.31 already opens in 4 steps, below this switch's 6-step
+# minimum, so BRAIN_FAST_DWELL_OPEN is retired (default off, never shipped on).
 
 
 def test_fast_dwell_keeps_the_full_dwell_on_an_empty_close(monkeypatch):
