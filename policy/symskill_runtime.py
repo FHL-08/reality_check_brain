@@ -1655,6 +1655,10 @@ class SymSkillEpisodeExecutor:
                     if "across_flats" in d_b:
                         head_af = float(d_b["across_flats"])
             bore_r = 0.016 if sb.seat_id == "bore_m30" else (0.013 if sb.seat_id == "bore_m24" else 0.009)
+            if _fix("BORE_RADII"):
+                # The table above is 1-1.5 mm under the real bores, so the press stops 1 mm high on M16 and M24
+                # (head sinks 4.14 / 1.22 mm into the chamfer, not 3.14 / 0.22). M30 clips to 0 either way.
+                bore_r = 0.5 * float(FIXTURE_SEATS_LOCAL.get(sb.seat_id, {}).get("diameter_m", 2.0 * bore_r))
             w_th = sb.washer_thickness_m if sb.has_washer else 0.0
             head_sink = 0.0 if sb.has_washer else float(np.clip(bore_r + 0.008 - head_af / math.sqrt(3.0), 0.0, 0.008))
             # Firm flat seating contact onto the bolt head top (`head_h - head_sink + w_th - 0.0025`, plus 5.5 mm
