@@ -1444,18 +1444,25 @@ class SymSkillEpisodeExecutor:
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
         if sname == "PressBoltHeadFlush":
             # Learned vertical head-press LPV-DS relative to bore SE(3) frame: settles any slightly tilted bolt flush!
+            # Compute exact analytical chamfer `head_sink` (bore_r + 8mm chamfer - hex_af / sqrt(3)) when no washer
+            # sits beneath the head: e.g. M16x50 sinks 3.14 mm into bore_m16's 45-deg mouth chamfer!
             pb_p = self.parts.get(b.get("?b", ""))
             head_h = 0.0187 if sb.seat_id == "bore_m30" else (0.0150 if sb.seat_id == "bore_m24" else 0.0100)
+            head_af = 0.046 if sb.seat_id == "bore_m30" else (0.036 if sb.seat_id == "bore_m24" else 0.024)
             if pb_p is not None and pb_p.kp_part_id:
                 from policy.keypoint_perception import PARTS
 
                 d_b = PARTS.get(pb_p.kp_part_id)
                 if d_b is not None and d_b["kind"] == "bolt":
                     head_h = float(d_b["head_height"])
+                    if "across_flats" in d_b:
+                        head_af = float(d_b["across_flats"])
+            bore_r = 0.016 if sb.seat_id == "bore_m30" else (0.013 if sb.seat_id == "bore_m24" else 0.009)
             w_th = sb.washer_thickness_m if sb.has_washer else 0.0
-            # Gentle 0.5 mm seating contact onto the bolt head top (`head_h + w_th - 0.0005`, plus 5.5 mm closed-pad
-            # extension): drives M16/M24/M30 heads completely flush into the bore for high position precision!
-            z_press_rel = head_h + w_th - 0.0005 + 0.0055
+            head_sink = 0.0 if sb.has_washer else float(np.clip(bore_r + 0.008 - head_af / math.sqrt(3.0), 0.0, 0.008))
+            # Firm flat seating contact onto the bolt head top (`head_h - head_sink + w_th - 0.0025`, plus 5.5 mm
+            # closed-pad extension): drives hex corners evenly into the 45-deg self-centering chamfer for ~0 deg tilt!
+            z_press_rel = head_h - head_sink + w_th - 0.0025 + 0.0055
             att_off[2] += (z_press_rel - 0.0200)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         if sname == "StandBoltInTrayFromFlat":
@@ -2050,7 +2057,7 @@ class SymSkillEpisodeExecutor:
             is_lay_flat = sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat")
             tol_pos = (
                 0.0014 if sname in ("PlaceWasherOnBore", "PickWasher")
-                else (0.0018 if small_nut_pre else (0.0025 if sname == "PressBoltHeadFlush" else (0.0030 if sname == "SeatNutPocket" else (0.016 if is_lay_flat else (0.0045 if is_pick else 0.006)))))
+                else (0.0018 if small_nut_pre else (0.0012 if sname == "PressBoltHeadFlush" else (0.0030 if sname == "SeatNutPocket" else (0.016 if is_lay_flat else (0.0045 if is_pick else 0.006)))))
             )
             # Pre-release / pre-grasp real-time alignment gate: NEVER close above thin washers/small nuts or release off-center!
             xy_seat_err = math.hypot(float(tcp_meas[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0])), float(tcp_meas[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1])))
@@ -2303,7 +2310,7 @@ class SymSkillEpisodeExecutor:
                 elif self.sub_steps < 20:
                     dt_t = self.sub_steps - 8
                     yaw_dither = 0.50 * math.sin(0.65 * dt_t)
-                    r_d = 0.0020 * (1.0 - dt_t / 12.0)
+                    r_d = 0.0008 * (1.0 - dt_t / 12.0)
                     target_p = np.array(
                         [
                             ref_p[0] + r_d * math.cos(1.0 * dt_t),
