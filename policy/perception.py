@@ -195,6 +195,10 @@ class SceneAnalysis:
     candidates: list[DetectedCandidate]
     goal_seats: list[GoalSeatEvidence]
     blockers: list[GoalSeatEvidence]
+    # Camera state the analysis was made with, so a fresh process re-projects seats exactly the same way.
+    q: np.ndarray | None = None
+    cam_pose_fit: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+    cam_uv_offset: dict[str, tuple[float, float]] | None = None
     kp_parts: list[Any] | None = None
     kp_goal_parts: list[Any] | None = None
     scan_wrist_rgb: np.ndarray | None = None
@@ -1444,6 +1448,15 @@ def _candidates_and_goals_from_kp(
     return cands, merged_goals, blockers
 
 
+def _camera_state(q: np.ndarray) -> dict[str, Any]:
+    """Snapshot of the robot q and side-camera calibration used for this analysis (stored on SceneAnalysis)."""
+    return {
+        "q": np.array(q, dtype=np.float64),
+        "cam_pose_fit": {k: (np.array(p), np.array(r)) for k, (p, r) in CAM_POSE_FIT.items()},
+        "cam_uv_offset": dict(CAM_UV_OFFSET),
+    }
+
+
 def analyze_scene_and_goal(
     cur_imgs: dict[str, np.ndarray],
     goal_imgs: dict[str, np.ndarray],
@@ -1505,6 +1518,7 @@ def analyze_scene_and_goal(
                 blockers=blockers,
                 kp_parts=list(kp_cur.parts),
                 kp_goal_parts=list(kp_goal.parts) if (kp_goal is not None and kp_goal.parts) else None,
+                **_camera_state(q),
             )
 
     candidates = detect_source_parts(
@@ -1523,6 +1537,7 @@ def analyze_scene_and_goal(
         candidates=candidates,
         goal_seats=goal_seats,
         blockers=blockers,
+        **_camera_state(q),
     )
 
 

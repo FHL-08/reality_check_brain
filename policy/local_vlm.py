@@ -29,6 +29,8 @@ from PIL import Image
 from policy.kinematics_safety import (
     ALL_SEAT_IDS,
     CAM_H,
+    CAM_POSE_FIT,
+    CAM_UV_OFFSET,
     CAM_W,
     FIXTURE_SEATS_LOCAL,
     HOME_Q,
@@ -162,6 +164,18 @@ def _labels_on_fixture(img: np.ndarray, uvs: list[tuple[int, int]], r: int = 10)
     cyan = _is_cyan_mask(cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
     hits = sum(1 for u, v in uvs if cyan[max(0, v - r) : v + r + 1, max(0, u - r) : u + r + 1].mean() >= 0.14)
     return hits * 2 >= len(uvs)
+
+
+def restore_camera_state(analysis: SceneAnalysis) -> np.ndarray:
+    """Load the side-camera calibration stored with `analysis` into the projection globals; return its robot q."""
+    fit, uv = getattr(analysis, "cam_pose_fit", None), getattr(analysis, "cam_uv_offset", None)
+    if fit is not None or uv is not None:
+        CAM_POSE_FIT.clear()
+        CAM_POSE_FIT.update(fit or {})
+        CAM_UV_OFFSET.clear()
+        CAM_UV_OFFSET.update(uv or {})
+    q = getattr(analysis, "q", None)
+    return np.asarray(q, dtype=np.float64) if q is not None else HOME_Q
 
 
 def render_goal_view(
@@ -464,19 +478,25 @@ def _validate_vlm_steps(
                         used_seats[seat_label] = [(step_number, target_type)]
 
         # KeypointNet comparative size-rank check: check BOTH explicit step['size'] AND size words in the step's
-        # sub-instruction (e.g. "middle-sized nut" on a tray target where step['size'] is 'any'!)
+        # sub-instruction (e.g. "middle-sized nut" or "larger than one and smaller than the other" on a tray target!)
         step_sz_cmp = step.get("size", "any")
         clause_txt = ""
         if sub_instructions and isinstance(clause, int) and 1 <= clause <= len(sub_instructions):
             clause_txt = sub_instructions[clause - 1].lower()
-        elif instruction and len(steps) == 1:
-            clause_txt = _strip_negated_clauses(instruction.lower())
+        if instruction and len(steps) == 1:
+            inst_clean = _strip_negated_clauses(instruction.lower())
+            if not clause_txt:
+                clause_txt = inst_clean
+            elif not re.search(r"\b(?:middle-sized|mid-sized|median|medium|smallest|shortest|smaller|shorter|small|short|largest|biggest|longest|larger|longer|large|long)\b", clause_txt):
+                clause_txt = inst_clean
         if step_sz_cmp not in ("small", "medium", "large") and clause_txt:
-            if re.search(r"\b(?:middle-sized|mid-sized|median|medium)\b", clause_txt):
+            has_sm = bool(re.search(r"\b(?:smallest|shortest|smaller|shorter|small|short)\b", clause_txt))
+            has_lg = bool(re.search(r"\b(?:largest|biggest|longest|larger|longer|large|long|big|bigger)\b", clause_txt))
+            if re.search(r"\b(?:middle-sized|mid-sized|median|medium|middle)\b", clause_txt) or (has_sm and has_lg):
                 step_sz_cmp = "medium"
-            elif re.search(r"\b(?:smallest|shortest|smaller|shorter|small|short)\b", clause_txt) and not re.search(r"\b(?:largest|biggest|longest|larger|longer|large|long)\b", clause_txt):
+            elif has_sm and not has_lg:
                 step_sz_cmp = "small"
-            elif re.search(r"\b(?:largest|biggest|longest|larger|longer|large|long)\b", clause_txt) and not re.search(r"\b(?:smallest|shortest|smaller|shorter|small|short)\b", clause_txt):
+            elif has_lg and not has_sm:
                 step_sz_cmp = "large"
         if candidate is not None and step_sz_cmp in ("small", "medium", "large") and getattr(candidate, "kp_part_id", None):
             from policy.keypoint_perception import part_metric_size_m as _kp_sz_m
@@ -779,8 +799,14 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
         wsid = "bore_m30" if any(k in seg for k in ("largest", "big", "m30")) else ("bore_m24" if any(k in seg for k in ("medium", "m24")) else "bore_m16")
         mentions.append((m_wh.start(), wsid, "washer_on_hole"))
 
-    has_pocket_word = bool(re.search(r"\b(?:pockets?|hex|hexagonal)\b", inst_dest))
-    has_bore_word = bool(re.search(r"\b(?:holes?|bores?)\b", inst_dest))
+    has_tray_word = bool(re.search(r"\btray\b", inst_dest))
+    has_seat_verb = bool(re.search(r"\b(?:seats?|seat|fit|insert|matching\s+seats?)\b", inst_dest))
+    has_pocket_word = bool(re.search(r"\b(?:pockets?|hex|hexagonal|recess(?:es)?)\b", inst_dest)) or (
+        has_seat_verb and (not has_tray_word) and bool(re.search(r"\bnuts?\b", inst_dest))
+    )
+    has_bore_word = bool(re.search(r"\b(?:holes?|bores?)\b", inst_dest)) or (
+        has_seat_verb and (not has_tray_word) and bool(re.search(r"\bbolts?\b", inst_dest))
+    )
     patterns: list[tuple[str, str, str]] = [
         (r"\b(?:m36|largest|biggest|larger|large|big)\s+(?:hex\s+)?(?:nuts?|pockets?|recess(?:es)?)\b", "hex_m36", "hex_pocket"),
         (r"\b(?:m24|smallest|smaller|small)\s+(?:hex\s+)?(?:nuts?|pockets?|recess(?:es)?)\b", "hex_m24", "hex_pocket"),
@@ -821,6 +847,30 @@ def _detect_instruction_seat_order(instruction: str) -> list[tuple[str, str]]:
     return [(sid, kind) for _, sid, kind in mentions]
 
 
+LORA_ENV = "RC_VLM_LORA_DIR"
+LORA_SUBDIRS: tuple[str, ...] = ("qwen3_vl_lora", "vlm_lora")
+
+
+def resolve_lora_dir(weights_dir: Path, model_dir: Path | None = None) -> Path | None:
+    """The planner LoRA adapter folder: `$RC_VLM_LORA_DIR` (empty/0/none disables), else
+    `<weights>/qwen3_vl_lora`, `<weights>/vlm_lora` or `<model_dir>_lora`; None if absent."""
+    def _is_adapter(path: Path) -> bool:
+        return path.is_dir() and (path / "adapter_config.json").is_file()
+
+    override = os.environ.get(LORA_ENV)
+    if override is not None:
+        if override.strip().lower() in ("", "0", "none", "off", "false"):
+            return None
+        path = Path(override)
+        if not path.is_absolute():
+            path = weights_dir / path
+        return path if _is_adapter(path) else None
+    cands = [weights_dir / sub for sub in LORA_SUBDIRS]
+    if model_dir is not None:
+        cands.append(model_dir.with_name(f"{model_dir.name}_lora"))
+    return next((c for c in cands if _is_adapter(c)), None)
+
+
 class LocalVLMReasoner:
     """Offline local Qwen3-VL reasoner with strict geometric cross-validation and deterministic fallback."""
 
@@ -828,6 +878,7 @@ class LocalVLMReasoner:
         self.model: Any = None
         self.processor: Any = None
         self.model_dir: Path | None = None
+        self.lora_dir: Path | None = None
         self.is_neural_vlm: bool = False
 
     def load(self, weights_dir: Path | None = None) -> None:
@@ -865,6 +916,7 @@ class LocalVLMReasoner:
                 self.model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=dtype, **load_kw)
             except TypeError:
                 self.model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), torch_dtype=dtype, **load_kw)
+            self.model = self._attach_lora(self.model, resolve_lora_dir(wdir, self.model_dir))
             self.model.eval()
             self.is_neural_vlm = True
             print(
@@ -877,6 +929,25 @@ class LocalVLMReasoner:
             self.is_neural_vlm = False
             print(f"[local_vlm] offline VLM load fallback ({exc}); using multi-view geometric goal composer", flush=True)
 
+    def _attach_lora(self, model: Any, adapter_dir: Path | None) -> Any:
+        """Wrap the base model with the planner LoRA adapter (offline, PEFT); keep the base model if it fails."""
+        self.lora_dir = None
+        if adapter_dir is None:
+            return model
+        try:
+            from peft import PeftModel
+
+            t0 = time.perf_counter()
+            wrapped = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=False, local_files_only=True)
+            if os.environ.get("RC_VLM_LORA_MERGE", "1").strip().lower() not in ("0", "false", "no", "off"):
+                wrapped = wrapped.merge_and_unload()
+            self.lora_dir = adapter_dir
+            print(f"[local_vlm] LoRA adapter {adapter_dir} attached in {time.perf_counter() - t0:.2f}s", flush=True)
+            return wrapped
+        except Exception as exc:  # noqa: BLE001
+            print(f"[local_vlm] LoRA adapter {adapter_dir} not loaded ({exc}); using the base VLM", flush=True)
+            return model
+
     def _build_vlm_messages(
         self,
         cur_imgs: dict[str, np.ndarray],
@@ -887,6 +958,7 @@ class LocalVLMReasoner:
         """Interleave every image with its own caption so Qwen3-VL knows exactly which view/state it is looking at."""
         content: list[dict[str, Any]] = []
         images: list[Image.Image] = []
+        restore_camera_state(analysis)
 
         def _add(caption: str, img: Image.Image) -> None:
             content.append({"type": "text", "text": caption})

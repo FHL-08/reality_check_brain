@@ -1627,15 +1627,13 @@ class SymSkillEpisodeExecutor:
         fast_approach = (
             (not is_delicate_washer)
             and (
-                (self.subphase == "PRE_APPROACH" and is_pick)
+                (self.subphase == "PRE_APPROACH" and (is_pick or self.thin_hold_grip == 0.0))
+                or (self.subphase == "SERVO" and self.thin_hold_grip == 0.0)
                 or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
-                or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 8 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
-                or (
-                    self.subphase == "PRE_APPROACH"
-                    and (not is_pick)
-                    and self.thin_hold_grip == 0.0
-                    and (len(self.goal_stages) >= 3 or sname in ("PressBoltHeadFlush", "LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"))
-                )
+                or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 6 and self.thin_hold_grip == 0.0)
+                or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 20)
+                or (self.subphase == "POST_RETRACT" and sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat") and self.sub_steps >= 4)
+                or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 6 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
             )
         )
         set_speed_caps(fast_approach)
@@ -2175,9 +2173,21 @@ class SymSkillEpisodeExecutor:
                     self.lyap.reset()
             else:
                 if sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
-                    eff_hold = 6
-                elif len(self.goal_stages) >= 3 and sname in ("PickFlatBoltHead", "PickFlatNutC6"):
-                    eff_hold = min(skill.hold_steps, 11)
+                    eff_hold = 5
+                elif sname in (
+                    "PickFlatBoltHead",
+                    "PickFlatNutC6",
+                    "PickStandingBolt",
+                    "PickLeaningBolt",
+                    "PickOnEdgeNut",
+                    "InsertBoltBore",
+                    "PressBoltHeadFlush",
+                    "PlaceFlatBoltInTray",
+                    "PlaceLeaningBoltInTray",
+                    "PlaceNutInTray",
+                    "PlaceOnEdgeNutInTray",
+                ):
+                    eff_hold = min(skill.hold_steps, 9)
                 else:
                     eff_hold = skill.hold_steps
                 if self.sub_steps >= eff_hold:
@@ -2243,60 +2253,69 @@ class SymSkillEpisodeExecutor:
                     if 0.078 < grip_lift < max_thin:
                         self.thin_hold_grip = max(0.0, grip_lift - 0.004)
                         gripper = self.thin_hold_grip
-                z_up = 0.275 if is_delicate_washer else 0.255
+                z_up = (
+                    0.275 if is_delicate_washer
+                    else (0.195 if sname in ("PickStandingBolt", "PickLeaningBolt", "PickOnEdgeNut") else 0.225)
+                )
                 target_p = np.array([ref_p[0], ref_p[1], z_up], dtype=np.float64)
                 target_R = goal_R
-                done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 30
+                done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 26
             elif sname == "SeatNutPocket":
                 # Minimal-clearance straight lift first (staying at +6 mm gap so fingers clear adjacent bolts!),
                 # then compliant +/-10 deg yaw-dithered flush-tamp press so any corner-caught hex nut clicks flush!
-                if self.sub_steps < 6:
+                if self.sub_steps < 5:
                     target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.068], dtype=np.float64)
                     target_R = goal_R
                     gripper = self.imp_open_g
-                    max_lin = 0.22
-                elif self.sub_steps < 10:
+                    max_lin = 0.24
+                elif self.sub_steps < 8:
                     target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.068], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 0.0
-                    max_lin = 0.25
-                elif self.sub_steps < 28:
-                    dt_t = self.sub_steps - 10
-                    yaw_dither = 0.50 * math.sin(0.55 * dt_t)
-                    r_d = 0.0020 * (1.0 - dt_t / 18.0)
+                    max_lin = 0.28
+                elif self.sub_steps < 20:
+                    dt_t = self.sub_steps - 8
+                    yaw_dither = 0.50 * math.sin(0.65 * dt_t)
+                    r_d = 0.0020 * (1.0 - dt_t / 12.0)
                     target_p = np.array(
                         [
-                            ref_p[0] + r_d * math.cos(0.9 * dt_t),
-                            ref_p[1] + r_d * math.sin(0.9 * dt_t),
+                            ref_p[0] + r_d * math.cos(1.0 * dt_t),
+                            ref_p[1] + r_d * math.sin(1.0 * dt_t),
                             float(ref_p[2]) + 0.006,
                         ],
                         dtype=np.float64,
                     )
                     target_R = R_down_with_yaw(yaw_dither)
                     gripper = 0.0
-                    max_lin = 0.11
+                    max_lin = 0.14
                 else:
-                    target_p = np.array([ref_p[0], ref_p[1], 0.26], dtype=np.float64)
+                    target_p = np.array([ref_p[0], ref_p[1], 0.225], dtype=np.float64)
                     target_R = R_down_with_yaw(0.0)
                     gripper = 1.0
-                done_retract = (self.sub_steps >= 28 and float(tcp_pos[2]) >= 0.23) or self.sub_steps > 54
+                done_retract = (self.sub_steps >= 20 and float(tcp_pos[2]) >= 0.20) or self.sub_steps > 36
             elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
-                # Lift clear then singularity-free joint-space unwind toward HOME_Q!
-                if self.sub_steps < 8:
-                    target_p = np.array([ref_p[0], ref_p[1], 0.17], dtype=np.float64)
+                # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~45 steps/lay-flat!),
+                # with singularity-safe joint-blend fallback ONLY if wrist_2 is near 0 rad!
+                if self.sub_steps < 4:
+                    target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
                     target_R = goal_R
                     gripper = 1.0
                     done_retract = False
+                elif abs(float(q_cur[4])) > 0.25:
+                    target_p = np.array([ref_p[0], ref_p[1], 0.185], dtype=np.float64)
+                    target_R = R_down_with_yaw(0.0)
+                    gripper = 1.0
+                    done_retract = (float(tcp_R[2, 2]) < -0.92 and float(tcp_pos[2]) >= 0.165) or self.sub_steps > 20
                 else:
                     chunk_actions = []
                     for _ in range(2):
-                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.20, fixture_pose=self.fixture_pose)
+                        dq = safety.compute_safe_joint_blend_delta(q_cur, HOME_Q, gain=0.22, fixture_pose=self.fixture_pose)
                         q_cur = q_cur + dq
                         self.sub_steps += 1
                         chunk_actions.append({"type": "joint_delta", "values": [round(float(v), 6) for v in dq.tolist()], "gripper": 1.0})
                     self.q_target = q_cur
                     _, R_now, _ = ur12e_fk_world(q_cur, tcp_z=PAD_PINCH_Z)
-                    if float(R_now[2, 2]) < -0.92 or self.sub_steps >= 30:
+                    if float(R_now[2, 2]) < -0.92 or self.sub_steps >= 26:
                         self._commit_operator_effects(op, obs)
                     return {"type": "action_chunk", "actions": chunk_actions}
             elif is_side:
@@ -2337,18 +2356,6 @@ class SymSkillEpisodeExecutor:
                         target_R = R_down_with_yaw(0.0)
                         gripper = 0.0
                         done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.072) or self.sub_steps > 24
-                elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
-                    # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~22 steps/lay-flat!)
-                    if self.sub_steps < 6:
-                        target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
-                        target_R = goal_R
-                        gripper = 1.0
-                        done_retract = False
-                    else:
-                        target_p = np.array([ref_p[0], ref_p[1], 0.195], dtype=np.float64)
-                        target_R = R_down_with_yaw(0.0)
-                        gripper = 1.0
-                        done_retract = (float(tcp_R[2, 2]) < -0.92 and float(tcp_pos[2]) >= 0.175) or self.sub_steps > 24
                 elif self.sub_steps < 18:
                     target_p = np.array([ref_p[0], ref_p[1], 0.21], dtype=np.float64)
                     target_R = goal_R
