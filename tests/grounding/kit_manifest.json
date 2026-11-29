@@ -1,0 +1,86 @@
+{
+ "source": "rc_engine/assets/fasteners/manifest.json (contestant pack), dimensions only",
+ "parts": [
+  {
+   "file": "bolt_m16x50.obj",
+   "kind": "bolt",
+   "length": 0.05,
+   "head_height": 0.01,
+   "across_flats": 0.024
+  },
+  {
+   "file": "bolt_m24x70.obj",
+   "kind": "bolt",
+   "length": 0.07,
+   "head_height": 0.015,
+   "across_flats": 0.036000000000000004
+  },
+  {
+   "file": "bolt_m30x100.obj",
+   "kind": "bolt",
+   "length": 0.1,
+   "head_height": 0.0187,
+   "across_flats": 0.046
+  },
+  {
+   "file": "nut_m24.obj",
+   "kind": "nut",
+   "across_flats": 0.036000000000000004,
+   "thickness": 0.021500000000000002
+  },
+  {
+   "file": "nut_m30.obj",
+   "kind": "nut",
+   "across_flats": 0.046,
+   "thickness": 0.0256
+  },
+  {
+   "file": "nut_m36.obj",
+   "kind": "nut",
+   "across_flats": 0.055,
+   "thickness": 0.031
+  },
+  {
+   "file": "washer_m33.obj",
+   "kind": "washer",
+   "outer_diameter": 0.06,
+   "thickness": 0.005
+  },
+  {
+   "file": "nut_m12.obj",
+   "kind": "nut",
+   "across_flats": 0.018000000000000002,
+   "thickness": 0.0108
+  },
+  {
+   "file": "nut_m16.obj",
+   "kind": "nut",
+   "across_flats": 0.024,
+   "thickness": 0.0148
+  },
+  {
+   "file": "nut_m20.obj",
+   "kind": "nut",
+   "across_flats": 0.03,
+   "thickness": 0.018000000000000002
+  },
+  {
+   "file": "washer_m12.obj",
+   "kind": "washer",
+   "outer_diameter": 0.024,
+   "thickness": 0.0025
+  },
+  {
+   "file": "washer_m16.obj",
+   "kind": "washer",
+   "outer_diameter": 0.03,
+   "thickness": 0.003
+  },
+  {
+   "file": "washer_m20.obj",
+   "kind": "washer",
+   "outer_diameter": 0.037,
+   "thickness": 0.003
+  }
+ ]
+}
