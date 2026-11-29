@@ -599,6 +599,7 @@ class SymSkillEpisodeExecutor:
         # Real-time closed-loop perception, Lyapunov progress monitor, & Bayesian belief state:
         self.lyap = LyapunovMonitor(window=14, dt_chunk=0.10)
         self.held_bolt_head_pos_y: bool = True
+        self.edge_nut_diam_grasp: bool = False
         self.in_hand_checked_for_op: int = -1
         self.transit_empty_ticks: int = 0
         self.insert_jams_for_op: int = 0
@@ -1308,6 +1309,10 @@ class SymSkillEpisodeExecutor:
             ref_R = np.eye(3, dtype=np.float64)
             side_yaw = (math.pi * 0.5) if float(spot[1]) > 0.095 else (-math.pi * 0.5)
             if sname == "LayNutFlat":
+                if self.edge_nut_diam_grasp:
+                    # Wall clearance forced a diameter grasp (hex-face normal along tool_mount ±Y):
+                    # point tool_mount +Y vertical so the flat hex face lands squarely on the table!
+                    return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), np.zeros(3), side_yaw
                 return ref_p, ref_R, R_side_nut_lay_flat(approach_yaw=side_yaw, tilt_rad=-math.radians(42.0)), np.zeros(3), side_yaw
             return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=True, approach_yaw=side_yaw), np.zeros(3), side_yaw
 
@@ -1370,19 +1375,23 @@ class SymSkillEpisodeExecutor:
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
             if sname == "PickOnEdgeNut":
                 ry = float(pb.shaft_yaw) + math.pi * 0.5 + self.pick_retry_yaw_off
-                yaw = ((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5
-                # If an on-edge nut sits right next to the cyan fixture block (e.g. x_three_nuts), orient fingers
-                # tangent to the nearest fixture wall so V_eca never blocks descent into the nut!
+                yaw_thick = ((ry + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                yaw = yaw_thick
+                # Only override thickness grasp with wall-tangent yaw when the 22.5 mm pre-closed jaw actually points
+                # into a nearby fixture wall; if overridden to a diameter grasp, record it so LayNutFlat lays the flat face!
                 cf, sf = math.cos(fyaw), math.sin(fyaw)
                 dx_f, dy_f = float(pb.pos[0] - fx), float(pb.pos[1] - fy)
                 lx, ly = cf * dx_f + sf * dy_f, -sf * dx_f + cf * dy_f
                 cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
                 d_wall = math.hypot(lx - cx, ly - cy)
-                if 1e-4 < d_wall < 0.085:
+                if 1e-4 < d_wall < 0.060:
                     nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
                     nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
-                    raw_t = math.atan2(ny_w, nx_w) + math.pi * 0.5
-                    yaw = ((raw_t + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                    wall_n_ang = math.atan2(ny_w, nx_w)
+                    if abs(math.cos(yaw_thick - wall_n_ang)) > 0.55:
+                        raw_t = wall_n_ang + math.pi * 0.5
+                        yaw = ((raw_t + math.pi * 0.5) % math.pi) - math.pi * 0.5
+                self.edge_nut_diam_grasp = abs(math.sin(yaw - yaw_thick)) > 0.707
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickWasher":
@@ -1624,12 +1633,31 @@ class SymSkillEpisodeExecutor:
         cur_goal_pred = next(iter(self.goal_stages[self.goal_stage_idx]))[0] if self.goal_stage_idx < len(self.goal_stages) else ""
         cur_goal_sid = next(iter(self.goal_stages[self.goal_stage_idx]))[2] if self.goal_stage_idx < len(self.goal_stages) else ""
         is_delicate_washer = (sname in ("PickWasher", "PlaceWasherOnBore", "ThreadWasherOnBolt")) or (cur_goal_pred == "WasherOnBolt")
+        z_goal_air = float(ref_p[2] + skill.pos_attractor[2] + att_off[2])
+        high_air_descent = (
+            self.subphase == "LPVDS_EXEC"
+            and self.thin_hold_grip == 0.0
+            and float(tcp_pos[2]) > (z_goal_air + 0.065)
+            and sname in (
+                "PickFlatBoltHead",
+                "PickFlatNutC6",
+                "PickStandingBolt",
+                "PickLeaningBolt",
+                "PickOnEdgeNut",
+                "InsertBoltBore",
+                "SeatNutPocket",
+                "LayStandingBoltFlat",
+                "LayLeaningBoltFlat",
+                "LayNutFlat",
+            )
+        )
         fast_approach = (
             (not is_delicate_washer)
             and (
                 (self.subphase == "PRE_APPROACH" and (is_pick or self.thin_hold_grip == 0.0))
                 or (self.subphase == "SERVO" and self.thin_hold_grip == 0.0)
                 or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
+                or high_air_descent
                 or (self.subphase == "POST_RETRACT" and is_pick and self.sub_steps >= 6 and self.thin_hold_grip == 0.0)
                 or (self.subphase == "POST_RETRACT" and sname == "SeatNutPocket" and self.sub_steps >= 20)
                 or (self.subphase == "POST_RETRACT" and sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat") and self.sub_steps >= 4)
@@ -1637,7 +1665,7 @@ class SymSkillEpisodeExecutor:
             )
         )
         set_speed_caps(fast_approach)
-        max_lin = 0.55 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.42)
+        max_lin = 0.75 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.42)
         allow_fix = skill.allow_fixture
         allow_tbl = skill.allow_table
 
@@ -1655,7 +1683,7 @@ class SymSkillEpisodeExecutor:
                     and sname in ("PickFlatBoltHead", "PickFlatNutC6")
                 )
                 kp_known_fast = pb_pre is not None and bool(pb_pre.kp_part_id) and pb_pre.attempt_sigma == 0.0 and sname != "PickWasher"
-                z_pre = 0.175 if (kp_flat_fast or kp_known_fast) else 0.21
+                z_pre = 0.145 if (kp_flat_fast or kp_known_fast) else 0.21
                 target_p = np.array([ref_p[0], ref_p[1], z_pre], dtype=np.float64)
                 target_R = goal_R if kp_flat_fast else R_down_with_yaw(0.0)
                 gripper = 1.0

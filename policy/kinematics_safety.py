@@ -51,10 +51,10 @@ MAX_ELBOW_SPEED_MPS = 0.42
 
 
 def set_speed_caps(fast_approach: bool) -> None:
-    """Switch speed caps per step (Zeus SPEED_FIXTURE): faster empty-handed approach for fixture seats, safer slow caps elsewhere."""
+    """Switch speed caps per step: faster free-space air transit (<50% of 1.5 m/s UR12e limit), gentle precision caps near contact."""
     global MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS
     MAX_JOINT_DELTA, MAX_FLANGE_SPEED_MPS, MAX_TCP_SPEED_MPS, MAX_ELBOW_SPEED_MPS = (
-        (0.048, 0.38, 0.50, 0.50) if fast_approach else (0.044, 0.29, 0.42, 0.42)
+        (0.049, 0.55, 0.70, 0.70) if fast_approach else (0.044, 0.29, 0.42, 0.42)
     )
 # SafetyBox planes in robot `base_link` frame (`z_base = z_world - BASE_Z`), with 22-35 mm safety margin:
 # real stops: bottom >= -0.20, left <= +0.45, right >= -0.60, back >= -0.50, front <= +0.95
