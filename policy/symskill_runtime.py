@@ -1642,9 +1642,25 @@ class SymSkillEpisodeExecutor:
                 cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
                 d_wall = math.hypot(lx - cx, ly - cy)
                 if 1e-4 < d_wall < 0.165:
-                    nx_l, ny_l = (lx - cx) / d_wall, (ly - cy) / d_wall
-                    nx_w, ny_w = cf * nx_l - sf * ny_l, sf * nx_l + cf * ny_l
-                    yaw_w = math.atan2(nx_w, -ny_w) + self.pick_retry_yaw_off
+                    # Circular symmetry: pick best yaw among 12 angles maximizing clearance of BOTH wide 2F-140 knuckles
+                    # (+/-95 mm along X_tool) AND +110 mm wrist camera (+Y_tool) from the fixture block so V_eca stays 0!
+                    def _d_fix_w(px: float, py: float) -> float:
+                        lxi = cf * (px - fx) + sf * (py - fy)
+                        lyi = -sf * (px - fx) + cf * (py - fy)
+                        cxi = float(np.clip(lxi, -0.026, 0.125))
+                        cyi = float(np.clip(lyi, -0.115, 0.115))
+                        return math.hypot(lxi - cxi, lyi - cyi)
+
+                    best_clr_w = -1e9
+                    for k in range(12):
+                        yk = ((k * (math.pi / 6.0) + self.pick_retry_yaw_off + math.pi) % (2.0 * math.pi)) - math.pi
+                        ck, sk = math.cos(yk), math.sin(yk)
+                        d_j1 = _d_fix_w(float(pb.pos[0]) + 0.095 * ck, float(pb.pos[1]) + 0.095 * sk)
+                        d_j2 = _d_fix_w(float(pb.pos[0]) - 0.095 * ck, float(pb.pos[1]) - 0.095 * sk)
+                        d_cam = _d_fix_w(float(pb.pos[0]) + 0.110 * sk, float(pb.pos[1]) - 0.110 * ck)
+                        clr = min(d_j1, d_j2, d_cam) + 0.15 * d_cam - 0.002 * abs(yk)
+                        if clr > best_clr_w:
+                            best_clr_w, yaw_w = clr, yk
                 return ref_p, ref_R, R_down_with_yaw(yaw_w), att_off, -math.pi * 0.5
             if sname in ("PickStandingBolt", "PickLeaningBolt"):
                 # Default yaw aligned parallel to the fixture's -y block face (Jack's `_tall_grasp_yaw` from 51b9201),
@@ -1829,8 +1845,10 @@ class SymSkillEpisodeExecutor:
                 z_target_w = top_z - 0.004
             z_pinch_thread = z_target_w + g2f_tip_below_pinch(w_od)
             att_off[2] += (z_pinch_thread - 0.095)
+            R_tw = R_down_with_yaw(0.0)
+            att_off = att_off - 0.00068 * R_tw[:, 0]
             ref_p = np.array([float(sb.pos[0]), float(sb.pos[1]), 0.0], dtype=np.float64)
-            return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
+            return ref_p, ref_R, R_tw, att_off, side_yaw
         if sname == "PlaceWasherOnBore":
             # Exact 2F-140 four-bar clearance: place closed pad tips exactly 1.2 mm above fixture top_z (`0.115`)
             # regardless of washer size (M12/M16/M20/M33) — zero fixture scraping, zero drop bounce!
@@ -2532,7 +2550,7 @@ class SymSkillEpisodeExecutor:
             grip_now = float(obs.get("proprio", {}).get("gripper", 1.0))
             if use_imp_grasp and pb_hold is not None:
                 self.imp_phase_steps += 1
-                target_R = R_down_with_yaw(float(pb_hold.shaft_yaw) + self.pick_retry_yaw_off)
+                target_R = goal_R
                 self.washer_ortho_step = 0
                 # Exact width-calibrated non-ejecting target clamp (g2f_cmd_for_gap(w - preload)):
                 # smoothly ramps over 6 ticks to exact preload (4 mm for thin washers, 7 mm for tiny M12/M16 nuts)

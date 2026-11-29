@@ -71,8 +71,11 @@ def test_problems_suggest_missing_evidence_distinguishes_order_vs_missing_part()
         ["Step 1: mark [9] does not exist (valid marks: 1, 2)."]
     ) is True
     assert local_vlm._problems_suggest_missing_evidence(
-        ["Missing step: goal images clearly show nut_m30 in H30."]
+        ["Sub-instruction 2 has no step."]
     ) is True
+    assert local_vlm._problems_suggest_missing_evidence(
+        ["Missing step: goal images clearly show nut_m30 in H30."]
+    ) is False
     assert local_vlm._problems_suggest_missing_evidence(
         ["Step 1: instruction asks to stand the bolt upright on its head in the tray; set goal_pose='standing'."]
     ) is False
