@@ -144,6 +144,21 @@ def bolt_m30_inhand_world(R_ins: np.ndarray) -> np.ndarray:
     return R_ins @ np.array([BOLT_M30_INHAND_TOOL_XZ[0], 0.0, BOLT_M30_INHAND_TOOL_XZ[1]])
 
 
+def side_insert_yaw(seat_xy, bore_side: bool) -> float:
+    """`R_side_bolt_insert` approach yaw for a seat at world `seat_xy`; `bore_side` adds the BORE_SIDE swing."""
+    x, y = float(seat_xy[0]), float(seat_xy[1])
+    if bore_side and 0.045 < y <= 0.095:
+        # With approach_yaw=-pi/2 the wrist sits on the +Y side of the bore and the left SafetyBox plane
+        # (y <= 0.415) stops it short of any bore at y > ~0.037 (22 mm short at y=0.059), so the bolt is released
+        # off the bore. Swing the approach just far enough (16-34 deg) that the wrist stays inside the plane; a
+        # full flip to +pi/2 can trap the wrist on the way from the pick. (Port of e123f69.)
+        # Without it gp_09 seed 1796255014 (bore_m24 at y=0.054) and c2 seed 935738155 (y=0.062) time out.
+        swing = math.acos(max(-1.0, min(1.0, (0.410 - y) / 0.380)))
+        # Wrist goes to the far (+X) side unless that would near the front plane (x <= 0.928).
+        return (-math.pi * 0.5 - swing) if (x + 0.380 * math.sin(swing)) <= 0.90 else (-math.pi * 0.5 + swing)
+    return (math.pi * 0.5) if y > 0.095 else (-math.pi * 0.5)
+
+
 def _nearest_press_yaw(cur_R: np.ndarray) -> float:
     """Choose shortest feasible downward press yaw in {0, pi} (identical closed-jaw symmetry; cuts 180->90 deg)."""
     best_y = 0.0
@@ -1778,15 +1793,7 @@ class SymSkillEpisodeExecutor:
         ref_p = sb.pos.copy()
         ref_R = np.eye(3, dtype=np.float64)
         att_off = self.resample_offset.copy()
-        side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.095 else (-math.pi * 0.5)
-        if _fix("BORE_SIDE") and sname in ("InsertBoltBore", "InsertBoltByHead") and 0.045 < float(ref_p[1]) <= 0.095:
-            # With approach_yaw=-pi/2 the wrist sits on the +Y side of the bore and the left SafetyBox plane
-            # (y <= 0.415) stops it short of any bore at y > ~0.037 (22 mm short at y=0.059), so the bolt is released
-            # off the bore. Swing the approach just far enough (16-34 deg) that the wrist stays inside the plane; a
-            # full flip to +pi/2 can trap the wrist on the way from the pick. (Port of e123f69.)
-            swing = math.acos(max(-1.0, min(1.0, (0.410 - float(ref_p[1])) / 0.380)))
-            # Wrist goes to the far (+X) side unless that would near the front plane (x <= 0.928).
-            side_yaw = (-math.pi * 0.5 - swing) if (float(ref_p[0]) + 0.380 * math.sin(swing)) <= 0.90 else (-math.pi * 0.5 + swing)
+        side_yaw = side_insert_yaw(ref_p, bore_side=_fix("BORE_SIDE") and sname in ("InsertBoltBore", "InsertBoltByHead"))
 
         if sname == "InsertBoltBore":
             R_ins = R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw)
