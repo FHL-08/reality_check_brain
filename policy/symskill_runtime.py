@@ -126,6 +126,18 @@ def _nearest_press_yaw(cur_R: np.ndarray) -> float:
     return best_y
 
 
+def _fast(name: str) -> bool:
+    """Speed switches `BRAIN_FAST_<NAME>` (zeus/fast-transit); every one defaults off and changes step counts only."""
+    return os.environ.get("BRAIN_FAST_" + name, "0") == "1"
+
+
+def _far_descent(far: bool, high_air_cmd: bool, clear_meas: float) -> tuple[float | None, float]:
+    """`(max_speed_override, far_clear)` for a BRAIN_FAST far-field descent; both are gated on the measured height above the goal."""
+    if not far:
+        return None, 0.0
+    return (0.42 if (high_air_cmd and clear_meas > 0.065) else None), clear_meas
+
+
 def _nut_across_flats(pb: "PartBelief") -> float:
     """Exact hex nut across-flats height (m) when standing on edge (NEVER thickness!)."""
     if pb.kp_part_id:
@@ -386,6 +398,7 @@ class LearnedLPVDSSkill:
         floor_v: float = 0.095,
         floor_gain: float = 3.8,
         floor_min_err: float = 0.008,
+        far_clear: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, float, float]:
         """Evaluate globally stable SE(3) LPV-DS + Quaternion-DS velocity in world frame.
 
@@ -421,10 +434,16 @@ class LearnedLPVDSSkill:
         vmag = float(np.linalg.norm(v_w))
         if vmag > v_cap and vmag > 1e-9:
             v_w = v_w * (v_cap / vmag)
-        elif pos_err > floor_min_err and 1e-6 < vmag < min(floor_v, v_cap):
+        elif pos_err > floor_min_err and 1e-6 < vmag < (v_cap if far_clear > 0.03 else min(floor_v, v_cap)):
             # Positive scalar modulation alpha(x) > 0 preserves exact global Lyapunov stability (dV/dt < 0)
             # while eliminating slow exponential tails near the attractor!
             v_floor = min(floor_v, v_cap, floor_gain * pos_err)
+            if far_clear > 0.03:
+                # BRAIN_FAST_FAR_FLOOR / BRAIN_FAST_TRAY_DESCENT: `far_clear` is the measured height of the TCP above the goal.
+                # Above 3 cm of it, a 1.2 m/s^2 braking curve onto the caller's floor, solved for the speed at the end of
+                # the 100 ms chunk that holds this twist. At 3 cm or less of height, whatever the lateral error, nothing changes.
+                d_far = min(pos_err, far_clear)
+                v_floor = max(v_floor, min(v_cap, floor_v + max(0.0, math.sqrt(max(0.0, 0.0144 + 2.4 * (d_far - 0.03 - 0.1 * floor_v))) - 0.12)))
             if v_floor > vmag:
                 v_w = v_w * (v_floor / vmag)
         wmag = float(np.linalg.norm(w_w))
@@ -2514,6 +2533,19 @@ class SymSkillEpisodeExecutor:
                 "PlaceWasherInTray",
                 "StandBoltInTrayFromFlat",
             ) or (sname == "PickFlatNutC6" and not small_nut_pre)
+            # BRAIN_FAST_FAR_FLOOR (flat bolt and nut picks) and BRAIN_FAST_TRAY_DESCENT (bolt and nut tray places, any task):
+            # a quicker far-field descent while the TCP is measured more than 3 cm above the goal. Never for washers, thin-held
+            # parts, small nuts, seats, inserts, presses, lay-flats or a bolt stood in the tray.
+            far = (
+                self.thin_hold_grip == 0.0
+                and not is_delicate_washer
+                and not small_nut_pre
+                and (
+                    (_fast("FAR_FLOOR") and sname in ("PickFlatBoltHead", "PickFlatNutC6"))
+                    or (_fast("TRAY_DESCENT") and sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray"))
+                )
+            )
+            far_cap, far_clear = _far_descent(far, high_air_descent, float(tcp_meas[2]) - z_goal_w)
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
                 tcp_pos, tcp_R, ref_p, ref_R,
                 attractor_offset=sp_off,
@@ -2521,6 +2553,8 @@ class SymSkillEpisodeExecutor:
                 floor_v=(0.16 if _fast_tail else 0.095),
                 floor_gain=(6.0 if _fast_tail else 3.8),
                 floor_min_err=(0.004 if _fast_tail else 0.008),
+                max_speed_override=far_cap,
+                far_clear=far_clear,
             )
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname in ("InsertBoltBore", "InsertBoltByHead"):
@@ -2984,6 +3018,8 @@ class SymSkillEpisodeExecutor:
                     z_ret = max(z_goal_air + 0.060, 0.145)
                 else:
                     z_ret = 0.275 if sname in ("ThreadWasherOnBolt", "StandBoltInTrayFromStanding") else 0.255
+                    if _fast("LOW_RETRACT") and sname in ("PlaceFlatBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray"):
+                        z_ret = 0.19  # the next hover is 0.145 to 0.21; open pad tips still pass 6 cm over the block and a 119 mm standing bolt
                 target_p = np.array([ref_p[0], ref_p[1], z_ret], dtype=np.float64)
                 target_R = R_down_with_yaw(0.0)
                 gripper = 1.0
