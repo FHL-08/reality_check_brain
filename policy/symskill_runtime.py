@@ -1022,7 +1022,7 @@ class SymSkillEpisodeExecutor:
             kp_st_live = getattr(live_c, "kp_state", None)
             if kp_st_live == "on_edge":
                 pb.posture = "on_edge"
-            elif (not live_c.is_tall) and pb.posture != "on_edge":
+            elif kp_st_live == "flat" or ((not live_c.is_tall) and pb.posture != "on_edge"):
                 pb.posture = "flat"
 
         # Information-theoretic belief collapse & adaptive time-budget stage scheduling (no hardcoded retry counts!):
@@ -1643,7 +1643,8 @@ class SymSkillEpisodeExecutor:
                     and pb_pre.attempt_sigma == 0.0
                     and sname in ("PickFlatBoltHead", "PickFlatNutC6")
                 )
-                z_pre = 0.175 if kp_flat_fast else 0.21
+                kp_known_fast = pb_pre is not None and bool(pb_pre.kp_part_id) and pb_pre.attempt_sigma == 0.0 and sname != "PickWasher"
+                z_pre = 0.175 if (kp_flat_fast or kp_known_fast) else 0.21
                 target_p = np.array([ref_p[0], ref_p[1], z_pre], dtype=np.float64)
                 target_R = goal_R if kp_flat_fast else R_down_with_yaw(0.0)
                 gripper = 1.0
@@ -1666,7 +1667,7 @@ class SymSkillEpisodeExecutor:
                     z_pre = float(ref_p[2]) + max(0.060, pb_b.length_m) + 0.045
                 elif sname == "InsertBoltBore":
                     pb_b = self.parts[b["?b"]]
-                    z_pre = float(ref_p[2]) + max(0.035, pb_b.length_m - 0.015) + 0.055
+                    z_pre = float(ref_p[2]) + max(0.035, pb_b.length_m - 0.015) + 0.034
                 elif sname == "PressBoltHeadFlush":
                     z_pre = float(ref_p[2]) + 0.072
                 elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
@@ -1786,9 +1787,10 @@ class SymSkillEpisodeExecutor:
                         pb.has_center_hole = ref.has_center_hole
                         pb.shaft_yaw = ref.shaft_yaw
                         pb.refined = True
-                        if ref.posture == "on_edge_nut":
+                        # Never let heuristic HSV wrist aspect override a high-confidence KeypointNet flat nut (`gp_01`!)
+                        if ref.posture == "on_edge_nut" and ((not pb.kp_part_id) or pb.posture == "on_edge"):
                             pb.posture = "on_edge"
-                        elif pb.posture not in ("standing", "leaning"):
+                        elif pb.posture not in ("standing", "leaning", "on_edge"):
                             pb.posture = "flat"
 
                         # Check if a standing or leaning bolt was discovered in overhead wrist view BEFORE nut/size checks!
@@ -1903,7 +1905,13 @@ class SymSkillEpisodeExecutor:
                 gripper = g2f_cmd_for_gap(w_pre + 0.024) if (sname == "PickWasher" or small_nut_pre) else 1.0
                 allow_fix, allow_tbl = False, False
                 rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
-                if (float(np.linalg.norm(tcp_pos - target_p)) < 0.015 and rot_err < 0.18) or self.sub_steps > 34:
+                xy_srv_err = math.hypot(float(tcp_pos[0] - target_p[0]), float(tcp_pos[1] - target_p[1]))
+                srv_ready = (
+                    (float(np.linalg.norm(tcp_pos - target_p)) < 0.015 and rot_err < 0.18)
+                    if is_delicate_washer
+                    else (pb.refined and xy_srv_err < 0.015 and rot_err < 0.18)
+                )
+                if srv_ready or self.sub_steps > 34:
                     self.subphase, self.sub_steps = "LPVDS_EXEC", 0
                     self.lyap.reset()
 
@@ -2295,19 +2303,19 @@ class SymSkillEpisodeExecutor:
                         done_retract = float(tcp_pos[2]) >= 0.24 or self.sub_steps > 44
                 elif sname == "InsertBoltBore":
                     # Clean retraction after bare-bore shank drop — PressBoltHeadFlush runs next as its own learned A* LPV-DS skill!
-                    if self.sub_steps < 8:
+                    if self.sub_steps < 5:
                         target_p = np.array(
-                            [ref_p[0] - 0.065 * math.cos(safe_side_yaw), ref_p[1] - 0.065 * math.sin(safe_side_yaw), float(ref_p[2]) + 0.09],
+                            [ref_p[0] - 0.060 * math.cos(safe_side_yaw), ref_p[1] - 0.060 * math.sin(safe_side_yaw), float(ref_p[2]) + 0.085],
                             dtype=np.float64,
                         )
                         target_R = goal_R
                         gripper = 1.0
                         done_retract = False
                     else:
-                        target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.105], dtype=np.float64)
+                        target_p = np.array([ref_p[0], ref_p[1], float(ref_p[2]) + 0.095], dtype=np.float64)
                         target_R = R_down_with_yaw(0.0)
                         gripper = 0.0
-                        done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.080) or self.sub_steps > 28
+                        done_retract = (float(tcp_R[2, 2]) < -0.90 and float(tcp_pos[2]) >= float(ref_p[2]) + 0.072) or self.sub_steps > 24
                 elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
                     # Fast direct lift & vertical wrist reset right above the freshly laid-flat part (saves ~22 steps/lay-flat!)
                     if self.sub_steps < 6:

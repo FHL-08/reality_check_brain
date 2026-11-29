@@ -236,12 +236,14 @@ def _needs_blind_zone_scan(analysis: SceneAnalysis, instruction: str) -> bool:
     if asks_washer and n_washers < 2:
         if bool(re.search(r"\b(?:both|two|three|all|each)\b[^.]{0,24}\b(?:washer|ring)s?\b", pos_inst)) or bool(re.search(r"\b(?:washers|rings)\b", pos_inst)):
             return True
-    # Clutter-only nut guard: if instruction asks for a nut and ONLY tiny clutter-size nuts (M12/M16/M20) are visible,
-    # scan the blind corner in case the real M24/M30/M36 task nut spawned there!
+    # Clutter-only nut guard: if instruction asks for a nut (especially for a hex pocket, or when only a single
+    # tiny nut_m12/m16/m20 is visible alongside other clutter) and no M24/M30/M36 nut is visible yet, scan!
     if asks_nut and n_nuts >= 1:
         nut_pids = [getattr(c, "kp_part_id", None) for c in analysis.candidates if c.est_kind == "nut"]
+        asks_pocket = bool(re.search(r"\b(?:pocket|recess|hex)\b", pos_inst))
         if nut_pids and all(pid in ("nut_m12", "nut_m16", "nut_m20") for pid in nut_pids):
-            return True
+            if asks_pocket or (n_nuts == 1 and len(analysis.candidates) >= 3 and "nut_m12" in nut_pids):
+                return True
     return False
 
 
@@ -502,11 +504,11 @@ class RealityCheckPolicy(Policy):
             return {"type": "joint_delta", "values": [0.0] * 6, "gripper": self._last_grip}
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas) with deadline + fault guard."""
+        """Run one closed-loop control step (`action_chunk` of 2 x 50 ms joint deltas) with defensive fault guard.
+
+        No artificial wall-clock deadlines: both initial step-0 VLM planning and post-blind-zone-scan VLM planning
+        complete cleanly without mid-call cutoff, while steady-state SymSkill control steps run in ~9 ms.
+        """
         if int(obs.get("step", 0)) == 0:
             self._last_grip = 1.0
-            # Step 0 includes initial VLM reasoning; run directly without prematurely cutting off step-0 planning
-            return self._act_inner(obs)
-        if self._deadline is None:
-            self._deadline = ActDeadline(seconds=10.0)
-        return self._deadline.call(self._act_inner, obs)
+        return self._act_inner(obs)

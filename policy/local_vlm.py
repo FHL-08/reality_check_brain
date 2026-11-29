@@ -313,6 +313,7 @@ def _validate_vlm_steps(
     steps: list[dict[str, Any]] | None,
     analysis: SceneAnalysis,
     n_sub_instructions: int,
+    instruction: str = "",
 ) -> list[str]:
     if not steps:
         return [
@@ -421,6 +422,45 @@ def _validate_vlm_steps(
                     else:
                         used_seats[seat_label] = [(step_number, target_type)]
 
+        # KeypointNet comparative size-rank check: if Qwen explicitly gave size='small'|'medium'|'large'
+        # among >=2 same-kind candidates with known KeypointNet metric sizes, catch rank contradictions!
+        step_sz_cmp = step.get("size", "any")
+        if candidate is not None and step_sz_cmp in ("small", "medium", "large") and getattr(candidate, "kp_part_id", None):
+            from policy.keypoint_perception import part_metric_size_m as _kp_sz_m
+
+            same_k = [
+                c for c in analysis.candidates
+                if _candidate_geom_kind(c) == kind and getattr(c, "kp_part_id", None)
+            ]
+            uniq_sizes = sorted({round(float(_kp_sz_m(c.kp_part_id)), 4) for c in same_k})
+            cand_sz = round(float(_kp_sz_m(candidate.kp_part_id)), 4)
+            if len(uniq_sizes) >= 3 and step_sz_cmp == "medium" and (cand_sz == uniq_sizes[0] or cand_sz == uniq_sizes[-1]):
+                mid_cands = [c for c in same_k if uniq_sizes[0] < round(float(_kp_sz_m(c.kp_part_id)), 4) < uniq_sizes[-1]]
+                hint = ", ".join(f"[{c.mark_id}] ({c.kp_part_id}, {_kp_sz_m(c.kp_part_id)*1000:.0f}mm)" for c in mid_cands[:2])
+                rank_w = "smallest" if cand_sz == uniq_sizes[0] else "largest"
+                problems.append(
+                    f"Step {step_number}: mark [{mark}] is {candidate.kp_part_id} ({cand_sz*1000:.0f}mm, {rank_w} {kind}), "
+                    f"NOT size='medium'. Use the middle-sized {kind}: {hint}."
+                )
+            elif len(uniq_sizes) >= 2 and step_sz_cmp == "small" and cand_sz == uniq_sizes[-1]:
+                sm_cands = [c for c in same_k if round(float(_kp_sz_m(c.kp_part_id)), 4) == uniq_sizes[0]]
+                hint = ", ".join(f"[{c.mark_id}] ({c.kp_part_id})" for c in sm_cands[:2])
+                problems.append(
+                    f"Step {step_number}: mark [{mark}] is {candidate.kp_part_id} (largest {kind}), NOT size='small'. Use {hint}."
+                )
+            elif len(uniq_sizes) >= 2 and step_sz_cmp == "large" and cand_sz == uniq_sizes[0]:
+                lg_cands = [c for c in same_k if round(float(_kp_sz_m(c.kp_part_id)), 4) == uniq_sizes[-1]]
+                hint = ", ".join(f"[{c.mark_id}] ({c.kp_part_id})" for c in lg_cands[:2])
+                problems.append(
+                    f"Step {step_number}: mark [{mark}] is {candidate.kp_part_id} (smallest {kind}), NOT size='large'. Use {hint}."
+                )
+
+        # Standing-bolt-in-tray consistency check when instruction explicitly asks to stand bolt head-down/upright
+        if instruction and kind == "bolt" and target_type == "tray" and step.get("goal_pose", "default") != "standing" and _wants_standing_bolt_goal(instruction):
+            problems.append(
+                f"Step {step_number}: instruction asks to stand the bolt upright on its head in the tray; set goal_pose='standing'."
+            )
+
         # Physical washer-on-bolt hole clearance check (never try to thread a tiny decoy M12/M16/M20 washer onto an M30 bolt!)
         if candidate is not None and target_type == "washer_on_bolt":
             kp_id = getattr(candidate, "kp_part_id", None) or ""
@@ -474,6 +514,28 @@ def _validate_vlm_steps(
                     f"Missing step: goal images clearly show {g_pid} in {g_seat} (empty at start) and unused {g_kind} "
                     f"mark {mk_hint} is on the table. Include a sub_instruction and step for {g_seat}!"
                 )
+
+    # Explicit instruction seat-order check (e.g. "Fill the small pocket, small bore, large pocket, and large bore in that order"):
+    if instruction and len(steps) >= 2 and re.search(
+        r"\b(?:in that order|first|then|before|after|followed by|next|last|finally|start with|from largest|from smallest)\b",
+        instruction.lower(),
+    ):
+        inst_order = _detect_instruction_seat_order(instruction)
+        want_shorts = [SEAT_SHORT[sid] for sid, _ in inst_order if sid in SEAT_SHORT]
+        ordered_steps = _order_vlm_steps_by_clause(steps)
+        got_shorts = [st.get("goal_seat") for st in ordered_steps]
+        if (
+            len(want_shorts) == len(ordered_steps)
+            and len(set(want_shorts)) == len(want_shorts)
+            and all(g in SEAT_SHORT.values() for g in got_shorts)
+            and set(want_shorts) == set(got_shorts)
+            and want_shorts != got_shorts
+        ):
+            problems.append(
+                f"Step order mismatch: instruction requires seat sequence {' -> '.join(want_shorts)}, "
+                f"but your steps are ordered {' -> '.join(str(g) for g in got_shorts)}. "
+                f"Reorder sub_instructions and steps (with matching part_mark, goal_seat, clause) to match {' -> '.join(want_shorts)}!"
+            )
     return problems
 
 
@@ -913,7 +975,7 @@ class LocalVLMReasoner:
 
         max_new = min(640, 128 + 112 * max(len(analysis.candidates), 1))
         # Progress-monotone adaptive repair: continue ONLY while Qwen's validation problems are genuinely changing
-        # (never repeating a stalled problem set) within a bounded planning time budget — no hardcoded retry counts!
+        # and not diverging — zero hardcoded retry counts AND zero arbitrary wall-clock timer cutoffs!
         explicit_rounds_env = os.environ.get("RC_VLM_REPAIR_ROUNDS")
         explicit_rounds: int | None = None
         if explicit_rounds_env is not None and explicit_rounds_env.strip() != "":
@@ -921,9 +983,8 @@ class LocalVLMReasoner:
                 explicit_rounds = max(0, int(explicit_rounds_env))
             except ValueError:
                 explicit_rounds = None
-        t_start = time.monotonic()
-        time_budget_s = 28.0
         seen_problem_sigs: set[tuple[str, ...]] = set()
+        best_prob_count: int | None = None
         last_steps: list[dict[str, Any]] = []
         raw_text = ""
         sub_instructions: list[str] = []
@@ -945,18 +1006,19 @@ class LocalVLMReasoner:
                     steps = self._clean_vlm_steps(parsed, analysis, len(sub_instructions))
                 if steps:
                     last_steps = steps
-                problems = _validate_vlm_steps(steps, analysis, len(sub_instructions))
+                problems = _validate_vlm_steps(steps, analysis, len(sub_instructions), instruction=instruction)
                 if not problems:
                     break
                 prob_sig = tuple(sorted(problems))
                 no_progress = prob_sig in seen_problem_sigs
+                diverging = (best_prob_count is not None) and (len(problems) > best_prob_count) and (attempt >= 2)
                 seen_problem_sigs.add(prob_sig)
+                best_prob_count = len(problems) if best_prob_count is None else min(best_prob_count, len(problems))
                 hit_explicit_cap = explicit_rounds is not None and attempt >= explicit_rounds
-                hit_budget = (time.monotonic() - t_start) >= time_budget_s
-                if no_progress or hit_explicit_cap or hit_budget:
+                if no_progress or diverging or hit_explicit_cap:
                     self.last_vlm_had_problems = True
                     salvaged = _salvage_valid_vlm_steps(last_steps, analysis)
-                    why = "no progress" if no_progress else ("time budget" if hit_budget else "repair cap")
+                    why = "no progress" if no_progress else ("diverging" if diverging else "repair cap")
                     print(
                         f"[local_vlm] VLM repair stopped ({why}); problems: {'; '.join(problems)} -> "
                         f"salvaged {len(salvaged)}/{len(last_steps)} valid VLM step(s) (no legacy composer fallback)",
