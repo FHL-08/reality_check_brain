@@ -349,12 +349,12 @@ def _clause_expectations(clause: str) -> dict[str, str]:
             ttype = "tray"
     elif re.search(r"\b(?:hex\s+pockets?|pockets?|recess(?:es)?|sockets?|hexagonal)\b", c):
         ttype = "hex_pocket"
-    elif re.search(r"\b(?:holes?|bores?)\b", c) or (
-        kind == "bolt" and re.search(r"\b(?:through|into\s+it)\b", c)
-    ):
+    elif re.search(r"\b(?:holes?|bores?)\b", c):
         ttype = "bore"
     elif "tray" in c:
         ttype = "tray"
+    elif kind == "bolt" and re.search(r"\b(?:through|into\s+it)\b", c):
+        ttype = "bore"
     if ttype:
         exp["target_type"] = ttype
     sz = _size_from_text(c, ttype)

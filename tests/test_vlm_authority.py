@@ -200,6 +200,13 @@ def test_landmark_screw_does_not_hide_tray_destination() -> None:
     assert local_vlm._clause_expectations("move the washer near a screw into tray t")["target_type"] == "tray"
 
 
+def test_tray_destination_precedes_bolt_through_bore_cue() -> None:
+    assert local_vlm._clause_expectations("move the bolt through the gap into the tray") == {
+        "kind": "bolt",
+        "target_type": "tray",
+    }
+
+
 def test_bolt_and_screw_through_object_clauses_are_bores() -> None:
     for clause in ("insert the bolt through the washer", "feed that screw down through the ring"):
         assert local_vlm._clause_expectations(clause) == {"kind": "bolt", "target_type": "bore"}
