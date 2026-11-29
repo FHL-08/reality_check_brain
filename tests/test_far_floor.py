@@ -1,7 +1,7 @@
 """BRAIN_FAST_FAR_FLOOR: the far-field floor speeds a descent up above 3 cm and leaves the last 3 cm alone."""
 import numpy as np
 
-from policy.symskill_runtime import LearnedLPVDSSkill
+from policy.symskill_runtime import LearnedLPVDSSkill, _far_descent
 
 
 def _skill(max_speed: float = 0.30) -> LearnedLPVDSSkill:
@@ -70,3 +70,13 @@ def test_lateral_error_near_contact_height_never_speeds_up():
                 a = sk.evaluate_world_twist(pos, np.eye(3), np.zeros(3), np.eye(3), **tail)[0]
                 b = sk.evaluate_world_twist(pos, np.eye(3), np.zeros(3), np.eye(3), far_clear=dz, **tail)[0]
                 assert np.allclose(a, b), (dz, lat)
+
+
+def test_high_air_cap_needs_measured_height_too():
+    """Review case: commanded +70 mm but measured +5 mm must keep the skill's own cap and the switch-off floor."""
+    assert _far_descent(True, True, 0.005) == (None, 0.005)
+    assert _far_descent(True, True, 0.07) == (0.42, 0.07)
+    assert _far_descent(True, False, 0.07) == (None, 0.07)
+    assert _far_descent(False, True, 0.20) == (None, 0.0)
+    v = _skill().evaluate_world_twist(np.array([0.15, 0.0, 0.07]), np.eye(3), np.zeros(3), np.eye(3), far_clear=0.005)[0]
+    assert float(np.linalg.norm(v)) <= 0.30 + 1e-9  # never above the skill cap

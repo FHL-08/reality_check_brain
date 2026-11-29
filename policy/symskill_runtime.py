@@ -97,6 +97,13 @@ def _fast(name: str) -> bool:
     return os.environ.get("BRAIN_FAST_" + name, "0") == "1"
 
 
+def _far_descent(far: bool, high_air_cmd: bool, clear_meas: float) -> tuple[float | None, float]:
+    """`(max_speed_override, far_clear)` for a BRAIN_FAST far-field descent; both are gated on the measured height above the goal."""
+    if not far:
+        return None, 0.0
+    return (0.42 if (high_air_cmd and clear_meas > 0.065) else None), clear_meas
+
+
 def _nut_across_flats(pb: "PartBelief") -> float:
     """Exact hex nut across-flats height (m) when standing on edge (NEVER thickness!)."""
     if pb.kp_part_id:
@@ -2471,6 +2478,7 @@ class SymSkillEpisodeExecutor:
                     or (_fast("TRAY_DESCENT") and sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray"))
                 )
             )
+            far_cap, far_clear = _far_descent(far, high_air_descent, float(tcp_meas[2]) - z_goal_w)
             v_lpv, w_lpv, pos_err, ori_err = skill.evaluate_world_twist(
                 tcp_pos, tcp_R, ref_p, ref_R,
                 attractor_offset=sp_off,
@@ -2478,8 +2486,8 @@ class SymSkillEpisodeExecutor:
                 floor_v=(0.16 if _fast_tail else 0.095),
                 floor_gain=(6.0 if _fast_tail else 3.8),
                 floor_min_err=(0.004 if _fast_tail else 0.008),
-                max_speed_override=(0.42 if (far and high_air_descent) else None),
-                far_clear=((float(tcp_meas[2]) - z_goal_w) if far else 0.0),
+                max_speed_override=far_cap,
+                far_clear=far_clear,
             )
             # Alignment gate during tight vertical bore insertion: wait until XY & orientation are aligned before descending!
             if sname in ("InsertBoltBore", "InsertBoltByHead"):
