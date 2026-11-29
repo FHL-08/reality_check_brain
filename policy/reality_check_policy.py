@@ -84,6 +84,14 @@ def _order_plan(plan: list[Any], instruction: str) -> list[Any]:
     return _washer_before_bolt(sorted(plan, key=lambda p: -1 if p.is_blocker_clear else prio.get(p.seat_kind, 4)))
 
 
+def _order_plan_for_source(plan: list[Any], instruction: str, source: str) -> list[Any]:
+    if source != "vlm":
+        return _order_plan(plan, instruction)
+    blocker_clears = [p for p in plan if p.is_blocker_clear]
+    placements = [p for p in plan if not p.is_blocker_clear]
+    return _washer_before_bolt(blocker_clears + placements)
+
+
 class ActDeadline:
     """Response-time guard: runs `/act` in a worker thread with a soft deadline, holding current gripper if slow."""
 
@@ -160,7 +168,7 @@ class RealityCheckPolicy(Policy):
             for p in plan:
                 if (not allow_standing) or p.seat_kind != "tray":
                     p.goal_pose = "default"
-            plan = _order_plan(plan, inst_str)
+            plan = _order_plan_for_source(plan, inst_str, self.vlm.last_plan_source)
             if self.use_symskill and self.symskill.available:
                 exe: Any = SymSkillEpisodeExecutor(
                     ep_id,

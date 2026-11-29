@@ -203,7 +203,15 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 _PART_KINDS = ("bolt", "nut", "washer")
-_DEST_RE = re.compile(r"\b(?:holes?|bores?|pockets?|trays?|tables?|fixtures?|slots?|seats?|shanks?|through\s+it|into\s+it|onto\s+it|in\s+it|on\s+it)\b")
+_DEST_RE = re.compile(
+    r"\b(?:holes?|bores?|pockets?|recess(?:es)?|sockets?|trays?|tables?|fixtures?|slots?|seats?|shanks?|"
+    r"through\s+it|into\s+it|onto\s+it|in\s+it|on\s+it)\b"
+)
+_DESTINATION_PREPOSITION_RE = re.compile(r"\b(?:into|onto|in|on|over|inside|through|to)\b")
+_DESTINATION_NOUN_RE = re.compile(
+    r"\b(?:trays?|holes?|bores?|pockets?|hex(?:agonal)?|recess(?:es)?|sockets?)\b"
+)
+_PART_KIND_RE = re.compile(r"\b(bolts?|screws?|nuts?|washers?)\b")
 _SEQ_SPLIT_RE = re.compile(
     r"\s*(?:[.;]|,?\s*\b(?:and\s+then|then|after\s+that|afterwards|next|finally|lastly|followed\s+by)\b)\s*"
 )
@@ -221,16 +229,23 @@ def _split_instruction_clauses(instruction: str) -> list[str]:
         part = re.sub(r"\s+and$", "", part)
         if not part:
             continue
-        sub = [x.strip(" ,") for x in re.split(r",?\s+\band\b\s+", part) if x.strip(" ,")]
-        if len(sub) > 1 and all(_DEST_RE.search(x) for x in sub):
-            out.extend(sub)
+        comma_sub = [x.strip(" ,") for x in re.split(r",\s+", part) if x.strip(" ,")]
+        and_sub = [x.strip(" ,") for x in re.split(r"\s+\band\b\s+", part) if x.strip(" ,")]
+        if len(comma_sub) > 1 and all(_PART_KIND_RE.search(x) and _DESTINATION_PREPOSITION_RE.search(x) for x in comma_sub):
+            out.extend(re.sub(r"^(?:and|then)\s+", "", x) for x in comma_sub)
+        elif len(and_sub) > 1 and all(
+            _PART_KIND_RE.search(x) and _DESTINATION_PREPOSITION_RE.search(x) for x in and_sub
+        ):
+            out.extend(and_sub)
         else:
             out.append(part)
     return out or [instruction.strip()]
 
 
 def _size_from_text(text: str, target_type: str | None) -> str | None:
-    has_small = bool(re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter)\b", text))
+    has_small = bool(
+        re.search(r"\b(?:small|smaller|smallest|little|tiny|short|shorter|narrow|narrower|narrowest)\b", text)
+    )
     has_large = bool(re.search(r"\b(?:large|larger|largest|big|bigger|biggest|long|longer)\b", text))
     has_med = bool(re.search(r"\b(?:medium|middle|mid-sized)\b", text))
     # Never force a single size when one clause names multiple sizes (e.g. "the smaller bolt and the larger bolt")!
@@ -251,21 +266,65 @@ def _size_from_text(text: str, target_type: str | None) -> str | None:
     return None
 
 
-def _clause_expectations(clause: str) -> dict[str, str]:
-    """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
+def _clean_clause_text(clause: str) -> str:
     c = _strip_negated_clauses(clause.lower())
     c = re.sub(r"\b(?:from|out\s+of|off(?:\s+of)?)\s+(?:the\s+)?(?:[\w-]+\s+){0,3}?(?:tray|table|bore|hole|pocket|fixture|seat|slot)s?\b", " ", c)
     c = re.sub(
         r"\b(?:(?:near(?:est)?|closest)\s+(?:to\s+)?(?:the|an?)|(?:next|nearest|closest)\s+to|beside|by\s+(?:the|an?))\s+"
         r"(?:(?:the|an?)\s+)?(?:[\w-]+\s+){0,2}?"
-        r"(?:bolt|nut|washer|tray|table|bore|hole|pocket|fixture|robot|base)s?\b",
+        r"(?:bolt|screw|nut|washer|tray|table|bore|hole|pocket|fixture|robot|base)s?\b",
         " ",
         c,
     )
+    return c
+
+
+def _part_kinds_in(text: str) -> set[str]:
+    return {"bolt" if match.group(1).startswith("screw") else match.group(1).rstrip("s") for match in _PART_KIND_RE.finditer(text)}
+
+
+def _clause_is_atomic(clause: str) -> bool:
+    c = _clean_clause_text(clause)
+    kinds = _part_kinds_in(c)
+    prep = _DESTINATION_PREPOSITION_RE.search(c)
+    moving = _part_kinds_in(c[: prep.start()] if prep else c)
+    one_kind = len(kinds) == 1
+    washer_before_bolt = kinds == {"washer", "bolt"} and moving == {"washer"} and not re.search(r"\band\b", c)
+    destinations = (
+        bool(re.search(r"\btrays?\b", c)),
+        bool(re.search(r"\b(?:holes?|bores?)\b", c)),
+        bool(re.search(r"\b(?:pockets?|hex|hexagonal|recess(?:es)?|sockets?)\b", c)),
+    )
+    return (one_kind or washer_before_bolt) and sum(destinations) <= 1
+
+
+def _dest_size(clause: str, ttype: str | None) -> str | None:
+    c = _clean_clause_text(clause)
+    prep = _DESTINATION_PREPOSITION_RE.search(c)
+    if not prep:
+        return None
+    tail = c[prep.end() :]
+    destination = _DESTINATION_NOUN_RE.search(tail)
+    size_text = tail[: destination.end()] if destination else tail
+    part = _PART_KIND_RE.search(size_text)
+    if part:
+        size_text = size_text[: part.start()]
+        size_text = re.sub(
+            r"\b(?:small|smaller|smallest|little|tiny|short|shorter|narrow|narrower|narrowest|"
+            r"large|larger|largest|big|bigger|biggest|long|longer|medium|middle|mid-sized|m(?:16|24|30|36))\s*$",
+            "",
+            size_text,
+        )
+    return _size_from_text(size_text, ttype)
+
+
+def _clause_expectations(clause: str) -> dict[str, str]:
+    """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
+    c = _clean_clause_text(clause)
     exp: dict[str, str] = {}
     first = re.search(r"\b(bolt|nut|washer)s?\b", c)
     prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
-    moving = set(re.findall(r"\b(bolt|nut|washer)s?\b", c[: prep.start()] if prep else c))
+    moving = _part_kinds_in(c[: prep.start()] if prep else c)
     if first and len(moving) <= 1:
         exp["kind"] = first.group(1)
     kind = first.group(1) if first else None
@@ -277,7 +336,7 @@ def _clause_expectations(clause: str) -> dict[str, str]:
             ttype = "washer_on_bolt"
         elif "tray" in c:
             ttype = "tray"
-    elif re.search(r"\b(?:hex\s+pockets?|pockets?|hexagonal)\b", c):
+    elif re.search(r"\b(?:hex\s+pockets?|pockets?|recess(?:es)?|sockets?|hexagonal)\b", c):
         ttype = "hex_pocket"
     elif re.search(r"\b(?:holes?|bores?)\b", c) or (kind == "bolt" and re.search(r"\b(?:through\s+it|into\s+it)\b", c)):
         ttype = "bore"
@@ -289,6 +348,37 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     if sz:
         exp["size"] = sz
     return exp
+
+
+def _vlm_incomplete(steps: list[dict[str, Any]] | None, clauses: list[str]) -> bool:
+    action_clauses = [
+        (clause_id, clause)
+        for clause_id, clause in enumerate(clauses, 1)
+        if _clause_expectations(clause).get("target_type")
+    ]
+    if not action_clauses:
+        return False
+    steps = steps or []
+    clause_ids = [int(step.get("clause") or 0) for step in steps]
+    if steps and all(clause_id == 0 for clause_id in clause_ids):
+        return len(steps) < len(action_clauses)
+    counts = {clause_id: clause_ids.count(clause_id) for clause_id, _ in action_clauses}
+    for clause_id, clause in action_clauses:
+        c = _clean_clause_text(clause)
+        if re.search(r"\bthree\b", c):
+            minimum = 3
+        else:
+            prep = _DESTINATION_PREPOSITION_RE.search(c)
+            moving = _part_kinds_in(c[: prep.start()] if prep else c)
+            multi = bool(
+                re.search(r"\b(?:both|two|each|every|all)\b", c)
+                or re.search(r"\b(?:bolts|nuts|washers|screws|parts)\b", c)
+                or len(moving) >= 2
+            )
+            minimum = 2 if multi else 1
+        if counts.get(clause_id, 0) < minimum:
+            return True
+    return False
 
 
 def _candidate_geom_kind(c: DetectedCandidate) -> str:
@@ -369,12 +459,18 @@ def _wants_standing_bolt_goal(instruction: str) -> bool:
 
 def _wants_washer_on_bolt(instruction: str) -> bool:
     """Detect instructions asking to stack/place a washer onto a standing bolt on the table."""
-    inst = instruction.lower()
-    if "washer" not in inst:
-        return False
-    if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
-        return False
-    return any(kw in inst for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt"))
+    for clause in _split_instruction_clauses(instruction):
+        inst = clause.lower()
+        if "washer" not in inst:
+            continue
+        if any(kw in inst for kw in ("hole", "bore", "tray", "pocket")):
+            continue
+        if any(
+            kw in inst
+            for kw in ("standing bolt", "upright bolt", "around the shank", "onto the standing", "bolt head", "on the bolt")
+        ):
+            return True
+    return False
 
 
 def _strip_negated_clauses(inst: str) -> str:
@@ -679,24 +775,39 @@ class LocalVLMReasoner:
         out: list[dict[str, Any]] = []
         for st in steps:
             st = dict(st)
-            exp = _clause_expectations(clauses[st["clause"] - 1]) if st.get("clause") else {}
-            want_kind = exp.get("kind") or (st["kind"] if st["kind"] in _PART_KINDS else None)
+            clause_id = st.get("clause", 0)
+            clause_txt = clauses[clause_id - 1] if 1 <= clause_id <= len(clauses) else inst_low
+            exp = _clause_expectations(clause_txt) if clause_txt else {}
+            atomic = bool(clause_txt) and _clause_is_atomic(clause_txt)
+            vlm_kind = st.get("kind")
+            want_kind = exp.get("kind") if atomic else None
+            if want_kind is None and vlm_kind in _PART_KINDS:
+                want_kind = vlm_kind
             ttype = st["target_type"]
-            if exp.get("target_type") and exp["target_type"] != ttype:
-                print(f"[local_vlm] step target {ttype} -> {exp['target_type']} (from sub-instruction)", flush=True)
-                ttype = exp["target_type"]
-            elif want_kind and ttype not in _TARGET_FOR_KIND[want_kind]:
-                ttype = _TARGET_FOR_KIND[want_kind][0]
+            exp_type = exp.get("target_type")
+            compatible_types = _TARGET_FOR_KIND.get(want_kind, ())
+            if atomic and exp_type in compatible_types:
+                ttype = exp_type
+            elif want_kind and ttype not in compatible_types:
+                seat_lbl = st.get("goal_seat")
+                seat_types = _SEAT_TARGETS.get(seat_lbl[0], ()) if seat_lbl else ()
+                ttype = next(
+                    (seat_type for seat_type in seat_types if seat_type in compatible_types),
+                    exp_type if exp_type in compatible_types else compatible_types[0],
+                )
             st["target_type"] = ttype
-            if exp.get("size"):
-                st["size"] = exp["size"]
+            dest_size = _dest_size(clause_txt, ttype) if clause_txt else None
+            if dest_size:
+                st["size"] = dest_size
             seat_lbl = st.get("goal_seat")
             if seat_lbl and ttype not in _SEAT_TARGETS.get(seat_lbl[0], ()):
                 seat_lbl = None
             lbl_size = _seat_label_size(seat_lbl) if seat_lbl else None
-            if seat_lbl and exp.get("size") and lbl_size and lbl_size != exp["size"]:
+            labelled_seat = SHORT_TO_SEAT.get(seat_lbl or "")
+            goal_seat_ids = {ev.seat_id for ev in analysis.goal_seats}
+            if seat_lbl and dest_size and lbl_size and lbl_size != dest_size and labelled_seat not in goal_seat_ids:
                 seat_lbl = None
-            elif lbl_size and st["size"] not in ("small", "medium", "large"):
+            elif lbl_size:
                 st["size"] = lbl_size
             st["goal_seat"] = seat_lbl
             if want_kind:
@@ -704,7 +815,7 @@ class LocalVLMReasoner:
 
             mk = st["part_mark"]
             c = cand_by_mark.get(mk)
-            clause_txt = clauses[st["clause"] - 1].lower() if st.get("clause") else inst_low
+            clause_txt = clause_txt.lower()
             seat_sid_est = SHORT_TO_SEAT.get(seat_lbl or "", "tray")
             seat_kind_est = {"bore": "hole_vertical", "hex_pocket": "hex_pocket", "washer_on_bore": "washer_on_hole",
                              "washer_on_bolt": "washer_on_bolt"}.get(ttype, "tray")
@@ -713,26 +824,31 @@ class LocalVLMReasoner:
             elif seat_sid_est == "tray" and ttype == "hex_pocket":
                 seat_sid_est = {"small": "hex_m24", "medium": "hex_m30", "large": "hex_m36"}.get(st.get("size", ""), "hex_m30")
 
-            # Also check 3D calibrated metric size & spatial-referent agreement (prevents picking wrong-size bolt/nut
-            # or violating "nearer/farther/closest/farthest" spatial referents when candidates differ clearly in 3D!)
+            # Honor explicit spatial selection for bolts, whose geometry separates them from other part kinds.
             alts_pool = [x for x in analysis.candidates if x.mark_id not in used]
-            metric_mismatch = False
-            if c is not None and mk not in used and not _kind_conflict(c, want_kind) and len(alts_pool) >= 2:
+            spatial_mismatch = False
+            has_spatial = bool(
+                re.search(r"\b(?:near(?:er|est)?|closest|far(?:ther|thest)?|furth(?:er|est))\b", clause_txt)
+                and not re.search(
+                    r"\b(?:not|except|excluding|other\s+than)\s+(?:the\s+)?"
+                    r"(?:near(?:er|est)?|closest|far(?:ther|thest)?|furth(?:er|est))\b",
+                    clause_txt,
+                )
+            )
+            if (
+                want_kind == "bolt"
+                and has_spatial
+                and c is not None
+                and mk not in used
+                and not _kind_conflict(c, want_kind)
+                and len(alts_pool) >= 2
+            ):
                 same_k = [x for x in alts_pool if not _kind_conflict(x, want_kind)] if want_kind else alts_pool
                 if len(same_k) >= 2:
-                    best_m, _ = self._pick_best_candidate_for_seat(same_k, seat_sid_est, seat_kind_est, clause_txt)
-                    if best_m.mark_id != mk:
-                        has_spatial = bool(re.search(r"\b(?:near(?:er|est)?|closest|far(?:ther|thest)?|furth(?:er|est))\b", clause_txt))
-                        if has_spatial:
-                            metric_mismatch = True
-                        elif seat_kind_est in ("hole_vertical", "hex_pocket"):
-                            tgt_mm = float(FIXTURE_SEATS_LOCAL.get(seat_sid_est, {}).get("part_size_mm", 55.0))
-                            err_cur = abs(c.est_size_m * 1000.0 - tgt_mm)
-                            err_best = abs(best_m.est_size_m * 1000.0 - tgt_mm)
-                            if (err_cur - err_best) >= 14.0 and abs(c.est_size_m - best_m.est_size_m) * 1000.0 >= 14.0:
-                                metric_mismatch = True
+                    best_spatial, _ = self._pick_best_candidate_for_seat(same_k, seat_sid_est, seat_kind_est, clause_txt)
+                    spatial_mismatch = best_spatial.mark_id != mk
 
-            if c is None or mk in used or _kind_conflict(c, want_kind) or metric_mismatch:
+            if c is None or mk in used or _kind_conflict(c, want_kind) or spatial_mismatch:
                 alts = [x for x in analysis.candidates if x.mark_id not in used and x.mark_id != mk]
                 if want_kind:
                     alts = [x for x in alts if not _kind_conflict(x, want_kind)]
@@ -740,7 +856,7 @@ class LocalVLMReasoner:
                     alts = exact or alts
                 if alts:
                     best, _ = self._pick_best_candidate_for_seat(alts, seat_sid_est, seat_kind_est, clause_txt)
-                    why_r = "3D metric/spatial" if metric_mismatch else f"match '{want_kind}'"
+                    why_r = "spatial referent" if spatial_mismatch else f"match '{want_kind}'"
                     print(f"[local_vlm] remapped step mark [{mk}] -> [{best.mark_id}] ({why_r})", flush=True)
                     st["part_mark"] = best.mark_id
                 elif mk in used or c is None:
@@ -748,7 +864,7 @@ class LocalVLMReasoner:
                     continue
             used.add(st["part_mark"])
             out.append(st)
-        return out
+        return sorted(out, key=lambda step: step["clause"] if step["clause"] > 0 else float("inf"))
 
     def _query_neural_vlm(
         self,
@@ -826,6 +942,11 @@ class LocalVLMReasoner:
                 wob = next((e for e in analysis.goal_seats if e.kind == "washer_on_bolt"), None)
                 if wob is not None:
                     return wob.seat_id, wob.world_pos.copy(), "washer_on_bolt"
+                bolts = [c for c in analysis.candidates if _candidate_geom_kind(c) == "bolt"]
+                standing = [c for c in bolts if c.is_tall]
+                target_bolt = standing[0] if len(standing) == 1 else bolts[0] if len(bolts) == 1 else None
+                if target_bolt is not None:
+                    return "table_target", target_bolt.pos_world.copy(), "washer_on_bolt"
             return "tray", seat_world_pos(fx, fy, fyaw, "tray"), "tray"
         else:
             cv_kind = "tray"
@@ -894,17 +1015,17 @@ class LocalVLMReasoner:
         if pref_ok and cv_kind in ("hole_vertical", "hex_pocket"):
             return pref_seat, seat_world_pos(fx, fy, fyaw, pref_seat), out_kind
         if cv_kind == "hole_vertical":
-            if size_hint == "large" or ("m30" in instruction_low and ("bore_m30", out_kind) not in used_seat_pairs):
+            if size_hint == "large":
                 order = ("bore_m30", "bore_m24", "bore_m16")
-            elif size_hint == "medium" or "m24" in instruction_low:
+            elif size_hint == "medium":
                 order = ("bore_m24", "bore_m16", "bore_m30")
             else:
                 order = ("bore_m16", "bore_m24", "bore_m30")
             sid = next((s for s in order if (s, out_kind) not in used_seat_pairs), order[0])
         elif cv_kind == "hex_pocket":
-            if size_hint == "large" or "m36" in instruction_low:
+            if size_hint == "large":
                 order = ("hex_m36", "hex_m30", "hex_m24")
-            elif size_hint == "small" or "m24" in instruction_low:
+            elif size_hint == "small":
                 order = ("hex_m24", "hex_m30", "hex_m36")
             else:
                 order = ("hex_m30", "hex_m24", "hex_m36")
@@ -1038,10 +1159,12 @@ class LocalVLMReasoner:
         instruction: str,
     ) -> list[PlannedPlacement]:
         """Compose an ordered list of verified `(part -> seat)` placements for ANY known or unknown task."""
+        self.last_plan_source = "composer"
         fx, fy, fyaw = analysis.fixture_pose
         inst_low = instruction.lower()
         wants_standing = _wants_standing_bolt_goal(instruction)
         wants_wob = _wants_washer_on_bolt(instruction)
+        clauses = _split_instruction_clauses(instruction)
         placements: list[PlannedPlacement] = []
 
         # Zeus BOLT_SECOND_LOOK (0820b9b + 4f33682): when a non-tray-only instruction names a bolt and no
@@ -1088,6 +1211,7 @@ class LocalVLMReasoner:
 
         # 2. Try local offline Qwen3-VL semantic + ordering plan, grounded STRICTLY to 3D multi-view CV seats!
         vlm_steps = self._query_neural_vlm(cur_imgs, goal_imgs, analysis, instruction)
+        vlm_incomplete = _vlm_incomplete(vlm_steps, clauses)
         cand_by_mark = {c.mark_id: c for c in analysis.candidates}
         inst_seats = _detect_instruction_seat_order(instruction)
         # Zeus LONE_MARK (572327e): if instruction asks for BOTH bolt and nut, and ONLY ONE compact part
@@ -1117,14 +1241,25 @@ class LocalVLMReasoner:
                     continue
                 c = cand_by_mark[mk]
                 ttype = step["target_type"]
-                if wants_wob and ttype in ("table", "tray"):
+                clause_id = step.get("clause")
+                step_instruction = (
+                    clauses[clause_id - 1]
+                    if isinstance(clause_id, int) and 1 <= clause_id <= len(clauses)
+                    else instruction
+                )
+                step_inst_low = step_instruction.lower()
+                if (
+                    ttype in ("table", "tray")
+                    and _clause_is_atomic(step_instruction)
+                    and _wants_washer_on_bolt(step_instruction)
+                ):
                     ttype = "washer_on_bolt"
                 sid, spos, out_kind = self._resolve_cv_seat_for_target_type(
                     ttype,
                     step.get("size", "any"),
                     analysis,
                     used_seat_pairs,
-                    inst_low,
+                    step_inst_low,
                     pref_seat=vlm_seats[si],
                     reserved_seats=frozenset(
                         x for j, x in enumerate(vlm_seats)
@@ -1162,7 +1297,7 @@ class LocalVLMReasoner:
             # Ensure VLM never drops a required seat when instruction or 3D CV clearly shows an uncovered filled seat!
             covered_pairs = {(p.seat_id, p.seat_kind) for p in placements if not p.is_blocker_clear}
             rem_cands = [c for c in analysis.candidates if c.mark_id not in used_marks]
-            for isid, ikind in inst_seats:
+            for isid, ikind in (inst_seats if vlm_incomplete else []):
                 if not rem_cands:
                     break
                 # Check if this specific seat (or enough seats of this kind) is already covered
@@ -1225,7 +1360,7 @@ class LocalVLMReasoner:
             # Add high-confidence 3D CV filled seats missed by VLM when instruction is vague (`not inst_seats`)
             # OR explicitly multi-part/plural ("both nuts", "each bolt", "two washers", "holes", "pockets")!
             wants_multi_seats = bool(re.search(r"\b(?:both|each|two|three|all|every|holes|bores|pockets|bolts|nuts|washers)\b", inst_low))
-            if (not inst_seats) or wants_multi_seats:
+            if (not inst_seats) or (vlm_incomplete and wants_multi_seats):
                 allowed_kinds = {k for _, k in inst_seats} if inst_seats else None
                 for ev in analysis.goal_seats:
                     if not rem_cands:
@@ -1259,6 +1394,7 @@ class LocalVLMReasoner:
                         )
                         print(f"[local_vlm] CV novel-seat guard added {ek}->{ev.seat_id} ({ev_out_kind}) from mark [{chosen.mark_id}]", flush=True)
             if placements:
+                self.last_plan_source = "vlm"
                 return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
 
         # 3. Deterministic multi-view geometric goal-seat + instruction composer (works offline & on unknown tasks!)
@@ -1362,4 +1498,5 @@ class LocalVLMReasoner:
                     goal_pose=gpose,
                 )
             )
+        self.last_plan_source = "composer"
         return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
