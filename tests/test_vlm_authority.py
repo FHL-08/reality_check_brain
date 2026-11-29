@@ -229,9 +229,10 @@ def test_tray_destinations_may_share_label_and_target() -> None:
     assert local_vlm._validate_vlm_steps(steps, analysis, 1) == []
 
 
-def test_invalid_replies_exhaust_repairs_and_fall_back_to_composer(monkeypatch: Any) -> None:
+def test_invalid_replies_exhaust_repairs_and_do_not_switch_to_composer(monkeypatch: Any) -> None:
     analysis = _analysis(["nut_m36"], [])
     reasoner = local_vlm.LocalVLMReasoner()
+    # Repeated identical problem signature stops cleanly via progress-monotone repair without falling back to legacy composer
     calls = _fake_generate(monkeypatch, reasoner, ["not json", "{}", "still not json"], repair_rounds="2")
 
     plan = reasoner.plan_episode(
@@ -241,9 +242,26 @@ def test_invalid_replies_exhaust_repairs_and_fall_back_to_composer(monkeypatch: 
         "Place the nut in the tray.",
     )
 
-    assert len(calls) == 3
-    assert plan
-    assert reasoner.last_plan_source == "composer"
+    assert len(calls) == 2
+    assert plan == []
+    assert reasoner.last_plan_source == "vlm"
+    assert reasoner.last_vlm_had_problems is True
+
+
+def test_partial_valid_vlm_reply_salvages_only_valid_steps(monkeypatch: Any) -> None:
+    analysis = _analysis(["nut_m36"], ["hex_m36"])
+    reasoner = local_vlm.LocalVLMReasoner()
+    bad_reply = _reply([
+        _step(mark=1, kind="nut", target="hex_pocket", seat="H36", size="large", clause=1),
+        _step(mark=99, kind="bolt", target="bore", seat="B16", size="small", clause=2),
+    ], sub_instructions=["Seat the nut.", "Insert missing bolt."])
+    _fake_generate(monkeypatch, reasoner, [bad_reply, bad_reply])
+
+    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, "Seat the nut and bolt.")
+
+    assert reasoner.last_plan_source == "vlm"
+    assert reasoner.last_vlm_had_problems is True
+    assert [(p.mark_id, p.seat_id) for p in plan] == [(1, "hex_m36")]
 
 
 def test_valid_verification_change_is_used(monkeypatch: Any) -> None:

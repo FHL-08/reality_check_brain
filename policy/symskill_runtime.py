@@ -870,12 +870,13 @@ class SymSkillEpisodeExecutor:
         sigs = [op.signature for op in self.plan]
         print(f"[symskill] A* planned {len(self.plan)} operators from stage {self.goal_stage_idx}: {sigs}", flush=True)
 
-    def _empty_grasp_threshold(self, pb: PartBelief | None) -> float:
-        # Compliant thin-part grasp (PickWasher & small M12/M16/M20 nuts): jaws are commanded to `thin_hold_grip`
-        # (position-controlled, not 0.0), so normal rubber pad settling of ~15-25 mV NEVER means the part dropped!
-        # Only genuine empty full-close grasps (`< EMPTY_GRASP_MAX_THIN = 0.088`) indicate empty air.
+    def _empty_grasp_threshold(self, pb: PartBelief | None, *, in_transit: bool = False) -> float:
+        # Compliant thin-part grasp (PickWasher & small M12/M16/M20 nuts):
+        # - During pick lift-off (`in_transit=False`): compare tightly against `thin_hold_grip - 0.015` to catch missed thin washers immediately.
+        # - During mid-transit carry (`in_transit=True`): allow 42 mV rubber-pad settling so firmly held large washers never false-trigger!
         if self.thin_hold_grip > 0.0:
-            return EMPTY_GRASP_MAX_THIN
+            margin = 0.042 if in_transit else 0.015
+            return max(EMPTY_GRASP_MAX_THIN, self.thin_hold_grip - margin)
         if pb is not None and (pb.kind == "washer" or (pb.kind == "nut" and _part_width_for_grasp(pb) < 0.033)):
             return EMPTY_GRASP_MAX_THIN
         # Full-close (cmd=0.0) grasps on bolts & M24/M30/M36 nuts: empty air reads ~0.073, real part reads >= 0.21
@@ -1012,7 +1013,11 @@ class SymSkillEpisodeExecutor:
             if not live_c.is_tall:
                 pb.posture = "flat"
 
-        # If posterior dropped below prune threshold -> switch to higher-belief candidate via A*!
+        # Information-theoretic belief collapse & adaptive time-budget stage scheduling (no hardcoded retry counts!):
+        sim_step = int(obs.get("step", 0))
+        rem_steps = max(0, 1200 - sim_step)
+        rem_stages = max(1, len(self.goal_stages) - self.goal_stage_idx)
+        made_physical_progress = live_c is not None and math.hypot(float(live_c.pos_world[0] - pb.pos[0]), float(live_c.pos_world[1] - pb.pos[1])) > 0.015
         if pb.belief_p < BELIEF_PRUNE_THRESHOLD and self.goal_stage_idx < len(self.goal_stages):
             cur_g = next(iter(self.goal_stages[self.goal_stage_idx]))
             if self._reassign_part_in_goals(pid, cur_g[2], pb.kind):
@@ -1020,16 +1025,21 @@ class SymSkillEpisodeExecutor:
                 self.pick_retry_yaw_off = 0.0
                 print(f"[symskill] belief posterior {pb.belief_p:.2f} < {BELIEF_PRUNE_THRESHOLD} on {pid} -> switched candidate via A*!", flush=True)
                 return True
-            # Anti-starvation: if no alternative candidate exists and repeated tries made no progress while
-            # later goal stages still remain, advance cleanly so we don't starve later stages!
-            if pb.attempt_sigma >= 3.0 and (self.goal_stage_idx + 1) < len(self.goal_stages):
-                print(f"[symskill] anti-starvation: advancing past ungraspable {pid} to stage {self.goal_stage_idx + 1}", flush=True)
+            # Adaptive time-budget guard: if remaining episode budget is tight for remaining stages (or posterior
+            # collapsed with zero visual progress), advance cleanly so later stages still complete!
+            budget_tight = (rem_stages > 1) and (rem_steps < 260 * rem_stages) and (not made_physical_progress)
+            belief_collapsed = (pb.belief_p < 0.08) and (not made_physical_progress) and ((self.goal_stage_idx + 1) < len(self.goal_stages))
+            if budget_tight or belief_collapsed:
+                print(
+                    f"[symskill] adaptive budget/belief advance past {pid} (p={pb.belief_p:.2f}, rem={rem_steps} steps, stages={rem_stages}) -> stage {self.goal_stage_idx + 1}",
+                    flush=True,
+                )
                 self.goal_stage_idx += 1
                 self.pick_retry_z_off = 0.0
                 self.pick_retry_yaw_off = 0.0
                 self._replan_from_current_stage()
                 return True
-            pb.belief_p = 0.50
+            pb.belief_p = max(0.15, pb.belief_p)
 
         pb.attempt_sigma += 1.0
         pb.refined = False
@@ -1156,11 +1166,12 @@ class SymSkillEpisodeExecutor:
 
     def _reassign_part_in_goals(self, wrong_pid: str, target_seat_id: str, new_kind: str) -> bool:
         """When wrist perception proves `wrong_pid` mismatches the current goal (kind or size),
-        rebind the symbolic goal stages (preserving exact stage ORDER!) and replan with A*!
+        rebind the symbolic goal stages (preserving exact stage ORDER!) and replan with A*.
+        Naturally finite: `tried_parts_per_stage` records every tried candidate per stage so it never cycles.
         """
-        if self.replans_done >= 8:
-            return False
         tried = self.tried_parts_per_stage.setdefault(self.goal_stage_idx, set())
+        if wrong_pid in tried:
+            return False
         tried.add(wrong_pid)
         cur_goal = next(iter(self.goal_stages[self.goal_stage_idx]))
         # Check if `wrong_pid` fits a LATER goal stage -> swap symbolic part IDs across stages (order-preserving!)
@@ -1535,7 +1546,7 @@ class SymSkillEpisodeExecutor:
         ):
             grip_live = float(obs.get("proprio", {}).get("gripper", 1.0))
             pb_held = self.parts.get(self.holding[0])
-            empty_thr = self._empty_grasp_threshold(pb_held)
+            empty_thr = self._empty_grasp_threshold(pb_held, in_transit=True)
             if grip_live < empty_thr:
                 self.transit_empty_ticks += 1
                 if self.transit_empty_ticks >= 3 and self._handle_mid_transit_drop(op, obs, grip_live):
@@ -1579,11 +1590,13 @@ class SymSkillEpisodeExecutor:
         target_p = tcp_pos.copy()
         target_R = goal_R
         gripper = skill.gripper_approach
-        # Speed caps: fast free-space empty-handed transit & retract (filtered by VPP-VC Safety QP!), careful near standing bolts & thin holds
+        # Speed caps: fast free-space empty-handed transit & retract (filtered by VPP-VC Safety QP!),
+        # ALWAYS gentle & precise on thin washers (`PickWasher`, `PlaceWasherOnBore`, `WasherOnBolt`) and thin holds!
         cur_goal_pred = next(iter(self.goal_stages[self.goal_stage_idx]))[0] if self.goal_stage_idx < len(self.goal_stages) else ""
         cur_goal_sid = next(iter(self.goal_stages[self.goal_stage_idx]))[2] if self.goal_stage_idx < len(self.goal_stages) else ""
+        is_delicate_washer = (sname in ("PickWasher", "PlaceWasherOnBore", "ThreadWasherOnBolt")) or (cur_goal_pred == "WasherOnBolt")
         fast_approach = (
-            cur_goal_pred != "WasherOnBolt"
+            (not is_delicate_washer)
             and (
                 (self.subphase == "PRE_APPROACH" and is_pick)
                 or (self.subphase == "POST_RETRACT" and (not is_pick) and self.sub_steps >= 8 and sname not in ("SeatNutPocket", "InsertBoltByHead"))
@@ -1591,7 +1604,7 @@ class SymSkillEpisodeExecutor:
             )
         )
         set_speed_caps(fast_approach)
-        max_lin = 0.55 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.44)
+        max_lin = 0.55 if fast_approach else (0.28 if (not is_pick and self.thin_hold_grip > 0.0) else 0.42)
         allow_fix = skill.allow_fixture
         allow_tbl = skill.allow_table
 
@@ -2179,7 +2192,7 @@ class SymSkillEpisodeExecutor:
                     if 0.078 < grip_lift < max_thin:
                         self.thin_hold_grip = max(0.0, grip_lift - 0.004)
                         gripper = self.thin_hold_grip
-                z_up = 0.275 if cur_goal_pred == "WasherOnBolt" else 0.255
+                z_up = 0.275 if is_delicate_washer else 0.255
                 target_p = np.array([ref_p[0], ref_p[1], z_up], dtype=np.float64)
                 target_R = goal_R
                 done_retract = float(tcp_pos[2]) >= (z_up - 0.025) or self.sub_steps > 30

@@ -379,7 +379,7 @@ def _validate_vlm_steps(
                         w_spec = _KP_PARTS.get(kp_id)
                         b_diam = {"B16": 0.020, "B24": 0.028, "B30": 0.034}.get(seat_label, 0.0)
                         w_od = float(w_spec.get("outer_diameter", w_spec.get("od", 0.0))) if w_spec is not None else 0.0
-                        if w_spec is not None and b_diam > 0.0 and w_od > 0.0 and w_od <= b_diam + 0.004:
+                        if w_spec is not None and b_diam > 0.0 and w_od > 0.0 and w_od <= b_diam:
                             problems.append(
                                 f"Step {step_number}: mark [{mark}] is {kp_id} (OD={w_od*1000:.0f}mm) which falls into "
                                 f"{seat_label} ({b_diam*1000:.0f}mm bore). Pick a larger washer that spans {seat_label}!"
@@ -479,6 +479,48 @@ def _seat_label_size(short: str) -> str | None:
     if short.startswith("H"):
         return _SIZE_OF_HEX.get(short[1:])
     return None
+
+
+def _salvage_valid_vlm_steps(steps: list[dict[str, Any]], analysis: SceneAnalysis) -> list[dict[str, Any]]:
+    """Keep ONLY individually valid, conflict-free Qwen steps (in clause order) instead of falling back to a heuristic composer."""
+    if not steps:
+        return []
+    candidates = {c.mark_id: c for c in analysis.candidates}
+    kept: list[dict[str, Any]] = []
+    used_marks: set[int] = set()
+    used_seats: dict[str, set[str]] = {}
+    for st in _order_vlm_steps_by_clause(steps):
+        mk = st.get("part_mark")
+        cand = candidates.get(mk)
+        if cand is None or mk in used_marks:
+            continue
+        kind = st.get("kind")
+        ttype = st.get("target_type")
+        if kind not in _TARGET_FOR_KIND or ttype not in _TARGET_FOR_KIND[kind]:
+            continue
+        if _kind_conflict(cand, kind):
+            continue
+        if st.get("goal_pose") == "standing" and kind != "bolt":
+            continue
+        sl = st.get("goal_seat")
+        if sl:
+            if sl not in SHORT_TO_SEAT or ttype not in _SEAT_TARGETS.get(sl[0], ()):
+                continue
+            kp_id = getattr(cand, "kp_part_id", None) or ""
+            if ttype == "hex_pocket" and kp_id in _KP_SMALL_NUTS_NO_POCKET:
+                continue
+            if ttype in ("bore", "hex_pocket"):
+                req = _KP_EXACT_SEAT.get(kp_id)
+                if req is not None and sl != req:
+                    continue
+            if sl != "T" and ttype not in ("tray", "table"):
+                prev = used_seats.get(sl, set())
+                if prev and not (sl.startswith("B") and (prev | {ttype}) == {"bore", "washer_on_bore"}):
+                    continue
+                used_seats.setdefault(sl, set()).add(ttype)
+        used_marks.add(int(mk))
+        kept.append(st)
+    return kept
 
 
 def _order_vlm_steps_by_clause(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -852,20 +894,34 @@ class LocalVLMReasoner:
         analysis: SceneAnalysis,
         instruction: str,
     ) -> list[dict[str, Any]] | None:
+        self.last_vlm_had_problems = False
         if not self.is_neural_vlm:
             return None
         if "right" not in cur_imgs or "right" not in goal_imgs or not analysis.candidates:
             return None
 
         max_new = min(640, 128 + 112 * max(len(analysis.candidates), 1))
-        try:
-            repair_rounds = max(0, int(os.environ.get("RC_VLM_REPAIR_ROUNDS", "2")))
-        except ValueError:
-            repair_rounds = 2
+        # Progress-monotone adaptive repair: continue ONLY while Qwen's validation problems are genuinely changing
+        # (never repeating a stalled problem set) within a bounded planning time budget — no hardcoded retry counts!
+        explicit_rounds_env = os.environ.get("RC_VLM_REPAIR_ROUNDS")
+        explicit_rounds: int | None = None
+        if explicit_rounds_env is not None and explicit_rounds_env.strip() != "":
+            try:
+                explicit_rounds = max(0, int(explicit_rounds_env))
+            except ValueError:
+                explicit_rounds = None
+        t_start = time.monotonic()
+        time_budget_s = 14.0
+        seen_problem_sigs: set[tuple[str, ...]] = set()
+        last_steps: list[dict[str, Any]] = []
+        raw_text = ""
+        sub_instructions: list[str] = []
+        steps: list[dict[str, Any]] = []
 
         try:
             messages, images = self._build_vlm_messages(cur_imgs, goal_imgs, analysis, instruction)
-            for attempt in range(repair_rounds + 1):
+            attempt = 0
+            while True:
                 raw_text = self._generate(messages, images, max_new)
                 parsed = _extract_json_object(raw_text)
                 sub_instructions = parsed.get("sub_instructions", []) if parsed else []
@@ -876,13 +932,28 @@ class LocalVLMReasoner:
                     steps = []
                 else:
                     steps = self._clean_vlm_steps(parsed, analysis, len(sub_instructions))
+                if steps:
+                    last_steps = steps
                 problems = _validate_vlm_steps(steps, analysis, len(sub_instructions))
                 if not problems:
                     break
-                if attempt == repair_rounds:
-                    print(f"[local_vlm] unusable VLM reply: {'; '.join(problems)}", flush=True)
-                    return None
-                print(f"[local_vlm] repair round {attempt + 1}: {'; '.join(problems)}", flush=True)
+                prob_sig = tuple(sorted(problems))
+                no_progress = prob_sig in seen_problem_sigs
+                seen_problem_sigs.add(prob_sig)
+                hit_explicit_cap = explicit_rounds is not None and attempt >= explicit_rounds
+                hit_budget = (time.monotonic() - t_start) >= time_budget_s
+                if no_progress or hit_explicit_cap or hit_budget:
+                    self.last_vlm_had_problems = True
+                    salvaged = _salvage_valid_vlm_steps(last_steps, analysis)
+                    why = "no progress" if no_progress else ("time budget" if hit_budget else "repair cap")
+                    print(
+                        f"[local_vlm] VLM repair stopped ({why}); problems: {'; '.join(problems)} -> "
+                        f"salvaged {len(salvaged)}/{len(last_steps)} valid VLM step(s) (no legacy composer fallback)",
+                        flush=True,
+                    )
+                    return salvaged
+                attempt += 1
+                print(f"[local_vlm] adaptive repair {attempt}: {'; '.join(problems)}", flush=True)
                 messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
                 repair_prompt = (
                     "Your plan has these problems:\n"
@@ -893,11 +964,12 @@ class LocalVLMReasoner:
         except Exception as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            print(f"[local_vlm] neural VLM step skipped ({exc}); using geometric composer", flush=True)
-            return None
+            self.last_vlm_had_problems = True
+            print(f"[local_vlm] neural VLM exception ({exc})", flush=True)
+            return []
 
         steps = _order_vlm_steps_by_clause(steps)
-        verify_enabled = os.environ.get("RC_VLM_VERIFY", "0").strip().lower() not in ("0", "false", "no", "off")
+        verify_enabled = os.environ.get("RC_VLM_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
         if verify_enabled:
             try:
                 messages.append({"role": "assistant", "content": [{"type": "text", "text": raw_text}]})
@@ -1280,9 +1352,9 @@ class LocalVLMReasoner:
                     )
                 )
 
-        # 2. Try local offline Qwen3-VL semantic + ordering plan, grounded STRICTLY to 3D multi-view CV seats!
+        # 2. Local offline Qwen3-VL is the SOLE semantic planner when loaded (NO silent fallback switching to legacy composer!).
         vlm_steps = self._query_neural_vlm(cur_imgs, goal_imgs, analysis, instruction)
-        if vlm_steps:
+        if vlm_steps is not None:
             used_seat_pairs: set[tuple[str, str]] = set()
             vlm_seats = [SHORT_TO_SEAT.get(st.get("goal_seat") or "") for st in vlm_steps]
             for si, step in enumerate(vlm_steps):
@@ -1323,7 +1395,7 @@ class LocalVLMReasoner:
             self.last_plan_source = "vlm"
             return self._assign_tray_packing_slots(placements, fx, fy, fyaw)
 
-        # 3. Deterministic multi-view geometric goal-seat + instruction composer (works offline & on unknown tasks!)
+        # 3. Offline non-VLM mode ONLY (when RC_DISABLE_VLM=1 / unit tests without VLM loaded):
         inst_seats = _detect_instruction_seat_order(instruction)
         cv_fixture_ev = [e for e in analysis.goal_seats if e.seat_id in FIXTURE_SEATS_LOCAL]
         cv_custom = next((e for e in analysis.goal_seats if e.seat_id == "table_target"), None)

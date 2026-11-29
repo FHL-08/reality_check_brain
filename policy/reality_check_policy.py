@@ -419,9 +419,9 @@ class RealityCheckPolicy(Policy):
                 exe: Any = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
             else:
                 exe = self._build_episode_executor(ep_id, q0, analysis, cur_imgs, goal_imgs, inst_str)
-                # If Qwen fell back to legacy composer (e.g. missing part caused mark reuse/mismatch), rescue via blind-zone scan!
-                if can_scan and getattr(self.vlm, "is_neural_vlm", False) and self.vlm.last_plan_source != "vlm":
-                    print("[active_scan] VLM failed validation at t=0 -> rescuing with fast wrist blind-zone scan", flush=True)
+                # If Qwen hit validation problems (e.g. missing blind-corner part), rescue via fast wrist blind-zone scan!
+                if can_scan and getattr(self.vlm, "is_neural_vlm", False) and getattr(self.vlm, "last_vlm_had_problems", False):
+                    print("[active_scan] VLM had missing/conflicting marks at t=0 -> rescuing with fast wrist blind-zone scan", flush=True)
                     exe = _BlindZoneScanExecutor(self, ep_id, analysis, cur_imgs, goal_imgs, inst_str)
             if len(self._episodes) > 8:
                 self._episodes.clear()
