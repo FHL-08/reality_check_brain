@@ -152,9 +152,12 @@ def _nearest_press_yaw(cur_R: np.ndarray) -> float:
     return best_y
 
 
+_FAST_DEFAULT_ON = ("TRAY_DESCENT", "LOW_RETRACT")  # founder 29 Nov 11:22Z: tray switches on in the fast build
+
+
 def _fast(name: str) -> bool:
-    """Speed switches `BRAIN_FAST_<NAME>` (zeus/fast-transit); every one defaults off and changes step counts only."""
-    return os.environ.get("BRAIN_FAST_" + name, "0") == "1"
+    """Speed switches `BRAIN_FAST_<NAME>`; the two tray switches default on, the rest off. Set the env var to 0/1 to override."""
+    return os.environ.get("BRAIN_FAST_" + name, "1" if name in _FAST_DEFAULT_ON else "0") == "1"
 
 
 def _far_descent(far: bool, high_air_cmd: bool, clear_meas: float) -> tuple[float | None, float]:

@@ -37,6 +37,8 @@ def _run(monkeypatch, on=(), _keep_env=False, kind="bolt", seat_id="tray", seat_
     from policy.perception import DetectedCandidate, SceneAnalysis
     from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
 
+    for s in ("BRAIN_FAST_TRAY_DESCENT", "BRAIN_FAST_LOW_RETRACT"):  # default on in the fast build; this file measures its own switches
+        monkeypatch.setenv(s, "0")
     for s in () if _keep_env else SWITCHES:
         monkeypatch.delenv(s, raising=False)
     for s in on:
