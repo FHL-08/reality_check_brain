@@ -80,6 +80,78 @@ def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
 
 
+def _nut_across_flats(pb: "PartBelief") -> float:
+    """Exact hex nut across-flats height (m) when standing on edge (NEVER thickness!)."""
+    if pb.kp_part_id:
+        from policy.keypoint_perception import PARTS
+
+        d = PARTS.get(pb.kp_part_id)
+        if d is not None and d["kind"] == "nut":
+            return float(d["across_flats"])
+    return float(np.clip((pb.length_m / 1.07) if pb.refined else pb.est_size_mm * 0.001, 0.024, 0.058))
+
+
+def _choose_nut_topple_params(
+    pb: "PartBelief", fixture_pose: tuple[float, float, float]
+) -> tuple[float, float, float] | None:
+    """Choose safe `(ang_push, x_end_rel, z_push_pinch)` along ±shaft_yaw for `PushToppleOnEdgeNut`.
+
+    Uses a 65 mm fixture-clearance safety margin (comfortably exceeds ~42 mm closed-knuckle radius +
+    ~5-10 mm KeypointNet localization error), clamps `d_v` at 65 mm so extra `via` distance never
+    overrides pushing AWAY from the fixture, checks tabletop bounds on BOTH `via` and `end`, and
+    returns `None` when neither approach side has safe clearance (`d_v < 55 mm`).
+    """
+    if not pb.kp_part_id:
+        return None
+    fx, fy, fyaw = fixture_pose
+    cf, sf = math.cos(fyaw), math.sin(fyaw)
+
+    def _dist_fix(px: float, py: float) -> float:
+        lx = cf * (px - fx) + sf * (py - fy)
+        ly = -sf * (px - fx) + cf * (py - fy)
+        cx, cy = float(np.clip(lx, -0.026, 0.125)), float(np.clip(ly, -0.115, 0.115))
+        return math.hypot(lx - cx, ly - cy)
+
+    dx_o, dy_o = float(pb.pos[0] - fx), float(pb.pos[1] - fy)
+    n0 = float(pb.shaft_yaw)
+    best_ang: float | None = None
+    best_score = -1e9
+    best_dv = 0.0
+    best_in_v = False
+    for cand_a in (n0, n0 + math.pi):
+        ca, sa = math.cos(cand_a), math.sin(cand_a)
+        via_x, via_y = float(pb.pos[0]) - 0.055 * ca, float(pb.pos[1]) - 0.055 * sa
+        end_x, end_y = float(pb.pos[0]) + 0.045 * ca, float(pb.pos[1]) + 0.045 * sa
+        d_v = _dist_fix(via_x, via_y)
+        d_e = _dist_fix(end_x, end_y)
+        in_v = (0.28 <= via_x <= 0.96) and (-0.52 <= via_y <= 0.42)
+        in_e = (0.26 <= end_x <= 0.98) and (-0.54 <= end_y <= 0.44)
+        # Clamp d_v at 65 mm so once approach is safely clear, push-end clearance & open tabletop win!
+        score_a = min(d_v, 0.065) + 0.85 * min(d_e, 0.14) + 0.05 * (ca * dx_o + sa * dy_o)
+        if d_v < 0.065:
+            score_a -= 1.0 + 4.0 * (0.065 - d_v)
+        if d_e < 0.065:
+            score_a -= 0.25
+        if not in_v:
+            score_a -= 2.0
+        if not in_e:
+            score_a -= 0.5
+        if score_a > best_score:
+            best_score, best_ang, best_dv, best_in_v = score_a, cand_a, d_v, in_v
+
+    if best_ang is None or (not best_in_v) or best_dv < 0.055:
+        return None
+    ca, sa = math.cos(best_ang), math.sin(best_ang)
+    # Clamp forward swipe end so closed fingertips stay >= 55 mm clear of the cyan fixture block!
+    x_end_rel = 0.045
+    while x_end_rel > 0.015 and _dist_fix(float(pb.pos[0]) + x_end_rel * ca, float(pb.pos[1]) + x_end_rel * sa) < 0.055:
+        x_end_rel -= 0.005
+    # Push at 78% of standing across-flats height (+5.5 mm closed-pad tip offset -> upper 22% lever arm!)
+    af = _nut_across_flats(pb)
+    z_push_pinch = 0.78 * af + 0.0055
+    return best_ang, x_end_rel, z_push_pinch
+
+
 def _part_width_for_grasp(pb: "PartBelief") -> float:
     """Exact clamping width (m) from KeypointNet part_id when available, else refined measurement."""
     if pb.kp_part_id:
@@ -787,6 +859,12 @@ class SymSkillEpisodeExecutor:
                 pb.kind = "bolt"
             elif pl.seat_kind == "hex_pocket" or pl.est_kind == "nut":
                 pb.kind = "nut"
+                if (
+                    pl.seat_kind == "hex_pocket"
+                    and pb.posture == "on_edge"
+                    and _choose_nut_topple_params(pb, self.fixture_pose) is not None
+                ):
+                    pb.needs_topple = True
 
             if pl.seat_kind == "washer_on_hole":
                 self.goal_stages.append(frozenset({("WasherOnBore", pid, pl.seat_id)}))
@@ -1348,12 +1426,20 @@ class SymSkillEpisodeExecutor:
                 yaw = float(pb.shaft_yaw) + math.pi * 0.5 + self.pick_retry_yaw_off
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
-                # Dynamic open-space push direction in object SE(3) frame: point away from fixture block & table edge!
+                # Dynamic open-space push direction in object SE(3) frame:
+                # For on-edge nuts, KeypointNet `shaft_yaw` is the exact flat hex-face normal (1.2 deg accuracy!):
+                # push along ±shaft_yaw with 65 mm fixture clearance & upper-22% across-flats lever arm (`0.78 * af`)!
                 dx_o = float(pb.pos[0] - fx)
                 dy_o = float(pb.pos[1] - fy)
                 if math.hypot(dx_o, dy_o) < 0.05:
                     dx_o, dy_o = 0.0, -1.0
-                ang_push = math.atan2(dy_o, dx_o)
+                topple_p = _choose_nut_topple_params(pb, self.fixture_pose) if sname == "PushToppleOnEdgeNut" else None
+                if topple_p is not None:
+                    ang_push, x_end_rel, z_push_n = topple_p
+                    att_off[0] += (x_end_rel - 0.045)
+                    att_off[2] += (z_push_n - 0.0220)
+                else:
+                    ang_push = math.atan2(dy_o, dx_o)
                 c_p, s_p = math.cos(ang_push), math.sin(ang_push)
                 ref_R = np.array([[c_p, -s_p, 0.0], [s_p, c_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
                 return ref_p, ref_R, R_down_with_yaw(ang_push + math.pi * 0.5), att_off, -math.pi * 0.5
@@ -1657,7 +1743,7 @@ class SymSkillEpisodeExecutor:
         fast_approach = (
             (not is_delicate_washer)
             and (
-                (self.subphase == "PRE_APPROACH" and (is_pick or self.thin_hold_grip == 0.0))
+                (self.subphase == "PRE_APPROACH" and (is_pick or (self.thin_hold_grip == 0.0 and not (sname == "PushToppleOnEdgeNut" and float(tcp_pos[2]) < 0.12))))
                 or (self.subphase == "SERVO" and self.thin_hold_grip == 0.0)
                 or (self.subphase == "UNWIND_YAW" and self.thin_hold_grip == 0.0)
                 or high_air_descent
@@ -1714,12 +1800,23 @@ class SymSkillEpisodeExecutor:
                 elif sname == "PressBoltHeadFlush":
                     z_pre = float(ref_p[2]) + 0.072
                 elif sname in ("PushToppleStandingBolt", "PushToppleLeaningBolt", "PushToppleOnEdgeNut"):
-                    via0 = ref_p + ref_R @ (np.array([-0.060, 0.0, 0.095]) if "Bolt" in sname else np.array([-0.050, 0.0, 0.065]))
+                    if sname == "PushToppleOnEdgeNut":
+                        pb_t = self.parts.get(b[op.schema.ref_var])
+                        af_t = _nut_across_flats(pb_t) if pb_t is not None else 0.046
+                        via_low = ref_p + ref_R @ np.array([-0.055, 0.0, 0.78 * af_t + 0.0055], dtype=np.float64)
+                        # Always fly OVER the 115 mm fixture to `[via_low.x, via_low.y, 0.155]` first, then drop straight down!
+                        if math.hypot(float(tcp_pos[0] - via_low[0]), float(tcp_pos[1] - via_low[1])) > 0.025 and float(tcp_pos[2]) > 0.12:
+                            via0 = np.array([via_low[0], via_low[1], 0.155], dtype=np.float64)
+                        else:
+                            via0 = via_low
+                    else:
+                        via_low = ref_p + ref_R @ np.array([-0.060, 0.0, 0.095], dtype=np.float64)
+                        via0 = via_low
                     target_p = via0
                     target_R = goal_R
                     gripper = 0.0
                     allow_fix, allow_tbl = False, False
-                    if (float(np.linalg.norm(tcp_pos - target_p)) < 0.018) or self.sub_steps > 55:
+                    if (float(np.linalg.norm(tcp_pos - via_low)) < 0.015) or self.sub_steps > 55:
                         self.subphase, self.sub_steps, self.spiral_tick = "LPVDS_EXEC", 0, 0
                         self.lyap.reset()
                     z_pre = float(via0[2])
@@ -2552,6 +2649,7 @@ class SymSkillEpisodeExecutor:
             pid = b[op.schema.target_var]
             pb = self.parts[pid]
             live_t = self._relocalize_part_from_cameras(obs, pb, max_dist=0.30)
+            still_on_edge = False
             if live_t is not None:
                 pb.pos = live_t.pos_world.copy()
                 if live_t.kp_head_xyz is not None:
@@ -2560,11 +2658,17 @@ class SymSkillEpisodeExecutor:
                     pb.kp_tip_xyz = live_t.kp_tip_xyz.copy()
                 if live_t.kp_yaw is not None:
                     pb.shaft_yaw = float(live_t.kp_yaw)
-            pb.posture = "flat"
+                still_on_edge = (sname == "PushToppleOnEdgeNut" and getattr(live_t, "kp_state", None) == "on_edge")
             pb.needs_topple = False
             pb.refined = False
             pb.refined_twice = False
             self.holding = None
+            if still_on_edge:
+                pb.posture = "on_edge"
+                print(f"[symskill] {sname} saw {pid} still on_edge after swipe -> falling back via A*!", flush=True)
+                self._replan_from_current_stage()
+                return
+            pb.posture = "flat"
         elif sname == "PressBoltHeadFlush":
             sb = self.seats[b["?s"]]
             sb.needs_head_press_by = None
