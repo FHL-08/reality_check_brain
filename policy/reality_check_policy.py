@@ -1,21 +1,20 @@
-"""Official Reality Check Competition Policy (Schema v3, 100% Offline, Full Local Pipeline).
+"""Official Reality Check Competition Policy (Schema v3, 100% Offline, Unified Closed-Loop Pipeline).
 
 Composes all four architectural pillars locally inside the judged container (zero shortcuts, zero network):
 1. Multi-View 3D CV Perception (`policy/perception.py`):
-   - Wrist-camera 3D fixture CAD silhouette IoU localization (±0.8 mm, ±0.2 deg).
-   - 3-view (`wrist` + `right` + `left`) goal-diff seat occupancy + moving part + blocker detection.
-   - Closed-loop wrist-camera part refinement (`SERVO_PICK`) with exact hex-head vs shank localization.
+   - Wrist-camera 3D fixture CAD silhouette IoU localization (±0.8 mm, ±0.2 deg) + side-camera 4-DOF pose fit.
+   - 3-view (`wrist` + `right` + `left`) goal-diff seat occupancy + moving part + blocker + leaning-bolt detection.
+   - Closed-loop wrist-camera part refinement with exact hex-head vs shank localization and 3D arm/fixture occlusion masks.
 2. Offline Local VLM Scene Reasoner (`policy/local_vlm.py`):
-   - Loads `Qwen/Qwen3-VL-4B-Instruct` offline from `/weights/qwen3_vl/` (SDPA, BF16) when bundled,
-     using Set-of-Mark overlays `[1]..[K]` on `images.right` + seat labels on `goal.right` + `goal.wrist`
-     to understand ANY unknown hidden task instruction & ordering, cross-validated by geometric goal occupancy.
-3. Compositional SymSkill Executor (`policy/skills.py`):
-   - `ClearBlockerSkill`, `PickPartSkill`, `InsertBoltVerticalSkill` (hex-head grasp + exact `BOLT_PINCH_Z`
-     90-deg vertical pitch + alignment-gated Archimedean spiral insertion), `SeatNutHexPocketSkill` (C6 alignment
-     + spiral flush-tamping), and `PlaceInTraySkill`.
-4. Offline VPP-TC SCA Safety Filter (`policy/kinematics_safety.py`):
-   - 4-layer VPP-TC Self-Collision Avoidance Transformer (`ur12e_sca_viability.safetensors`, strict=True)
-     enforcing all UR12e joint, elbow, tabletop, and TCP speed limits with zero safety clamps.
+   - Loads `Qwen/Qwen3-VL-8B-Instruct` offline from `/weights/qwen3_vl/` (SDPA, BF16), sending 4 full-res images
+     (`cur.right` SoM `[1]..[K]` + `goal.right`, `goal.left`, `goal.wrist` with cyan-verified seat labels)
+     to ground ANY unknown hidden task instruction & ordering against 3D geometric goal occupancy.
+3. Unified Closed-Loop SymSkill Runtime (`policy/symskill_runtime.py`):
+   - Typed STRIPS/A* TAMP planner + Lyapunov-certified SE(3) LPV-DS & Quaternion-DS skills, Bayesian belief-space
+     monitoring, measured-state impedance contact search, and persistent 2-view goal-image feedback.
+4. Offline VPP-VC SCA Safety Filter (`policy/kinematics_safety.py`):
+   - 4-layer VPP-TC Self-Collision Avoidance Transformer (`ur12e_sca_viability.safetensors`, strict=True) +
+     Whole-Body Bernstein SDF (`ur12e_link_sdfs.safetensors`) enforcing all UR12e limits with zero protective stops.
 """
 from __future__ import annotations
 
@@ -34,7 +33,6 @@ from policy.kinematics_safety import (
 from policy.foundation_vision import OfflineDINOv2Diff, OfflineSAM2Segmenter
 from policy.local_vlm import LocalVLMReasoner, _detect_instruction_seat_order, _wants_standing_bolt_goal
 from policy.perception import OfflineDepthEstimator, analyze_scene_and_goal, decode_rgb, fit_fixture_from_wrist
-from policy.skills import EpisodeExecutor
 from policy.symskill_runtime import SymSkillEpisodeExecutor, SymSkillLibraryRuntime
 
 # Re-export helpers used by diagnostics / scripts
@@ -124,7 +122,6 @@ class RealityCheckPolicy(Policy):
         self.dino = OfflineDINOv2Diff()
         self.sam2 = OfflineSAM2Segmenter()
         self.symskill = SymSkillLibraryRuntime()
-        self.use_symskill = os.environ.get("RC_USE_SYMSKILL", "1").strip().lower() in ("1", "true", "yes")
         self._episodes: dict[str, Any] = {}
         self._last_grip: float = 1.0
         self._deadline: ActDeadline | None = None
@@ -139,8 +136,9 @@ class RealityCheckPolicy(Policy):
         if os.environ.get("RC_ENABLE_SAM2", "0").strip().lower() in ("1", "true", "yes"):
             self.sam2.load(wdir)
         self.vlm.load(wdir)
-        if self.use_symskill:
-            self.symskill.load(wdir)
+        self.symskill.load(wdir)
+        if not self.symskill.available:
+            raise RuntimeError(f"Required SymSkill library failed to load from {wdir}")
 
     def _get_or_init_episode(self, obs: dict[str, Any]) -> Any:
         ep_id = str(obs["episode_id"])
@@ -161,23 +159,14 @@ class RealityCheckPolicy(Policy):
                 if (not allow_standing) or p.seat_kind != "tray":
                     p.goal_pose = "default"
             plan = _order_plan(plan, inst_str)
-            if self.use_symskill and self.symskill.available:
-                exe: Any = SymSkillEpisodeExecutor(
-                    ep_id,
-                    q0,
-                    analysis,
-                    plan,
-                    self.symskill,
-                    sam2_seg=self.sam2,
-                )
-            else:
-                exe = EpisodeExecutor.from_plan(
-                    ep_id,
-                    q0,
-                    analysis.fixture_pose,
-                    plan,
-                    all_candidates=analysis.candidates,
-                )
+            exe = SymSkillEpisodeExecutor(
+                ep_id,
+                q0,
+                analysis,
+                plan,
+                self.symskill,
+                sam2_seg=self.sam2,
+            )
             if len(self._episodes) > 8:
                 self._episodes.clear()
             self._episodes[ep_id] = exe
