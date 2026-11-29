@@ -962,6 +962,17 @@ class KeypointSceneEstimator:
         any_kind: list[tuple[float, KPPartEstimate]] = []
         for d in dets:
             est = self._part_from_cluster([d], cams)
+            if est.kind in ("nut", "washer") and est.state == "flat":
+                # One view cuts the pixel ray at the regressed height. The wrist camera looks ~18 deg off vertical
+                # along tool Y, the axis the jaws do not centre, so 1 mm of height error is carried 0.34 mm into the seat.
+                z_geo = 0.5 * float(PARTS[est.part_id]["thickness"])
+                xy_geo = ray_plane_z(d.uv[None], z_geo, cam.pos, cam.R, cam.fovy)[0]
+                on_table = abs(float(d.z) - z_geo) < 0.003  # a tray floor is 4 mm up: keep the regressed height there
+                if os.environ.get("BRAIN_FIX_PREC_DIAG") == "1":
+                    sh = (xy_geo[:2] - est.pos[:2]) * 1000.0
+                    print(f"[prec] wrist look {est.part_id} z_reg={d.z * 1000.0:.2f} z_geo={z_geo * 1000.0:.2f}mm known-z shift=({sh[0]:+.2f},{sh[1]:+.2f})mm on_table={int(on_table)}", flush=True)
+                if on_table and os.environ.get("BRAIN_FIX_KNOWN_Z") == "1":
+                    est.pos = xy_geo
             dist = float(np.linalg.norm(est.pos[:2] - near_xy[:2]))
             if dist > radius_m or est.confidence < 0.25:
                 continue
