@@ -2413,7 +2413,9 @@ class SymSkillEpisodeExecutor:
             elif sname == "ThreadWasherOnBolt" and self.sub_steps < 70:
                 centre_ok = xy_seat_err < 0.0025 and z_seat_err < 0.0030
             elif sname in ("InsertBoltBore", "InsertBoltByHead") and self.sub_steps < 80:
-                centre_ok = xy_seat_err < 0.0020 and ori_err < 0.09
+                # An M24/M30 head does not centre itself in the chamfer: a bolt let go 1 mm off the bore stays 1 mm off
+                # (gp_09 seed 5358: hand +1.02 mm at release, bolt +1.00 mm, Q 0.47; hands inside 0.65 mm gave Q 1.00).
+                centre_ok = xy_seat_err < (0.0008 if _fix("BOLT_GATE") else 0.0020) and ori_err < 0.09
             elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
