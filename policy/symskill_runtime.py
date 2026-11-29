@@ -69,10 +69,15 @@ EMPTY_GRASP_MAX_THIN = 0.078  # Empty jaws read ~0.073; pinched M12 nut (18 mm A
 FAST_DESCENT_BAND_M = 0.030
 FAST_DESCENT_GAIN = 10.0
 FAST_DESCENT_VMAX = 0.36
-FAST_DESCENT_OPS = frozenset((
-    "PickFlatBoltHead", "PickFlatNutC6", "PickStandingBolt", "PickLeaningBolt", "PickOnEdgeNut", "PickBoltAcrossHead",
-    "PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "StandBoltInTrayFromFlat",
-))
+# Only the operators whose stubbed descent is tested against the base; standing, leaning and on-edge parts keep the base descent.
+FAST_DESCENT_OPS = frozenset(("PickFlatBoltHead", "PickFlatNutC6", "PlaceFlatBoltInTray", "PlaceNutInTray"))
+
+# BRAIN_FAST_DWELL (close after a pick) and BRAIN_FAST_DWELL_OPEN (open after a place): the fixed dwell of the plain
+# grasps and releases ends on the measured finger reading. Washer, small-nut, nut-seat and tray releases are untouched.
+FAST_DWELL_STILL = 0.004      # reading change per chunk under which the jaws count as stopped
+FAST_DWELL_MIN_CLOSE = 6      # steps a close is always held
+FAST_DWELL_MIN_OPEN = 6       # steps an open is always held
+FAST_DWELL_OPEN_CLEAR = 0.20  # reading gain (about 28 mm of jaw gap) that counts as released
 
 
 def _fast_switch(name: str) -> bool:
@@ -738,6 +743,10 @@ class SymSkillEpisodeExecutor:
         self.imp_phase: int = 0       # 0=axis-1 ramp, 1=open+rotate-90+descend, 2=axis-2 ramp, 3=locked settle
         self.imp_phase_steps: int = 0
         self.imp_open_g: float = 0.58
+        # BRAIN_FAST_DWELL: finger reading when the close/open dwell began, the last reading, and chunks it has stood still.
+        self.dwell_g0: float = 1.0
+        self.dwell_prev: float = 1.0
+        self.dwell_still: int = 0
         self.press_yaw: float | None = None
         self.press_yaw_for_op: int = -1
         self._in_fallthrough: bool = False
@@ -2574,6 +2583,8 @@ class SymSkillEpisodeExecutor:
                 self.imp_phase = 0
                 self.imp_phase_steps = 0
                 self.imp_open_g = 0.58
+                self.dwell_g0 = self.dwell_prev = float(obs.get("proprio", {}).get("gripper", 1.0))
+                self.dwell_still = 0
                 self.lyap.reset()
 
         elif self.subphase == "HOLD_GRIP":
@@ -2690,6 +2701,25 @@ class SymSkillEpisodeExecutor:
                 else:
                     # Keep FULL `skill.hold_steps` on ALL picks so 2F-140 closes completely from 140mm -> 16mm without slip!
                     eff_hold = skill.hold_steps
+                    fast_close, fast_open = _fast_switch("BRAIN_FAST_DWELL"), _fast_switch("BRAIN_FAST_DWELL_OPEN")
+                    if fast_close or fast_open:
+                        # End the fixed dwell early only on what the fingers measure, never on a shorter blind count.
+                        self.dwell_still = self.dwell_still + 1 if abs(grip_now - self.dwell_prev) < FAST_DWELL_STILL else 0
+                        self.dwell_prev = grip_now
+                        if fast_close and is_pick and skill.gripper_end == 0.0:
+                            # Closed on the part: the jaws left the open reading, have stood still for two chunks (0.2 s
+                            # of squeeze) and stopped clear above the empty-jaw reading. An empty close keeps the full dwell.
+                            if (
+                                self.sub_steps >= FAST_DWELL_MIN_CLOSE
+                                and self.dwell_still >= 2
+                                and grip_now < self.dwell_g0 - 0.05
+                                and grip_now > self._empty_grasp_threshold(pb_hold) + 0.02
+                            ):
+                                eff_hold = self.sub_steps
+                        elif fast_open and (not is_pick) and skill.gripper_end == 1.0:
+                            # Released: the jaws measure FAST_DWELL_OPEN_CLEAR wider than they held the part (or fully open).
+                            if self.sub_steps >= FAST_DWELL_MIN_OPEN and grip_now >= min(0.95, self.dwell_g0 + FAST_DWELL_OPEN_CLEAR):
+                                eff_hold = self.sub_steps
                 if self.sub_steps >= eff_hold:
                     self.washer_ortho_step = 0
                     self.subphase, self.sub_steps = "POST_RETRACT", 0
