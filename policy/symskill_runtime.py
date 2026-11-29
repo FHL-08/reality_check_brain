@@ -18,6 +18,7 @@ import heapq
 import itertools
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,6 +79,40 @@ def g2f_cmd_for_gap(gap_m: float) -> float:
 
 def g2f_tip_below_pinch(gap_m: float) -> float:
     return float(np.interp(gap_m, _G2F_GAP[1:], _G2F_TIP_BELOW_PINCH[1:]))
+
+
+def _fix(name: str) -> bool:
+    """Opt-in behaviour switch `BRAIN_FIX_<NAME>` (default off)."""
+    return os.environ.get(f"BRAIN_FIX_{name}", "").strip().lower() in ("1", "true", "yes")
+
+
+# Where a top-down-grasped flat nut/washer sits in the hand relative to the FK pinch point, tool_mount X/Y (m).
+# Measured from sim final_offsets minus the step-0 fixture-fit error (v15.19-v15.24 seat tasks): the jaws centre
+# the part +X of the FK axis, and the wrist-camera pick leaves it -Y (the axis the jaws do not self-centre).
+INHAND_BIAS_TOOL_XY = (0.00072, -0.00087)
+# KeypointNet step-0 fixture fit sits this far along fixture +x from the engine's true pose (m), sim only.
+FIXTURE_FIT_BIAS_X = -0.0003
+# Where a lying M30 bolt picked by its head hangs relative to the FK pinch in the side-insert grasp, tool_mount
+# X (closing axis, the same pad bias as the nuts) and Z (m). Six v15.24 seated bolts: (+0.77, -1.29) mm, std 0.11 / 0.33.
+BOLT_M30_INHAND_TOOL_XZ = (0.00077, -0.0012)
+
+
+def seated_nut_top_rel(seat_id: str) -> float:
+    """Height of a seated nut's top face above the block top for pocket `hex_m<size>` (m)."""
+    from policy.keypoint_perception import PARTS
+
+    spec = FIXTURE_SEATS_LOCAL[seat_id]
+    return float(PARTS["nut_" + seat_id[4:]]["thickness"]) - (float(spec["top_z"]) - float(spec["floor_z"]))
+
+
+def inhand_bias_world(tool_yaw: float) -> np.ndarray:
+    """World-frame offset of the held flat part from the pinch point for a `R_down_with_yaw(tool_yaw)` grasp."""
+    return R_down_with_yaw(tool_yaw) @ np.array([INHAND_BIAS_TOOL_XY[0], INHAND_BIAS_TOOL_XY[1], 0.0])
+
+
+def bolt_m30_inhand_world(R_ins: np.ndarray) -> np.ndarray:
+    """World-frame offset of a side-held M30 bolt's axis from the pinch point (`R_side_bolt_insert`: tool Y is vertical)."""
+    return R_ins @ np.array([BOLT_M30_INHAND_TOOL_XZ[0], 0.0, BOLT_M30_INHAND_TOOL_XZ[1]])
 
 
 def _nearest_press_yaw(cur_R: np.ndarray) -> float:
@@ -664,6 +699,13 @@ class SymSkillEpisodeExecutor:
         self.q_target = q0.copy()
         self.fixture_pose = analysis.fixture_pose
         self.fixture_refined: bool = False
+        self.robot_laid: set[str] = set()  # bolts this episode laid flat itself: their in-hand offset differs
+        # Sim-measured calibrations never apply to the real cell (biased wrist-bracket FK, different pads).
+        self.sim_calib = kp_est is not None and not getattr(kp_est, "real_mode", False)
+        if self.sim_calib and _fix("FIXTURE_BIAS"):
+            # shortcut: assumes the KeypointNet fit produced this pose; skip if the CV fallback ever becomes common.
+            fx0, fy0, fyaw0 = self.fixture_pose
+            self.fixture_pose = (fx0 - FIXTURE_FIT_BIAS_X * math.cos(fyaw0), fy0 - FIXTURE_FIT_BIAS_X * math.sin(fyaw0), fyaw0)
         self.library = library
         self.kp_est = kp_est
         self.instruction = instruction
@@ -1679,9 +1721,26 @@ class SymSkillEpisodeExecutor:
         ref_R = np.eye(3, dtype=np.float64)
         att_off = self.resample_offset.copy()
         side_yaw = (math.pi * 0.5) if float(ref_p[1]) > 0.095 else (-math.pi * 0.5)
+        if _fix("BORE_SIDE") and sname in ("InsertBoltBore", "InsertBoltByHead") and 0.045 < float(ref_p[1]) <= 0.095:
+            # With approach_yaw=-pi/2 the wrist sits on the +Y side of the bore and the left SafetyBox plane
+            # (y <= 0.415) stops it short of any bore at y > ~0.037 (22 mm short at y=0.059), so the bolt is released
+            # off the bore. Swing the approach just far enough (16-34 deg) that the wrist stays inside the plane; a
+            # full flip to +pi/2 can trap the wrist on the way from the pick. (Port of e123f69.)
+            swing = math.acos(max(-1.0, min(1.0, (0.410 - float(ref_p[1])) / 0.380)))
+            # Wrist goes to the far (+X) side unless that would near the front plane (x <= 0.928).
+            side_yaw = (-math.pi * 0.5 - swing) if (float(ref_p[0]) + 0.380 * math.sin(swing)) <= 0.90 else (-math.pi * 0.5 + swing)
 
         if sname == "InsertBoltBore":
-            return ref_p, ref_R, R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw), att_off, side_yaw
+            R_ins = R_side_bolt_insert(head_was_pos_y=self.held_bolt_head_pos_y, approach_yaw=side_yaw)
+            if (
+                self.sim_calib and _fix("BOLT_INHAND") and sb.seat_id == "bore_m30"
+                and b.get(op.schema.target_var) not in self.robot_laid and not np.any(self.resample_offset)
+            ):
+                # The M30 head has no chamfer to centre it (sink 0), so the bolt stays where it is dropped. A bore
+                # the contact search found keeps its own offset.
+                # shortcut: M30 picked as it lay only; bolts the robot laid flat hang differently (3 samples), measure before adding.
+                att_off -= bolt_m30_inhand_world(R_ins)
+            return ref_p, ref_R, R_ins, att_off, side_yaw
         if sname == "InsertBoltByHead":
             # Vertical head-grip insertion through seated washer: bearing face sits 14.5 mm below TCP pinch,
             # pad bottom sits 13.5 mm below TCP pinch -> targeting `w_th + 0.0170` puts bearing face +2.5 mm over washer!
@@ -1780,7 +1839,10 @@ class SymSkillEpisodeExecutor:
         if sname == "SeatNutPocket":
             # Subtle 0.5 mm inward radial compensation for arm settling deflection on pocket descent (6a0d492)
             r_norm = math.hypot(float(ref_p[0]), float(ref_p[1]))
-            if r_norm > 1e-4:
+            if self.sim_calib and _fix("INHAND_BIAS"):
+                # The radial 0.5 mm was tuned at the nominal fixture yaw; the offset it hides is fixed in the tool frame.
+                att_off -= inhand_bias_world(fyaw + math.pi * 0.5)
+            elif r_norm > 1e-4:
                 att_off[0] -= 0.0005 * float(ref_p[0]) / r_norm
                 att_off[1] -= 0.0005 * float(ref_p[1]) / r_norm
             return ref_p, ref_R, R_down_with_yaw(fyaw + math.pi * 0.5), att_off, side_yaw
@@ -1838,6 +1900,8 @@ class SymSkillEpisodeExecutor:
             w_od = _part_width_for_grasp(pb_w) if pb_w is not None else 0.045
             z_pinch_rel = 0.0012 + g2f_tip_below_pinch(w_od)
             att_off[2] += (z_pinch_rel - 0.0080)
+            if self.sim_calib and _fix("INHAND_BIAS"):
+                att_off -= inhand_bias_world(0.0)
             return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
         return ref_p, ref_R, R_down_with_yaw(0.0), att_off, side_yaw
 
@@ -2078,6 +2142,10 @@ class SymSkillEpisodeExecutor:
                     if (pos_ok and rot_ok) or self.sub_steps > 86:
                         if (
                             (not self.fixture_refined)
+                            # Against the simulator's true pose (5 public fixture seeds, v15.26) the one-view wrist fit
+                            # turns the fixture +0.28 deg and moves the M30 pocket from 0.37 to 0.74 mm off; the bolt's
+                            # side view once moved it 3.7 mm. The three-camera fit it replaces is the better one.
+                            and not _fix("NO_WRIST_REFINE")
                             and self.kp_est is not None
                             and (not getattr(self.kp_est, "real_mode", False))
                             and sname in ("SeatNutPocket", "PlaceWasherOnBore")
@@ -2491,7 +2559,9 @@ class SymSkillEpisodeExecutor:
             elif sname == "ThreadWasherOnBolt" and self.sub_steps < 70:
                 centre_ok = xy_seat_err < 0.0025 and z_seat_err < 0.0030
             elif sname in ("InsertBoltBore", "InsertBoltByHead") and self.sub_steps < 80:
-                centre_ok = xy_seat_err < 0.0020 and ori_err < 0.09
+                # An M24/M30 head does not centre itself in the chamfer: a bolt let go 1 mm off the bore stays 1 mm off
+                # (gp_09 seed 5358: hand +1.02 mm at release, bolt +1.00 mm, Q 0.47; hands inside 0.65 mm gave Q 1.00).
+                centre_ok = xy_seat_err < (0.0008 if _fix("BOLT_GATE") else 0.0020) and ori_err < 0.09
             elif sname in ("PlaceFlatBoltInTray", "PlaceLeaningBoltInTray", "PlaceNutInTray", "PlaceOnEdgeNutInTray", "PlaceWasherInTray", "StandBoltInTrayFromFlat", "StandBoltInTrayFromStanding") and self.sub_steps < 56:
                 centre_ok = xy_seat_err < 0.008 and ori_err < 0.12
 
@@ -2531,6 +2601,17 @@ class SymSkillEpisodeExecutor:
                 and ori_err < 0.14
             )
             if (pos_err < tol_pos and centre_ok) or settled_at_seat or stalled_safety or tray_touch or stand_touch or tray_drop:
+                if _fix("PREC_DIAG") and not is_pick:
+                    ex_d = float(tcp_meas[0] - (ref_p[0] + skill.pos_attractor[0] + att_off[0]))
+                    ey_d = float(tcp_meas[1] - (ref_p[1] + skill.pos_attractor[1] + att_off[1]))
+                    cf_d, sf_d = math.cos(self.fixture_pose[2]), math.sin(self.fixture_pose[2])
+                    print(
+                        f"[prec] {sname} ref={b.get(op.schema.ref_var, '')} release sub={self.sub_steps} "
+                        f"meas-goal fixture_xy=({(cf_d * ex_d + sf_d * ey_d) * 1e3:+.2f},{(-sf_d * ex_d + cf_d * ey_d) * 1e3:+.2f})mm "
+                        f"dz={(float(tcp_meas[2]) - z_goal_w) * 1e3:+.2f}mm cmd_err={pos_err * 1e3:.2f}mm "
+                        f"settled={int(lyap_settled)} stalled={int(stalled_safety)} fix=({self.fixture_pose[0]:.4f},{self.fixture_pose[1]:.4f},{math.degrees(self.fixture_pose[2]):.2f})",
+                        flush=True,
+                    )
                 self.subphase, self.sub_steps = "HOLD_GRIP", 0
                 self.bore_search_call = 0
                 self.bore_prev_z = None
@@ -2743,11 +2824,17 @@ class SymSkillEpisodeExecutor:
                     dt_t = self.sub_steps - 8
                     yaw_dither = 0.50 * math.sin(0.65 * dt_t)
                     r_d = 0.0008 * (1.0 - dt_t / 12.0)
+                    z_tamp = 0.006
+                    if _fix("SOFT_TAMP"):
+                        # +6 mm drives the closed pads ~12 mm into a nut that is already seated, and the dithered press
+                        # drags it to the pocket wall (on_01: dy -2.3 mm, Q 0.31). Stop 1 mm above a seated nut's top, so
+                        # only a corner-caught nut (which sits high) is pressed.
+                        z_tamp = seated_nut_top_rel(self.seats[b[op.schema.ref_var]].seat_id) + g2f_tip_below_pinch(0.0) + 0.001
                     target_p = np.array(
                         [
                             ref_p[0] + r_d * math.cos(1.0 * dt_t),
                             ref_p[1] + r_d * math.sin(1.0 * dt_t),
-                            float(ref_p[2]) + 0.006,
+                            float(ref_p[2]) + z_tamp,
                         ],
                         dtype=np.float64,
                     )
@@ -3010,6 +3097,7 @@ class SymSkillEpisodeExecutor:
             self.insert_jams_for_op = 0
         elif sname in ("LayStandingBoltFlat", "LayLeaningBoltFlat", "LayNutFlat"):
             pid = b[op.schema.target_var]
+            self.robot_laid.add(pid)
             pb = self.parts[pid]
             spot = self.open_table_spot if self.open_table_spot is not None else np.array([0.76, -0.36, 0.015])
             pb.pos = np.array([float(spot[0]), float(spot[1]), 0.015], dtype=np.float64)
