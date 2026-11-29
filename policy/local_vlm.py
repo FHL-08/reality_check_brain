@@ -237,15 +237,26 @@ _SIZE_OF_SHORT = {"16": "small", "24": "medium", "30": "large"}
 _SIZE_OF_HEX = {"24": "small", "30": "medium", "36": "large"}
 
 
-def _validate_vlm_steps(steps: list[dict[str, Any]] | None, analysis: SceneAnalysis) -> list[str]:
+def _validate_vlm_steps(
+    steps: list[dict[str, Any]] | None,
+    analysis: SceneAnalysis,
+    n_sub_instructions: int,
+) -> list[str]:
     if not steps:
-        return ["Reply was not valid JSON with a non-empty steps list."]
+        return [
+            "Reply was not valid JSON with a non-empty steps list.",
+            *(f"Sub-instruction {clause} has no step." for clause in range(1, n_sub_instructions + 1)),
+        ]
 
     candidates = {candidate.mark_id: candidate for candidate in analysis.candidates}
     valid_marks = ", ".join(str(mark) for mark in sorted(candidates))
     used_marks: dict[int, int] = {}
     used_seats: dict[str, list[tuple[int, str]]] = {}
     problems: list[str] = []
+    clauses_with_steps = {step.get("clause") for step in steps}
+    for clause in range(1, n_sub_instructions + 1):
+        if clause not in clauses_with_steps:
+            problems.append(f"Sub-instruction {clause} has no step.")
     for step_number, step in enumerate(steps, start=1):
         mark = step.get("part_mark")
         candidate = candidates.get(mark)
@@ -693,7 +704,7 @@ class LocalVLMReasoner:
                     steps = []
                 else:
                     steps = self._clean_vlm_steps(parsed, analysis, len(sub_instructions))
-                problems = _validate_vlm_steps(steps, analysis)
+                problems = _validate_vlm_steps(steps, analysis, len(sub_instructions))
                 if not problems:
                     break
                 if attempt == repair_rounds:
@@ -748,7 +759,11 @@ class LocalVLMReasoner:
                     verified_steps = []
                 else:
                     verified_steps = self._clean_vlm_steps(verified, analysis, len(verified_sub_instructions))
-                verify_problems = _validate_vlm_steps(verified_steps, analysis)
+                verify_problems = _validate_vlm_steps(
+                    verified_steps,
+                    analysis,
+                    len(verified_sub_instructions),
+                )
                 if verify_problems or verified_steps == steps:
                     print("[local_vlm] verify: unchanged", flush=True)
                 else:

@@ -180,7 +180,7 @@ def test_validator_reports_marks_targets_labels_and_duplicate_seats() -> None:
         _step(mark=1, kind="nut", target="bore", seat="H36"),
     ]
 
-    problems = local_vlm._validate_vlm_steps(steps, analysis)
+    problems = local_vlm._validate_vlm_steps(steps, analysis, 1)
 
     assert "Step 1: mark [9] does not exist (valid marks: 1)." in problems
     assert "Step 2: mark [9] is already used by step 1." in problems
@@ -195,7 +195,17 @@ def test_validator_reports_marks_targets_labels_and_duplicate_seats() -> None:
             _step(mark=2, kind="bolt", target="bore", seat="B24"),
         ],
         stacked,
+        1,
     ) == []
+
+
+def test_validator_reports_missing_sub_instructions() -> None:
+    analysis = _analysis(["nut_m36"], [])
+    problems = local_vlm._validate_vlm_steps([_step(clause=1)], analysis, 3)
+
+    assert "Sub-instruction 1 has no step." not in problems
+    assert "Sub-instruction 2 has no step." in problems
+    assert "Sub-instruction 3 has no step." in problems
 
 
 def test_tray_destinations_may_share_label_and_target() -> None:
@@ -205,7 +215,7 @@ def test_tray_destinations_may_share_label_and_target() -> None:
         _step(mark=2, kind="nut", target="tray", seat="T"),
     ]
 
-    assert local_vlm._validate_vlm_steps(steps, analysis) == []
+    assert local_vlm._validate_vlm_steps(steps, analysis, 1) == []
 
 
 def test_invalid_replies_exhaust_repairs_and_fall_back_to_composer(monkeypatch: Any) -> None:
