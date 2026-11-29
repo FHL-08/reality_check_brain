@@ -18,7 +18,7 @@ def _skill(max_speed: float = 0.30) -> LearnedLPVDSSkill:
 def _descend(far: bool, z0: float = 0.13, **floor) -> tuple[int, float]:
     sk, z, n, lowest = _skill(), z0, 0, z0
     while z > 0.0045 and n < 200:
-        v, _, _, _ = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_floor=far, **floor)
+        v, _, _, _ = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_clear=(z if far else 0.0), **floor)
         z += 0.1 * float(v[2])  # one 2-step chunk holds the twist for 100 ms
         n += 2
         lowest = min(lowest, z)
@@ -36,9 +36,9 @@ def test_far_floor_changes_nothing_inside_3cm():
     sk = _skill()
     for z in (0.004, 0.01, 0.02, 0.03):
         a = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3))[0]
-        b = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_floor=True)[0]
+        b = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_clear=z)[0]
         assert np.allclose(a, b)
-    v = sk.evaluate_world_twist(np.array([0.0, 0.0, 0.10]), np.eye(3), np.zeros(3), np.eye(3), far_floor=True)[0]
+    v = sk.evaluate_world_twist(np.array([0.0, 0.0, 0.10]), np.eye(3), np.zeros(3), np.eye(3), far_clear=0.10)[0]
     assert abs(float(np.linalg.norm(v)) - 0.30) < 1e-9  # capped by the skill's own max_speed
 
 
@@ -51,10 +51,22 @@ def test_tray_tail_floor_keeps_its_last_3cm_and_brakes_at_most_1p2():
     sk, z, prev = _skill(), 0.13, None
     while z > 0.0045:
         a = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), **tail)[0]
-        b = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_floor=True, **tail)[0]
+        b = sk.evaluate_world_twist(np.array([0.0, 0.0, z]), np.eye(3), np.zeros(3), np.eye(3), far_clear=z, **tail)[0]
         if z <= 0.03:
             assert np.allclose(a, b), z
         speed = float(np.linalg.norm(b))
         if prev is not None and z > 0.03:
             assert prev - speed <= 0.1 * 1.2 + 0.03, (z, prev, speed)  # one chunk never sheds more than 1.2 m/s^2 plus the cap edge
         prev, z = speed, z + 0.1 * float(b[2])
+
+
+def test_lateral_error_near_contact_height_never_speeds_up():
+    """Review case: 5 mm above the goal with 65 mm of lateral error must give the switch-off twist exactly."""
+    sk = _skill()
+    for tail in ({}, dict(floor_v=0.16, floor_gain=6.0, floor_min_err=0.004)):
+        for dz in (0.0, 0.005, 0.02, 0.03):
+            for lat in (0.02, 0.065, 0.15):
+                pos = np.array([lat, 0.0, dz])
+                a = sk.evaluate_world_twist(pos, np.eye(3), np.zeros(3), np.eye(3), **tail)[0]
+                b = sk.evaluate_world_twist(pos, np.eye(3), np.zeros(3), np.eye(3), far_clear=dz, **tail)[0]
+                assert np.allclose(a, b), (dz, lat)
