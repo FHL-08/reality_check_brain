@@ -18,6 +18,7 @@ import heapq
 import itertools
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2000,6 +2001,10 @@ class SymSkillEpisodeExecutor:
                 allow_fix, allow_tbl = False, False
                 if (float(np.linalg.norm(tcp_pos - target_p)) < 0.025 and float(tcp_R[2, 2]) < -0.96) or self.sub_steps > 55:
                     self.subphase, self.sub_steps = ("SERVO" if sname != "UnseatPartToTable" else "LPVDS_EXEC"), 0
+                    if self.subphase == "SERVO" and os.environ.get("BRAIN_FAST_LOOK_ON_ARRIVAL", "0") == "1":
+                        # Run the SERVO wrist look on this tick's image instead of spending one chunk (2 steps) first.
+                        self.sub_steps = 1  # passes the first-look gate; later looks keep their 4-step spacing
+                        return self.step(obs, safety)
             else:
                 # Jack's 51b9201 UNWIND_YAW repair: if turning a held horizontal bolt to `R_side_bolt_insert`
                 # requires > 140 deg rotation (head pointing +y), unwind smoothly around vertical +Z BEFORE pitching!
