@@ -209,7 +209,7 @@ _DEST_RE = re.compile(
 )
 _DESTINATION_PREPOSITION_RE = re.compile(r"\b(?:into|onto|in|on|over|inside|through|to)\b")
 _DESTINATION_NOUN_RE = re.compile(
-    r"\b(?:trays?|holes?|bores?|pockets?|hex(?:agonal)?|recess(?:es)?|sockets?)\b"
+    r"\b(?:trays?|holes?|bores?|hex(?:agonal)?\s+pockets?|pockets?|hex(?:agonal)?|recess(?:es)?|sockets?)\b"
 )
 _PART_KIND_RE = re.compile(r"\b(bolts?|screws?|nuts?|washers?)\b")
 _SEQ_SPLIT_RE = re.compile(
@@ -316,6 +316,14 @@ def _dest_size(clause: str, ttype: str | None) -> str | None:
             size_text,
         )
     return _size_from_text(size_text, ttype)
+
+
+def _destination_noun_count_after_first_preposition(clause: str) -> int:
+    c = _clean_clause_text(clause)
+    prep = _DESTINATION_PREPOSITION_RE.search(c)
+    if not prep:
+        return 0
+    return sum(1 for _ in _DESTINATION_NOUN_RE.finditer(c[prep.end() :]))
 
 
 def _clause_expectations(clause: str) -> dict[str, str]:
@@ -804,7 +812,11 @@ class LocalVLMReasoner:
             st["target_type"] = ttype
             dest_size = (
                 _dest_size(clause_txt, ttype)
-                if clause_txt and clause_counts.get(clause_id, 0) == 1
+                if clause_txt
+                and (
+                    clause_counts.get(clause_id, 0) == 1
+                    or _destination_noun_count_after_first_preposition(clause_txt) == 1
+                )
                 else None
             )
             if dest_size:

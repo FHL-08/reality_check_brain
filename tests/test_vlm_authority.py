@@ -274,6 +274,50 @@ def test_shared_clause_size_does_not_override_multiple_vlm_seats() -> None:
     assert [step["size"] for step in steps] == ["medium", "large"]
 
 
+def test_shared_single_destination_size_applies_to_washer_bolt_stack() -> None:
+    instruction = "Stack the washer and the bolt in the medium bore."
+    analysis = _analysis(["washer_m33", "bolt_m24x70"], [])
+    steps = _reconcile(
+        analysis,
+        instruction,
+        [
+            {
+                "clause": 1,
+                "kind": "washer",
+                "part_mark": 1,
+                "target_type": "washer_on_bore",
+                "goal_seat": "NONE",
+                "size": "any",
+            },
+            {
+                "clause": 1,
+                "kind": "bolt",
+                "part_mark": 2,
+                "target_type": "bore",
+                "goal_seat": "NONE",
+                "size": "any",
+            },
+        ],
+    )
+    assert [step["size"] for step in steps] == ["medium", "medium"]
+
+    reasoner = local_vlm.LocalVLMReasoner()
+
+    def query(
+        cur_imgs: dict[str, np.ndarray],
+        goal_imgs: dict[str, np.ndarray],
+        scene: perception.SceneAnalysis,
+        text: str,
+    ) -> list[dict[str, Any]]:
+        del cur_imgs, goal_imgs, scene, text
+        return steps
+
+    reasoner._query_neural_vlm = query
+    plan = reasoner.plan_episode({"right": None}, {"right": None}, analysis, instruction)
+
+    assert [placement.seat_id for placement in plan] == ["bore_m24", "bore_m24"]
+
+
 def test_reconcile_preserves_distinct_compound_step_targets() -> None:
     instruction = (
         "Begin by fitting the hex nut into its recess, and finish by sliding the long screw into its bore."
