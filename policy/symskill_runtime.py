@@ -780,12 +780,15 @@ class SymSkillEpisodeExecutor:
             return None
         other_pos: list[np.ndarray] = []
         if exclude_other_stages:
-            for j, g in enumerate(self.goal_stages):
-                if j == self.goal_stage_idx:
-                    continue
-                opid = next(iter(g))[1]
-                if opid != pb.obj_id and opid in self.parts:
-                    other_pos.append(self.parts[opid].pos[:2])
+            # Exclude ALL other known tabletop candidates (both other goal stages AND unplanned decoys/clutter!)
+            # plus any standing-bolt target on the table so re-localization never steals a decoy or knocks over a target!
+            seated_pids = {sb_s.occupied_by for sb_s in self.seats.values() if sb_s.occupied_by}
+            for opid, opb in self.parts.items():
+                if opid != pb.obj_id and (opid not in seated_pids):
+                    other_pos.append(opb.pos[:2])
+            for sb_s in self.seats.values():
+                if sb_s.kind == "standing_target":
+                    other_pos.append(sb_s.pos[:2])
         valid: list[DetectedCandidate] = []
         for c in cands:
             if is_inside_fixture_aabb(c.pos_world[:2], self.fixture_pose, margin=0.012):
@@ -793,6 +796,8 @@ class SymSkillEpisodeExecutor:
             if any(math.hypot(float(c.pos_world[0] - op2[0]), float(c.pos_world[1] - op2[1])) < 0.065 for op2 in other_pos):
                 continue
             if pb.kind == "bolt" and c.est_kind == "nut" and (not c.is_tall) and c.est_size_m < 0.052:
+                continue
+            if pb.kind in ("nut", "washer") and c.is_tall:
                 continue
             d = math.hypot(float(c.pos_world[0] - pb.pos[0]), float(c.pos_world[1] - pb.pos[1]))
             if d <= max_dist:
@@ -812,8 +817,9 @@ class SymSkillEpisodeExecutor:
         self.unwind_checked_for_op = -1
         self.held_bolt_head_pos_y = True
 
-        # Re-observe live with kinematic robot-arm self-occlusion mask!
-        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.45)
+        # Re-observe live with kinematic robot-arm self-occlusion mask within local nudge radius (<= 95 mm)!
+        # (A missed grasp can nudge a part 1-8 cm; searching 45 cm steals distant decoys/targets!)
+        live_c = self._relocalize_part_from_cameras(obs, pb, max_dist=0.095)
 
         if live_c is None:
             # No live metallic part visible where pb was believed to be -> strong negative Bayesian likelihood!
@@ -1054,9 +1060,9 @@ class SymSkillEpisodeExecutor:
                 yaw = float(pb.shaft_yaw) - math.pi * 0.5
                 return ref_p, ref_R, R_down_with_yaw(yaw), att_off, -math.pi * 0.5
             if sname == "PickFlatNutC6":
-                # Small M12/M16/M20 nuts (10.8-18 mm tall, length < 42 mm) sit lower than M24/M30/M36:
+                # Small M12/M16/M20 nuts (10.8-16 mm tall, length < 36 mm) sit lower than M24/M30/M36:
                 # lower grasp attractor to -0.0022 m (matching verified thin washer -0.0025 m) with 0.55 pre-close!
-                if pb.refined and pb.length_m < 0.042:
+                if pb.refined and pb.length_m < 0.036:
                     att_off[2] -= 0.0072
                 att_off[2] += self.pick_retry_z_off
                 return ref_p, ref_R, R_down_with_yaw(float(pb.shaft_yaw) + self.pick_retry_yaw_off), att_off, -math.pi * 0.5
@@ -1453,7 +1459,7 @@ class SymSkillEpisodeExecutor:
                 target_p = np.array([ref_p[0], ref_p[1], 0.14], dtype=np.float64)
                 target_R = goal_R
                 # Pre-close jaws to 0.55 on PickWasher and tiny M12/M16/M20 nuts to eliminate the 18mm 2F-140 arc sweep!
-                small_nut_pre = (sname == "PickFlatNutC6" and pb.refined and pb.length_m < 0.042)
+                small_nut_pre = (sname == "PickFlatNutC6" and pb.refined and pb.length_m < 0.036)
                 gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else 1.0
                 allow_fix, allow_tbl = False, False
                 rot_err = float(np.linalg.norm(log_so3(target_R @ tcp_R.T)))
@@ -1539,7 +1545,7 @@ class SymSkillEpisodeExecutor:
                 if (ori_err > 0.10 or xy_err > 0.008) and v_lpv[2] < 0.0:
                     v_lpv[2] = 0.0
 
-            small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.042)
+            small_nut_pre = (sname == "PickFlatNutC6" and self.parts[b[op.schema.ref_var]].refined and self.parts[b[op.schema.ref_var]].length_m < 0.036)
             gripper = 0.55 if (sname == "PickWasher" or small_nut_pre) else (carry_grip if not is_pick else skill.gripper_approach)
             tol_pos = (
                 0.0018 if sname == "PlaceWasherOnBore"
