@@ -322,12 +322,14 @@ def _clause_expectations(clause: str) -> dict[str, str]:
     """What a single sub-instruction explicitly asks for: moving part kind, destination type and size."""
     c = _clean_clause_text(clause)
     exp: dict[str, str] = {}
-    first = re.search(r"\b(bolt|nut|washer)s?\b", c)
+    first = _PART_KIND_RE.search(c)
+    kind = first.group(1).rstrip("s") if first else None
+    if kind == "screw":
+        kind = "bolt"
     prep = re.search(r"\b(?:into|onto|to|in|on|over|inside|through)\b", c)
     moving = _part_kinds_in(c[: prep.start()] if prep else c)
     if first and len(moving) <= 1:
-        exp["kind"] = first.group(1)
-    kind = first.group(1) if first else None
+        exp["kind"] = kind
     ttype: str | None = None
     if kind == "washer":
         if re.search(r"\b(?:holes?|bores?)\b", c):
@@ -338,7 +340,9 @@ def _clause_expectations(clause: str) -> dict[str, str]:
             ttype = "tray"
     elif re.search(r"\b(?:hex\s+pockets?|pockets?|recess(?:es)?|sockets?|hexagonal)\b", c):
         ttype = "hex_pocket"
-    elif re.search(r"\b(?:holes?|bores?)\b", c) or (kind == "bolt" and re.search(r"\b(?:through\s+it|into\s+it)\b", c)):
+    elif re.search(r"\b(?:holes?|bores?)\b", c) or (
+        kind == "bolt" and re.search(r"\b(?:through|into\s+it)\b", c)
+    ):
         ttype = "bore"
     elif "tray" in c:
         ttype = "tray"

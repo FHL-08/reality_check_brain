@@ -193,6 +193,15 @@ def test_landmark_screw_does_not_hide_tray_destination() -> None:
     assert local_vlm._clause_expectations("move the washer near a screw into tray t")["target_type"] == "tray"
 
 
+def test_bolt_and_screw_through_object_clauses_are_bores() -> None:
+    for clause in ("insert the bolt through the washer", "feed that screw down through the ring"):
+        assert local_vlm._clause_expectations(clause) == {"kind": "bolt", "target_type": "bore"}
+
+    instruction = "Put the washer over the M24 hole, then insert the bolt through the washer."
+    clauses = local_vlm._split_instruction_clauses(instruction)
+    assert local_vlm._vlm_incomplete([{"clause": 1}], clauses)
+
+
 def test_reconcile_keeps_goal_image_seat_sizes_for_multiple_nuts() -> None:
     instruction = "Seat the two bigger nuts in the hex pockets that match their sizes."
     analysis = _analysis(["nut_m30", "nut_m36"], ["hex_m30", "hex_m36"])
