@@ -198,6 +198,16 @@ def test_validator_reports_marks_targets_labels_and_duplicate_seats() -> None:
     ) == []
 
 
+def test_tray_destinations_may_share_label_and_target() -> None:
+    analysis = _analysis(["nut_m24", "nut_m30"], [])
+    steps = [
+        _step(mark=1, kind="nut", target="tray", seat="T"),
+        _step(mark=2, kind="nut", target="tray", seat="T"),
+    ]
+
+    assert local_vlm._validate_vlm_steps(steps, analysis) == []
+
+
 def test_invalid_replies_exhaust_repairs_and_fall_back_to_composer(monkeypatch: Any) -> None:
     analysis = _analysis(["nut_m36"], [])
     reasoner = local_vlm.LocalVLMReasoner()

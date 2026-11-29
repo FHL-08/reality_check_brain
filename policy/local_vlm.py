@@ -281,22 +281,23 @@ def _validate_vlm_steps(steps: list[dict[str, Any]] | None, analysis: SceneAnaly
                         f"Step {step_number}: goal_seat '{seat_label}' is incompatible with "
                         f"target_type '{target_type}'."
                     )
-                previous = used_seats.get(seat_label)
-                if previous is not None:
-                    previous_step_number = previous[0][0]
-                    is_washer_bolt_stack = (
-                        len(previous) == 1
-                        and seat_label.startswith("B")
-                        and {previous[0][1], target_type} == {"bore", "washer_on_bore"}
-                    )
-                    if not is_washer_bolt_stack:
-                        problems.append(
-                            f"Step {step_number}: goal_seat '{seat_label}' is already used by step "
-                            f"{previous_step_number}."
+                if seat_label != "T" and target_type not in ("tray", "table"):
+                    previous = used_seats.get(seat_label)
+                    if previous is not None:
+                        previous_step_number = previous[0][0]
+                        is_washer_bolt_stack = (
+                            len(previous) == 1
+                            and seat_label.startswith("B")
+                            and {previous[0][1], target_type} == {"bore", "washer_on_bore"}
                         )
-                    previous.append((step_number, target_type))
-                else:
-                    used_seats[seat_label] = [(step_number, target_type)]
+                        if not is_washer_bolt_stack:
+                            problems.append(
+                                f"Step {step_number}: goal_seat '{seat_label}' is already used by step "
+                                f"{previous_step_number}."
+                            )
+                        previous.append((step_number, target_type))
+                    else:
+                        used_seats[seat_label] = [(step_number, target_type)]
     return problems
 
 
