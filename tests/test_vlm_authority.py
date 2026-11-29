@@ -246,7 +246,7 @@ def test_reconcile_keeps_goal_image_seat_sizes_for_multiple_nuts() -> None:
 
 def test_shared_clause_size_does_not_override_multiple_vlm_seats() -> None:
     instruction = "Place the two bolts into the medium bore and the large bore."
-    analysis = _analysis(["bolt_m24x50", "bolt_m30x100"], ["bore_m24"])
+    analysis = _analysis(["bolt_m24x70", "bolt_m30x100"], ["bore_m24"])
     steps = _reconcile(
         analysis,
         instruction,
