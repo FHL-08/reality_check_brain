@@ -400,34 +400,38 @@ def _posed_samples(mesh_id: str, pos: np.ndarray, quat_xyzw: np.ndarray) -> np.n
 
 
 def support(ep, o_int: str, t: int) -> str | None:
-    """The nearest supporting surface for object o_int at frame t: the candidate (other tracked
-    object or the table plane) with the smallest surface-to-surface distance whose closest point
-    lies below o_int's centroid. Always returns the nearest; None only when the track is invalid."""
+    """The nearest supporting surface for object o_int at frame t of an episode (see
+    support_poses). None only when the track is invalid."""
+    tr = ep.objects[o_int]
+    if not tr.valid[t]:
+        return None
+    poses = {n: (o.mesh_id, o.pos[t], o.quat_xyzw[t]) for n, o in ep.objects.items() if o.valid[t]}
+    return support_poses(poses, o_int)
+
+
+def support_poses(poses: dict, o_int: str) -> str:
+    """The nearest supporting surface of o_int among posed objects {name: (mesh_id, pos,
+    quat_xyzw)} and the table plane: the candidate with the smallest surface-to-surface
+    distance whose closest point lies below o_int's centroid. Always returns the nearest."""
     from scipy.spatial import cKDTree  # noqa: PLC0415
 
     from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
 
-    tr = ep.objects[o_int]
-    if not tr.valid[t]:
-        return None
-    own = _posed_samples(tr.mesh_id, tr.pos[t], tr.quat_xyzw[t])
-    centroid_z = float(tr.pos[t][2])
+    mesh_id, pos, quat = poses[o_int]
+    own = _posed_samples(mesh_id, np.asarray(pos), np.asarray(quat))
+    centroid_z = float(pos[2])
     best = None
-    for name, other in ep.objects.items():
-        if name == o_int or not other.valid[t]:
+    for name, (mid, p, q) in poses.items():
+        if name == o_int:
             continue
-        cand = _posed_samples(other.mesh_id, other.pos[t], other.quat_xyzw[t])
-        tree = cKDTree(cand)
-        d, idx = tree.query(own)
+        cand = _posed_samples(mid, np.asarray(p), np.asarray(q))
+        d, idx = cKDTree(cand).query(own)
         k = int(np.argmin(d))
-        closest = cand[idx[k]]
-        if closest[2] >= centroid_z:
+        if cand[idx[k]][2] >= centroid_z:
             continue  # not a support: the closest surface is not below the centroid
         if best is None or float(d[k]) < best[0]:
             best = (float(d[k]), name)
-    # the table plane: distance of the lowest surface sample to the plane
-    table_z = table_top_z_base()
-    plane_d = float(own[:, 2].min() - table_z)
+    plane_d = float(own[:, 2].min() - table_top_z_base())
     if best is None or plane_d < best[0]:
         best = (plane_d, "table")
-    return best[1] if best is not None else None
+    return best[1]

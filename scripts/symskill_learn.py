@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pickle
 import sys
 import time
 from collections import Counter
@@ -137,12 +138,29 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
     return main, aux, cmds
 
 
+def _fit_skills(job):
+    name, main_t, aux_t = job
+    main_t = [t for t in main_t if len(t) >= 3]
+    aux_t = [t for t in aux_t if len(t) >= 3]
+    try:
+        skill = SE3LPVDS.fit(main_t, dt=1.0 / 20.0)
+    except (RuntimeError, ValueError) as exc:
+        return name, (None, None, str(exc))
+    try:  # a place whose demos never moved away after release has no retreat skill
+        retreat = SE3LPVDS.fit(aux_t, dt=1.0 / 20.0) if aux_t else None
+    except (RuntimeError, ValueError):
+        retreat = None
+    return name, (skill, retreat, None)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--out", default=str(OUT / "library.pkl"))
+    ap.add_argument("--reuse-extract", action="store_true", help="reuse out/symskill_library/extract.pkl")
     args = ap.parse_args()
+    cache = OUT / ("extract.pkl" if not args.limit else f"extract_{args.limit}.pkl")
     t0 = time.time()
     sim = sorted((EPI / "sim" / "verified").glob("*.npz"))
     sim = [p for p in sim if not p.name.endswith(".tracks.npz")]
@@ -152,19 +170,26 @@ def main():
     paths = sim + real
     print(f"{len(sim)} sim + {len(real)} real episodes", flush=True)
 
-    with Pool(args.workers) as pool:
-        arrs = pool.map(_gripper_arrays, paths, chunksize=8)
+    if args.reuse_extract and cache.is_file():
+        with open(cache, "rb") as f:
+            gm, xs = pickle.load(f)
+        print(f"reused extraction {cache}", flush=True)
+    else:
+        with Pool(args.workers) as pool:
+            arrs = pool.map(_gripper_arrays, paths, chunksize=8)
 
-    class _G:  # minimal episode view for GripperModel.fit
-        def __init__(self, o, c, fps):
-            self.gripper_open, self.gripper_cmd, self.fps = o, c, fps
+        class _G:  # minimal episode view for GripperModel.fit
+            def __init__(self, o, c, fps):
+                self.gripper_open, self.gripper_cmd, self.fps = o, c, fps
 
-    gm = GripperModel.fit([_G(o, c, f) for o, c, f, _, _ in arrs])
+        gm = GripperModel.fit([_G(o, c, f) for o, c, f, _, _ in arrs])
+        del arrs
+        with Pool(args.workers, initializer=_init, initargs=(gm,)) as pool:
+            xs = [x for x in pool.imap(extract, paths, chunksize=4) if x is not None]
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(cache, "wb") as f:
+            pickle.dump((gm, xs), f)
     print("gripper model:\n" + gm.describe(), flush=True)
-    del arrs
-
-    with Pool(args.workers, initializer=_init, initargs=(gm,)) as pool:
-        xs = [x for x in pool.imap(extract, paths, chunksize=4) if x is not None]
     print(f"extracted {sum(len(x['events']) for x in xs)} events in {time.time() - t0:.0f}s", flush=True)
 
     plane_z = table_top_z_base()
@@ -188,19 +213,20 @@ def main():
     by_key: dict = {}
     for ins in insts:
         by_key.setdefault((ins.kind, ins.after - ins.before, ins.before - ins.after), []).append(ins)
+    jobs = []
     for op in ops:
         group = by_key[op.key]
         if len(group) > MAX_SKILL_DEMOS:
             group = [group[i] for i in np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)]
         main_t, aux_t, cmds = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z)
-        op.stats = {"demo_len_main": [len(t) for t in main_t], "demo_len_aux": [len(t) for t in aux_t]}
-        try:
-            op.skill = SE3LPVDS.fit(main_t, dt=1.0 / 20.0)
-            op.retreat = SE3LPVDS.fit(aux_t, dt=1.0 / 20.0)
-        except (RuntimeError, ValueError) as exc:
-            print(f"  {op.name} ({op.n} inst, main lens {sorted(len(t) for t in main_t)[:5]}, aux lens "
-                  f"{sorted(len(t) for t in aux_t)[:5]}): skill fit failed: {exc}", flush=True)
         op.gripper = {k: float(np.median([c[k] for c in cmds])) for k in cmds[0]}
+        jobs.append((op.name, main_t, aux_t))
+    with Pool(args.workers) as pool:
+        fitted = dict(pool.map(_fit_skills, jobs))
+    for op in ops:
+        op.skill, op.retreat, err = fitted[op.name]
+        if err:
+            print(f"  {op.name} ({op.n} inst): skill fit failed: {err}", flush=True)
     lib = Library(gripper_model=gm, relations=rels, grasps=grasps, operators=[o for o in ops if o.skill is not None],
                   R0={**{k: v for k, v in R0.items()}, **{("grasp", f): v for f, v in R0g.items()}})
     report = summarize(lib, xs, insts, ops)

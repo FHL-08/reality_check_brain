@@ -26,6 +26,9 @@ import numpy as np
 from brain.symskill.invention import chordal_mean, exp_so3, log_so3
 
 EPS = 1e-3  # strict negative-definiteness margin of the Lyapunov inequalities
+CONVERGED_POS = 0.002  # m: servo tracking resolution, lower bound of a skill's convergence radius
+CONVERGED_ANG = 0.02  # rad
+ROLLOUT_DEMOS = 10  # demonstrations rolled out to learn the time scale
 MAX_FIT_POINTS = 1500
 BIC_MAX_K = 6
 
@@ -66,6 +69,16 @@ def _solve(prob: cp.Problem):
     raise RuntimeError(f"convex program failed: {prob.status}")
 
 
+def certify(ds) -> dict:
+    """Recompute the Lyapunov certificate of a skill from its matrices (never trusts the stored
+    one): max eigenvalue of sym(A_k^T P + P A_k) and of sym(B_k), min eigenvalue of P."""
+    pos = max(np.linalg.eigvalsh(0.5 * (a.T @ ds.P + ds.P @ a)).max() for a in ds.A)
+    rot = max(np.linalg.eigvalsh(0.5 * (b + b.T)).max() for b in ds.B)
+    pmin = np.linalg.eigvalsh(ds.P).min()
+    return {"ok": bool(pos < 0 and rot < 0 and pmin > 0), "pos_max_eig": float(pos), "rot_max_eig": float(rot),
+            "P_min_eig": float(pmin)}
+
+
 def estimate_P(dX: np.ndarray, V: np.ndarray) -> np.ndarray:
     """P-QLF: the quadratic Lyapunov function most consistent with the demonstrations."""
     n = np.linalg.norm(dX, axis=1) * np.linalg.norm(V, axis=1)
@@ -93,6 +106,7 @@ class SE3LPVDS:
     end_spread: dict  # std of demonstrated end poses: position (m), angle (rad)
     n_demos: int
     fit_rmse: dict
+    time_scale: float = 1.0  # learned: demonstrated duration / DS duration from the same starts
 
     def __post_init__(self):
         self._cinv = np.array([np.linalg.inv(c) for c in self.cov])
@@ -113,6 +127,19 @@ class SE3LPVDS:
         v = np.einsum("k,kij,j->i", g, self.A, dx)
         om = np.einsum("k,kij,j->i", g, self.B, e)
         return v, om
+
+    def tolerances(self) -> tuple[float, float]:
+        """Convergence radius: twice the demonstrated end spread, at least the servo resolution."""
+        return (max(2 * self.end_spread["pos"], CONVERGED_POS), max(2 * self.end_spread["ang"], CONVERGED_ANG))
+
+    def converged(self, x, R) -> bool:
+        tp, ta = self.tolerances()
+        return (float(np.linalg.norm(np.asarray(x) - self.x_att)) < tp
+                and float(np.linalg.norm(log_so3(R @ self.R_att.T))) < ta)
+
+    def scaled_velocity(self, x, R):
+        v, w = self.velocity(x, R)
+        return self.time_scale * v, self.time_scale * w
 
     def rollout(self, x0, R0, dt, steps) -> list[tuple[np.ndarray, np.ndarray]]:
         x, R = np.array(x0, dtype=np.float64), np.array(R0, dtype=np.float64)
@@ -182,7 +209,7 @@ class SE3LPVDS:
         Vh = np.einsum("nk,kij,nj->ni", G, A, dX)
         Wh = np.einsum("nk,kij,nj->ni", G, B, E)
         ang_end = [np.linalg.norm(log_so3(t[-1][:3, :3] @ R_att.T)) for t in trajs]
-        return SE3LPVDS(
+        ds = SE3LPVDS(
             x_att=x_att, R_att=R_att, w=w, mu=mu, cov=cov, A=A, B=B, P=P, certificate=cert,
             end_spread={"pos": float(np.sqrt(np.mean(np.sum((ends - x_att) ** 2, axis=1)))),
                         "ang": float(np.sqrt(np.mean(np.square(ang_end))))},
@@ -190,3 +217,28 @@ class SE3LPVDS:
             fit_rmse={"lin": float(np.sqrt(np.mean(np.sum((Vh - V) ** 2, axis=1)))),
                       "ang": float(np.sqrt(np.mean(np.sum((Wh - W) ** 2, axis=1))))},
         )
+        ds.time_scale = ds._learn_time_scale(trajs, dt)
+        return ds
+
+    def _learn_time_scale(self, trajs, dt) -> float:
+        """Uniform time scaling s (v -> s v keeps the flow and its Lyapunov certificate) matching
+        the demonstrated durations: median over demos of (DS time to converge from the demo's
+        start) / (demo duration), capped by the explicit-Euler stability bound s dt rho <= 1 at
+        the control rate (rho: largest spectral radius of the A_k, B_k)."""
+        rho = max(max(np.abs(np.linalg.eigvals(a)).max() for a in self.A),
+                  max(np.abs(np.linalg.eigvals(b)).max() for b in self.B))
+        cap = 1.0 / (dt * rho)
+        idx = np.linspace(0, len(trajs) - 1, min(ROLLOUT_DEMOS, len(trajs))).astype(int)
+        ratios = []
+        for i in idx:
+            t = trajs[i]
+            x, R = t[0][:3, 3].copy(), t[0][:3, :3].copy()
+            limit = 20 * len(t)
+            k = 0
+            while k < limit and not self.converged(x, R):
+                v, w = self.velocity(x, R)
+                x = x + v * dt
+                R = exp_so3(w * dt) @ R
+                k += 1
+            ratios.append(k / max(len(t) - 1, 1))
+        return float(min(max(np.median(ratios), 1.0), cap))
