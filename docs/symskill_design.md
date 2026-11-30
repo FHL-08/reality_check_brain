@@ -59,11 +59,33 @@ demonstrations did; the resolved-rate layer only enforces the robot's limits and
 to the planner (the certified V must decrease; if it does not over one gripper-settle window, the skill
 returns and the loop replans).
 
-## 4. Results
+## 4. Rate independence and the sim interface
+
+The skills are rate-independent. Each skill is a continuous-time SE(3) vector field
+(`lpv_ds.SE3LPVDS`): it is fitted from timestamped demonstrations (velocities from timestamps, so
+20 Hz real data and any other sampling fit the same way; `tests/symskill/test_lpv_ds.py::
+test_fit_is_rate_independent`), certified in continuous time (A_kᵀP+PA_k ≼ −εI, B_k+B_kᵀ ≼ −εI), and
+its learned time scale comes from adaptive ODE rollouts. No skill, executor or teacher code
+contains a control period or a per-step limit.
+
+`brain/symskill/sim_interface.py` is the only module that knows a simulator's rate and per-step
+limits. `ServoAdapter.advance` integrates the field exactly over the adapter's own period
+(`SE3LPVDS.flow`, LSODA), maps the integrated controlled-frame pose to a TCP target and moves the
+joints there by one damped-least-squares step, clamped by the simulator's per-step joint limit and
+2/3 of the robot's flange-speed stop, and admitted only inside the safety box and J1/J3 ranges
+(URDF link chain). `ServoAdapter.play` samples the teacher's timed joint trajectories
+(`teacher.time_parameterize`: seconds, rad/s, m/s) at the adapter period and dilates time where
+the per-step clamp would cut the path. `EngineAdapter` drives the a4979fc engine at its 20 Hz;
+`isaac_cell.IsaacAdapter` drives the Isaac twin with the twin's own period and clamp. Track B's
+2 ms UR servo driver replaces the adapter by implementing the same interface (`advance`, `play`,
+`hold`, `q`, `gripper`, `time`, `scene`); nothing above it changes. All execution results below
+were produced through these adapters.
+
+## 5. Results
 
 RESULTS_PLACEHOLDER
 
-## 5. Reproduce
+## 6. Reproduce
 
 ```sh
 cd <worktree>

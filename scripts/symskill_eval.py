@@ -40,7 +40,8 @@ def run_one(spec: str, seed: int, lib_path: str) -> dict:
         out["goal_unmapped_parts"] = missing
         ex = Executor(EngineAdapter(env), lib)
         log = ex.run(frozenset(goal))
-        out.update(success=log.success, seconds=round(log.seconds, 2), protective_stop=log.protective_stop,
+        out.update(success=log.success, goal_reached=log.goal_reached, seconds=round(log.seconds, 2),
+                   protective_stop=log.protective_stop,
                    failure=None if log.success else (log.failure or ("protective stop" if log.protective_stop
                                                                      else "budget")),
                    actions=log.actions, events=log.events[-3:])
