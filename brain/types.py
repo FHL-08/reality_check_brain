@@ -580,7 +580,7 @@ class TwistCommand:
 
 @dataclass
 class SafetyStatus:
-    """Per-tick telemetry from the VPP-VC / VPP-TC viability QP safety filter."""
+    """Per-tick telemetry from a viability QP safety filter."""
 
     qp_ms: float
     min_sca_score: float
@@ -589,19 +589,23 @@ class SafetyStatus:
     sca_active: bool
     eca_active: bool
     safe: bool
-    slack: float = 0.0
+    slack: float | None = None
     solver_status: str = "optimal"
+    min_env_margin: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "qp_ms": round(float(self.qp_ms), 3),
             "min_sca_score": round(float(self.min_sca_score), 4),
-            "min_eca_dist_m": round(float(self.min_eca_dist_m), 4),
+            "min_eca_dist_m": round(float(self.min_eca_dist_m), 4)
+            if math.isfinite(self.min_eca_dist_m) else None,
             "jnt_active": bool(self.jnt_active),
             "sca_active": bool(self.sca_active),
             "eca_active": bool(self.eca_active),
             "safe": bool(self.safe),
-            "slack": round(float(self.slack), 5),
+            "slack": round(float(self.slack), 5) if self.slack is not None else None,
+            "min_env_margin": round(float(self.min_env_margin), 4)
+            if self.min_env_margin is not None else None,
             "solver_status": self.solver_status,
         }
 

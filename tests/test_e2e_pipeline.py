@@ -166,7 +166,7 @@ def _run_monitored_rollout(
                 min_eca = min(min_eca, cmd.safety.min_eca_dist_m)
                 q_ddots.append(cmd.q_ddot_cmd.copy())
                 ee_speeds.append(float(np.linalg.norm(pipeline._last_ee_lin_vel)))
-                if not pipeline.vpp.jnt_model.is_viable(cmd.q_cmd, cmd.q_dot_cmd):
+                if np.any(cmd.q_cmd < pipeline.vpp.q_min) or np.any(cmd.q_cmd > pipeline.vpp.q_max):
                     jnt_violations += 1
 
             if k % self_col_every_n == 0:
@@ -292,7 +292,7 @@ def test_anti_cheat_audit_all_models_and_subsystems() -> None:
         st_t0 = p.getLinkState(twin.robot_id, twin.link_name_to_idx["tool0"], computeForwardKinematics=True, physicsClientId=twin.cid)
         fk_err = float(np.linalg.norm(kin.fk_tool0(q_chk).pos - np.asarray(st_t0[4])))
         assert fk_err < 1e-4, f"DQ FK mismatch vs PyBullet: {fk_err:.2e} m"
-        ik_res = kin.solve_ik(kin.fk_ee(q_chk), q_init=UR12E_READY_Q)
+        ik_res = kin.solve_goal_configuration(kin.fk_ee(q_chk), UR12E_READY_Q)
         assert ik_res.converged and ik_res.pos_err_m < 1e-4
 
         # E. Real rendered RGB-D multi-camera perception (`apriltags_allowed=False`) + SoM overlay

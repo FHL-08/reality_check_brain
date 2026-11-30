@@ -41,10 +41,6 @@ UR12E_READY_Q = np.array([0.0, -1.25, 1.65, -1.97, -1.5708, 0.0], dtype=np.float
 # Reality Check tabletop cell calibration (cell.json, embodiment.py, SAFETY.md).
 CELL_BASE_POS = (0.0, 0.0, 0.187)
 CELL_HOME_Q = np.array([-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307])
-CELL_Q_MIN = UR12E_Q_MIN.copy()
-CELL_Q_MAX = UR12E_Q_MAX.copy()
-CELL_Q_MIN[[0, 2]] = (CELL_HOME_Q[0] - math.pi / 2, math.radians(-160))
-CELL_Q_MAX[[0, 2]] = (CELL_HOME_Q[0] + math.pi / 2, math.radians(-30))
 CELL_TOOL_MOUNT_YAW = 7 * math.pi / 8
 CELL_BRACKET_SPACER = 0.0244
 CELL_GRIPPER_BASE_Z = CELL_BRACKET_SPACER + 0.007  # gripper model's base_mount offset
@@ -224,11 +220,14 @@ class UR12eDQKinematics:
     @classmethod
     def official_cell(cls, base_pos: Sequence[float] = CELL_BASE_POS) -> UR12eDQKinematics:
         """Official palm site. Use a zero base origin for base-frame coordinates."""
+        from brain.control.engine_limits import engine_limits
+
+        limits = engine_limits()
         return cls(
             base_pos,
             CELL_TCP_OFFSET,
-            CELL_Q_MIN,
-            CELL_Q_MAX,
+            limits.joint_min,
+            limits.joint_max,
             tcp_yaw=CELL_TOOL_MOUNT_YAW - math.pi / 2,
         )
 
@@ -496,19 +495,3 @@ class UR12eDQKinematics:
             seed_err,
             (time.perf_counter() - start) * 1000,
         )
-
-    def solve_ik(
-        self,
-        target_pose: PoseSE3,
-        q_init: Sequence[float] | np.ndarray | None = None,
-        tcp_offset: Sequence[float] | np.ndarray | None = None,
-    ) -> IKResult:
-        """Compatibility entry point for pose-only IK."""
-        reference = np.clip(UR12E_READY_Q, self.q_min, self.q_max) if q_init is None else q_init
-        if tcp_offset is not None:
-            target_pose = PoseSE3(
-                target_pose.pos
-                + target_pose.rot_matrix() @ _rz(-self.tcp_yaw) @ (self.tcp_offset - np.asarray(tcp_offset)),
-                target_pose.quat_xyzw,
-            )
-        return self.solve_goal_configuration(target_pose, reference)

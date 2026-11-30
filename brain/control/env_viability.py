@@ -2,65 +2,138 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
+
+from brain.control.braking import torch_braking_positions
+from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
+from brain.control.engine_limits import engine_limits
+from brain.control.learned_envelope import MarginJets, load_envelope
+from brain.types import PoseSE3
 
 # Endpoint identifiers are shared by the planner and the scene model.
 ContactPair = frozenset[str]
 
 
-@dataclass(frozen=True)
-class ViabilityLinearization:
-    """Signed viability margin and its derivatives with respect to q and qdot."""
+# IDs for contact exemptions are defined by the planner, e.g. ("gripper", "fixture").
+ARM_CONTACT_GROUPS = ("shoulder", "upper_arm", "forearm", "wrist", "gripper")
+SCENE_TYPES = ("table", "fixture", "bolt", "nut", "washer")
 
-    margin: float
-    grad_q: np.ndarray
-    grad_qdot: np.ndarray
+
+@dataclass(frozen=True)
+class SceneObject:
+    id: str
+    type_id: str
+    pose: PoseSE3
+    pose_covariance: np.ndarray
+
+
+@dataclass(frozen=True)
+class TablePlane:
+    normal: np.ndarray
+    offset: float
+    covariance: np.ndarray  # tangent coordinates (nx, ny, nz, offset)
+
+
+@dataclass(frozen=True)
+class ViabilityScene:
+    objects: tuple[SceneObject, ...]
+    table: TablePlane
+
+
+def _covariance_features(covariance: np.ndarray, size: int) -> np.ndarray:
+    cov = np.asarray(covariance, dtype=float)
+    if cov.shape != (size, size) or not np.isfinite(cov).all() or not np.allclose(cov, cov.T):
+        raise ValueError(f"expected finite symmetric {size}x{size} pose covariance")
+    if np.linalg.eigvalsh(cov).min() < -np.finfo(float).eps * np.linalg.norm(cov):
+        raise ValueError("pose covariance must be positive semidefinite")
+    upper = cov[np.triu_indices(size)]
+    return np.sign(upper) * np.sqrt(np.abs(upper))
+
+
+def scene_contexts(
+    scene: ViabilityScene,
+    allowed_contact_pairs: AbstractSet[ContactPair],
+) -> tuple[list[ContactPair], np.ndarray]:
+    """Feature tensor for nonexempt link/scene pairs, in scene list order."""
+    if np.shape(scene.table.normal) != (3,) or not np.isclose(np.linalg.norm(scene.table.normal), 1.0):
+        raise ValueError("table plane requires a unit normal")
+    table_pose = np.r_[scene.table.normal, scene.table.offset, np.zeros(5)]
+    table_uncertainty = np.r_[_covariance_features(scene.table.covariance, 4), np.zeros(11)]
+    objects = [("table", "table", table_pose, table_uncertainty)]
+    for obj in scene.objects:
+        transform = np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()]
+        objects.append((obj.id, obj.type_id, transform, _covariance_features(obj.pose_covariance, 6)))
+    if len({o[0] for o in objects}) != len(objects):
+        raise ValueError("scene object IDs must be unique")
+    pairs, rows = [], []
+    for obj_id, type_id, transform, covariance in objects:
+        one_hot = np.eye(len(SCENE_TYPES))[SCENE_TYPES.index(type_id)]
+        for link_id, group in enumerate(ARM_CONTACT_GROUPS):
+            pair = frozenset((group, obj_id))
+            if len(pair) != 2:
+                raise ValueError("scene object ID conflicts with a robot contact group")
+            if pair not in allowed_contact_pairs:
+                pairs.append(pair)
+                rows.append(np.r_[np.eye(len(ARM_CONTACT_GROUPS))[link_id], one_hot, transform, covariance])
+    return pairs, np.asarray(rows, dtype=float).reshape(-1, len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + 30)
 
 
 class EnvViability:
-    """Evaluate Gamma_env(q, qdot, scene), positive on the predicted viable side.
+    """Learned pair margins evaluated along the controller's discrete braking path."""
 
-    The model returns one scalar tensor per unordered contact pair. Input scene
-    data comes from calibration or perception. Pair exemptions are supplied by
-    the task planner for the current action.
-    """
+    def __init__(self, model_path: str | Path) -> None:
+        self.envelope = load_envelope(str(model_path))
+        if self.envelope.net.first.in_features != 12 + len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + 30:
+            raise ValueError("environment model does not match the scene feature schema")
 
-    def __init__(
+        self.limits = engine_limits()
+        self.slew = self.limits.dt * UR12E_Q_DDOT_MAX
+        self.ticks = int(np.ceil(self.limits.joint_step_cap / self.limits.dt / self.slew.min()))
+        self.substeps = round(self.limits.dt / self.limits.physics_dt)
+
+    def forward(
         self,
-        gamma: Callable[[torch.Tensor, torch.Tensor, object], Mapping[ContactPair, torch.Tensor]],
-        *,
-        device: str = "cpu",
-    ) -> None:
-        self.gamma = gamma
-        self.device = device
+        q: torch.Tensor,
+        qdot: torch.Tensor,
+        scene: ViabilityScene,
+        allowed_contact_pairs: AbstractSet[ContactPair] = frozenset(),
+    ) -> dict[ContactPair, torch.Tensor]:
+        pairs, features = scene_contexts(scene, allowed_contact_pairs)
+        contexts = torch.as_tensor(features, dtype=q.dtype, device=q.device)
+        slew = torch.as_tensor(self.slew, dtype=q.dtype, device=q.device)
+        knots = torch_braking_positions(q, qdot, slew, self.limits.dt, self.ticks, self.substeps)
+        # The fixed model runs in float64; casting q preserves input autograd.
+        q_arg = knots[:, None, :].expand(-1, len(pairs), -1).to(dtype=self.envelope.net.first.weight.dtype)
+        ctx_arg = contexts[None, :, :].expand(len(knots), -1, -1).to(dtype=q_arg.dtype)
+        scores = self.envelope.net(q_arg, ctx_arg).amin(dim=0) - self.envelope.threshold
+        return dict(zip(pairs, scores, strict=True))
 
-    def linearize(
+    def __call__(
+        self,
+        q: torch.Tensor,
+        qdot: torch.Tensor,
+        scene: ViabilityScene,
+        allowed_contact_pairs: AbstractSet[ContactPair] = frozenset(),
+    ) -> torch.Tensor:
+        scores = self.forward(q, qdot, scene, allowed_contact_pairs)
+        if not scores:
+            return (q.sum() + qdot.sum()) * 0 + float("inf")
+        return torch.stack(tuple(scores.values())).amin()
+
+    def jets(
         self,
         q: np.ndarray,
-        qdot: np.ndarray,
-        scene: object,
+        q_width: np.ndarray,
+        scene: ViabilityScene,
         allowed_contact_pairs: AbstractSet[ContactPair],
-    ) -> dict[ContactPair, ViabilityLinearization]:
-        with torch.enable_grad():
-            joints = torch.tensor(q, dtype=torch.float32, device=self.device, requires_grad=True)
-            velocities = torch.tensor(qdot, dtype=torch.float32, device=self.device, requires_grad=True)
-            margins = self.gamma(joints, velocities, scene)
-            active = {pair: value for pair, value in margins.items() if pair not in allowed_contact_pairs}
-            rows = {}
-            for i, (pair, margin) in enumerate(active.items()):
-                if len(pair) != 2 or margin.ndim != 0:
-                    raise ValueError("Gamma_env must return a scalar per distinct pair of endpoint IDs")
-                # A score may depend on positions or velocities alone, or be constant.
-                connected_margin = margin + 0.0 * (joints.sum() + velocities.sum())
-                grad_q, grad_qdot = torch.autograd.grad(
-                    connected_margin, (joints, velocities), retain_graph=i + 1 < len(active)
-                )
-                rows[pair] = ViabilityLinearization(
-                    float(margin.item()), grad_q.cpu().numpy(), grad_qdot.cpu().numpy()
-                )
-        return rows
+    ) -> MarginJets:
+        pairs, context = scene_contexts(scene, allowed_contact_pairs)
+        n = len(pairs)
+        q = np.repeat(q, n, axis=0)
+        width = np.repeat(q_width, n, axis=0)
+        return self.envelope.jets(q, np.tile(context, (len(q_width), 1)), width)

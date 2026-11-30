@@ -17,70 +17,12 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from brain.control.cell_clearance import CellClearance
-from brain.control.dq_kinematics import CELL_HOME_Q, UR12eDQKinematics
-from brain.control.vpp_controller import (
-    CONTROL_DT,
-    FLANGE_SPEED_LIMIT,
-    JOINT_STEP_CAP,
-    SERVO_LOOKAHEAD,
-    VPPController,
-)
+from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_Q_DDOT_MAX, UR12eDQKinematics
+from brain.control.engine_limits import engine_limits
+from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene
+from brain.control.frame_audit import errors, frame_audit
+from brain.control.vpp_controller import CommandKernelError, VPPController
 from brain.types import PoseSE3, RobotState, TwistCommand
-
-
-def errors(pose, pos, rotation):
-    return (
-        float(np.linalg.norm(pose.pos - pos)),
-        float(Rotation.from_matrix(pose.rot_matrix() @ rotation.T).magnitude()),
-    )
-
-
-def frame_audit(env, kin, rng, samples=128):
-    """Audit direct MuJoCo poses and independent analytical site Jacobians."""
-    model = env.model
-    data = mujoco.MjData(model)
-    joints = [model.joint(name).id for name in kin.joint_names]
-    qpos = model.jnt_qposadr[joints]
-    dofs = model.jnt_dofadr[joints]
-    tcp = model.site("gripperframe").id
-    maxima = {}
-    jacobian_max = 0.0
-    positions = np.vstack((CELL_HOME_Q, rng.uniform(kin.q_min, kin.q_max, size=(samples - 1, 6))))
-    for q in positions:
-        data.qpos[qpos] = q
-        mujoco.mj_forward(model, data)
-        frames, _, _ = kin.fk_chain(q)
-        named = {
-            name: (PoseSE3.from_pos_rot(*frames[name]), data.body(name))
-            for name in frames
-            if name != "gripper_link"
-        }
-        tool = kin.official_tool_frames(q)
-        named.update(
-            {
-                "tool0": (kin.fk_tool0(q), data.body("tool0")),
-                "flange": (tool["flange"], data.body("flange")),
-                "gripper/base_mount": (tool["gripper/base_mount"], data.body("gripper/base_mount")),
-                "gripperframe": (kin.fk_ee(q), data.site(tcp)),
-                "wrist_mount_puck_collision": (
-                    tool["wrist_mount_puck_collision"],
-                    data.geom("wrist_mount_puck_collision"),
-                ),
-                "wrist_camera_collision": (
-                    tool["wrist_camera_collision"],
-                    data.geom("wrist_camera_collision"),
-                ),
-                "wrist": (tool["wrist"], data.camera("wrist")),
-            }
-        )
-        for name, (expected, actual) in named.items():
-            error = errors(expected, actual.xpos, actual.xmat.reshape(3, 3))
-            maxima[name] = np.maximum(maxima.get(name, np.zeros(2)), error).tolist()
-        jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
-        mujoco.mj_jacSite(model, data, jp, jr, tcp)
-        jacobian_max = max(jacobian_max, float(np.abs(kin.jacobian(q) - np.vstack((jp, jr))[:, dofs]).max()))
-    return {"samples": samples, "max_m_rad": maxima, "max_abs_jacobian_error": jacobian_max}
 
 
 def goals(kin, root, rng, reach_count):
@@ -106,33 +48,92 @@ def goals(kin, root, rng, reach_count):
             q[i] = limit + direction * np.pi / 12
             yield name, direction, kin.fk_ee(q), 1.0
     yield "high-speed", 0, PoseSE3([0.9, 0.3, 0.35], home_pose.quat_xyzw), 30.0
+    q = CELL_HOME_Q.copy()
+    q[1:4] = [-1.2, -0.60, -1.37]
+    yield "stretched-coherent", 0, kin.fk_ee(q + [0, 0.18, 0.18, 0.18, 0, 0]), 4.0
+    yield "moving-part", 0, PoseSE3.from_pos_rot([0.60, -0.20, 0.13], down), 1.0
 
 
 def percentiles(values):
     return np.percentile(values, [50, 95, 99, 100]).tolist()
 
 
+class SceneObservation:
+    """Evaluation-only surrogate for pose posteriors. Never passed to the controller as simulator state."""
+
+    def __init__(self, rng, env):
+        self.names = [("fixture", "fixture"), *[(x.name, x.part.shape) for x in env.task.parts]]
+        self.names.extend((name, env._parts[name].part.shape) for name in env.active_clutter)
+        self.sigma = rng.uniform(0.002, 0.006, len(self.names))
+        self.angle_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3), len(self.names))
+        self.bias = rng.normal(size=(len(self.names), 3)) * self.sigma[:, None]
+        self.rotation_bias = Rotation.from_rotvec(
+            rng.normal(size=(len(self.names), 3)) * self.angle_sigma[:, None]
+        )
+        table_sd = rng.uniform(0.0005, 0.006)
+        self.table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, table_sd**2]))
+
+    def estimate(self, env):
+        fixture = env.fixture_pose
+        poses = [
+            (
+                np.array([fixture.x, fixture.y, 0.0]),
+                Rotation.from_quat(np.roll(fixture.quat(), -1)).as_matrix(),
+            )
+        ]
+        poses.extend(env.part_pose(name) for name, _ in self.names[1:])
+        objects = []
+        for i, ((name, shape), (pos, R)) in enumerate(zip(self.names, poses, strict=True)):
+            rotation = self.rotation_bias[i] * Rotation.from_matrix(R)
+            covariance = np.diag(
+                np.r_[np.repeat(self.sigma[i] ** 2, 3), np.repeat(self.angle_sigma[i] ** 2, 3)]
+            )
+            objects.append(
+                SceneObject(name, shape, PoseSE3(pos + self.bias[i], rotation.as_quat()), covariance)
+            )
+        return ViabilityScene(tuple(objects), self.table)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pack-dir", type=Path, required=True)
+    ap.add_argument("--task-packs", type=Path)
     ap.add_argument("--task", default="bolt_to_tray")
-    ap.add_argument("--seed", type=int, default=23)
-    ap.add_argument("--reaches", type=int, default=12)
+    ap.add_argument("--seeds", default="23,29,43")
+    ap.add_argument("--profiles", default="nominal,public")
+    ap.add_argument("--groups")
+    ap.add_argument("--reaches", type=int, default=4)
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--frames-only", action="store_true")
     args = ap.parse_args()
-    os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ["RC_SAFETY_STOP"] = "enforce"
+    os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
     sys.path.insert(0, str(args.pack_dir / "engine"))
-    from rc_engine import cell
-    from rc_engine.embodiment import GRIPPER_ACTUATOR, PHYSICS_DT, robot_spec
+    from rc_engine import arm_limits
     from rc_engine.schema import JointDelta
-    from rc_engine.tasks.fixture import FIXTURE_SPEC, NOMINAL_POSE
-    from rc_engine.tasks.tabletop import TabletopEnv
+    from rc_engine.tasks import variation
+    from rc_engine.tasks.tabletop import SUBSTEPS, TabletopEnv
+
+    pack_sha = (args.pack_dir / "PUBLISHED_FROM").read_text().strip()
+    check_hooks = (
+        getattr(TabletopEnv, "_check_box", None),
+        getattr(getattr(arm_limits, "SafetyBox", None), "speed", None),
+        getattr(getattr(arm_limits, "SafetyBox", None), "check", None),
+    )
+    if not all(callable(check) for check in check_hooks) or not all(
+        hasattr(arm_limits, name) for name in ("JOINT_RANGES", "SAFETY_PLANES", "STOP_SPEED")
+    ):
+        ap.error(f"engine {pack_sha} does not expose the required substep SafetyBox and flange checks")
+    if args.task_packs:
+        variation.load_eval_profile(args.task_packs)
+    profiles = args.profiles.split(",")
+    seeds = [int(s) for s in args.seeds.split(",")]
+    selected = set(args.groups.split(",")) if args.groups else None
 
     class MeasuredCell(TabletopEnv):
         def _check_box(self, data):
             super()._check_box(data)
+            self.box_samples += 1
             self.flange_speed = max(self.flange_speed, self._box.speed(data))
             for contact in data.contact:
                 if contact.dist >= 0:
@@ -147,162 +148,128 @@ def main():
                         self.contacts.add("table")
                     elif self.model.geom_bodyid[other] == self.model.body("fixture").id:
                         self.contacts.add("fixture")
-                        if "fixture" not in self.first_contacts:
-                            self.first_contacts["fixture"] = {
-                                "step": self.step_count + 1,
-                                "geom_pair": [
-                                    self.model.geom(i).name or self.model.body(self.model.geom_bodyid[i]).name
-                                    for i in (a, b)
-                                ],
-                                "penetration_m": float(-contact.dist),
-                            }
                     else:
-                        self.contacts.add("other")
+                        self.contacts.add("part")
 
-    rng = np.random.default_rng(args.seed)
+    limits = engine_limits()
+    rng = np.random.default_rng(seeds[0])
     kin = UR12eDQKinematics.official_cell()
     env = MeasuredCell(args.task)
     try:
-        report = {
-            "mujoco": mujoco.__version__,
-            "pack": (args.pack_dir / "PUBLISHED_FROM").read_text().strip(),
-            "frames": frame_audit(env, kin, rng),
-        }
+        report = {"mujoco": mujoco.__version__, "pack": pack_sha, "frames": frame_audit(env, kin, rng)}
         if args.frames_only:
             print(json.dumps(report, indent=2))
             return
-
         env.render = False
-        # Calibrated CAD model, independent of the live episode and its parts.
-        spec = robot_spec()
-        table = cell.TABLE
-        half_height = table["thickness"] / 2
-        spec.body("base_link").pos = kin.base_pos
-        spec.worldbody.add_geom(
-            name="table",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
-            pos=[*table["centre_xy"], -half_height],
-            quat=np.roll(Rotation.from_euler("z", table["yaw_deg"], degrees=True).as_quat(), 1),
-            size=[table["size"][0] / 2, table["size"][1] / 2, half_height],
-        )
-        fixture_body = spec.worldbody.add_body(
-            name="fixture",
-            pos=[NOMINAL_POSE.x, NOMINAL_POSE.y, 0.0],
-            quat=NOMINAL_POSE.quat(),
-        )
-        # Enclose the block and tray shelves; insertion through those envelopes
-        # requires explicitly exempting the matching planned contact pairs.
-        block = FIXTURE_SPEC["block"]
-        hx, hy = np.asarray(FIXTURE_SPEC["footprint"]) / 2
-        for name, bounds in (
-            ("fixture_block", (block["x"], block["y"], (0, block["top_z"]))),
-            ("fixture_tray", ((-hx, block["x"][0]), (-hy, hy), (0, FIXTURE_SPEC["tray"]["wall_top_z"]))),
-        ):
-            low, high = np.asarray(bounds).T / 1000
-            fixture_body.add_geom(
-                name=name,
-                type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=(low + high) / 2,
-                size=(high - low) / 2,
-            )
-        calibration = spec.compile()
-        open_gripper = mujoco.MjData(calibration)
-        open_gripper.qpos[:6] = CELL_HOME_Q
-        open_gripper.ctrl[:6] = CELL_HOME_Q
-        open_gripper.ctrl[calibration.actuator(GRIPPER_ACTUATOR).id] = 0.0
-        # Match the official cell's 40 substep reset settling at open aperture.
-        for _ in range(40):
-            mujoco.mj_step(calibration, open_gripper)
-        tool_q = {
-            calibration.joint(i).name: open_gripper.qpos[calibration.jnt_qposadr[i]]
-            for i in range(6, calibration.njnt)
-        }
-        pad_compliance_m = max(
-            calibration.geom(name).solimp[2] for name in ("gripper/right_pad1", "gripper/left_pad1")
-        )
-        guard = CellClearance(
-            calibration,
-            kin.joint_names,
-            robot_root="base_link",
-            query_distance_m=FLANGE_SPEED_LIMIT * (CONTROL_DT + SERVO_LOOKAHEAD),
-            fixed_joint_positions=tool_q,
-            calibration_error_m=pad_compliance_m + PHYSICS_DT * FLANGE_SPEED_LIMIT,
-        )
-        controller = VPPController(kinematics=kin, cell_clearance=guard)
+        controller = VPPController(kinematics=kin)
         metrics = {}
-        for group, index, goal, amplitude in goals(kin, ROOT, rng, args.reaches):
-            obs = env.reset(args.seed, {"profile": "nominal"})
-            controller.reset(CELL_HOME_Q)
-            solver_ms, wall_ms = [], []
-            counts = Counter()
-            env.flange_speed = 0.0
-            env.first_contacts = {}
-            stop = None
-            peak_slack = 0.0
-            sca_peak = float("inf")
-            for step in range(args.steps):
-                state = RobotState(
-                    obs.joint_pos, obs.joint_vel, kin.fk_ee(obs.joint_pos), 1 - obs.gripper, step * CONTROL_DT
-                )
-                angular_error = Rotation.from_matrix(
-                    goal.rot_matrix() @ state.ee_pose.rot_matrix().T
-                ).as_rotvec()
-                twist = TwistCommand(
-                    amplitude * (goal.pos - state.ee_pose.pos) / SERVO_LOOKAHEAD,
-                    amplitude * angular_error / SERVO_LOOKAHEAD,
-                    0.0,
-                    group,
-                )
-                start = time.perf_counter()
-                cmd = controller.step(state, twist)
-                wall_ms.append((time.perf_counter() - start) * 1000)
-                delta = CONTROL_DT * cmd.q_dot_cmd
-                env.contacts = set()
-                outcome = env.step(JointDelta(tuple(delta), 1 - cmd.gripper_norm))
-                obs = outcome.obs
-                counts.update(outcome.limits["speed_scaled"])
-                counts.update("contact_" + label for label in env.contacts)
-                counts["joint_command"] += int(np.any(cmd.q_cmd < kin.q_min) or np.any(cmd.q_cmd > kin.q_max))
-                counts["joint_measured"] += int(
-                    np.any(obs.joint_pos < kin.q_min) or np.any(obs.joint_pos > kin.q_max)
-                )
-                counts["acceleration"] += int(
-                    np.any(
-                        np.abs(cmd.q_ddot_cmd)
-                        > JOINT_STEP_CAP / CONTROL_DT / SERVO_LOOKAHEAD + np.sqrt(np.finfo(float).eps)
+        for profile in profiles:
+            for seed in seeds:
+                rng = np.random.default_rng(seed)
+                for group, index, goal, amplitude in goals(kin, ROOT, rng, args.reaches):
+                    if selected is not None and group not in selected:
+                        continue
+                    obs = env.reset(seed, {"profile": profile})
+                    if not env.enforce_safety_stop:
+                        raise RuntimeError("the engine did not enable enforced protective stops")
+                    initial = CELL_HOME_Q.copy()
+                    if group == "stretched-coherent":
+                        initial[1:4] = [-1.2, -0.60, -1.37]
+                        env.data.qpos[:6] = env.data.ctrl[:6] = initial
+                        env.data.qvel[:6] = 0.0
+                        env.target = env.q_cmd = initial.copy()
+                        mujoco.mj_forward(env.model, env.data)
+                        obs = env._obs()
+                    if group == "moving-part":
+                        part = next(iter(env.part_dof))
+                        env.data.qvel[env.part_dof[part] + 1] = 0.12
+                    controller.reset(initial)
+                    estimator = SceneObservation(rng, env)
+                    if profile != "nominal" and group == "fixture":
+                        pose = env.fixture_pose
+                        goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
+
+                    solver_ms, wall_ms = [], []
+                    counts = Counter()
+                    env.flange_speed = 0.0
+                    env.box_samples = 0
+                    stop = admission = None
+                    for step in range(args.steps):
+                        state = RobotState(
+                            obs.joint_pos,
+                            obs.joint_vel,
+                            kin.fk_ee(obs.joint_pos),
+                            1 - obs.gripper,
+                            step * limits.dt,
+                        )
+                        angular_error = Rotation.from_matrix(
+                            goal.rot_matrix() @ state.ee_pose.rot_matrix().T
+                        ).as_rotvec()
+                        twist = TwistCommand(
+                            amplitude * (goal.pos - state.ee_pose.pos) / limits.servo_lookahead_s,
+                            amplitude * angular_error / limits.servo_lookahead_s,
+                            0.0,
+                            group,
+                        )
+                        scene = estimator.estimate(env)
+                        start = time.perf_counter()
+                        try:
+                            cmd = controller.step(state, twist, scene=scene)
+                        except CommandKernelError as exc:
+                            admission = str(exc)
+                            break
+                        wall_ms.append((time.perf_counter() - start) * 1000)
+                        solver_ms.append(cmd.safety.qp_ms)
+                        env.contacts = set()
+                        sample_count = env.box_samples
+                        outcome = env.step(JointDelta(tuple(limits.dt * cmd.q_dot_cmd), 1 - cmd.gripper_norm))
+                        samples = env.box_samples - sample_count
+                        if samples < SUBSTEPS:
+                            raise RuntimeError(
+                                f"SafetyBox called {samples} times in a {SUBSTEPS}-substep tick"
+                            )
+                        obs = outcome.obs
+                        counts.update(outcome.limits["speed_scaled"])
+                        counts.update("contact_" + label for label in env.contacts)
+                        counts["joint_command"] += int(
+                            np.any(cmd.q_cmd < kin.q_min) or np.any(cmd.q_cmd > kin.q_max)
+                        )
+                        counts["joint_measured"] += int(
+                            np.any(obs.joint_pos < kin.q_min) or np.any(obs.joint_pos > kin.q_max)
+                        )
+                        counts["acceleration"] += int(
+                            np.any(np.abs(cmd.q_ddot_cmd) > UR12E_Q_DDOT_MAX + np.sqrt(np.finfo(float).eps))
+                        )
+                        counts["qp_residual"] += int(
+                            cmd.max_constraint_residual > np.sqrt(np.finfo(float).eps)
+                        )
+                        stop = outcome.limits.get("protective_stop")
+                        if stop:
+                            break
+
+                    p, a = errors(
+                        goal,
+                        obs.ee_pos + kin.base_pos,
+                        Rotation.from_quat(np.roll(obs.ee_quat, -1)).as_matrix(),
                     )
-                )
-                counts["qp_residual"] += int(cmd.max_constraint_residual > np.sqrt(np.finfo(float).eps))
-                counts["viability_slack"] += int(cmd.safety.slack > np.sqrt(np.finfo(float).eps))
-                counts["sca_active"] += int(cmd.safety.sca_active)
-                solver_ms.append(cmd.safety.qp_ms)
-                peak_slack = max(peak_slack, cmd.safety.slack)
-                sca_peak = min(sca_peak, cmd.predicted_sca_margin)
-                stop = outcome.limits.get("protective_stop")
-                if stop:
-                    break
-            p, a = errors(
-                goal, obs.ee_pos + kin.base_pos, Rotation.from_quat(np.roll(obs.ee_quat, -1)).as_matrix()
-            )
-            row = {
-                "index": index,
-                "steps": len(solver_ms),
-                "terminal_m": p,
-                "terminal_rad": a,
-                "flange_peak_mps": env.flange_speed,
-                "qp_ms": percentiles(solver_ms),
-                "controller_ms": percentiles(wall_ms),
-                "counts": dict(counts),
-                "stop": stop,
-                "first_contacts": env.first_contacts,
-                "max_slack": peak_slack,
-                "min_predicted_sca_margin": sca_peak,
-            }
-            print(group, row, file=sys.stderr, flush=True)
-            aggregate = metrics.setdefault(group, {"runs": [], "qp": [], "wall": []})
-            aggregate["runs"].append(row)
-            aggregate["qp"].extend(solver_ms)
-            aggregate["wall"].extend(wall_ms)
+                    row = {
+                        "index": index,
+                        "seed": seed,
+                        "profile": profile,
+                        "ticks": len(solver_ms),
+                        "terminal_mm": p * 1e3,
+                        "terminal_rad": a,
+                        "flange_peak_mps": env.flange_speed,
+                        "counts": dict(counts),
+                        "stop": stop,
+                        "inadmissible": admission,
+                    }
+                    print(group, row, file=sys.stderr, flush=True)
+                    agg = metrics.setdefault(group, {"runs": [], "qp": [], "wall": []})
+                    agg["runs"].append(row)
+                    agg["qp"].extend(solver_ms)
+                    agg["wall"].extend(wall_ms)
+
         report["rollouts"] = {}
         for group, data in metrics.items():
             rows = data["runs"]
@@ -312,22 +279,19 @@ def main():
             report["rollouts"][group] = {
                 "episodes": len(rows),
                 "ticks": len(data["qp"]),
-                "median_terminal_mm": float(np.median([r["terminal_m"] for r in rows]) * 1e3),
-                "max_terminal_mm": max(r["terminal_m"] for r in rows) * 1e3,
+                "median_terminal_mm": float(np.median([r["terminal_mm"] for r in rows])),
+                "max_terminal_mm": max(r["terminal_mm"] for r in rows),
                 "max_terminal_rad": max(r["terminal_rad"] for r in rows),
-                "max_flange_mps": max(r["flange_peak_mps"] for r in rows),
+                "max_flange_mps": max((r["flange_peak_mps"] for r in rows if r["ticks"]), default=None),
                 "protective_stops": [r["stop"] for r in rows if r["stop"]],
+                "inadmissible": [r["inadmissible"] for r in rows if r["inadmissible"]],
                 "constraint_counts": dict(counts),
-                "qp_ms_p50_p95_p99_max": percentiles(data["qp"]),
-                "controller_ms_p50_p95_p99_max": percentiles(data["wall"]),
-                "first_fixture_contacts": [
-                    r["first_contacts"]["fixture"] for r in rows if "fixture" in r["first_contacts"]
-                ],
+                "qp_ms_p50_p95_p99_max": percentiles(data["qp"]) if data["qp"] else None,
+                "controller_ms_p50_p95_p99_max": percentiles(data["wall"]) if data["wall"] else None,
             }
-        report["qp_ms_p50_p95_p99_max"] = percentiles([ms for data in metrics.values() for ms in data["qp"]])
-        report["controller_ms_p50_p95_p99_max"] = percentiles(
-            [ms for data in metrics.values() for ms in data["wall"]]
-        )
+        for label, key in (("qp", "qp_ms_p50_p95_p99_max"), ("wall", "controller_ms_p50_p95_p99_max")):
+            values = [ms for data in metrics.values() for ms in data[label]]
+            report[key] = percentiles(values) if values else None
         print(json.dumps(report, indent=2))
     finally:
         env.close()

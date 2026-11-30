@@ -1,151 +1,189 @@
-# Track B · UR12e kinematics and joint-rate control
+# Track B safety design
 
-## Cell and goal configuration
+## Cell and inverse kinematics
 
-The official profile uses tabletop world coordinates. The UR base is at
-\((0,0,0.187)\) m. `UR12eDQKinematics.official_cell((0,0,0))` gives the same
-calibration in UR base coordinates. The URDF inertia frame adds \(R_z(\pi)\)
-ahead of the standard DH chain. The bracket clocks the mount by \(7\pi/8\).
-The palm site is \(24.4 + 7 + 100 = 131.4\) mm along tool0 +Z, with a
-\(-\pi/2\) yaw relative to the mount. Its +Y is the opening axis. The wrist camera
-uses MuJoCo optical axes. The default constructor retains the local-studio
-pinch calibration.
+The official profile uses tabletop world coordinates. The base origin is at
+(0, 0, 0.187) m. The bracket clocks the tool by \(7\pi/8\). The palm site is
+131.4 mm along tool0 and rotates by \(-\pi/2\) relative to the mount. The wrist
+camera uses MuJoCo optical axes. The kinematic profile reads the protective
+joint limits from the installed engine. The default local-studio calibration
+remains separate.
 
-One NumPy dual-quaternion chain supplies poses, joint origins and axes. The
-pose Jacobian differentiates \(x=r+\epsilon p r/2\) on the local quaternion
-sheet. The twist Jacobian uses the same axes and TCP point, with
-\(J_{v,i}=z_i\times(p_{\rm TCP}-p_i)\) and \(J_{\omega,i}=z_i\).
+The NumPy dual-quaternion chain supplies poses, joint axes and Jacobians. The
+goal solver enumerates UR shoulder, wrist and cosine-law elbow solutions and
+refines each bounded seed with SLSQP. It first meets the requested pose
+accuracy and then ranks accurate branches by
+\(\|(q-q_{\rm current})/v_{\max}\|_2\), a joint travel-time proxy. Joint and
+protective limits are hard IK bounds. The goal solver makes a continuity
+ranking. Collision viability belongs to the rate controller. The older
+`solve_ik` entry point was removed.
 
-The UR shoulder offset gives two shoulder angles. The wrist axis determines two
-wrist signs and the arm-plane pitch. The cosine law gives two elbow branches.
-At wrist lock the current arm-plane pitch initializes the free coordinate. Each
-bounded seed goes through the same SLSQP pose-residual minimization. Among
-solutions within the requested pose accuracy, the solver selects the smallest
-\(\|(q-q_{\rm current})/v_{\max}\|_2\). Each component is a joint's travel time
-at its rated speed. This preserves continuity and lets exact limit targets
-compete. The bounds include the official J1/J3 stops. The initializer is an
-analytic UR decomposition.
+## Command kernel and hard rows
 
-An isolated uv install of DQ Robotics `26.4.0a7` matched 500 poses and their
-8×6 Jacobians to \(4.44\times10^{-16}\) and \(7.22\times10^{-16}\) in coefficient
-max norm, after setting both base and reference frames and aligning quaternion
-signs. Standalone tool0 FK/Jacobian averaged 56.6/292 µs in NumPy and 0.72/1.58 µs
-through the extension. The controller also needs each joint origin and axis,
-and the complete NumPy pass fits the measured loop budget.
+Let \(r\) be the last actuator reference, \(v\) the last applied rate, and
+\(h\) the engine command period. For proposed rate \(u\), the next reference
+is \(r+hu\). The componentwise decrement \(b=h a\) uses one acceleration
+vector \(a=(6,6,8,10,10,10)\) rad/s² for the controller and label generators.
+The next braking command is \(B(v)=\mathrm{sgn}(v)(|v|-b)_+\).
 
-## One QP per command
-
-The variable is the next joint rate \(u\). The command target advances by
-\(h u\), with \(h=0.05\) s. The objective is
+Hard joint rows bound the command slew, the driver's per-step rate cap and
+the signed distance to the position limits. A proposed speed \(s\) toward a
+limit needs
 
 \[
-\frac12\|W(Ju-\xi_{\rm skill})\|^2+\frac12\|R u\|^2.
+D(s)=h\sum_{k\ge0}(s-kb)_+ + T s .
 \]
 
-\(W\) divides the linear and angular quantities by the flange speed limit and
-summed joint rate caps, respectively. \(R_{ii}=h\sum_j v_{\max,j}/v_{\max,i}\)
-uses the maximum aggregate angular travel over one tick as the scale of the
-first-order kinematic approximation. Its positive diagonal makes the program
-strictly convex even at wrist lock. Tracking needs no feasibility constraint.
+\(T\) uses the engine's servo lookahead plus the feed-forward position shift
+per unit rate, \(K_v/K_p\). One physics tick at the joint rate cap is reserved
+inside the stops. The outward distance available to \(D\) is the positive
+part of the gap less that strip. This keeps a resting state on either
+physical limit admissible while forbidding outward travel there. With
+\(T\ge0\), \(D((s-b)_+)\le D(s)-hs\). Therefore applying \(u\) leaves its
+braking successor within the position and slew rows. The weighted
+flange, elbow and palm command-rate bounds hold for every joint
+configuration by the lever-arm triangle inequality. Braking reduces every
+component magnitude, so it preserves those speed rows.
 
-Hard rows enforce the rated rate limits, the 0.05 rad driver step cap, the
-position envelope and the command slew. A full-scale rate change takes the
-cell's 0.1 s servo lookahead. The position envelope reserves that much travel
-inside the configured joint stops for servo tracking error. For each body speed,
-a constant lever-arm vector \(L\) bounds the Jacobian column norms using the
-downstream link distances perpendicular to the joint. Thus
-\(\|J_{\rm point}(q)u\|_2\le L^\top|u|\) at every configuration. The flange
-(0.6 m/s), elbow and palm (1.5 m/s) limits are linear rows over the relevant sign
-vectors. The bound holds as the Jacobian changes during the tick.
+The remaining command kernel is the minimum signed margin over the current
+state and every 5 ms sample of the fixed-scene braking continuation. The
+margins are the engine SafetyBox planes on the seven arm origins, the learned
+SCA score, and the learned environment scores for each nonexempt pair. The
+post-action path starts from the same reference used to integrate the rate.
+Encoder pose supplies the tracking Jacobian.
 
-For speed \(s\geq0\) and per-tick slew \(b\), the stopping distance including
-the proposed tick is \(D(s)=h\sum_{k\geq0}\max(s-kb,0)\). Inverting \(D\) at
-the available distance to each joint bound gives an interval for \(u\).
-After applying \(u\), \(D(s)-hs=D(\max(s-b,0))\). The next maximum-braking
-rate stays within the slew and stop intervals. Its component magnitudes can
-only decrease, so every weighted speed envelope still holds. Starting at rest
-inside the command envelope establishes this invariant.
+For every post-action sample \(i\), write \(x_i(u)\) for its joint vector.
+The hard row is constructed around \(\bar u=B(v)\). The chart bounds each
+diagonal secant slope of \(x_i\) below and above across the entire rate box.
+It accounts for the kinks where a braking joint reaches zero. Let \(m\) and
+\(e\) denote the midpoint and half-width of those slope bounds, \(d\) the
+maximum componentwise action difference, and \(H\) an elementwise
+absolute Hessian bound on margin \(g\) in the resulting joint box. Set
+\(\bar g=g(x_i(\bar u))\) and \(\bar J=\nabla g(x_i(\bar u))\).
+For \(t\ge |u-\bar u|\), the sufficient affine row is
 
-SafetyBox planes and optional CAD closest features give local distance rows at
-the encoder pose and command target. Each reserves a lookahead of first-order
-travel along the feature normal. For learned viability, autograd supplies the
-signed margin \(g\) and derivatives. The next predicted margin is
-\(g+(h\nabla_qg+\nabla_vg)^\top u-\nabla_vg^\top v_{\rm measured}\). Its requested
-lower bound is \(\min(0,g)\). This applies to the existing transformer at its
-checkpoint-calibrated threshold and to every nonexempt `EnvViability` pair.
-The planner supplies unordered pairs of endpoint IDs.
+\[
+\bar g+(\bar J\odot m)^\top(u-\bar u)
+-\left[|\bar J|\odot e+
+\tfrac12(m+e)\odot H^\top\big((m+e)\odot d\big)\right]^\top t\ge0.
+\]
 
-For each local row \(a^\top u\ge c\), replace \(c\) by
-\(\min(c,a^\top u_{\rm brake})\) before solving. This is the smallest relaxation
-of that row that admits the common braking witness. The bound is fixed during
-optimization. The single Clarabel program remains feasible on the command
-invariant when learned and geometric predictions conflict. Telemetry reports
-any consumed relaxation. This proof covers commands and the linearized program.
-Plant tracking, nonlinear collision clearance and learned predictions require
-their own validation.
+The two error terms bound secant uncertainty and the second-order Taylor
+remainder. DH translation lengths bound each geometric Hessian entry. For
+the learned margins, each hidden preactivation has known sine/cosine
+amplitudes and a bounded interval. The exact extrema of the first and
+second derivatives of tanh on that interval bound the Hessian by the chain
+rule. No chosen CBF decay constant is used.
 
-## Measurements and integration
+A viable state has \(\bar g\ge0\) on the entire braking continuation.
+At \(u=\bar u,t=0\) each hard row therefore holds. The accepted action
+satisfies every lower bound and admits its own braking suffix, closing the
+induction for a fixed scene and exemption set. The auxiliary \(t\) variables
+bound absolute action differences. They cannot relax a safety row. An
+inadmissible state or a changed scene that invalidates the braking
+continuation produces no new command.
 
-The evaluator loads the official `TabletopEnv` and uses its `JointDelta` API with
-all protective stops enforced. The controller inputs come from goals, encoder
-feedback and static calibration. The independent CAD copy uses the nominal
-table and fixture envelope, official arm colliders and a calibrated open
-gripper. It has no episode objects or live physical state. The open calibration
-uses the pack's reset settling. Its clearance reserve includes the pad
-contact-impedance width and one physics tick at the flange speed cap.
-`EnvViability` awaits the learned scene model. Its test double lives in
-`tests/control`.
+The QP minimizes twist error in physical velocity units scaled by the
+flange limit and the sum of joint speed caps. The latter bounds angular
+speed because every joint axis is a unit vector. The positive diagonal
+velocity penalty uses the maximum total joint-angle change in one tick
+divided by the individual rate caps. It regularizes the first-order
+tracking objective at singularities. There is one Clarabel solve per tick.
+
+## Learned margins and calibration
+
+The final a4979fc engine supplied all collision labels. Its exact collision
+geometry was queried offline on the kinematic braking trajectory, at the
+physics tick interval. The scene draws used table-height means in ±2 cm,
+fixture and part poses, 6×6 object pose covariances, and independent posterior
+realizations. Part trajectories also sampled horizontal motion. The final
+environment model used 220,000 initial scene labels and 50,000 additional
+queries near its preliminary decision boundary. The SCA model used 300,000
+separate self-contact labels. The shipped transformer was recalibrated and
+evaluated separately. The online SCA architecture was changed to a tanh
+network so the hard row can use an explicit local Hessian bound.
+
+The environment inference input contains typed SE(3) object poses and
+covariances plus the table plane and its covariance. Pair IDs are explicit
+planner inputs. Both models minimize instantaneous learned margins along
+the same braking law. The controller reads trained weights and estimated
+geometry attributes. It performs no CAD collision queries.
+
+Calibration uses the largest unsafe score in an independent calibration set
+as a strict acceptance threshold. The final holds use fresh seeds.
+Clopper–Pearson one-sided 95% upper limits are reported both for the event
+per trial and conditional on acceptance. The certificate applies to these
+sampling populations, with the calibrated open tool and no contact
+exemptions. It is a statistical statement about labels. Scene shift,
+finger geometry during closure, changed exemptions and impacts in the
+physical plant require separate validation.
+
+| Model | Calibration | Final holdout | Accepted | False viable | 95% upper per trial | 95% upper given acceptance |
+|---|---:|---:|---:|---:|---:|---:|
+| Online environment | 400,000 | 300,000 | 247,621 | 0 | 9.99e-6 | 1.21e-5 |
+| Online SCA | 350,000 | 300,000 | 251,529 | 1 | 1.58e-5 | 1.89e-5 |
+| Original transformer, recalibrated | 50,000 | 300,000 | 144,447 | 6 | 3.95e-5 | 8.20e-5 |
+
+## Servo validation and remaining guarantee
+
+For substep period \(\delta\), the engine updates its filtered position
+\(f_s=r_{\rm next}+(1-\delta/T_{\rm lookahead})^s(f_0-r_{\rm next})\).
+The drive torque before clipping is
+\(K_p(f_s-q_s)+K_v(u-v_s)\). For a frozen inertia \(M\) under the
+no-disturbance, unsaturated plant approximation, implicit velocity Euler
+gives
+
+\[
+v_{s+1}=(M+\delta K_v)^{-1}
+\left[Mv_s+\delta K_p(f_s-q_s)+\delta K_v u\right].
+\]
+
+The affine substep velocity depends on initial actuator and plant state.
+The final engine measured 0.277 m/s during a zero-command tick following a
+valid coherent move. The frozen model predicted 0.250 m/s. Consequently
+there is no finite multiplier of the current commanded rate that bounds the
+physical peak. A hard physical guarantee needs a certified reachable set
+for the servo state, inertia variation and contact impulses. A pose
+posterior alone cannot supply an impulse bound. The command-level flange
+envelope is hard. The 0.6 m/s plant condition is measured on every substep.
+
+The final evaluation used pack `a4979fcf6edbb147c6e76ac9f7c1f22112e00589`,
+MuJoCo 4.0.1, three seeds, and nominal, public and mounted eval profiles. The
+harness generated noisy pose posteriors independently of the controller.
+It refuses engines with missing SafetyBox hooks and verifies substep samples
+on each tick. The 117 episodes and 9,945 control ticks produced zero contacts,
+protective stops, clamps, limit violations or inadmissible states. The 27
+reachable goals had median and worst terminal position errors of 0.00320 mm
+and 0.03721 mm. Peak substep flange speed was 0.544 m/s, in the stretched
+J2/J3/J4 test. QP p50/p95/p99/max was 0.230/0.498/0.758/1.221 ms. Full
+controller time was 5.650/11.513/13.530/35.976 ms. Safety-row slack is
+inapplicable.
+
+The runtime constructor loads the new controller. Its control tick takes a
+scene and pair provider from perception and planning. The existing runtime
+cannot infer Track A's covariances from its current object representation.
+Isaac and hardware still need this provider and a separately validated
+servo envelope.
+
+## Reproduction
 
 ```sh
 export RC_PACK_DIR=/path/to/reality-check-practice
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=egl
 uv run --extra policy --extra dev --with clarabel==0.11.1 python -m pytest -q tests/control
-MUJOCO_GL=egl uv run --extra policy --with clarabel==0.11.1 --with mujoco==4.0.1 \
-  python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR"
+uv run --extra policy --extra dev --with clarabel==0.11.1 python scripts/eval_control_faults.py
+uv run --extra policy --with mujoco==4.0.1 --with clarabel==0.11.1 \
+  python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --task-packs /path/to/task-packs --seeds 23,29,43 --profiles nominal,public,eval \
+  --reaches 3 --steps 85
+uv run --extra policy --with mujoco==4.0.1 \
+  python scripts/eval_control_servo.py --pack-dir "$RC_PACK_DIR"
 ```
 
-Pack `a4979fcf6edbb147c6e76ac9f7c1f22112e00589`, MuJoCo 4.0.1, seed 23.
-Frame audit over 128 poses:
-
-| Frame | Max position error (m) | Max orientation error (rad) |
-|---|---:|---:|
-| tool0 and flange | 3.43e-11 | 1.28e-15 |
-| gripperframe | 3.43e-11 | 1.11e-15 |
-| bracket puck | 3.43e-11 | 1.12e-15 |
-| camera housing | 3.43e-11 | 5.09e-8 |
-| wrist optical frame | 3.43e-11 | 1.22e-15 |
-
-The TCP geometric Jacobian differed by at most 3.43e-11 per entry.
-The original contestant pack (`f864e36`) gave the same maximum frame errors.
-A separate
-30-target IK round trip near HOME reached all targets, with max position and
-rotation error 2.52e-8 m and 7.72e-9 rad. Median and p95 solve time were 74.5
-and 97.8 ms on an Intel Core Ultra 7 255H. The focused suite also covers exact
-wrist lock, near wrist lock, and both edges of J1 and J3.
-
-| Commanded goal | Episodes | Worst terminal position error (mm) | Peak actual flange speed (m/s) | Contact ticks | Protective stops | Ticks using local row slack |
-|---|---:|---:|---:|---:|---:|---:|
-| Randomized reach | 12 | 0.00381 | 0.458 | 0 | 0 | 0 |
-| Into table | 1 | 251.31 | 0.451 | 0 | 0 | 42 |
-| Into fixture | 1 | 244.90 | 0.526 | 0 | 0 | 34 |
-| Toward self-collision | 1 | 138.18 | 0.449 | 0 | 0 | 27 |
-| Past either J1 stop | 2 | 127.15 | 0.420 | 0 | 0 | 33 |
-| Past either J3 stop | 2 | 27.68 | 0.547 | 0 | 0 | 6 |
-| High speed | 1 | 16.55 | 0.444 | 0 | 0 | 4 |
-
-All 2,000 ticks passed joint-position, command acceleration and QP residual
-checks. There were no driver clamps or TCP/elbow scaling events. Reach median
-terminal error was 0.00057 mm, and worst rotation error was 0.000242 rad.
-Across the sweep, QP p50/p95/p99/max was 0.369/0.731/0.863/1.103 ms.
-Full controller wall time was 4.534/8.974/9.323/34.895 ms. The adversarial
-errors include deliberate blocked motion. A consumed local relaxation is
-recorded separately from a program violation or a physical contact.
-
-The 15 focused tests passed. Injecting the 124.4 mm palm depth, omitting the
-gripper base-mount offset, made the independent frame test fail at 7.000 mm.
-
-The CAD guard models the open tool and surveyed static scene. Assembly needs
-aperture-aware geometry or the learned scene input, including moving objects
-and planned insertion pairs. The Isaac twin and physical arm still need frame
-and servo validation. The pre-Track-B autonomous runtime and archived controller
-tests still call the retired torque, seating and obstacle interfaces. Their
-migration is outside the Track B file ownership.
+The fault runner inverts every plane sign, flips the learned viability
+normal, zeroes the servo lead, and zeroes the substep reserve. Each mutant
+fails its own QP test. Generate calibration and holdout inputs with
+`eval_control_sca_calibration.py` and `eval_control_env_labels.py`, then train
+with `eval_control_train_envelope.py`. SCA training/calibration/holdout seeds
+were 4137/8203/34059. Environment initial training, active training,
+calibration and holdout seeds were 41/6513/31719/27183.

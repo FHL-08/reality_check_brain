@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from brain.control.dq_kinematics import CELL_HOME_Q, CELL_Q_MAX, CELL_Q_MIN, UR12eDQKinematics
+from brain.control.dq_kinematics import CELL_HOME_Q, UR12eDQKinematics
 from brain.types import PoseSE3
 
 
@@ -22,18 +22,17 @@ def test_goal_configuration_at_wrist_singularity(near_lock):
     assert np.linalg.norm(solution.q - current) <= np.linalg.norm(goal_q - current) + 1e-5
 
 
-@pytest.mark.parametrize(
-    ("index", "edge"), [(0, CELL_Q_MIN[0]), (0, CELL_Q_MAX[0]), (2, CELL_Q_MIN[2]), (2, CELL_Q_MAX[2])]
-)
-def test_goal_configuration_at_protective_stop_edges(index, edge):
+@pytest.mark.parametrize(("index", "side"), [(0, -1), (0, 1), (2, -1), (2, 1)])
+def test_goal_configuration_at_protective_stop_edges(index, side):
     kin = UR12eDQKinematics.official_cell()
+    edge = (kin.q_min if side < 0 else kin.q_max)[index]
     target = CELL_HOME_Q.copy()
     target[index] = edge
     current = target + 0.05 * (CELL_HOME_Q - target)
     solution = kin.solve_goal_configuration(kin.fk_ee(target), current)
     assert solution.converged, solution
-    assert np.all(solution.q >= CELL_Q_MIN)
-    assert np.all(solution.q <= CELL_Q_MAX)
+    assert np.all(solution.q >= kin.q_min)
+    assert np.all(solution.q <= kin.q_max)
     np.testing.assert_allclose(solution.q, target, atol=1e-6, rtol=0)
 
 
@@ -55,8 +54,8 @@ def test_unreachable_goal_stays_in_joint_bounds():
     solution = kin.solve_goal_configuration(goal, CELL_HOME_Q)
     assert not solution.converged
     assert np.isfinite(solution.pos_err_m)
-    assert np.all(solution.q >= CELL_Q_MIN)
-    assert np.all(solution.q <= CELL_Q_MAX)
+    assert np.all(solution.q >= kin.q_min)
+    assert np.all(solution.q <= kin.q_max)
 
 
 def test_analytic_dq_jacobian():
@@ -82,7 +81,7 @@ def test_official_cell_frames_and_jacobian(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(pack) / "engine"))
     from rc_engine.tasks.tabletop import TabletopEnv
 
-    from scripts.eval_control_cell import frame_audit
+    from brain.control.frame_audit import frame_audit
 
     env = TabletopEnv("bolt_to_tray")
     try:

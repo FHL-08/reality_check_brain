@@ -1,4 +1,4 @@
-"""Single joint-rate QP for the Reality Check tabletop cell."""
+"""One hard joint-rate QP over an invariant discrete braking envelope."""
 
 from __future__ import annotations
 
@@ -7,57 +7,36 @@ import time
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import clarabel
 import numpy as np
 from scipy import sparse
 
+from brain.control.braking import brake, stoppable_rate
 from brain.control.dq_kinematics import (
-    CELL_Q_MAX,
-    CELL_Q_MIN,
     UR12E_DH_A,
     UR12E_DH_D,
+    UR12E_Q_DDOT_MAX,
     UR12E_Q_DOT_MAX,
     UR12eDQKinematics,
 )
-from brain.control.env_viability import ContactPair, EnvViability, ViabilityLinearization
-from brain.control.viability_models import DEFAULT_SCA_MODEL_PATH, SelfCollisionViabilityModel
+from brain.control.engine_limits import EngineLimits, engine_limits
+from brain.control.env_viability import ContactPair, EnvViability, ViabilityScene
+from brain.control.hard_barrier import box_rows, braking_chart, learned_rows
+from brain.control.learned_envelope import MarginEnvelope, load_envelope
 from brain.types import RobotState, SafetyStatus, TwistCommand
 
-if TYPE_CHECKING:
-    from brain.control.cell_clearance import CellClearance
+_MODEL_DIR = Path(__file__).resolve().parents[2] / "assets" / "models"
+DEFAULT_SCA_ENVELOPE_PATH = _MODEL_DIR / "ur12e_sca_envelope.pt"
+DEFAULT_ENV_ENVELOPE_PATH = _MODEL_DIR / "ur12e_env_envelope.pt"
 
-# The official command period, joint step cap, and servoj lookahead are pack data.
-CONTROL_DT = 0.05
-JOINT_STEP_CAP = 0.05
-SERVO_LOOKAHEAD = 0.1
-FLANGE_SPEED_LIMIT = 0.6
-ELBOW_SPEED_LIMIT = 1.5
-TCP_SPEED_LIMIT = 1.5
-# SafetyBox planes in base_link coordinates (SAFETY.md).
-_BOX_AXES = np.array([2, 1, 1, 0, 0])
-_BOX_SIGNS = np.array([1, -1, 1, 1, -1])
-_BOX_BOUNDS = np.array([-0.20, 0.45, -0.60, -0.50, 0.95])
-_BOX_BODIES = (
-    "shoulder_link",
-    "upper_arm_link",
-    "forearm_link",
-    "wrist_1_link",
-    "wrist_2_link",
-    "wrist_3_link",
-    "tool0",
-)
-
-# Configuration-independent upper bounds on each point-Jacobian column norm.
-# Each coefficient sums downstream link translations. J6 lies on the flange
-# and palm axis, and J3's origin is the elbow. J2 is parallel to translation d4.
 _a2, _a3 = abs(UR12E_DH_A[1]), abs(UR12E_DH_A[2])
 _d4, _d5, _d6 = UR12E_DH_D[3:]
 _FLANGE_LEVER = np.array(
     [_a2 + _a3 + _d4 + _d5 + _d6, _a2 + _a3 + _d5 + _d6, _a3 + _d5 + _d6, _d5 + _d6, _d6, 0.0]
 )
 _ELBOW_LEVER = np.array([_a2, _a2, 0.0, 0.0, 0.0, 0.0])
+_NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
 
 
 def _sign_rows(joints: int) -> np.ndarray:
@@ -65,33 +44,8 @@ def _sign_rows(joints: int) -> np.ndarray:
     return np.pad(signs, ((0, 0), (0, 6 - joints)))
 
 
-_FLANGE_SIGNS = _sign_rows(5)
-_ELBOW_SIGNS = _sign_rows(2)
-_TCP_SIGNS = _sign_rows(6)
-_NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
-
-
-def _stopping_distance(speed: np.ndarray, slew: np.ndarray, dt: float) -> np.ndarray:
-    """Distance including the proposed tick, with maximum braking on later ticks."""
-    ticks = np.ceil(speed / slew)
-    return dt * ticks * (speed - 0.5 * (ticks - 1.0) * slew)
-
-
-def _stoppable_rate(gap: np.ndarray, slew: np.ndarray, dt: float) -> np.ndarray:
-    """Inverse of the piecewise-linear discrete stopping distance for gap >= 0."""
-    ticks = np.floor((np.sqrt(1.0 + 8.0 * gap / (dt * slew)) - 1.0) / 2.0) + 1.0
-    return gap / (dt * ticks) + 0.5 * (ticks - 1.0) * slew
-
-
-@dataclass(frozen=True)
-class VPPConfig:
-    dt: float = CONTROL_DT
-
-
 @dataclass(frozen=True)
 class VPPCommand:
-    """Position target and rate for the same discrete step."""
-
     q_cmd: np.ndarray
     q_dot_cmd: np.ndarray
     q_ddot_cmd: np.ndarray
@@ -100,33 +54,54 @@ class VPPCommand:
     flange_bound_mps: float
     elbow_bound_mps: float
     safety_box_margin_m: float
-    predicted_sca_margin: float
+    brake_sca_margin: float
+    brake_env_margin: float
     max_constraint_residual: float
 
 
-class VPPController:
-    """Track an LPV-DS twist subject to a braking-invariant command envelope.
+class CommandKernelError(ValueError):
+    """The supplied command reference and scene admit no certified brake witness."""
 
-    Reset at rest at the actuator's initial target. Feed back encoder position and
-    velocity each tick. The previous commanded position and rate are controller
-    state because joint-delta actuators integrate relative to their last target.
-    """
+
+class VPPController:
+    """Track the skill twist from an admitted stationary command reference."""
 
     def __init__(
         self,
-        config: VPPConfig | None = None,
         kinematics: UR12eDQKinematics | None = None,
         *,
-        env_viability: EnvViability | None = None,
-        cell_clearance: CellClearance | None = None,
-        sca_model_path: str | Path = DEFAULT_SCA_MODEL_PATH,
-        sca_device: str = "cpu",
+        limits: EngineLimits | None = None,
+        sca: MarginEnvelope | None = None,
+        environment: EnvViability | None = None,
+        sca_model_path: str | Path = DEFAULT_SCA_ENVELOPE_PATH,
+        env_model_path: str | Path = DEFAULT_ENV_ENVELOPE_PATH,
     ) -> None:
-        self.cfg = config if config is not None else VPPConfig()
-        self.kin = kinematics if kinematics is not None else UR12eDQKinematics.official_cell()
-        self.sca_model = SelfCollisionViabilityModel(sca_model_path, sca_device)
-        self.env_viability = env_viability
-        self.cell_clearance = cell_clearance
+        self.limits = engine_limits() if limits is None else limits
+        self.kin = kinematics or UR12eDQKinematics.official_cell()
+        self.sca = sca if sca is not None else load_envelope(str(sca_model_path))
+        self.environment = environment if environment is not None else EnvViability(env_model_path)
+        for envelope in (self.sca, self.environment.envelope):
+            if envelope.dt is not None and (
+                envelope.dt != self.limits.dt or not np.array_equal(envelope.acceleration, UR12E_Q_DDOT_MAX)
+            ):
+                raise ValueError("learned envelope was calibrated under a different braking law")
+        self.rate_cap = np.minimum(UR12E_Q_DOT_MAX, self.limits.joint_step_cap / self.limits.dt)
+        self.slew = self.limits.dt * UR12E_Q_DDOT_MAX
+        self.q_min = np.maximum(self.kin.q_min, self.limits.joint_min)
+        self.q_max = np.minimum(self.kin.q_max, self.limits.joint_max)
+        tcp = (
+            _FLANGE_LEVER
+            + np.r_[
+                np.repeat(np.linalg.norm(self.kin.tcp_offset), 5), np.linalg.norm(self.kin.tcp_offset[:2])
+            ]
+        )
+        levers = (
+            (5, _FLANGE_LEVER, self.limits.flange_mps),
+            (2, _ELBOW_LEVER, self.limits.elbow_mps),
+            (6, tcp, self.limits.tcp_mps),
+        )
+        self.speed_rows = np.concatenate([_sign_rows(n) * lever for n, lever, _ in levers])
+        self.speed_bounds = np.concatenate([np.full(2**n, cap) for n, _, cap in levers]) * (1 - _NUMERIC_TOL)
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
         self.settings.max_threads = 1
@@ -136,218 +111,126 @@ class VPPController:
         self.reset()
 
     def reset(self, q_reference: np.ndarray | None = None) -> None:
-        """Reset the joint-delta reference at rest."""
         self._q_ref = None if q_reference is None else np.asarray(q_reference, dtype=float).reshape(6).copy()
         self._previous_rate = np.zeros(6)
-
-    @staticmethod
-    def _viability_row(
-        value: ViabilityLinearization,
-        measured_rate: np.ndarray,
-        dt: float,
-    ) -> tuple[np.ndarray, float]:
-        # Discrete next-state linearization. Retain the viable sign, or avoid
-        # lowering the predicted margin if the state is already below it.
-        normal = value.grad_qdot + dt * value.grad_q
-        lower = value.grad_qdot @ measured_rate - max(0.0, value.margin)
-        return normal, float(lower)
 
     def step(
         self,
         state: RobotState,
         twist_cmd: TwistCommand,
         *,
-        scene: object = None,
+        scene: ViabilityScene,
         allowed_contact_pairs: AbstractSet[ContactPair] = frozenset(),
     ) -> VPPCommand:
-        """Advance one QP step using proprioception, skill twist and estimated scene."""
-        dt = self.cfg.dt
-        measured_q, measured_rate = state.q, state.q_dot
-        reference = measured_q if self._q_ref is None else self._q_ref
+        """Solve one program with no slack variables on safety rows."""
+        dt = self.limits.dt
+        q = state.q if self._q_ref is None else self._q_ref
         previous = self._previous_rate
         twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
-        if (
-            not np.isfinite(np.r_[reference, measured_q, measured_rate, twist]).all()
-            or not 0 < dt <= SERVO_LOOKAHEAD
-        ):
-            raise ValueError("control requires finite proprioception and twist, and a valid command period")
-
-        rate_cap = np.minimum(UR12E_Q_DOT_MAX, JOINT_STEP_CAP / dt)
-        # Allow a full-scale command change over the prescribed servo lookahead.
-        slew = dt * rate_cap / SERVO_LOOKAHEAD
-        # Leave a full lookahead of maximum position-target travel for servo tracking error.
-        q_min = np.maximum(self.kin.q_min, CELL_Q_MIN) + SERVO_LOOKAHEAD * rate_cap
-        q_max = np.minimum(self.kin.q_max, CELL_Q_MAX) - SERVO_LOOKAHEAD * rate_cap
-        if np.any(reference < q_min) or np.any(reference > q_max):
-            raise ValueError("joint command reference starts outside the braking envelope")
-
-        v_min = np.maximum.reduce(
+        if not np.isfinite(np.r_[q, state.q, twist]).all():
+            raise ValueError("controller requires finite joint coordinates and twist")
+        # A zero rate at an exact hard joint limit is admissible. Model the
+        # actuator's velocity feed-forward as position lead, which vanishes at rest.
+        lower_gap, upper_gap = q - self.q_min, self.q_max - q
+        if np.any(lower_gap < -_NUMERIC_TOL) or np.any(upper_gap < -_NUMERIC_TOL):
+            raise ValueError("initial actuator reference is outside engine joint limits")
+        lead = self.limits.servo_lead_s
+        # Do not spend the last physics substep of travel on outward motion.
+        # A resting reference in that strip retains the admissible zero rate.
+        substep_travel = self.limits.physics_dt * self.rate_cap
+        vmax = np.minimum.reduce(
             (
-                -rate_cap * (1.0 - _NUMERIC_TOL),
-                previous - slew,
-                -_stoppable_rate(reference - q_min, slew, dt),
+                self.rate_cap * (1 - _NUMERIC_TOL),
+                previous + self.slew,
+                stoppable_rate(np.maximum(0, upper_gap - substep_travel), self.slew, dt, lead),
             )
         )
-        v_max = np.minimum.reduce(
+        vmin = np.maximum.reduce(
             (
-                rate_cap * (1.0 - _NUMERIC_TOL),
-                previous + slew,
-                _stoppable_rate(q_max - reference, slew, dt),
+                -self.rate_cap * (1 - _NUMERIC_TOL),
+                previous - self.slew,
+                -stoppable_rate(np.maximum(0, lower_gap - substep_travel), self.slew, dt, lead),
             )
         )
-        brake = np.sign(previous) * np.maximum(np.abs(previous) - slew, 0.0)
+        witness = brake(previous, self.slew)
+        chart = braking_chart(q, witness, vmin, vmax, self.slew, dt, round(dt / self.limits.physics_dt))
+        q_width = (chart.q_slope + chart.q_radius) * chart.width
+        box_a, box_b, box_margin = box_rows(self.kin, self.limits, chart, witness)
+        sca = self.sca.jets(chart.q, np.empty((len(chart.q), 0)), q_width)
+        env = self.environment.jets(chart.q, q_width, scene, allowed_contact_pairs)
+        sca_a, sca_b = learned_rows(sca, chart, witness)
+        env_a, env_b = learned_rows(env, chart, witness)
 
-        tcp_lever = (
-            _FLANGE_LEVER
-            + np.r_[
-                np.repeat(np.linalg.norm(self.kin.tcp_offset), 5), np.linalg.norm(self.kin.tcp_offset[:2])
-            ]
-        )
         eye = np.eye(6)
-        # Sign enumeration gives the weighted L1 norm as linear inequalities.
-        hard_rows = np.vstack(
-            (eye, -eye, _FLANGE_SIGNS * _FLANGE_LEVER, _ELBOW_SIGNS * _ELBOW_LEVER, _TCP_SIGNS * tcp_lever)
-        )
-        hard_bounds = np.r_[
-            v_max,
-            -v_min,
-            np.repeat(
-                [FLANGE_SPEED_LIMIT, ELBOW_SPEED_LIMIT, TCP_SPEED_LIMIT],
-                [len(_FLANGE_SIGNS), len(_ELBOW_SIGNS), len(_TCP_SIGNS)],
+        rate_rows = np.vstack((eye, -eye, self.speed_rows))
+        A = sparse.csc_matrix(
+            np.vstack(
+                (
+                    np.pad(rate_rows, ((0, 0), (0, 6))),
+                    np.column_stack((eye, -eye)),
+                    np.column_stack((-eye, -eye)),
+                    np.column_stack((np.zeros((6, 6)), eye)),
+                    box_a,
+                    sca_a,
+                    env_a,
+                )
             )
-            * (1.0 - _NUMERIC_TOL),
-        ]
-
-        _, J, frames, origins, axes = self.kin.pose_and_jacobians(measured_q)
-        # Both task twist and differential live at the same TCP. Cartesian
-        # scales are the flange limit and the maximum combined joint rate.
-        scale = np.r_[np.full(3, FLANGE_SPEED_LIMIT), np.full(3, rate_cap.sum())]
+        )
+        b = np.r_[vmax, -vmin, self.speed_bounds, witness, -witness, chart.width, box_b, sca_b, env_b]
+        J = self.kin.jacobian(state.q)
+        scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
         task_J = J / scale[:, None]
-        desired = twist / scale
-        # Dimensionless ridge encodes first-order kinematic model uncertainty
-        # over a tick. The total possible joint displacement bounds axis rotation.
-        ridge = (dt * rate_cap.sum() / rate_cap) ** 2
-        P = task_J.T @ task_J + np.diag(ridge)
-        linear = -task_J.T @ desired
-
-        # Predict each cell plane at the measured pose and at the command
-        # reference, including room for travel across one servo lookahead.
-        _, _, ref_frames, ref_origins, ref_axes = self.kin.pose_and_jacobians(reference)
-        box_normals, box_distances = [], []
-        for f, o, a in ((frames, origins, axes), (ref_frames, ref_origins, ref_axes)):
-            for i, name in enumerate(_BOX_BODIES):
-                point = f[name][0]
-                offset = point - self.kin.base_pos
-                point_J = self.kin.link_point_jacobian(o, a, min(i + 1, 6), point)
-                box_normals.extend(_BOX_SIGNS[:, None] * point_J[_BOX_AXES])
-                box_distances.extend(_BOX_SIGNS * (offset[_BOX_AXES] - _BOX_BOUNDS))
-        box_margin = float(min(box_distances))
-        horizon = dt + SERVO_LOOKAHEAD
-        normals = []
-        lower_bounds = []
-
-        def add_clearance(normal: np.ndarray, distance: float) -> None:
-            # Reserve the maximum first-order closing distance during the
-            # controller lookahead. This accounts for any bounded joint-rate
-            # direction, including a change in the active closest feature.
-            reserve = SERVO_LOOKAHEAD * (np.abs(normal) @ rate_cap)
-            normals.append(horizon * normal)
-            lower_bounds.append(-max(0.0, distance - reserve))
-
-        for normal, distance in zip(box_normals, box_distances, strict=True):
-            add_clearance(normal, distance)
-
-        gamma, grad_q, grad_qdot = self.sca_model.score_and_grad(measured_q, measured_rate)
-        sca = ViabilityLinearization(gamma - self.sca_model.gamma_thr, grad_q, grad_qdot)
-        sca_row, sca_lb = self._viability_row(sca, measured_rate, dt)
-        normals.append(sca_row)
-        lower_bounds.append(sca_lb)
-
-        static_distances = []
-        if self.cell_clearance is not None:
-            for q in (measured_q, reference):
-                for row in self.cell_clearance.rows(q, allowed_contact_pairs):
-                    add_clearance(row.grad_q, row.distance_m)
-                    static_distances.append(row.distance_m)
-
-        env = (
-            {}
-            if self.env_viability is None
-            else self.env_viability.linearize(
-                measured_q,
-                measured_rate,
-                scene,
-                allowed_contact_pairs,
+        ridge = (dt * self.rate_cap.sum() / self.rate_cap) ** 2
+        P = np.pad(np.triu(task_J.T @ task_J + np.diag(ridge)), ((0, 6), (0, 6)))
+        cost = np.r_[-task_J.T @ (twist / scale), np.zeros(6)]
+        if not np.isfinite(np.r_[A.data, b, P.ravel(), cost]).all():
+            raise ValueError("QP requires finite constraints and objectives")
+        # The reference, previous command and current scene must belong to the
+        # kernel. Inconsistent perception or externally disturbed states are inadmissible.
+        witness_error = float(np.max(A @ np.r_[witness, np.zeros(6)] - b))
+        if witness_error > _NUMERIC_TOL:
+            raise CommandKernelError(
+                f"braking state outside certified command kernel, residual={witness_error:g}"
             )
-        )
-        for value in env.values():
-            row, lower = self._viability_row(value, measured_rate, dt)
-            normals.append(row)
-            lower_bounds.append(lower)
-
-        guards = np.asarray(normals)
-        requested = np.asarray(lower_bounds)
-        # Scale each row by its range over the rate box, so slack telemetry is
-        # dimensionless for rows expressed in metres and in learned-score units.
-        row_scale = np.maximum(np.abs(requested), np.abs(guards) @ rate_cap)
-        row_scale[row_scale == 0.0] = 1.0
-        guards = guards / row_scale[:, None]
-        requested = requested / row_scale
-        # Relax each local prediction only as much as required to admit the
-        # common braking witness. These fixed slacks cannot trade against tracking.
-        effective = np.minimum(requested, guards @ brake)
-        A = sparse.csc_matrix(np.vstack((hard_rows, -guards)))
-        b = np.r_[hard_bounds, -effective]
-        if not np.isfinite(np.r_[A.data, b, P.ravel(), linear]).all():
-            raise ValueError("QP model and linearizations must be finite")
         solver = clarabel.DefaultSolver(
-            sparse.csc_matrix(np.triu(P)), linear, A, b, [clarabel.NonnegativeConeT(len(b))], self.settings
+            sparse.csc_matrix(P), cost, A, b, [clarabel.NonnegativeConeT(len(b))], self.settings
         )
         start = time.perf_counter()
         result = solver.solve()
-        qp_ms = 1000.0 * (time.perf_counter() - start)
-        rate = np.asarray(result.x)
-        residual = np.max(A @ rate - b)
+        qp_ms = 1000 * (time.perf_counter() - start)
+        variables = np.asarray(result.x)
+        residual = max(0.0, float(np.max(A @ variables - b)))
         if (
             result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
             or residual > _NUMERIC_TOL
         ):
             raise RuntimeError(f"joint-rate QP failed: {result.status}, residual={residual:g}")
-
-        q_cmd = reference + dt * rate
-        acceleration = (rate - previous) / dt
+        u = variables[:6]
+        q_cmd = q + dt * u
         self._q_ref = q_cmd.copy()
-        self._previous_rate = rate.copy()
-
-        slack = np.maximum(0.0, requested - guards @ rate)
-        sca_idx = len(box_distances)
-        env_margin = min((value.margin for value in env.values()), default=float("inf"))
-        static_distance = min(static_distances, default=float("inf"))
+        self._previous_rate = u.copy()
+        sca_margin = float(sca.values.min())
+        env_margin = float(env.values.min(initial=np.inf))
         return VPPCommand(
             q_cmd,
-            rate,
-            acceleration,
+            u,
+            (u - previous) / dt,
             twist_cmd.gripper_norm,
             SafetyStatus(
-                qp_ms=qp_ms,
-                min_sca_score=gamma,
-                min_eca_dist_m=static_distance,
-                jnt_active=bool(np.any(np.isclose(rate, v_min) | np.isclose(rate, v_max))),
-                sca_active=bool(guards[sca_idx] @ rate <= effective[sca_idx] + _NUMERIC_TOL),
-                eca_active=bool(env or static_distances),
-                safe=bool(
-                    np.max(slack) <= _NUMERIC_TOL
-                    and box_margin >= 0
-                    and sca.margin >= 0
-                    and env_margin >= 0
-                    and static_distance >= 0
-                ),
-                slack=float(np.max(slack)),
+                qp_ms,
+                sca_margin,
+                float("inf"),
+                bool(np.any(np.isclose(u, vmin) | np.isclose(u, vmax))),
+                bool(len(sca_b)),
+                bool(len(env_b)),
+                True,
                 solver_status=str(result.status),
+                min_env_margin=env_margin if np.isfinite(env_margin) else None,
             ),
-            float(_FLANGE_LEVER @ np.abs(rate)),
-            float(_ELBOW_LEVER @ np.abs(rate)),
+            float(_FLANGE_LEVER @ np.abs(u)),
+            float(_ELBOW_LEVER @ np.abs(u)),
             box_margin,
-            float(sca.margin + sca_row @ rate - grad_qdot @ measured_rate),
-            float(max(0.0, residual)),
+            sca_margin,
+            env_margin,
+            residual,
         )

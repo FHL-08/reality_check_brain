@@ -341,7 +341,7 @@ def _run_competition_task(
         if cmd is not None:
             qp_times.append(cmd.safety.qp_ms)
             min_sca = min(min_sca, cmd.safety.min_sca_score)
-            if not pipe.vpp.jnt_model.is_viable(cmd.q_cmd, cmd.q_dot_cmd):
+            if np.any(cmd.q_cmd < pipe.vpp.q_min) or np.any(cmd.q_cmd > pipe.vpp.q_max):
                 jnt_violations += 1
         if k % 24 == 0:
             self_collisions += _count_real_self_collisions(twin)

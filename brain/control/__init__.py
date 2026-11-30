@@ -45,7 +45,6 @@ _VIABILITY_EXPORTS = {
 
 _CONTROLLER_EXPORTS = {
     "VPPCommand",
-    "VPPConfig",
     "VPPController",
 }
 
@@ -89,7 +88,6 @@ __all__ = [
     "SelfCollisionViabilityNet",
     "UR12eDQKinematics",
     "VPPCommand",
-    "VPPConfig",
     "VPPController",
     "WholeBodyBernsteinSDF",
     "dq_conj",
