@@ -35,6 +35,7 @@ import numpy as np
 import pybullet as p
 import torch
 import trimesh
+from scipy.spatial.transform import Rotation
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -44,7 +45,6 @@ from brain.control.dq_kinematics import (
     UR12E_Q_DOT_MAX,
     UR12E_Q_MAX,
     UR12E_Q_MIN,
-    _rpy_to_rot,
 )
 from brain.control.viability_models import (
     DEFAULT_SCA_MODEL_PATH,
@@ -95,7 +95,7 @@ IGNORED_SELF_COLLISION_PAIRS = {
 
 def _tf_4x4(xyz: list[float], rpy: list[float]) -> np.ndarray:
     T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = _rpy_to_rot(rpy[0], rpy[1], rpy[2])
+    T[:3, :3] = Rotation.from_euler("xyz", rpy).as_matrix()
     T[:3, 3] = xyz
     return T
 
