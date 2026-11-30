@@ -83,6 +83,7 @@ class Executor:
         self.cmd = 1.0
         self.log = RunLog()
         self.q = cell.q()
+        self.trace: list | None = None  # optional per-step skill trace (debugging/reporting)
 
     # ---- I/O
     def step(self, dq, g):
@@ -162,13 +163,17 @@ class Executor:
                 return False
             hist.append(V)
             v, w = ds.scaled_velocity(X[:3, 3], X[:3, :3])
+            if self.trace is not None:
+                self.trace.append((self.log.steps, kind, V, float(np.linalg.norm(v)), float(np.linalg.norm(w))))
             if kind == "disp":
                 v_b, w_b = v, frame[:3, :3] @ w
             else:
                 v_b, w_b = frame[:3, :3] @ v, frame[:3, :3] @ w
             if kind == "object":
                 v_b = v_b + np.cross(w_b, T_tcp[:3, 3] - T_obj[:3, 3])
-            self.twist_step(v_b, w_b, g)
+            moved = self.twist_step(v_b, w_b, g)
+            if self.trace is not None and not moved:
+                self.trace.append((self.log.steps, "limits", V, 0.0, 0.0))
         return False
 
     # ---- operators
@@ -271,9 +276,12 @@ def _rot(a, ang):
 
 
 def _limits_ok(q) -> bool:
+    """J1/J3 inside their ranges by one control step (the servo can overshoot its target by about
+    one step's motion)."""
     from rc_engine.arm_limits import J1_RANGE, J3_RANGE  # noqa: PLC0415
 
-    return J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]
+    m = DQ_STEP
+    return J1_RANGE[0] + m <= q[0] <= J1_RANGE[1] - m and J3_RANGE[0] + m <= q[2] <= J3_RANGE[1] - m
 
 
 _KIN = None
