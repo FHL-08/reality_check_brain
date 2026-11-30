@@ -24,7 +24,7 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
 
 def label_scene_block(block):
-    index, count, seed, active_model, dynamic, closure, kit_rank = block
+    index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference = block
     from rc_engine import cell
     from rc_engine.embodiment import GRIPPER_ACTUATOR, GRIPPER_JOINT, HOME_Q, PHYSICS_DT, robot_spec
     from rc_engine.tasks.fixture import FIXTURE_BODY, NOMINAL_POSE, add_fixture
@@ -44,10 +44,11 @@ def label_scene_block(block):
         size=[*np.array(table["size"]) / 2, half_z],
     )
     add_fixture(spec)
-    selected = [
-        sorted((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)[kit_rank]
+    kits = [
+        sorted((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)
         for shape in SCENE_TYPES[2:]
     ]
+    selected = [parts[kit_rank % len(parts)] for parts in kits]
     parts = [TaskPart(part.shape, part, Spawn((0.6, 0.0))) for part in selected]
     for part in parts:
         _add_part(spec, part)
@@ -207,7 +208,8 @@ def label_scene_block(block):
 
     slew = limits.dt * UR12E_Q_DDOT_MAX
     substeps = round(limits.dt / PHYSICS_DT)
-    horizon = (int(np.ceil(limits.joint_step_cap / limits.dt / slew.min())) + replay.settle_ticks) * substeps + 1
+    braking_ticks = 0 if hold_reference else int(np.ceil(limits.joint_step_cap / limits.dt / slew.min()))
+    horizon = (braking_ticks + replay.settle_ticks) * substeps + 1
     if dynamic:
         paths = np.empty((count, horizon, 6), dtype=np.float32)
         openings = np.empty((count, horizon), dtype=np.float32)
@@ -238,7 +240,7 @@ def label_scene_block(block):
                 sample += 1
                 label_contacts(i)
 
-            replay.replay(data, angles, angles, rate, slew, observe)
+            replay.replay(data, angles, angles, np.zeros_like(rate) if hold_reference else rate, slew, observe)
             paths[i, sample:] = paths[i, sample - 1]
             openings[i, sample:] = openings[i, sample - 1]
             continue
@@ -267,9 +269,12 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--active-model", type=Path)
     parser.add_argument("--dynamic", action="store_true", help="Label the actual filter and PD brake replay")
+    parser.add_argument("--hold-reference", action="store_true", help="Label braking with a constant reference")
     parser.add_argument("--closure", type=float, default=0, help="Initial settled closure fraction in dynamic labels")
     parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
     args = parser.parse_args()
+    if args.hold_reference and not args.dynamic:
+        parser.error("--hold-reference requires --dynamic")
     if not 0 <= args.closure <= 1 or args.kit_rank < 0:
         parser.error("closure must be in [0, 1] and kit rank nonnegative")
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
@@ -280,7 +285,10 @@ def main() -> None:
         parser.error("kit rank exceeds the sizes available for at least one part type")
     block_size = 256 if args.dynamic else 1024
     specs = [
-        (i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic, args.closure, args.kit_rank)
+        (
+            i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic,
+            args.closure, args.kit_rank, args.hold_reference,
+        )
         for i, j in enumerate(range(0, args.samples, block_size))
     ]
     records = []
@@ -296,6 +304,7 @@ def main() -> None:
         seed=args.seed,
         pack=(args.pack_dir / "PUBLISHED_FROM").read_text().strip(),
         label_source="dynamic" if args.dynamic else "kinematic",
+        brake_policy="hold-reference" if args.hold_reference else "slew",
         closure=args.closure,
         kit_rank=args.kit_rank,
     )
