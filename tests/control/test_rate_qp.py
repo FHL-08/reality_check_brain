@@ -247,3 +247,38 @@ def test_reconstructed_filter_matches_all_exact_substep_rates():
     np.testing.assert_allclose(positions, closed_form, rtol=0, atol=1e-14)
     expected_rates = np.diff(np.vstack((actual_start, closed_form)), axis=0) / limits.physics_dt
     np.testing.assert_allclose(velocities, expected_rates, rtol=0, atol=1e-12)
+
+
+def test_moving_object_uses_declared_support_in_the_qp(controller, scene):
+    from brain.control.env_viability import SceneSupportError
+
+    net = MarginNet(40, 1).double()
+    with torch.no_grad():
+        for parameter in net.parameters():
+            parameter.zero_()
+        net.first.weight[0, 5] = 1
+        net.first.weight[0, 22] = 1  # object world X
+        net.first.weight[0, 17] = 1  # table is away from the boundary
+        net.last.weight[0, 0] = 1
+    controller.environment.envelope = MarginEnvelope(net, 0.0)
+    q = CELL_HOME_Q.copy()
+    x = -np.sin(q[5]) + 0.04
+    obj = replace(
+        scene.objects[0], pose=PoseSE3(np.array([x, 0.0, 0.0])), translation_drift_m=0.04
+    )
+    desired = -100 * controller.kin.jacobian(q)[:, 5]
+    no_motion = replace(scene, objects=(replace(obj, translation_drift_m=0),))
+    nominal = command(controller, q, desired, no_motion)
+
+    controller.reset(q)
+    with_support = command(controller, q, desired, replace(scene, objects=(obj,)))
+    assert nominal.q_dot_cmd[5] < -0.30
+    assert with_support.q_dot_cmd[5] >= -1e-8
+    for shift in (-0.04, 0.04):
+        changed = replace(obj, pose=PoseSE3(np.array([x + shift, 0.0, 0.0])))
+        result = command(controller, with_support.q_cmd, desired, replace(scene, objects=(changed,)))
+        assert result.q_dot_cmd[5] >= -1e-8
+
+    changed = replace(obj, pose=PoseSE3(np.array([x + 0.041, 0.0, 0.0])))
+    with pytest.raises(SceneSupportError, match="left the admitted"):
+        command(controller, with_support.q_cmd, desired, replace(scene, objects=(changed,)))

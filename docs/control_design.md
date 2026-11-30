@@ -245,10 +245,34 @@ equations, saturation, and any contact or payload disturbance. A bound
 based on gravity and Coriolis alone is insufficient.
 
 The pair-calibration auditor reports per-role bounds on the archived open
-kinematic population. The maximum simultaneous 95% upper bound conditional
-on acceptance across the 25 roles was 4.67e-5. These recalibrated role
-thresholds are an offline result at this checkpoint. The deployed weights
-retain their previous threshold.
+kinematic population. With each threshold at least as strict as the
+previous global threshold, the maximum simultaneous 95% upper bound
+conditional on acceptance across the 25 roles was 3.60e-5. Applying this
+candidate to the robust QP rejected 14 of the 24 initial states. The
+deployed weights retain the global threshold.
+
+For an object whose centre can move a bounded distance (d) from its
+initial posterior mean, each hidden pose feature gains a support radius
+(d|W_{m xyz}|_2). This follows from Cauchy–Schwarz and uses a fixed
+motion envelope over the episode, so the braking suffix remains in the
+same scene set. Track A's current contract supplies pose covariance.
+The evaluator additionally supplies a translation envelope derived from
+the controlled initial kick and Coulomb stopping distance. The
+0.805 m/s kick moved the bolt 27.6 mm. The QP completed the 24-episode
+matrix with zero kernel errors or live protective stops. Without the
+motion envelope, two of the four strongly moving episodes left the
+previous scene support. A new estimate of displacement alone cannot
+certify how far the object may subsequently travel.
+
+The measured coupled frozen-mass PD predictor had worst one-tick
+position and velocity residuals of 0.257 mrad and 9.19 mrad/s on
+pulse-and-stop tests. On reversals the worst residuals were 0.481 mrad
+and 45.5 mrad/s, and J1–J3 each reached the actuator force limit.
+Off-diagonal mass reached 1.78 kg·m² in these probes. Changing the brake
+to a one-tick reference stop reproduced the J3 failure. These residuals
+are observations. A runtime bound also needs actuator saturation and
+coupling, reachable-set inertia and bias bounds, gripper and payload load,
+and a certified terminal tail for the sampled engine.
 
 The six new injected faults and four earlier ones each fail their focused
 test. With the locked policy and development extras, 36 tests in the
@@ -266,5 +290,7 @@ uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$
   --seeds 23,29 --profiles nominal,public --groups reach,table,fixture,stretched-coherent,moving-part \
   --reaches 2 --steps 60
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
-  --seeds 631,937 --profiles public --groups fixture,moving-part,stretched-coherent --steps 60 --audit-braking
+  --seeds 631,937 --profiles public --groups fixture,moving-part,stretched-coherent \
+  --steps 60 --audit-braking --moving-kick-mps 0.12
+uv run --locked --extra policy python scripts/eval_control_servo.py --pack-dir "$RC_PACK_DIR"
 ```

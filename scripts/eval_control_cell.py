@@ -63,12 +63,13 @@ def percentiles(values):
 class SceneObservation:
     """Evaluation-only surrogate for pose posteriors. Never passed to the controller as simulator state."""
 
-    def __init__(self, rng, env):
+    def __init__(self, rng, env, translation_drift):
         self.names = [("fixture", "fixture"), *[(x.name, x.part.shape) for x in env.task.parts]]
         self.names.extend((name, env._parts[name].part.shape) for name in env.active_clutter)
         self.sigma = rng.uniform(0.002, 0.006, len(self.names))
         self.angle_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3), len(self.names))
         self.rng = rng
+        self.translation_drift = translation_drift
         table_sd = rng.uniform(0.0005, 0.006)
         self.table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, table_sd**2]))
 
@@ -92,7 +93,12 @@ class SceneObservation:
             covariance = np.diag(
                 np.r_[np.repeat(self.sigma[i] ** 2, 3), np.repeat(self.angle_sigma[i] ** 2, 3)]
             )
-            objects.append(SceneObject(name, shape, PoseSE3(pos + bias[i], rotation.as_quat()), covariance))
+            objects.append(
+                SceneObject(
+                    name, shape, PoseSE3(pos + bias[i], rotation.as_quat()), covariance,
+                    translation_drift_m=self.translation_drift.get(name, 0.0),
+                )
+            )
         return ViabilityScene(tuple(objects), self.table)
 
 
@@ -113,7 +119,10 @@ def main():
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
+    ap.add_argument("--moving-kick-mps", type=float, help="Override the friction-based moving-part stress kick")
     args = ap.parse_args()
+    if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
+        ap.error("moving-part kick must be positive and finite")
     if not 0 <= args.gripper_closure <= 1:
         ap.error("gripper closure must be between zero and one")
     os.environ["RC_SAFETY_STOP"] = "enforce"
@@ -199,11 +208,23 @@ def main():
                         env.target = env.q_cmd = initial.copy()
                         mujoco.mj_forward(env.model, env.data)
                         obs = env._obs()
+                    moving_name = None
+                    moving_displacement = 0.0
+                    translation_drift = {}
+                    kick = 0.0
                     if group == "moving-part":
-                        part = next(iter(env.part_dof))
-                        env.data.qvel[env.part_dof[part] + 1] = 0.12
+                        part = env.task.parts[0]
+                        moving_name = part.name
+                        start_part = env.part_pose(moving_name)[0].copy()
+                        table_mu = env.model.geom("table").friction[0]
+                        deceleration = table_mu * np.linalg.norm(env.model.opt.gravity)
+                        # Choose an initial slide with one footprint of travel
+                        # under ideal Coulomb friction. Measure the true travel.
+                        kick = args.moving_kick_mps or np.sqrt(2 * deceleration * part.part.footprint)
+                        translation_drift[moving_name] = kick**2 / (2 * deceleration)
+                        env.data.qvel[env.part_dof[moving_name] + 1] = kick
                     controller.reset(initial)
-                    estimator = SceneObservation(rng, env)
+                    estimator = SceneObservation(rng, env, translation_drift)
                     if profile != "nominal" and group == "fixture":
                         pose = env.fixture_pose
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
@@ -212,7 +233,8 @@ def main():
                     filter_error = servo_position_error = servo_velocity_error = 0.0
                     counts = Counter()
                     audits = Counter()
-                    audit_peak = 0.0
+                    audit_peak = reference_stop_peak = 0.0
+                    reference_stop_labels = Counter()
                     audit = DynamicBrakeAudit(env, limits) if args.audit_braking else None
                     env.flange_speed = 0.0
                     env.box_samples = 0
@@ -247,6 +269,10 @@ def main():
                             label = audit.label(previous_rate, controller.slew, cmd.gripper_norm)
                             audits.update(dynamic_counts(label, cmd.brake_sca_margin, cmd.brake_env_margin))
                             audit_peak = max(audit_peak, label.flange_peak)
+                            direct_stop = audit.label(np.zeros(6), controller.slew, cmd.gripper_norm)
+                            reference_stop_peak = max(reference_stop_peak, direct_stop.flange_peak)
+                            if direct_stop.stop_reason is not None:
+                                reference_stop_labels[direct_stop.stop_reason] += 1
                         solver_ms.append(cmd.safety.qp_ms)
                         env.contacts = set()
                         sample_count = env.box_samples
@@ -257,6 +283,9 @@ def main():
                                 f"SafetyBox called {samples} times in a {SUBSTEPS}-substep tick"
                             )
                         obs = outcome.obs
+                        if moving_name is not None:
+                            pos = env.part_pose(moving_name)[0]
+                            moving_displacement = max(moving_displacement, float(np.linalg.norm(pos - start_part)))
                         applied_reference_error = float(np.max(np.abs(env.target - cmd.q_cmd)))
                         filter_error = max(
                             filter_error, float(np.max(np.abs(env.q_cmd - cmd.next_filtered_target)))
@@ -308,6 +337,10 @@ def main():
                         "counts": dict(counts),
                         "dynamic_labels": dict(audits),
                         "dynamic_flange_peak_mps": audit_peak,
+                        "reference_stop_violations": dict(reference_stop_labels),
+                        "reference_stop_flange_peak_mps": reference_stop_peak,
+                        "moving_displacement_m": moving_displacement,
+                        "moving_kick_mps": kick,
                         "stop": stop,
                         "inadmissible": admission,
                     }
@@ -327,9 +360,11 @@ def main():
             rows = data["runs"]
             counts = Counter()
             audit_counts = Counter()
+            reference_stops = Counter()
             for row in rows:
                 counts.update(row["counts"])
                 audit_counts.update(row["dynamic_labels"])
+                reference_stops.update(row["reference_stop_violations"])
             report["rollouts"][group] = {
                 "episodes": len(rows),
                 "ticks": len(data["qp"]),
@@ -344,6 +379,11 @@ def main():
                 "inadmissible": [r["inadmissible"] for r in rows if r["inadmissible"]],
                 "constraint_counts": dict(counts),
                 "dynamic_labels": dict(audit_counts),
+                "reference_stop_violations": dict(reference_stops),
+                "reference_stop_flange_peak_mps": max(r["reference_stop_flange_peak_mps"] for r in rows)
+                if args.audit_braking else None,
+                "max_moving_displacement_m": max(r["moving_displacement_m"] for r in rows),
+                "max_moving_kick_mps": max(r["moving_kick_mps"] for r in rows),
                 "dynamic_flange_peak_mps": max(r["dynamic_flange_peak_mps"] for r in rows)
                 if args.audit_braking
                 else None,

@@ -53,7 +53,7 @@ def main() -> None:
     # Where calibration contains no unsafe examples the existing global
     # threshold remains the predeclared decision boundary.
     candidate = np.max(np.where(fitted_contact, fitted, -np.inf), axis=0)
-    thresholds = np.where(np.isfinite(candidate), candidate, checkpoint["threshold"])
+    thresholds = np.maximum(checkpoint["threshold"], candidate)
     held, held_contact = scores(net, args.holdout, args.device)
     accepted = held > thresholds
     false = accepted & held_contact

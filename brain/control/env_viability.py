@@ -31,10 +31,13 @@ class SceneObject:
     type_id: str
     pose: PoseSE3
     pose_covariance: np.ndarray
+    translation_drift_m: float = 0.0
 
 
 @dataclass(frozen=True)
 class TablePlane:
+    """Survey plane n dot x + offset = 0."""
+
     normal: np.ndarray
     offset: float
     covariance: np.ndarray  # tangent coordinates (nx, ny, nz, offset)
@@ -44,6 +47,13 @@ class TablePlane:
 class ViabilityScene:
     objects: tuple[SceneObject, ...]
     table: TablePlane
+    world_frame: str = "survey_world_z_up_nominal_table"
+
+
+def _table_input_covariance(table: TablePlane) -> np.ndarray:
+    # The fitted feature is signed plane height, opposite the survey offset.
+    direction = np.array([1.0, 1.0, 1.0, -1.0])
+    return np.asarray(table.covariance) * np.outer(direction, direction)
 
 
 def _covariance_features(covariance: np.ndarray, size: int) -> np.ndarray:
@@ -61,10 +71,16 @@ def scene_contexts(
     allowed_contact_pairs: AbstractSet[ContactPair],
 ) -> tuple[list[ContactPair], np.ndarray]:
     """Feature tensor for nonexempt link/scene pairs, in scene list order."""
+    if scene.world_frame != "survey_world_z_up_nominal_table":
+        raise SceneSupportError("environment viability requires the survey world frame")
+    # Calibration covers the open tool plus listed object marginals. A
+    # positive held-object hypothesis changes robot geometry.
+    if any(held.probability > 0 for held in getattr(scene, "held_parts", ())):
+        raise SceneSupportError("environment model lacks a calibrated held-part domain")
     if np.shape(scene.table.normal) != (3,) or not np.isclose(np.linalg.norm(scene.table.normal), 1.0):
         raise ValueError("table plane requires a unit normal")
-    table_pose = np.r_[scene.table.normal, scene.table.offset, np.zeros(5)]
-    table_uncertainty = np.r_[_covariance_features(scene.table.covariance, 4), np.zeros(11)]
+    table_pose = np.r_[scene.table.normal, -scene.table.offset, np.zeros(5)]
+    table_uncertainty = np.r_[_covariance_features(_table_input_covariance(scene.table), 4), np.zeros(11)]
     objects = [("table", "table", table_pose, table_uncertainty)]
     for obj in scene.objects:
         transform = np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()]
@@ -110,8 +126,13 @@ def _pose_radius(weights: np.ndarray, scene: ViabilityScene) -> np.ndarray:
         # (||a|| + ||b||) ||a - b|| / 2. Express the two bounds using the
         # whitened sum and difference of the posterior draws.
         remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
-        radii.append(linear + remainder)
-    cov = np.asarray(scene.table.covariance)
+        # A bounded shift of the true object centre is independent of
+        # measurement noise. Its support function adds to the Gaussian bound.
+        drift = getattr(obj, "translation_drift_m", 0.0)
+        if not np.isfinite(drift) or drift < 0:
+            raise ValueError("object translation drift must be finite and nonnegative")
+        radii.append(linear + remainder + drift * np.linalg.norm(weights[:, :3], axis=1))
+    cov = _table_input_covariance(scene.table)
     table = (
         np.sqrt(2)
         * posterior_radius(4)
@@ -129,6 +150,7 @@ class _SceneSupport:
     keys: tuple[ContactPair, ...]
     context: np.ndarray
     radii: np.ndarray
+    drifts: dict[str, float]
     model: MarginEnvelope
 
     @classmethod
@@ -137,7 +159,8 @@ class _SceneSupport:
         context_weights = model.net.first.weight.detach().numpy()[:, 12:]
         pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
         radii = _pose_radius(context_weights[:, pose_start : pose_start + 9], scene)
-        return cls(tuple(pairs), features, np.repeat(radii, len(ARM_CONTACT_GROUPS), axis=0), model)
+        drifts = {obj.id: getattr(obj, "translation_drift_m", 0.0) for obj in scene.objects}
+        return cls(tuple(pairs), features, np.repeat(radii, len(ARM_CONTACT_GROUPS), axis=0), drifts, model)
 
     def checked_context(self, scene: ViabilityScene, exemptions: AbstractSet[ContactPair]):
         keys, context = scene_contexts(scene, frozenset())
@@ -145,6 +168,8 @@ class _SceneSupport:
         by_key = dict(zip(keys, context, strict=True))
         if by_key.keys() != set(self.keys):
             raise SceneSupportError("scene identifiers changed outside the admitted scene support")
+        if any(getattr(obj, "translation_drift_m", 0.0) != self.drifts[obj.id] for obj in scene.objects):
+            raise SceneSupportError("object drift bounds changed outside the admitted scene support")
         current = np.stack([by_key[key] for key in self.keys])
         chosen = np.array([pair not in exemptions for pair in self.keys])
         # Object types and covariances are conditioning inputs of the learned
