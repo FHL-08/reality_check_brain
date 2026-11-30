@@ -72,7 +72,7 @@ def extract(path) -> dict | None:
             "tcp": np.array([L.T_of(tcp_p[t], tcp_q[t]) for t in ts]),
             "obj": np.array([L.T_of(tr.pos[t], tr.quat_xyzw[t]) for t in ts]),
             "refs": {n: L.T_of(o.pos[ev.t_r], o.quat_xyzw[ev.t_r]) for n, o in ep.objects.items()},
-            "cmd": ep.gripper_cmd[ev.t_a:ev.t_e + 1].copy(),
+            "cmd": ep.gripper_cmd[ev.t_a:].copy(),  # to the episode end: the release command follows t_r
         })
     phases = ep.meta.get("teacher_phases")
     if phases:  # evaluation only: detected events vs the teacher's own phase labels
@@ -95,7 +95,7 @@ def _sym_T(cm, S):
     return T
 
 
-def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
+def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
     """Demonstrations of one operator in its reference frame (see brain/symskill/skills.py for
     the identical runtime frames)."""
     from brain.symskill import skills  # noqa: PLC0415
@@ -119,8 +119,8 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
             aux.append(np.array([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g): o(ev.t_m) + 1]]))
             axes.append(T_g[:3, 2])
             n_app = o(ev.t_g)
-            cmds.append({"preshape": float(np.median(tj["cmd"][max(0, n_app - max(2, n_app // 4)): n_app])),
-                         "close": float(np.median(tj["cmd"][o(ev.t_g): o(ev.t_m) + 1]))})
+            cmds.append({"preshape": float(np.median(tj["cmd"][max(0, n_app - settle): max(n_app, 1)])),
+                         "close": float(np.median(tj["cmd"][o(ev.t_g): o(ev.t_g) + settle + 1]))})
         else:
             ref = ins.ref_end
             T_obj_end = tj["obj"][o(ev.t_r)]
@@ -136,7 +136,7 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
             axes.append(tj["tcp"][o(ev.t_r)][:3, 2])
             Fr = skills.displacement_frame(tj["tcp"][o(ev.t_r)])
             aux.append(np.array([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r): o(ev.t_e) + 1]]))
-            cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1: o(ev.t_e) + 1]))})
+            cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1: o(ev.t_r) + settle + 1]))})
     return main, aux, cmds, axes
 
 
@@ -220,8 +220,8 @@ def main():
         group = by_key[op.key]
         if len(group) > MAX_SKILL_DEMOS:
             group = [group[i] for i in np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)]
-        main_t, aux_t, cmds, axes = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z)
-        op.gripper = {k: float(np.median([c[k] for c in cmds])) for k in cmds[0]}
+        main_t, aux_t, cmds, axes = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z, gm.settle_frames)
+        op.gripper = {k: float(np.nanmedian([c[k] for c in cmds])) for k in cmds[0]}
         a = np.mean(axes, axis=0)
         op.approach = a / np.linalg.norm(a)
         jobs.append((op.name, main_t, aux_t))
