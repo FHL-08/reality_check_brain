@@ -517,3 +517,53 @@ uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_m
   --output /tmp/control_R3_plant_matched_half.json --seeds 631,937 --closure 0.5 \
   --groups stretched-coherent,fixture
 ```
+
+### Final 20 Hz hold-reference audit
+
+The boundary-trained weights were frozen before scoring. Calibration and
+holdout each used 300,000 independent dynamic trials per aperture. The
+calibration base seed was 856003 and the holdout base seed was 881303.
+The pack and MuJoCo versions match the earlier audit. The reported upper
+bounds are one-sided at 95%. The near-threshold band is the accepted
+margin up through logit(0.55), an audit definition.
+
+| Aperture | Γ_env false viable / accepted | SCA false viable / accepted | Worst isolated role, pointwise / simultaneous per-trial upper rate | Near-threshold Γ_env / SCA |
+|---|---:|---:|---:|---:|
+| Open | 0 / 3,435 | 0 / 182,305 | 1.915e-5 / 3.561e-5 | 0 / 411 and 0 / 2,309 |
+| Half | 0 / 5,009 | 0 / 186,040 | 2.563e-5 / 4.356e-5 | 0 / 554 and 0 / 2,450 |
+| Closed | 0 / 6,793 | 0 / 188,726 | 3.144e-5 / 5.059e-5 | 0 / 782 and 0 / 2,362 |
+
+Each of the six global per-trial upper rates was 9.986e-6. The Γ_env
+acceptance rates were 1.15%, 1.67% and 2.26%. The corresponding upper
+rates conditional on acceptance were 8.72e-4, 5.98e-4 and 4.41e-4 for
+Γ_env and 1.64e-5, 1.61e-5 and 1.59e-5 for SCA. Isolated roles missed
+the 1e-5 target even pointwise. The simultaneous bound across 75 roles
+and aperture cells needs at least 731,319 trials per cell even with
+zero false viable. The near-threshold rows describe randomized
+holdouts. The earlier closed-loop counts describe the deployed
+20 Hz scores.
+
+On an independent repeated-part pilot with 3,000 trials per aperture,
+the audit recorded zero global false viable. Γ_env accepted 11, 17 and
+17 trials respectively, and SCA accepted 1,812, 1,854 and 1,892.
+The resulting per-trial upper rate was 9.981e-4. The held-part pilot
+above remains the available held-part evidence. The fitted thresholds
+and rates apply to the 20 Hz plant and its sampled population.
+
+The Modal scoring run `ap-UnYtyUVS0jvs23OzZEIP6g` used
+`calibration-hold-v2`, `hold-reference-v2` and `repeated-parts-hold-v1`
+in the `track-b-dynamic-labels` volume. The environment and SCA model
+SHA-256 digests were
+`1413bf80612e5455568106a2554bdbda5d3c39e4d03e263ca36fa5b898e83c44`
+and `0218db4d77bd6ef515888abe3c4a80e1259216ef2777c86949df8bdcd6c4a25a`.
+
+```sh
+uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
+  --run calibration-hold-v2 --samples-per-population 300000 --seed 856003
+uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
+  --run hold-reference-v2 --samples-per-population 300000 --seed 881303
+uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::score \
+  --calibration-run calibration-hold-v2 --calibration-per-population 300000 \
+  --holdout-run hold-reference-v2 --repeated-holdout-run repeated-parts-hold-v1 \
+  --output /tmp/control_R3_hold_v2_scores.json
+```
