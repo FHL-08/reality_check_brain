@@ -147,10 +147,10 @@ def score_shard(
         ):
             raise ValueError(f"{path} does not match the holdout protocol")
         seed = int(records["seed"])
-        copies = int(records["copies_per_type"])
         q = torch.tensor(records["path"], dtype=torch.double)
         aperture = torch.tensor(records["opening"], dtype=torch.double)
         scene = torch.tensor(records["scene"], dtype=torch.double)
+        copies = int(records.get("copies_per_type", 1))
         env_hit = records["collision"].reshape(len(q), -1)
         sca_hit = records["self_collision"]
     n, o, groups = len(q), scene.shape[1], len(ARM_CONTACT_GROUPS)
