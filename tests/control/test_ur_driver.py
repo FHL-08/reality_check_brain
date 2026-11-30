@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import mujoco
+import numpy as np
+
+from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_TAU_MAX
+from brain.control.engine_limits import engine_limits
+from brain.control.mujoco_driver import MujocoURDriver
+from brain.control.plant_prediction import PlantPredictor
+from brain.control.rigid_dynamics import RigidToolInertia
+from brain.control.ur_servo import UR_SERVO_DT, ServoJ
+
+
+def test_servoj_speedj_and_latched_cell_stop():
+    servo = ServoJ.cell_model()
+    from rc_engine.embodiment import robot_spec
+
+    model = robot_spec().compile()
+    data = mujoco.MjData(model)
+    data.qpos[:6] = CELL_HOME_Q
+    driver = MujocoURDriver(model, data, {}, servo)
+    initial = driver.read()
+    target = initial.q + 0.003
+    expected_force = servo.stiffness * (target - initial.q - servo.lookahead_s * initial.q_dot)
+    actual = driver.servoj(target)
+    np.testing.assert_allclose(actual.tau, expected_force, atol=1e-11)
+    assert actual.timestamp == initial.timestamp + UR_SERVO_DT
+    np.testing.assert_array_equal(driver.reference, target)
+    assert driver.stop is None
+
+    rate = np.array([0.4, 0.2, -0.7, 0.1, 0.3, 0.2])
+    acceleration = 1.2
+    delta = rate - actual.q_dot
+    expected_change = delta * (UR_SERVO_DT * acceleration / np.max(np.abs(delta)))
+    driver.speedj(rate, acceleration)
+    np.testing.assert_allclose(driver.speed_reference, actual.q_dot + expected_change)
+    np.testing.assert_allclose(driver.reference, actual.q + servo.lookahead_s * driver.speed_reference)
+    assert driver.stop is None
+
+    data.qpos[driver.qadr[2]] = engine_limits().joint_max[2] + 0.001
+    data.qvel[:] = 0
+    driver.servoj(data.qpos[driver.qadr])
+    stop = driver.stop
+    assert stop is not None and stop.limit == "joint:J3"
+    held = driver.reference.copy()
+    actual = driver.servoj(CELL_HOME_Q)
+    np.testing.assert_array_equal(driver.reference, held)
+    assert driver.stop == stop
+    assert np.all(np.abs(actual.tau) <= UR12E_TAU_MAX)
+
+
+def test_servoj_plant_prediction_has_direct_target_and_covers_hold_tail():
+    servo = ServoJ.cell_model()
+    tool = RigidToolInertia()
+    predictor = PlantPredictor(engine_limits(), tool, servoj=servo)
+    reference = CELL_HOME_Q.copy()
+    q = reference.copy()
+    v = np.array([0.0, 0.07, 0.04, -0.02, 0.0, 0.0])
+    u = np.array([0.0, 0.2, -0.3, 0.15, 0.1, 0.1])
+    width = np.full(6, 0.5)
+    force = np.full(6, 0.05)
+    prediction = predictor.predict(q, v, reference, reference, width, force)
+    coefficients = np.r_[1, u]
+    target = reference + UR_SERVO_DT * u
+    np.testing.assert_allclose(prediction.actuator_target @ coefficients, [target, target], atol=1e-13)
+    for step in range(predictor.horizon * 4):
+        local = tool.local(q)
+        torque = servo.stiffness * (target - q - servo.lookahead_s * v)
+        mass = local.mass + UR_SERVO_DT * np.diag(servo.damping)
+        v += UR_SERVO_DT * np.linalg.solve(mass, torque - local.coriolis(v) + force)
+        q += UR_SERVO_DT * v
+        s = min(step, predictor.horizon)
+        for measured, output in ((q, prediction.position), (v, prediction.velocity), (torque, prediction.torque)):
+            assert np.all(np.abs(measured - output.affine[s] @ coefficients) <= output.box_error[s] + 1e-11)

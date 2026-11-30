@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -10,6 +10,7 @@ from brain.control.engine_limits import EngineLimits
 from brain.control.payload_bounds import PayloadBounds
 from brain.control.plant_servo import AffineServo
 from brain.control.rigid_dynamics import RigidToolInertia, christoffel
+from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 
 
 @dataclass(frozen=True)
@@ -32,18 +33,34 @@ class PlantPrediction:
 class PlantPredictor:
     """Enclose the next action followed by a constant actuator reference."""
 
-    def __init__(self, limits: EngineLimits, tool: RigidToolInertia) -> None:
-        from rc_engine.embodiment import ARM_KP, ARM_KV
-
-        self.limits = limits
+    def __init__(self, limits: EngineLimits, tool: RigidToolInertia, *, servoj: ServoJ | None = None) -> None:
+        self.servoj = servoj
         self.tool = tool
-        self.kp, self.kv = np.asarray(ARM_KP), np.asarray(ARM_KV)
-        self.substeps = round(limits.dt / limits.physics_dt)
-        self.alpha = limits.physics_dt / limits.servo_lookahead_s
-        decay = np.log1p(-self.alpha)
-        # Sample until the filter leaves no more than one substep of its
-        # initial error, then use the infinite-tail enclosure.
-        self.horizon = max(self.substeps, int(np.ceil(np.log(self.alpha) / decay)))
+        if servoj is None:
+            from rc_engine.embodiment import ARM_KP, ARM_KV
+
+            self.limits = limits
+            self.kp, self.kv = np.asarray(ARM_KP), np.asarray(ARM_KV)
+            self.substeps = round(limits.dt / limits.physics_dt)
+            self.alpha = limits.physics_dt / limits.servo_lookahead_s
+            decay = np.log1p(-self.alpha)
+            # Sample until the filter leaves no more than one substep of
+            # its initial error, then use the infinite-tail enclosure.
+            self.horizon = max(self.substeps, int(np.ceil(np.log(self.alpha) / decay)))
+        else:
+            from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
+
+            self.limits = replace(
+                limits, dt=UR_SERVO_DT, physics_dt=UR_SERVO_DT,
+                joint_step_cap=float(UR12E_Q_DOT_MAX.max() * UR_SERVO_DT),
+                servo_lookahead_s=servoj.lookahead_s, servo_lead_s=np.zeros(6),
+            )
+            self.kp, self.kv = servoj.stiffness, servoj.damping
+            self.substeps, self.alpha = 1, 1.0
+            self.horizon = int(np.ceil(servoj.lookahead_s / UR_SERVO_DT))
+            # This only chooses where to split the prefix and tail
+            # calculations. The Lyapunov metric proves the tail.
+            decay = -UR_SERVO_DT / servoj.lookahead_s
         self.prefix_steps = int(np.ceil(np.log(np.sqrt(np.finfo(float).eps)) / decay))
 
     def predict(
@@ -57,7 +74,10 @@ class PlantPredictor:
         payload: PayloadBounds | None = None,
     ) -> PlantPrediction:
         local = self.tool.local(q)
-        servo = AffineServo(local.mass, self.kp, self.kv, self.limits.physics_dt, self.alpha)
+        servo = AffineServo(
+            local.mass, self.kp, self.kv, self.limits.physics_dt, self.alpha,
+            velocity_feedforward=self.servoj is None,
+        )
         path = servo.predict(
             q, velocity, filtered, reference, np.zeros(6), self.substeps, self.horizon,
             coriolis=christoffel(local.gradient),
@@ -115,6 +135,7 @@ class PlantPredictor:
             torque_error(difference_tail) + self.kp * difference_tail[12:],
         )
         actuator_targets = path.target[:self.substeps].copy()
-        actuator_targets[:, :, 1:] += np.diag(self.kv / self.kp)
+        if self.servoj is None:
+            actuator_targets[:, :, 1:] += np.diag(self.kv / self.kp)
         actuator_targets = np.concatenate((actuator_targets, path.reference[None]))
         return PlantPrediction(position, velocity_output, effort, actuator_targets, action_width)

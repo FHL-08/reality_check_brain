@@ -23,11 +23,15 @@ class ServoPath:
 class AffineServo:
     """Frozen inertia, frozen bias, exact target filter, and unclipped PD."""
 
-    def __init__(self, mass: np.ndarray, kp: np.ndarray, kv: np.ndarray, dt: float, alpha: float) -> None:
+    def __init__(
+        self, mass: np.ndarray, kp: np.ndarray, kv: np.ndarray, dt: float, alpha: float,
+        *, velocity_feedforward: bool = True,
+    ) -> None:
         self.dt = dt
         self.alpha = alpha
         self.kp = kp
         self.kv = kv
+        self.velocity_feedforward = velocity_feedforward
         self.gain = dt**2 * np.linalg.solve(mass + dt * np.diag(kv), np.eye(6))
         # Use displacement per physics step as the velocity coordinate.
         # This gives all state coordinates the same units.
@@ -62,7 +66,8 @@ class AffineServo:
         command_force = self.force_input @ (self.kv[:, None] * rate)
         positions, velocities, torques, targets = [], [], [], []
         for index in range(horizon):
-            feedforward = rate if index < substeps else np.zeros_like(rate)
+            driven = self.velocity_feedforward and index < substeps
+            feedforward = rate if driven else np.zeros_like(rate)
             current = state + shift
             next_f = (1 - self.alpha) * current[12:] + self.alpha * target
             torques.append(
@@ -73,7 +78,7 @@ class AffineServo:
             if coriolis is not None:
                 velocity = current[6:12, 0] / self.dt
                 state[:, 0] -= self.force_input @ np.einsum("ijk,j,k->i", coriolis, velocity, velocity)
-            if index < substeps:
+            if driven:
                 state += command_force
             current = state + shift
             positions.append(current[:6])

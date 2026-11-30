@@ -15,15 +15,16 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from eval_control_dynamic import ServoBrakeReplay, arm_contact_group
+from eval_control_dynamic import ServoBrakeReplay, ServoJBrakeReplay, arm_contact_group
 
 from brain.control.braking import brake
 from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
+from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, ServoJ
 
 
-def label_scene_block(block, *, hard_boundaries=False):
+def label_scene_block(block, *, hard_boundaries=False, servoj=False):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     from rc_engine import cell
     from rc_engine.embodiment import (
@@ -102,7 +103,7 @@ def label_scene_block(block, *, hard_boundaries=False):
     grip_act = model.actuator(GRIPPER_ACTUATOR).id
     grip_open, grip_closed = model.actuator_ctrlrange[grip_act]
     data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
-    replay = ServoBrakeReplay(model, limits)
+    replay = ServoJBrakeReplay(model, ServoJ.cell_model()) if servoj else ServoBrakeReplay(model, limits)
     for _ in range(replay.settle_ticks * replay.substeps if dynamic else 40):
         mujoco.mj_step(model, data)
     body_id = [model.body(name).id for name in ("table", FIXTURE_BODY, *(part.body for part in parts))]
@@ -329,7 +330,7 @@ def label_scene_block(block, *, hard_boundaries=False):
                     self_depth[i] = max(self_depth[i], -c.dist)
 
     slew = limits.dt * UR12E_Q_DDOT_MAX
-    substeps = round(limits.dt / PHYSICS_DT)
+    substeps = replay.substeps
     braking_ticks = 0 if hold_reference else int(np.ceil(limits.joint_step_cap / limits.dt / slew.min()))
     horizon = (braking_ticks + replay.settle_ticks) * substeps + 1
     if dynamic:
@@ -373,7 +374,10 @@ def label_scene_block(block, *, hard_boundaries=False):
                 sample += 1
                 label_contacts(i)
 
-            replay.replay(data, angles, angles, np.zeros_like(rate) if hold_reference else rate, slew, observe)
+            if servoj:
+                replay.replay(data, angles, observe)
+            else:
+                replay.replay(data, angles, angles, np.zeros_like(rate) if hold_reference else rate, slew, observe)
             paths[i, sample:] = paths[i, sample - 1]
             openings[i, sample:] = openings[i, sample - 1]
             if held:
@@ -420,12 +424,15 @@ def main() -> None:
     parser.add_argument("--active-model", type=Path)
     parser.add_argument("--dynamic", action="store_true", help="Label the actual filter and PD brake replay")
     parser.add_argument("--hold-reference", action="store_true", help="Label braking with a constant reference")
+    parser.add_argument("--servoj", action="store_true", help="Label the 500 Hz servoJ hold")
     parser.add_argument("--closure", type=float, default=0, help="Initial settled closure fraction in dynamic labels")
     parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
     parser.add_argument("--copies-per-type", type=int, default=1)
     parser.add_argument("--held-part", action="store_true", help="Rigidly attach a catalogue part at the hand")
     parser.add_argument("--hard-boundaries", action="store_true", help="Sample around real contact surfaces")
     args = parser.parse_args()
+    if args.servoj and not (args.hold_reference and args.dynamic):
+        parser.error("--servoj requires --dynamic and --hold-reference")
     if (args.hold_reference or args.held_part or args.hard_boundaries) and not args.dynamic:
         parser.error("--hold-reference, --held-part and --hard-boundaries require --dynamic")
     if args.held_part and args.hard_boundaries:
@@ -450,7 +457,7 @@ def main() -> None:
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         from functools import partial
 
-        for block in pool.map(partial(label_scene_block, hard_boundaries=args.hard_boundaries), specs):
+        for block in pool.map(partial(label_scene_block, hard_boundaries=args.hard_boundaries, servoj=args.servoj), specs):
             records.append(block)
             if len(records) % 16 == 0:
                 print(f"{len(records)}/{len(specs)} scene blocks", file=sys.stderr, flush=True)
@@ -461,7 +468,7 @@ def main() -> None:
         seed=args.seed,
         pack=(args.pack_dir / "PUBLISHED_FROM").read_text().strip(),
         label_source="dynamic" if args.dynamic else "kinematic",
-        brake_policy="hold-reference" if args.hold_reference else "slew",
+        brake_policy=SERVOJ_BRAKE_POLICY if args.servoj else ("hold-reference" if args.hold_reference else "slew"),
         closure=args.closure,
         kit_rank=args.kit_rank,
         copies_per_type=args.copies_per_type,

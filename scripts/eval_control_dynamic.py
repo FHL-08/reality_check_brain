@@ -12,6 +12,7 @@ from brain.control.braking import brake
 from brain.control.engine_limits import EngineLimits
 from brain.control.env_viability import ARM_CONTACT_GROUPS, ContactPair
 from brain.control.servo_filter import filtered_substeps
+from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 
 # Both learned models use logit units. This band is five probability points
 # around the nominal decision midpoint; it changes reporting only.
@@ -89,13 +90,36 @@ class ServoBrakeReplay:
         observe(data, data.qpos, True)
 
 
+class ServoJBrakeReplay:
+    """Sample the 2 ms powered hold before applying any cabinet trip."""
+
+    substeps = 1
+
+    def __init__(self, model, servo: ServoJ) -> None:
+        self.model = model
+        servo.configure_actuators(model, np.arange(6))
+        # Use a lookahead-scaled observation window. The label observes the
+        # entire prefix and the terminal sample. The predictor's invariant
+        # tail supplies a separate infinite-horizon enclosure.
+        self.settle_ticks = int(np.ceil(-servo.lookahead_s * np.log(np.sqrt(np.finfo(float).eps)) / UR_SERVO_DT))
+
+    def replay(self, data, reference, observe):
+        data.ctrl[:6] = reference
+        for _ in range(self.settle_ticks):
+            position_before_step = data.qpos.copy()
+            mujoco.mj_step(self.model, data)
+            observe(data, position_before_step, False)
+        mujoco.mj_forward(self.model, data)
+        observe(data, data.qpos, True)
+
+
 class DynamicBrakeAudit:
     """Replay the actual motor update in a snapshot, including filter coasting."""
 
-    def __init__(self, env, limits: EngineLimits) -> None:
+    def __init__(self, env, limits: EngineLimits, *, servoj: ServoJ | None = None) -> None:
         self.env = env
         self.data = mujoco.MjData(env.model)
-        self.replay = ServoBrakeReplay(env.model, limits)
+        self.replay = ServoBrakeReplay(env.model, limits) if servoj is None else ServoJBrakeReplay(env.model, servoj)
         object_ids = {env.model.body("fixture").id: "fixture"}
         object_ids.update({int(body): name for name, body in env.part_body.items()})
         self.objects = [object_ids.get(body) for body in env.model.geom_bodyid]
@@ -148,7 +172,10 @@ class DynamicBrakeAudit:
                     stop = hit[0]
                 samples.fill(0)
 
-        self.replay.replay(data, env.target, env.q_cmd, rate, slew, observe)
+        if isinstance(self.replay, ServoJBrakeReplay):
+            self.replay.replay(data, env.target, observe)
+        else:
+            self.replay.replay(data, env.target, env.q_cmd, rate, slew, observe)
         path = np.asarray(path)
         return DynamicBrakeLabel(
             sca_contact, env_contact, tool_contact, stop, peak, frozenset(pairs),

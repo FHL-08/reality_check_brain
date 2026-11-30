@@ -238,23 +238,26 @@ def main():
     limits = engine_limits()
     from rc_engine.embodiment import PHYSICS_DT
 
-    substeps = round(limits.dt / PHYSICS_DT)
+    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, UR_SERVO_DT
+
+    dt = UR_SERVO_DT if brake_policy == SERVOJ_BRAKE_POLICY else limits.dt
+    substeps = 1 if brake_policy == SERVOJ_BRAKE_POLICY else round(limits.dt / PHYSICS_DT)
     if args.existing_model:
         weights = torch.load(args.existing_model, weights_only=True, map_location=args.device)
         model.load_state_dict(weights["state"])
     else:
         train(
-            model, train_data, limits.dt, substeps, args.epochs, args.batch, args.seed,
+            model, train_data, dt, substeps, args.epochs, args.batch, args.seed,
             role_balanced=args.role_balanced,
         )
-    evaluated = [measure(model, population, limits.dt, substeps, args.batch) for population in val]
+    evaluated = [measure(model, population, dt, substeps, args.batch) for population in val]
     scores, collision = evaluated[0]
     split = args.calibration
     if args.calibrate:
         calibration = load_data(args.calibrate, args.device, self_collision=args.self_collision)
         if dynamic != (calibration.plant_path is not None):
             cli.error("training and calibration must use the same trajectory label source")
-        a, b = measure(model, calibration, limits.dt, substeps, args.batch)
+        a, b = measure(model, calibration, dt, substeps, args.batch)
         calibration_events = a[b]
         calibration_count = len(a)
         split = 0
@@ -300,8 +303,8 @@ def main():
             "state": model.cpu().state_dict(),
             "threshold": threshold,
             "report": report,
-            "dt": limits.dt,
-            "acceleration": UR12E_Q_DDOT_MAX.tolist(),
+            "dt": dt,
+            "acceleration": None if brake_policy == SERVOJ_BRAKE_POLICY else UR12E_Q_DDOT_MAX.tolist(),
             "training_support": support or None,
             "brake_policy": brake_policy,
             "aperture_units": aperture_units,

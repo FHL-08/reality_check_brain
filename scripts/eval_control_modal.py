@@ -48,13 +48,14 @@ volume = modal.Volume.from_name("track-b-dynamic-labels", create_if_missing=True
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
 def label_shard(
     run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
-    copies: int, held: bool, hard_boundaries: bool,
+    copies: int, held: bool, hard_boundaries: bool, servoj: bool,
 ):
     import mujoco
     import numpy as np
     from eval_control_env_labels import label_scene_block
 
     from brain.control.engine_limits import engine_limits
+    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
     engine_limits()
     # KIT has 3 bolt, 6 nut and 4 washer sizes. Cycling through the largest
@@ -65,7 +66,7 @@ def label_shard(
     rank = index % ranks
     result = label_scene_block(
         (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
-        hard_boundaries=hard_boundaries,
+        hard_boundaries=hard_boundaries, servoj=servoj,
     )
     target = DATA / run / population / f"{index:06d}.npz"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -81,7 +82,7 @@ def label_shard(
         copies_per_type=copies,
         held_part=held,
         sampling="contact-boundary" if hard_boundaries else "random",
-        brake_policy="hold-reference",
+        brake_policy=SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
         label_source="dynamic",
     )
     environment = result["collision"].any(axis=(1, 2))
@@ -98,6 +99,7 @@ def label_shard(
 def main(
     run: str, samples_per_population: int = 300_000, seed: int = 419751,
     shard_size: int = 256, copies: int = 1, held_part: bool = False, hard_boundaries: bool = False,
+    servoj: bool = False,
 ):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
@@ -109,7 +111,7 @@ def main(
     work = [
         (
             run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop,
-            pack_sha, copies, held_part, hard_boundaries,
+            pack_sha, copies, held_part, hard_boundaries, servoj,
         )
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)
@@ -125,6 +127,7 @@ def main(
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
 def score_shard(
     run: str, population: str, index: int, thresholds: dict | None, expected_pack: str | None = None,
+    protocol: str = "hold-reference",
 ):
     import numpy as np
     import torch
@@ -140,7 +143,7 @@ def score_shard(
             (expected_pack is not None and str(records["pack"]) != expected_pack)
             or str(records["mujoco"]) != "4.0.1"
             or str(records["label_source"]) != "dynamic"
-            or str(records["brake_policy"]) != "hold-reference"
+            or str(records["brake_policy"]) != protocol
             or float(records["closure"]) != POPULATIONS[population]
             or int(records["shard"]) != index
             or str(records.get("sampling", "random")) != "random"
@@ -165,6 +168,8 @@ def score_shard(
 
     def model_scores(kind):
         weights = torch.load(f"/opt/track-b/{kind}.pt", map_location="cpu", weights_only=True)
+        if weights.get("brake_policy") != protocol:
+            raise ValueError(f"{kind} weights were fitted for a different brake protocol")
         state = {key: value.double() for key, value in weights["state"].items()}
         first = state["first.weight"]
         context_enabled = kind == "env"
@@ -295,12 +300,14 @@ def score(
     shard_size: int = 256,
     repeated_holdout_run: str = "",
     repeated_per_population: int = 3000,
+    servoj: bool = False,
 ):
     import numpy as np
     from scipy.optimize import brentq
     from scipy.special import rel_entr
 
     from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
+    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
     if calibration_run in (holdout_run, repeated_holdout_run):
         raise ValueError("calibration and holdout runs must be independent")
@@ -311,12 +318,13 @@ def score(
         with open(os.environ[f"TRACK_B_{kind.upper()}_MODEL"], "rb") as model:
             model_hashes[kind] = file_digest(model, "sha256").hexdigest()
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
+    protocol = SERVOJ_BRAKE_POLICY if servoj else "hold-reference"
     run_seeds = {}
 
     def observations(run, per_population, copies, thresholds):
         shards = (per_population + shard_size - 1) // shard_size
         work = [
-            (run, pop, index, thresholds, pack)
+            (run, pop, index, thresholds, pack, protocol)
             for index in range(shards)
             for pop in POPULATIONS
         ]
@@ -415,7 +423,7 @@ def score(
         return {"holdout": observed, "populations": populations}
 
     report = {
-        "pack": pack, "model_sha256": model_hashes, "seeds": run_seeds,
+        "pack": pack, "brake_policy": protocol, "model_sha256": model_hashes, "seeds": run_seeds,
         "calibration": calib, "thresholds": cuts,
         **measure(holdout_run, holdout_per_population, 1),
     }

@@ -141,11 +141,14 @@ def main():
     ap.add_argument("--brake-records", type=Path, help="Store aligned plant paths and pair labels in an NPZ")
     ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
     ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
+    ap.add_argument("--servoj", action="store_true", help="Exercise the plant program with the 2 ms servoJ model")
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
     ap.add_argument("--moving-kick-mps", type=float, help="Override the friction-based moving-part stress kick")
     args = ap.parse_args()
+    if args.servoj and not args.plant_program:
+        ap.error("--servoj requires --plant-program")
     audit_braking = args.audit_braking or args.audit_plant or args.brake_records is not None
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
@@ -204,10 +207,12 @@ def main():
                     else:
                         self.contacts.add("part")
 
-    limits = engine_limits()
+    cell_limits = engine_limits()
+    limits = cell_limits
     rng = np.random.default_rng(seeds[0])
     kin = UR12eDQKinematics.official_cell()
     env = MeasuredCell(args.task)
+    driver = None
     try:
         env.tool_geom = np.array([
             env.model.body(body).name.startswith("gripper/") for body in env.model.geom_bodyid
@@ -219,15 +224,22 @@ def main():
         env.render = False
         if args.plant_program:
             from eval_control_plant import PlantRateExperiment
+            from brain.control.mujoco_driver import MujocoURDriver
+            from brain.control.ur_servo import ServoJ
 
-            controller = PlantRateExperiment(kin)
+            servoj = ServoJ.cell_model() if args.servoj else None
+            controller = PlantRateExperiment(kin, servoj=servoj)
+            limits = controller.limits
         else:
+            servoj = None
             controller = VPPController(kinematics=kin)
         if args.audit_plant:
             from brain.control.plant_prediction import PlantPredictor
             from brain.control.rigid_dynamics import RigidToolInertia
 
-            plant = PlantPredictor(limits, RigidToolInertia())
+            plant = PlantPredictor(cell_limits, RigidToolInertia(), servoj=servoj)
+        report["control_period_s"] = limits.dt
+        report["servo"] = "servoj-2ms" if args.servoj else "a4979fc"
         metrics = {}
         records = []
         for profile in profiles:
@@ -236,6 +248,9 @@ def main():
                 for group, index, goal, amplitude in goals(kin, ROOT, rng, args.reaches):
                     if selected is not None and group not in selected:
                         continue
+                    if driver is not None:
+                        driver.close()
+                        driver = None
                     obs = env.reset(seed, {"profile": profile})
                     env.tool_geom = np.array([
                         env.model.body(body).name.startswith("gripper/") for body in env.model.geom_bodyid
@@ -250,6 +265,8 @@ def main():
                         env.target = env.q_cmd = initial.copy()
                         mujoco.mj_forward(env.model, env.data)
                         obs = env._obs()
+                    if servoj is not None:
+                        driver = MujocoURDriver(env.model, env.data, env.part_body, servoj)
                     moving_name = None
                     moving_displacement = 0.0
                     kick = 0.0
@@ -266,7 +283,7 @@ def main():
                     controller.reset(initial)
                     estimator = SceneObservation(rng, env)
                     if moving_name is not None:
-                        estimator.admit_sliding_part(env, moving_name, limits.dt)
+                        estimator.admit_sliding_part(env, moving_name, cell_limits.dt)
                     if profile != "nominal" and group == "fixture":
                         pose = env.fixture_pose
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
@@ -279,7 +296,7 @@ def main():
                     audit_peak_excess = 0.0
                     brake_joint_excess = np.zeros(6)
                     reference_stop_labels = Counter()
-                    audit = DynamicBrakeAudit(env, limits) if audit_braking else None
+                    audit = DynamicBrakeAudit(env, limits, servoj=servoj) if audit_braking else None
                     env.flange_speed = 0.0
                     env.torque_peak_ratio = 0.0
                     env.torque_saturations = 0
@@ -355,13 +372,26 @@ def main():
                         solver_ms.append(cmd.safety.qp_ms)
                         env.contacts = set()
                         sample_count = env.box_samples
-                        outcome = env.step(JointDelta(tuple(limits.dt * cmd.q_dot_cmd), 1 - cmd.gripper_norm))
+                        if driver is None:
+                            outcome = env.step(JointDelta(tuple(limits.dt * cmd.q_dot_cmd), 1 - cmd.gripper_norm))
+                            obs = outcome.obs
+                            counts.update(outcome.limits["speed_scaled"])
+                            stop = outcome.limits.get("protective_stop")
+                            expected_samples = SUBSTEPS
+                        else:
+                            driver.servoj(cmd.q_cmd, gripper_closure=cmd.gripper_norm)
+                            env.target = env.q_cmd = driver.reference.copy() if driver.stop is None else cmd.q_cmd.copy()
+                            env._check_box(env.data)
+                            obs = env._obs()
+                            stop = None if driver.stop is None else {
+                                "limit": driver.stop.limit, "value": driver.stop.value, "time_s": driver.stop.time_s,
+                            }
+                            expected_samples = 1
                         samples = env.box_samples - sample_count
-                        if samples < SUBSTEPS:
+                        if samples < expected_samples:
                             raise RuntimeError(
-                                f"SafetyBox called {samples} times in a {SUBSTEPS}-substep tick"
+                                f"SafetyBox called {samples} times in a {expected_samples}-substep tick"
                             )
-                        obs = outcome.obs
                         if moving_name is not None:
                             pos = env.part_pose(moving_name)[0]
                             moving_displacement = max(moving_displacement, float(np.linalg.norm(pos - start_part)))
@@ -379,7 +409,6 @@ def main():
                         servo_velocity_error = max(
                             servo_velocity_error, float(np.max(np.abs(cmd.servo.tracking_error_rate)))
                         )
-                        counts.update(outcome.limits["speed_scaled"])
                         counts.update("contact_" + label for label in env.contacts)
                         counts["joint_command"] += int(
                             np.any(cmd.q_cmd < kin.q_min) or np.any(cmd.q_cmd > kin.q_max)
@@ -394,7 +423,6 @@ def main():
                         counts["qp_residual"] += int(
                             cmd.max_constraint_residual > np.sqrt(np.finfo(float).eps)
                         )
-                        stop = outcome.limits.get("protective_stop")
                         if stop:
                             break
 
@@ -491,6 +519,8 @@ def main():
             report[key] = percentiles(values) if values else None
         print(json.dumps(report, indent=2))
     finally:
+        if driver is not None:
+            driver.close()
         env.close()
 
 

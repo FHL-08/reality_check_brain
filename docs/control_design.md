@@ -567,3 +567,59 @@ uv run --locked --extra modal --extra policy modal run --detach scripts/eval_con
   --holdout-run hold-reference-v2 --repeated-holdout-run repeated-parts-hold-v1 \
   --output /tmp/control_R3_hold_v2_scores.json
 ```
+
+## 500 Hz servo model
+
+The independent MuJoCo driver uses the a4979fc robot and cell
+geometry and integrates once per 2 ms command. The URScript manual
+specifies a 2 ms servoJ command, a gain range of 100 to 2,000, and
+lookahead of 0.03 to 0.2 s. The defaults are 300 and 0.1 s. The manual
+describes lookahead as projecting measured position with measured
+velocity. The current UR12e specifications give 120°/s for J1 and J2
+and 180°/s for the other joints. The joint effort limits are taken from
+the official UR model. UR's published joint-limit configuration leaves
+maximum joint acceleration unspecified. For speedJ, the URScript
+argument supplies the requested leading-axis acceleration.
+[servoJ manual](https://www.universal-robots.com/manuals/EN/HTML/SW5_20/Content/prod-scriptmanual/G5/servoj_qavt0-008lookahead_time.htm)
+[speedJ manual](https://www.universal-robots.com/manuals/EN/HTML/SW5_20/Content/prod-scriptmanual/G5/speedj_qdat.htm)
+[UR12e specifications](https://www.universal-robots.com/manuals/EN/HTML/SW10_15/Content/prod-usr-man/complianceUR12e/H_g5_sections/appendix_g5/tech_spec_UR12e.htm)
+[UR joint limits for ROS](https://github.com/UniversalRobots/Universal_Robots_ROS2_Description/blob/rolling/config/ur12e/joint_limits.yaml)
+
+The simulated torque request is (K(r-q-Lv)), with (L) the lookahead
+in seconds. The simulator uses the a4979fc actuator stiffness as a
+prior at gain 300 and scales it linearly with the gain. The stiffness,
+the gain-to-torque mapping, any delay inside the cabinet and the
+protective-stop transient have no hardware identification data in
+this worktree. The driver writes the position reference directly. The
+lookahead contributes the damping (D=LK). The native MuJoCo
+transmissions enforce the joint torque limits. The speedJ simulation
+moves its velocity reference toward the requested velocity by at most
+(h a) on the leading axis while keeping the direction of the
+difference. It uses the same damping to track that velocity reference.
+
+The simulated cabinet latches the first measured violation. It checks
+the a4979fc SafetyBox, J1 and J3 ranges and the 0.6 m/s flange limit
+at each integrated sample. It also monitors encoder joint speeds and
+the cell's force, momentum and mechanical power limits. Once latched,
+the driver retains a powered hold at the measured pose for the rest
+of the episode. The cabinet's firmware trips and stopping distances
+still need identification from the real robot.
+[UR e-Series service manual](https://www.universal-robots.com/manuals/EN/PDF/Shared/service-manual_e-series/e-Series_Service_Manual_en.pdf#page=123)
+
+For servoJ, the plant predictor reconstructs (r) from the last
+transmitted target and uses the measured (q,v). It has no target
+filter state independent of (r). At the proposed command (u) it
+holds (r+hu), where (h=2) ms. With local frozen mass (M_0),
+implicitfast integrates
+
+[
+v^+ = (M_0+hD)^{-1} [M_0v+hK(r+hu-q)-hC_0],qquad q^+=q+hv^+.
+]
+
+The response is affine in (u). The same local inertia gradient,
+Coriolis and external-load comparisons bound its finite prefix and
+infinite hold tail. The unit tests exercise the torque projection,
+speedJ acceleration, J3 latching, and predicted plant state and effort
+for a nonlinear 2 ms hold. The servoJ profile is a simulation model.
+The 500 Hz controller and model calibration are separate acceptance
+checks.

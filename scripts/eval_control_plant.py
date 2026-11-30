@@ -9,6 +9,7 @@ import clarabel
 import numpy as np
 from scipy import sparse
 
+from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
 from brain.control.payload_bounds import rigid_payload_bounds
 from brain.control.plant_barrier import plant_rows
 from brain.control.plant_prediction import PlantPredictor
@@ -28,9 +29,12 @@ from brain.types import SafetyStatus
 class PlantRateExperiment(VPPController):
     """Offline experiment with a stated test disturbance, separate from deployment."""
 
-    def __init__(self, kinematics) -> None:
+    def __init__(self, kinematics, *, servoj=None) -> None:
         super().__init__(kinematics=kinematics)
-        self.predictor = PlantPredictor(self.limits, RigidToolInertia())
+        self.predictor = PlantPredictor(self.limits, RigidToolInertia(), servoj=servoj)
+        if servoj is not None:
+            self.limits = self.predictor.limits
+            self.rate_cap = UR12E_Q_DOT_MAX
         # Exercise the tube against a force budget equal to the gravitational
         # load of any catalogue part at the grasp site. The live replay must
         # check whether it covers this full plant. It is a test premise.
@@ -103,7 +107,10 @@ class PlantRateExperiment(VPPController):
         u, fraction = variables[:6], variables[6]
         q_cmd = reference + dt * u
         decel = (u - self._previous_rate) / dt
-        f, v = filtered_substeps(filtered, q_cmd, self.limits)
+        if self.predictor.servoj is None:
+            f, v = filtered_substeps(filtered, q_cmd, self.limits)
+        else:
+            f, v = q_cmd[None], u[None]
         self._q_ref, self._previous_rate = q_cmd.copy(), u.copy()
         self._filtered_target, self._filtered_rate = f[-1].copy(), v[-1].copy()
         self._certificate = program.continuation(variables, self.predictor.substeps)
