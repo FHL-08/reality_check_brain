@@ -34,12 +34,9 @@ from brain.control.precision_seating import (
 )
 
 _VIABILITY_EXPORTS = {
-    "DEFAULT_SCA_MODEL_PATH",
     "DEFAULT_SDF_MODEL_PATH",
     "JointViabilityModel",
     "LinkBernsteinSDF",
-    "SelfCollisionViabilityModel",
-    "SelfCollisionViabilityNet",
     "WholeBodyBernsteinSDF",
 }
 
@@ -67,7 +64,6 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "COLLISION_LINK_NAMES",
-    "DEFAULT_SCA_MODEL_PATH",
     "DEFAULT_SDF_MODEL_PATH",
     "UR12E_BASE_POS",
     "UR12E_Q_DDOT_MAX",
@@ -84,8 +80,6 @@ __all__ = [
     "PrecisionSeatingController",
     "SeatingOutput",
     "SeatingTelemetry",
-    "SelfCollisionViabilityModel",
-    "SelfCollisionViabilityNet",
     "UR12eDQKinematics",
     "VPPCommand",
     "VPPController",

@@ -187,3 +187,84 @@ fails its own QP test. Generate calibration and holdout inputs with
 with `eval_control_train_envelope.py`. SCA training/calibration/holdout seeds
 were 4137/8203/34059. Environment initial training, active training,
 calibration and holdout seeds were 41/6513/31719/27183.
+
+## Round 3 checkpoint
+
+The environment QP now guards one posterior feature support over the admitted
+episode. Recentring a fresh uncertainty set on each estimate can invalidate
+the previously certified braking suffix. Each new estimate is checked against
+the admitted support, with correspondence by object ID. An estimate outside
+the support is inadmissible. The controller continues to test every
+nonexempt pair.
+
+For independent Gaussian posterior draws, the whitened sum and difference
+each use a chi-square tail of 0.00005. This gives k = 5.42676 in six
+dimensions and a union-bound failure probability of 0.0001 per comparison.
+For a linear hidden pose feature with tangent derivative J and covariance
+Σ, its linear deviation is bounded by sqrt(2) k sqrt(J Σ Jᵀ). The relative
+rotation remainder follows the matrix exponential difference integral and
+is bounded in operator norm by (norm(a) + norm(b)) norm(a − b) / 2. Shifting
+each hidden activation in the adverse direction gives a lower envelope by
+monotonicity of tanh. The QP's existing joint-space Hessian bound applies to
+that shifted network. Independent audits observed 0 escapes in 300,000
+diagonal-covariance Gaussian pairs and 0 in 300,000 full-covariance pairs.
+Each one-sided 95% upper bound was 9.99e-6. The probabilistic derivation
+covers stationary Gaussian draws. Physical motion must remain within the
+admitted feature support.
+
+On the review's 24-episode matrix, the previous implementation rejected
+8 episodes under per-tick resampling. The new evaluator resamples every tick
+and completed all 1,440 ticks, with 0 kernel errors and 0 live protective
+stops. The peak measured flange speed was 0.544 m/s. It also verified both
+the applied reference and the reconstructed low-pass filter against the
+engine, with zero reported filter error. The largest observed encoder-to-
+filter position and rate errors were 0.01643 rad and 0.3101 rad/s.
+
+Independent dynamic probes cloned actual closed-loop MuJoCo state and
+executed the same discrete brake law, servo filter, force-limited PD and
+physics substep updates to settlement. An audit score was considered near
+threshold in the interval [0, logit(0.55)]. Samples within one episode
+remain correlated. The counts below are empirical rates, with no independent
+binomial interpretation. The archived weights still use kinematic labels
+and were trained open. The partially closed and closed runs are stress
+probes outside that calibration. Contacts internal to the gripper are
+counted separately from arm self-contact.
+
+| Requested closure | Snapshots | Near-threshold environment false viable | Near-threshold SCA false viable | Dynamic stops |
+|---|---:|---:|---:|---:|
+| Open | 360 | 0/169 | No eligible snapshots | 2, both J3 |
+| Half | 600 | 0/173 | 0/170 | 0 |
+| Closed | 600 | 0/151 | 0/170 | 0 |
+
+Both J3 stops were on the brake continuation of admitted stretched-arm
+states. The live trajectories had zero stops. The two outcomes establish
+that the command-reference certificate does not certify the plant.
+For the real tracking error e = q − f, the forcing includes
+Kv(u − ḟ) − M f̈, the off-diagonal inertia terms if reduced to per-joint
+equations, saturation, and any contact or payload disturbance. A bound
+based on gravity and Coriolis alone is insufficient.
+
+The pair-calibration auditor reports per-role bounds on the archived open
+kinematic population. The maximum simultaneous 95% upper bound conditional
+on acceptance across the 25 roles was 4.67e-5. These recalibrated role
+thresholds are an offline result at this checkpoint. The deployed weights
+retain their previous threshold.
+
+The six new injected faults and four earlier ones each fail their focused
+test. With the locked policy and development extras, 36 tests in the
+affected collection scope collect with the optional legacy PyBullet suites
+skipped. Full repository collection still has unrelated legacy submission
+imports and undeclared CVXPY dependencies.
+
+```sh
+export RC_PACK_DIR=/path/to/reality-check-practice
+export MUJOCO_GL=egl OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+uv run --locked --extra policy --extra dev python -m pytest -q tests/control
+uv run --locked --extra policy --extra dev python scripts/eval_control_faults.py
+uv run --locked --extra policy python scripts/eval_control_posterior.py
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --seeds 23,29 --profiles nominal,public --groups reach,table,fixture,stretched-coherent,moving-part \
+  --reaches 2 --steps 60
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --seeds 631,937 --profiles public --groups fixture,moving-part,stretched-coherent --steps 60 --audit-braking
+```

@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-import pybullet as p
+import pytest
 
 from brain.perception import (
     CADMeshLibrary,
@@ -35,7 +35,15 @@ from brain.perception import (
 )
 from brain.types import PoseSE3
 from sim.config import GENERATED_DIR
-from sim.dashboard.local_studio import LocalPhysicsTwin
+
+
+
+@pytest.fixture
+def pybullet_proof():
+    p = pytest.importorskip("pybullet", reason="optional PyBullet perception scene")
+    from sim.dashboard.local_studio import LocalPhysicsTwin
+
+    return p, LocalPhysicsTwin
 
 
 def _rot_xyz(rx: float, ry: float, rz: float) -> np.ndarray:
@@ -138,7 +146,8 @@ def test_eye_to_hand_pnp_and_tsai_lenz_hand_eye(tmp_path: Path) -> None:
     assert loaded.detect_aruco_markers_if_allowed(dummy_img) == {}
 
 
-def test_pybullet_rgbd_backprojection_and_daniel_metric_grounding() -> None:
+def test_pybullet_rgbd_backprojection_and_daniel_metric_grounding(pybullet_proof) -> None:
+    p, LocalPhysicsTwin = pybullet_proof
     rig = MultiCameraRig.default_ur12e_rig(overhead_res=(640, 480), wrist_res=(320, 240), apriltags_allowed=False)
     twin = LocalPhysicsTwin()
     try:
@@ -191,8 +200,9 @@ def test_pybullet_rgbd_backprojection_and_daniel_metric_grounding() -> None:
         p.disconnect(twin.cid)
 
 
-def test_multicam_perception_accuracy_and_tag_free_mode() -> None:
+def test_multicam_perception_accuracy_and_tag_free_mode(pybullet_proof) -> None:
     """Measure real 3D OBB + FoundationPose/ICP 6D pose accuracy vs PyBullet GT with zero peeking."""
+    p, LocalPhysicsTwin = pybullet_proof
     rig = MultiCameraRig.default_ur12e_rig(overhead_res=(640, 480), wrist_res=(320, 240), apriltags_allowed=False)
     twin = LocalPhysicsTwin()
     try:
@@ -372,8 +382,9 @@ def test_foundation_pose_icp_on_close_range_bolt_and_symmetry() -> None:
         assert symmetric_rotation_error_deg(canon_c2.rot_matrix(), gt_pose.rot_matrix(), "C1") < 1e-4
 
 
-def test_temporal_velocity_tracking_and_fusion_speed_hz() -> None:
+def test_temporal_velocity_tracking_and_fusion_speed_hz(pybullet_proof) -> None:
     """Verify alpha-beta velocity tracking on a moving obstacle & real-time fusion Hz (>= 15 Hz)."""
+    p, LocalPhysicsTwin = pybullet_proof
     rig = MultiCameraRig.default_ur12e_rig(overhead_res=(320, 240), wrist_res=(320, 240), apriltags_allowed=False)
     perception = MultiCamPerception(rig=rig, use_wrist_icp=False)
 
@@ -422,12 +433,13 @@ def test_temporal_velocity_tracking_and_fusion_speed_hz() -> None:
             p.disconnect(twin.cid)
 
 
-def test_low_res_fastener_recall_and_arm_occlusion_recovery() -> None:
+def test_low_res_fastener_recall_and_arm_occlusion_recovery(pybullet_proof) -> None:
     """Regression test for @verifier findings:
     1. Small fasteners (bolts, nuts, washers) are reliably detected even at 320x240.
     2. With `hide_robot=False` at `ready_joints`, wrist RGB-D directly detects arm-occluded
        objects AND overhead arm-occlusion pauses track decay so previously seen objects persist!
     """
+    p, LocalPhysicsTwin = pybullet_proof
     rig = MultiCameraRig.default_ur12e_rig(overhead_res=(320, 240), wrist_res=(320, 240), apriltags_allowed=False)
     twin = LocalPhysicsTwin()
     try:
@@ -493,10 +505,11 @@ def test_low_res_fastener_recall_and_arm_occlusion_recovery() -> None:
         p.disconnect(twin.cid)
 
 
-def test_descending_gripper_never_self_detected_as_floating_obstacle() -> None:
+def test_descending_gripper_never_self_detected_as_floating_obstacle(pybullet_proof) -> None:
     """Regression test for @verifier #36: descending 2F-140 knuckles/fingers must NEVER
     be self-detected as floating mid-air objects or Obstacle3Ds in either overhead or wrist views.
     """
+    p, LocalPhysicsTwin = pybullet_proof
     rig = MultiCameraRig.default_ur12e_rig(overhead_res=(320, 240), wrist_res=(320, 240), apriltags_allowed=False)
     twin = LocalPhysicsTwin()
     try:
@@ -608,10 +621,11 @@ def test_fixture_slot_localization_precision_and_180deg_disambiguation() -> None
             assert max_slot_err_mm < 2.5, f"Max slot XY error too high: {max_slot_err_mm:.2f} mm"
 
 
-def test_full_domain_randomization_invariance() -> None:
+def test_full_domain_randomization_invariance(pybullet_proof) -> None:
     """Verify Round 2 perception robustness across randomized 3D-printed PLA colors, non-green mats,
     lighting shifts, rotated/shifted fixtures, AND perturbed overhead camera poses (±8 cm, ±6 deg).
     """
+    p, LocalPhysicsTwin = pybullet_proof
     import importlib.util
     import sys
 

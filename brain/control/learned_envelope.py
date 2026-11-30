@@ -49,13 +49,24 @@ class MarginEnvelope:
         self.out_abs = np.abs(net.last.weight.detach().numpy()[0])
 
     @torch.enable_grad()
-    def jets(self, q: np.ndarray, context: np.ndarray, q_width: np.ndarray) -> MarginJets:
+    def jets(
+        self,
+        q: np.ndarray,
+        context: np.ndarray,
+        q_width: np.ndarray,
+        context_radius: np.ndarray | None = None,
+    ) -> MarginJets:
         qt = torch.tensor(q, dtype=torch.float64, requires_grad=True)
         ct = torch.as_tensor(context, dtype=torch.float64)
-        values = self.net(qt, ct)
+        hidden = self.net.first(torch.cat((qt.sin(), qt.cos(), ct), dim=-1))
+        if context_radius is not None:
+            # The pose support bounds every hidden preactivation independently.
+            # Tanh is monotone, so this is a lower envelope of all supported scores.
+            sign = self.net.last.weight.detach().sign()[0]
+            hidden = hidden - sign * torch.as_tensor(context_radius, dtype=qt.dtype)
+        values = self.net.last(hidden.tanh()).squeeze(-1)
         (gradients,) = torch.autograd.grad(values.sum(), qt)
-        with torch.no_grad():
-            center = self.net.first(torch.cat((qt.sin(), qt.cos(), ct), dim=-1)).numpy()
+        center = hidden.detach().numpy()
         radius = q_width @ self.amplitude.T
         z_min, z_max = center - radius, center + radius
         closest = np.maximum.reduce((z_min, -z_max, np.zeros_like(center)))

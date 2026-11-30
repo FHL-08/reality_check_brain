@@ -8,11 +8,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import chi2
 
 from brain.control.braking import torch_braking_positions
 from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
 from brain.control.engine_limits import engine_limits
-from brain.control.learned_envelope import MarginJets, load_envelope
+from brain.control.learned_envelope import MarginEnvelope, MarginJets, load_envelope
 from brain.types import PoseSE3
 
 # Endpoint identifiers are shared by the planner and the scene model.
@@ -83,6 +84,82 @@ def scene_contexts(
     return pairs, np.asarray(rows, dtype=float).reshape(-1, len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + 30)
 
 
+# Tail probability for one comparison of two Gaussian posterior draws.
+# Whitened sum and difference each use half of the union-bound budget.
+POSTERIOR_TRANSITION_TAIL = 1e-4
+
+
+def posterior_radius(dimension: int) -> float:
+    return float(np.sqrt(chi2.isf(POSTERIOR_TRANSITION_TAIL / 2, dimension)))
+
+
+def _pose_radius(weights: np.ndarray, scene: ViabilityScene) -> np.ndarray:
+    """Enclose feature changes between two supported draws of an SE(3) estimate."""
+    radii = []
+    for obj in scene.objects:
+        cov = np.asarray(obj.pose_covariance)
+        R = obj.pose.rot_matrix()
+        rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
+        # w · (omega × r) = (r × w) · omega, for each encoded rotation column.
+        rotation_grad = np.cross(R[:, :2].T, rotation_weights).sum(axis=1)
+        grad = np.column_stack((weights[:, :3], rotation_grad))
+        k = posterior_radius(6)
+        linear = np.sqrt(2) * k * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", grad, cov, grad)))
+        angular_variance = max(0, np.linalg.eigvalsh(cov[3:, 3:])[-1])
+        # The matrix-exponential difference integral bounds the remainder by
+        # (||a|| + ||b||) ||a - b|| / 2. Express the two bounds using the
+        # whitened sum and difference of the posterior draws.
+        remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
+        radii.append(linear + remainder)
+    cov = np.asarray(scene.table.covariance)
+    table = (
+        np.sqrt(2)
+        * posterior_radius(4)
+        * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", weights[:, :4], cov, weights[:, :4])))
+    )
+    return np.vstack((table, *radii))
+
+
+class SceneSupportError(ValueError):
+    """An estimate has left the admitted scene support."""
+
+
+@dataclass(frozen=True)
+class _SceneSupport:
+    keys: tuple[ContactPair, ...]
+    context: np.ndarray
+    radii: np.ndarray
+    model: MarginEnvelope
+
+    @classmethod
+    def from_estimate(cls, model: MarginEnvelope, scene: ViabilityScene):
+        pairs, features = scene_contexts(scene, frozenset())
+        context_weights = model.net.first.weight.detach().numpy()[:, 12:]
+        pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
+        radii = _pose_radius(context_weights[:, pose_start : pose_start + 9], scene)
+        return cls(tuple(pairs), features, np.repeat(radii, len(ARM_CONTACT_GROUPS), axis=0), model)
+
+    def checked_context(self, scene: ViabilityScene, exemptions: AbstractSet[ContactPair]):
+        keys, context = scene_contexts(scene, frozenset())
+        # Match identities independently of estimator list order.
+        by_key = dict(zip(keys, context, strict=True))
+        if by_key.keys() != set(self.keys):
+            raise SceneSupportError("scene identifiers changed outside the admitted scene support")
+        current = np.stack([by_key[key] for key in self.keys])
+        chosen = np.array([pair not in exemptions for pair in self.keys])
+        # Object types and covariances are conditioning inputs of the learned
+        # model. Pose features alone are allowed to move inside this support.
+        pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
+        non_pose = np.r_[0:pose_start, pose_start + 9 : current.shape[1]]
+        if not np.array_equal(current[chosen][:, non_pose], self.context[chosen][:, non_pose]):
+            raise SceneSupportError("object type or covariance changed outside the admitted scene support")
+        weights = self.model.net.first.weight.detach().numpy()[:, 12:]
+        difference = np.abs((current[chosen] - self.context[chosen]) @ weights.T)
+        if np.any(difference > self.radii[chosen] + 32 * np.finfo(float).eps):
+            raise SceneSupportError("pose estimate left the admitted posterior feature support")
+        return self.context[chosen], self.radii[chosen]
+
+
 class EnvViability:
     """Learned pair margins evaluated along the controller's discrete braking path."""
 
@@ -95,6 +172,10 @@ class EnvViability:
         self.slew = self.limits.dt * UR12E_Q_DDOT_MAX
         self.ticks = int(np.ceil(self.limits.joint_step_cap / self.limits.dt / self.slew.min()))
         self.substeps = round(self.limits.dt / self.limits.physics_dt)
+        self.reset()
+
+    def reset(self) -> None:
+        self._support: _SceneSupport | None = None
 
     def forward(
         self,
@@ -132,8 +213,14 @@ class EnvViability:
         scene: ViabilityScene,
         allowed_contact_pairs: AbstractSet[ContactPair],
     ) -> MarginJets:
-        pairs, context = scene_contexts(scene, allowed_contact_pairs)
-        n = len(pairs)
+        # Keep a single uncertainty set for the admitted episode. Recentring
+        # a fresh k-sigma set at each measurement loses recursive feasibility.
+        if self._support is None:
+            self._support = _SceneSupport.from_estimate(self.envelope, scene)
+        context, radius = self._support.checked_context(scene, allowed_contact_pairs)
+        n = len(context)
         q = np.repeat(q, n, axis=0)
         width = np.repeat(q_width, n, axis=0)
-        return self.envelope.jets(q, np.tile(context, (len(q_width), 1)), width)
+        return self.envelope.jets(
+            q, np.tile(context, (len(q_width), 1)), width, np.tile(radius, (len(q_width), 1))
+        )

@@ -185,3 +185,65 @@ def test_differentiable_environment_scores_share_pair_schema(controller, scene):
     grads = torch.autograd.grad(score, (q, v))
     assert score.item() == 1.0
     assert all(grad.shape == (6,) for grad in grads)
+
+
+def test_negative_braking_witness_rejected_before_solving(controller, scene, monkeypatch):
+    import clarabel
+
+    from brain.control.vpp_controller import CommandKernelError
+
+    def unexpected_solve(*_args, **_kwargs):
+        pytest.fail("an uncertified braking witness reached the solver")
+
+    controller.sca.threshold = 1.5
+    monkeypatch.setattr(clarabel, "DefaultSolver", unexpected_solve)
+    with pytest.raises(CommandKernelError, match="outside certified command kernel"):
+        command(controller, CELL_HOME_Q, np.zeros(6), scene)
+
+
+def test_posterior_updates_keep_the_same_certified_pose_support(controller, scene):
+    from brain.control.env_viability import SceneSupportError
+
+    net = MarginNet(40, 2).double()
+    with torch.no_grad():
+        for parameter in net.parameters():
+            parameter.zero_()
+        net.first.weight[0, 22] = 5.0
+        net.first.weight[1, 27] = 2.0
+        net.last.weight[0] = torch.tensor([1.0, -1.0])
+        net.last.bias.fill_(2.0)
+    controller.environment.envelope = MarginEnvelope(net, 0.0)
+    cov = np.diag([4e-6, 9e-6, 4e-6, 9e-4, 9e-4, 4e-4])
+    cov[0, 5] = cov[5, 0] = 2e-5
+    original = replace(scene.objects[0], pose_covariance=cov)
+    first = replace(scene, objects=(original,))
+    zero = np.zeros(6)
+    initial = command(controller, CELL_HOME_Q, zero, first)
+    q = torch.from_numpy(CELL_HOME_Q)
+    for x in (-0.006, -0.002, 0.0, 0.004, 0.008):
+        pose = PoseSE3.from_pos_rot(
+            np.r_[x, 0.0, 0.0],
+            np.array([[np.cos(x), -np.sin(x), 0.0], [np.sin(x), np.cos(x), 0.0], [0.0, 0.0, 1.0]]),
+        )
+        revised = replace(scene, objects=(replace(original, pose=pose),))
+        next_result = command(controller, CELL_HOME_Q, zero, revised)
+        assert next_result.brake_env_margin == pytest.approx(initial.brake_env_margin, abs=1e-8)
+        assert next_result.brake_env_margin <= controller.environment(q, torch.zeros_like(q), revised).item()
+    departed = replace(scene, objects=(replace(original, pose=PoseSE3(np.array([2.0, 0.0, 0.0]))),))
+    with pytest.raises(SceneSupportError, match="left the admitted"):
+        command(controller, CELL_HOME_Q, zero, departed)
+
+
+def test_reconstructed_filter_matches_all_exact_substep_rates():
+    from brain.control.servo_filter import filtered_substeps
+
+    limits = engine_limits()
+    actual_start = CELL_HOME_Q
+    actual_target = actual_start + np.array([0.021, -0.032, 0.011, 0.012, -0.037, 0.048])
+    positions, velocities = filtered_substeps(actual_start, actual_target, limits)
+    alpha = limits.physics_dt / limits.servo_lookahead_s
+    decay = (1 - alpha) ** np.arange(1, round(limits.dt / limits.physics_dt) + 1)
+    closed_form = actual_target + decay[:, None] * (actual_start - actual_target)
+    np.testing.assert_allclose(positions, closed_form, rtol=0, atol=1e-14)
+    expected_rates = np.diff(np.vstack((actual_start, closed_form)), axis=0) / limits.physics_dt
+    np.testing.assert_allclose(velocities, expected_rates, rtol=0, atol=1e-12)

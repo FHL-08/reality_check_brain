@@ -8,31 +8,56 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TEST_FILE = "tests/control/test_rate_qp.py"
+QP_TESTS = "tests/control/test_rate_qp.py"
+BOUND_TESTS = "tests/control/test_barrier_certificates.py"
 
 MUTANTS = {
     "box plane signs": (
-        "test_real_safety_box_row_blocks_outward_twist",
+        f"{QP_TESTS}::test_real_safety_box_row_blocks_outward_twist",
         "ctl.engine_limits = lambda: replace(original(), box_signs=-original().box_signs)",
     ),
     "viability normal sign": (
-        "test_learned_viability_normal_sign_and_pair_exemption",
+        f"{QP_TESTS}::test_learned_viability_normal_sign_and_pair_exemption",
         """import brain.control.hard_barrier as barrier
 source = inspect.getsource(barrier.learned_rows).replace("normal = grad * scale", "normal = -grad * scale")
 exec(source, barrier.__dict__)
 ctl.learned_rows = barrier.learned_rows""",
     ),
     "servo position lead zero": (
-        "test_joint_feedforward_reserve_binds_inside_protective_stop",
+        f"{QP_TESTS}::test_joint_feedforward_reserve_binds_inside_protective_stop",
         "ctl.engine_limits = lambda: replace(original(), servo_lead_s=np.zeros(6))",
     ),
     "substep position reserve zero": (
-        "test_joint_feedforward_reserve_binds_inside_protective_stop",
+        f"{QP_TESTS}::test_joint_feedforward_reserve_binds_inside_protective_stop",
         """source = dedent(inspect.getsource(ctl.VPPController.step)).replace(
     "substep_travel = self.limits.physics_dt * self.rate_cap", "substep_travel = np.zeros(6)"
 )
 exec(source, ctl.__dict__)
 ctl.VPPController.step = ctl.step""",
+    ),
+    "learned curvature zero": (
+        f"{BOUND_TESTS}::test_learned_curvature_certificate_against_true_action_box",
+        "inject(barrier, 'learned_rows', 'curvature = 0.5 * np.einsum(\"ni,nij->nj\", displacement, jets.hessians) * max_slope', 'curvature = 0.0 * max_slope')",
+    ),
+    "learned secant radius zero": (
+        f"{BOUND_TESTS}::test_secant_radius_certificate_across_the_braking_kink",
+        "inject(barrier, 'learned_rows', 'penalty = np.abs(grad) * radius + curvature', 'penalty = curvature')",
+    ),
+    "chart substeps omitted": (
+        f"{BOUND_TESTS}::test_chart_includes_the_physics_substeps",
+        "inject(barrier, 'braking_chart', 'fractions = np.arange(1, substeps + 1)[None, :, None] / substeps', 'fractions = np.ones((1, 1, 1))')",
+    ),
+    "box curvature zero": (
+        f"{BOUND_TESTS}::test_box_curvature_certificate_against_true_kinematics",
+        "inject(barrier, 'box_rows', 'error = np.abs(grad) * radius + curvature', 'error = np.abs(grad) * radius')",
+    ),
+    "tanh curvature bound zero": (
+        f"{BOUND_TESTS}::test_hidden_tanh_curvature_is_covered",
+        "inject(learned, 'MarginEnvelope', 'tanh_second = 2 * extremum * (1 - extremum**2)', 'tanh_second = 0 * extremum')",
+    ),
+    "witness admission disabled": (
+        f"{QP_TESTS}::test_negative_braking_witness_rejected_before_solving",
+        "inject(ctl, 'VPPController', 'if witness_error > _NUMERIC_TOL:', 'if False:')",
     ),
 }
 
@@ -42,7 +67,7 @@ def main() -> None:
     parser.parse_args()
     names = sorted({test for test, _ in MUTANTS.values()})
     subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", *(f"{TEST_FILE}::{name}" for name in names)],
+        [sys.executable, "-m", "pytest", "-q", *names],
         cwd=ROOT,
         check=True,
     )
@@ -54,14 +79,24 @@ import inspect
 import numpy as np
 import pytest
 import brain.control.vpp_controller as ctl
+import brain.control.hard_barrier as barrier
+import brain.control.learned_envelope as learned
+
+def inject(module, name, before, after):
+    source = dedent(inspect.getsource(getattr(module, name)))
+    assert source.count(before) == 1
+    exec(source.replace(before, after), module.__dict__)
+    if module is barrier:
+        setattr(ctl, name, getattr(module, name))
+
 original = ctl.engine_limits
 {mutate}
-raise SystemExit(pytest.main(["-q", "{TEST_FILE}::{test}"]))
+raise SystemExit(pytest.main(["-q", "{test}"]))
 """
         result = subprocess.run(
             [sys.executable, "-c", injected], cwd=ROOT, capture_output=True, text=True, check=False
         )
-        if result.returncode != 1 or f"::{test}" not in result.stdout:
+        if result.returncode != 1 or test not in result.stdout:
             raise RuntimeError(f"mutant {description} did not fail its test:\n{result.stdout}{result.stderr}")
         print(f"caught: {description} ({test})")
 

@@ -24,6 +24,7 @@ from brain.control.engine_limits import EngineLimits, engine_limits
 from brain.control.env_viability import ContactPair, EnvViability, ViabilityScene
 from brain.control.hard_barrier import box_rows, braking_chart, learned_rows
 from brain.control.learned_envelope import MarginEnvelope, load_envelope
+from brain.control.servo_filter import ServoEstimate, filtered_substeps
 from brain.types import RobotState, SafetyStatus, TwistCommand
 
 _MODEL_DIR = Path(__file__).resolve().parents[2] / "assets" / "models"
@@ -57,6 +58,8 @@ class VPPCommand:
     brake_sca_margin: float
     brake_env_margin: float
     max_constraint_residual: float
+    servo: ServoEstimate
+    next_filtered_target: np.ndarray
 
 
 class CommandKernelError(ValueError):
@@ -113,6 +116,9 @@ class VPPController:
     def reset(self, q_reference: np.ndarray | None = None) -> None:
         self._q_ref = None if q_reference is None else np.asarray(q_reference, dtype=float).reshape(6).copy()
         self._previous_rate = np.zeros(6)
+        self._filtered_target = self._q_ref
+        self._filtered_rate = np.zeros(6)
+        self.environment.reset()
 
     def step(
         self,
@@ -126,8 +132,15 @@ class VPPController:
         dt = self.limits.dt
         q = state.q if self._q_ref is None else self._q_ref
         previous = self._previous_rate
+        filtered = q if self._filtered_target is None else self._filtered_target
+        servo = ServoEstimate(
+            filtered.copy(),
+            self._filtered_rate.copy(),
+            state.q - filtered,
+            state.q_dot - self._filtered_rate,
+        )
         twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
-        if not np.isfinite(np.r_[q, state.q, twist]).all():
+        if not np.isfinite(np.r_[q, state.q, state.q_dot, twist]).all():
             raise ValueError("controller requires finite joint coordinates and twist")
         # A zero rate at an exact hard joint limit is admissible. Model the
         # actuator's velocity feed-forward as position lead, which vanishes at rest.
@@ -207,8 +220,11 @@ class VPPController:
             raise RuntimeError(f"joint-rate QP failed: {result.status}, residual={residual:g}")
         u = variables[:6]
         q_cmd = q + dt * u
+        positions, rates = filtered_substeps(filtered, q_cmd, self.limits)
         self._q_ref = q_cmd.copy()
         self._previous_rate = u.copy()
+        self._filtered_target = positions[-1].copy()
+        self._filtered_rate = rates[-1].copy()
         sca_margin = float(sca.values.min())
         env_margin = float(env.values.min(initial=np.inf))
         return VPPCommand(
@@ -233,4 +249,6 @@ class VPPController:
             sca_margin,
             env_margin,
             residual,
+            servo,
+            positions[-1].copy(),
         )

@@ -17,9 +17,11 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from eval_control_dynamic import NEAR_THRESHOLD_LOGIT, DynamicBrakeAudit, dynamic_counts
+
 from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_Q_DDOT_MAX, UR12eDQKinematics
 from brain.control.engine_limits import engine_limits
-from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene
+from brain.control.env_viability import SceneObject, SceneSupportError, TablePlane, ViabilityScene
 from brain.control.frame_audit import errors, frame_audit
 from brain.control.vpp_controller import CommandKernelError, VPPController
 from brain.types import PoseSE3, RobotState, TwistCommand
@@ -66,10 +68,7 @@ class SceneObservation:
         self.names.extend((name, env._parts[name].part.shape) for name in env.active_clutter)
         self.sigma = rng.uniform(0.002, 0.006, len(self.names))
         self.angle_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3), len(self.names))
-        self.bias = rng.normal(size=(len(self.names), 3)) * self.sigma[:, None]
-        self.rotation_bias = Rotation.from_rotvec(
-            rng.normal(size=(len(self.names), 3)) * self.angle_sigma[:, None]
-        )
+        self.rng = rng
         table_sd = rng.uniform(0.0005, 0.006)
         self.table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, table_sd**2]))
 
@@ -82,15 +81,18 @@ class SceneObservation:
             )
         ]
         poses.extend(env.part_pose(name) for name, _ in self.names[1:])
+        poses_count = len(poses)
+        bias = self.rng.normal(size=(poses_count, 3)) * self.sigma[:, None]
+        rotation_bias = Rotation.from_rotvec(
+            self.rng.normal(size=(poses_count, 3)) * self.angle_sigma[:, None]
+        )
         objects = []
         for i, ((name, shape), (pos, R)) in enumerate(zip(self.names, poses, strict=True)):
-            rotation = self.rotation_bias[i] * Rotation.from_matrix(R)
+            rotation = rotation_bias[i] * Rotation.from_matrix(R)
             covariance = np.diag(
                 np.r_[np.repeat(self.sigma[i] ** 2, 3), np.repeat(self.angle_sigma[i] ** 2, 3)]
             )
-            objects.append(
-                SceneObject(name, shape, PoseSE3(pos + self.bias[i], rotation.as_quat()), covariance)
-            )
+            objects.append(SceneObject(name, shape, PoseSE3(pos + bias[i], rotation.as_quat()), covariance))
         return ViabilityScene(tuple(objects), self.table)
 
 
@@ -105,7 +107,15 @@ def main():
     ap.add_argument("--reaches", type=int, default=4)
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--frames-only", action="store_true")
+    ap.add_argument(
+        "--audit-braking", action="store_true", help="Label each visited state with a dynamic brake replay"
+    )
+    ap.add_argument(
+        "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
+    )
     args = ap.parse_args()
+    if not 0 <= args.gripper_closure <= 1:
+        ap.error("gripper closure must be between zero and one")
     os.environ["RC_SAFETY_STOP"] = "enforce"
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
     sys.path.insert(0, str(args.pack_dir / "engine"))
@@ -141,7 +151,10 @@ def main():
                 a, b = contact.geom
                 arm_a, arm_b = self._robot_geom[[a, b]]
                 if arm_a and arm_b:
-                    self.contacts.add("self")
+                    if self.tool_geom[a] and self.tool_geom[b]:
+                        self.contacts.add("tool_internal")
+                    else:
+                        self.contacts.add("self")
                 elif arm_a != arm_b:
                     other = b if arm_a else a
                     if other == self.model.geom("table").id:
@@ -156,6 +169,9 @@ def main():
     kin = UR12eDQKinematics.official_cell()
     env = MeasuredCell(args.task)
     try:
+        env.tool_geom = np.array([
+            env.model.body(body).name.startswith("gripper/") for body in env.model.geom_bodyid
+        ])
         report = {"mujoco": mujoco.__version__, "pack": pack_sha, "frames": frame_audit(env, kin, rng)}
         if args.frames_only:
             print(json.dumps(report, indent=2))
@@ -170,6 +186,9 @@ def main():
                     if selected is not None and group not in selected:
                         continue
                     obs = env.reset(seed, {"profile": profile})
+                    env.tool_geom = np.array([
+                        env.model.body(body).name.startswith("gripper/") for body in env.model.geom_bodyid
+                    ])
                     if not env.enforce_safety_stop:
                         raise RuntimeError("the engine did not enable enforced protective stops")
                     initial = CELL_HOME_Q.copy()
@@ -190,7 +209,11 @@ def main():
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
 
                     solver_ms, wall_ms = [], []
+                    filter_error = servo_position_error = servo_velocity_error = 0.0
                     counts = Counter()
+                    audits = Counter()
+                    audit_peak = 0.0
+                    audit = DynamicBrakeAudit(env, limits) if args.audit_braking else None
                     env.flange_speed = 0.0
                     env.box_samples = 0
                     stop = admission = None
@@ -208,17 +231,22 @@ def main():
                         twist = TwistCommand(
                             amplitude * (goal.pos - state.ee_pose.pos) / limits.servo_lookahead_s,
                             amplitude * angular_error / limits.servo_lookahead_s,
-                            0.0,
+                            args.gripper_closure,
                             group,
                         )
                         scene = estimator.estimate(env)
                         start = time.perf_counter()
                         try:
                             cmd = controller.step(state, twist, scene=scene)
-                        except CommandKernelError as exc:
+                        except (CommandKernelError, SceneSupportError) as exc:
                             admission = str(exc)
                             break
                         wall_ms.append((time.perf_counter() - start) * 1000)
+                        if audit is not None:
+                            previous_rate = cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
+                            label = audit.label(previous_rate, controller.slew, cmd.gripper_norm)
+                            audits.update(dynamic_counts(label, cmd.brake_sca_margin, cmd.brake_env_margin))
+                            audit_peak = max(audit_peak, label.flange_peak)
                         solver_ms.append(cmd.safety.qp_ms)
                         env.contacts = set()
                         sample_count = env.box_samples
@@ -229,6 +257,20 @@ def main():
                                 f"SafetyBox called {samples} times in a {SUBSTEPS}-substep tick"
                             )
                         obs = outcome.obs
+                        applied_reference_error = float(np.max(np.abs(env.target - cmd.q_cmd)))
+                        filter_error = max(
+                            filter_error, float(np.max(np.abs(env.q_cmd - cmd.next_filtered_target)))
+                        )
+                        if max(applied_reference_error, filter_error) > np.sqrt(np.finfo(float).eps):
+                            raise RuntimeError(
+                                "engine modified the reference or the exact filter reconstruction diverged"
+                            )
+                        servo_position_error = max(
+                            servo_position_error, float(np.max(np.abs(cmd.servo.tracking_error)))
+                        )
+                        servo_velocity_error = max(
+                            servo_velocity_error, float(np.max(np.abs(cmd.servo.tracking_error_rate)))
+                        )
                         counts.update(outcome.limits["speed_scaled"])
                         counts.update("contact_" + label for label in env.contacts)
                         counts["joint_command"] += int(
@@ -260,7 +302,12 @@ def main():
                         "terminal_mm": p * 1e3,
                         "terminal_rad": a,
                         "flange_peak_mps": env.flange_speed,
+                        "filter_error_rad": filter_error,
+                        "servo_position_error_rad": servo_position_error,
+                        "servo_velocity_error_rad_s": servo_velocity_error,
                         "counts": dict(counts),
+                        "dynamic_labels": dict(audits),
+                        "dynamic_flange_peak_mps": audit_peak,
                         "stop": stop,
                         "inadmissible": admission,
                     }
@@ -271,11 +318,18 @@ def main():
                     agg["wall"].extend(wall_ms)
 
         report["rollouts"] = {}
+        if args.audit_braking:
+            report["dynamic_audit"] = {
+                "near_threshold_logit_band": NEAR_THRESHOLD_LOGIT,
+                "target_gripper_closure": args.gripper_closure,
+            }
         for group, data in metrics.items():
             rows = data["runs"]
             counts = Counter()
+            audit_counts = Counter()
             for row in rows:
                 counts.update(row["counts"])
+                audit_counts.update(row["dynamic_labels"])
             report["rollouts"][group] = {
                 "episodes": len(rows),
                 "ticks": len(data["qp"]),
@@ -283,9 +337,16 @@ def main():
                 "max_terminal_mm": max(r["terminal_mm"] for r in rows),
                 "max_terminal_rad": max(r["terminal_rad"] for r in rows),
                 "max_flange_mps": max((r["flange_peak_mps"] for r in rows if r["ticks"]), default=None),
+                "max_filter_error_rad": max(r["filter_error_rad"] for r in rows),
+                "max_servo_position_error_rad": max(r["servo_position_error_rad"] for r in rows),
+                "max_servo_velocity_error_rad_s": max(r["servo_velocity_error_rad_s"] for r in rows),
                 "protective_stops": [r["stop"] for r in rows if r["stop"]],
                 "inadmissible": [r["inadmissible"] for r in rows if r["inadmissible"]],
                 "constraint_counts": dict(counts),
+                "dynamic_labels": dict(audit_counts),
+                "dynamic_flange_peak_mps": max(r["dynamic_flange_peak_mps"] for r in rows)
+                if args.audit_braking
+                else None,
                 "qp_ms_p50_p95_p99_max": percentiles(data["qp"]) if data["qp"] else None,
                 "controller_ms_p50_p95_p99_max": percentiles(data["wall"]) if data["wall"] else None,
             }
