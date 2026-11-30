@@ -465,6 +465,16 @@ Its flange peak was 0.295 m/s. These are simulation results for the
 declared torque box. The articulated-gripper disturbance domain and the
 threshold calibration for the plant QP still require a separate proof.
 
+The final open adversarial matrix covered 1,200 live ticks and 1,200
+hold replays across two seeds. It included both directions at J1 and
+J3, table and fixture targets, self-collision targets, high speed,
+stretched coherent movement and a moving part. It had zero
+inadmissible ticks, stops, tube misses or actuator saturation samples.
+Peak live flange speed was 0.2955 m/s. Full controller p50 was 116.0
+to 129.0 ms across the two Modal workers. QP p50 was 1.60 to
+1.72 ms. The test measured virtual-time trajectories without a
+real-time execution deadline.
+
 ### Held geometry and first large holdout
 
 The held-part sampler attaches each catalogue part at a sampled
