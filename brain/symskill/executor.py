@@ -66,7 +66,7 @@ class Executor:
         self.log.seconds = self.now()
         self.log.success = self.sim.success
         self.log.protective_stop = self.sim.stop
-        return self.now() >= self.budget_s or self.sim.done()
+        return self.now() >= self.budget_s or self.sim.done() or self.sim.success
 
     def _record_gripper(self, g_cmd: float):
         t = self.now()

@@ -111,7 +111,9 @@ class ServoAdapter:
         return self.g_meas
 
     def done(self) -> bool:
-        return self.success or self.stop is not None
+        """The simulator will not move the robot any more (a protective stop ended the episode).
+        Task success is reported separately (`success`): a demonstration keeps recording past it."""
+        return self.stop is not None
 
     # ---- motion
     def _admissible_step(self, dq: np.ndarray) -> np.ndarray:
