@@ -17,6 +17,7 @@ class PlantOutput:
     affine: np.ndarray
     witness_error: np.ndarray
     box_error: np.ndarray
+    change_error: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -62,17 +63,21 @@ class PlantPredictor:
             coriolis=christoffel(local.gradient),
         )
         witness_width = np.zeros_like(action_width)
-        witness, _ = local.servo_tube(servo, path, q, velocity, witness_width, external_torque, payload)
-        witness_tail = local.terminal_tube(
+        witness, witness_force = local.servo_tube(servo, path, q, velocity, witness_width, external_torque, payload)
+        witness_tail, witness_tail_force = local.terminal_tube(
             servo, path, q, witness_width, witness[-1], external_torque, self.prefix_steps, np.zeros(18),
             payload,
         )
         for _ in range(np.finfo(float).nmant):
             try:
                 box, _ = local.servo_tube(servo, path, q, velocity, action_width, external_torque, payload)
-                box_tail = local.terminal_tube(
+                box_tail, _ = local.terminal_tube(
                     servo, path, q, action_width, box[-1], external_torque, self.prefix_steps, witness_tail,
                     payload,
+                )
+                difference, difference_tail = local.difference_tube(
+                    servo, path, q, velocity, action_width, witness, witness_force, box,
+                    witness_tail, witness_tail_force, box_tail, self.prefix_steps, payload,
                 )
                 break
             except (ValueError, np.linalg.LinAlgError):
@@ -82,11 +87,12 @@ class PlantPredictor:
         else:
             raise ValueError("no action box satisfies the local rigid plant model")
 
-        def with_tail(samples, equilibrium, start_error, box_error, tail_start, tail_box):
+        def with_tail(samples, equilibrium, start_error, box_error, change_error, tail_start, tail_box, tail_change):
             return PlantOutput(
                 np.concatenate((samples, equilibrium[None])),
                 np.vstack((start_error, tail_start)),
                 np.vstack((box_error, tail_box)),
+                np.vstack((change_error, tail_change)),
             )
 
         def torque_error(error):
@@ -94,17 +100,19 @@ class PlantPredictor:
 
         zero = np.zeros_like(path.equilibrium)
         position = with_tail(
-            path.position, path.equilibrium, witness[1:, :6], box[1:, :6], witness_tail[:6], box_tail[:6]
+            path.position, path.equilibrium, witness[1:, :6], box[1:, :6], difference[1:, :6],
+            witness_tail[:6], box_tail[:6], difference_tail[:6],
         )
         velocity_output = with_tail(
             path.velocity, zero,
-            witness[1:, 6:12] / servo.dt, box[1:, 6:12] / servo.dt,
-            witness_tail[6:12] / servo.dt, box_tail[6:12] / servo.dt,
+            witness[1:, 6:12] / servo.dt, box[1:, 6:12] / servo.dt, difference[1:, 6:12] / servo.dt,
+            witness_tail[6:12] / servo.dt, box_tail[6:12] / servo.dt, difference_tail[6:12] / servo.dt,
         )
         effort = with_tail(
-            path.torque, zero, torque_error(witness[:-1]), torque_error(box[:-1]),
+            path.torque, zero, torque_error(witness[:-1]), torque_error(box[:-1]), torque_error(difference[:-1]),
             torque_error(witness_tail) + self.kp * witness_tail[12:],
             torque_error(box_tail) + self.kp * box_tail[12:],
+            torque_error(difference_tail) + self.kp * difference_tail[12:],
         )
         actuator_targets = path.target[:self.substeps].copy()
         actuator_targets[:, :, 1:] += np.diag(self.kv / self.kp)

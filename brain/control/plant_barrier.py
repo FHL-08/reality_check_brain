@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D
@@ -21,46 +23,71 @@ def upper_rows(affine, upper, witness_error, box_error, width):
     return np.column_stack((slope[keep], np.broadcast_to(penalty, rhs.shape)[keep])), rhs[keep]
 
 
-def margin_rows(jets, position, witness_error, box_error, width):
+def margin_rows(jets, position, witness_error, change_error, width):
     """Second-order chain rule over a full (coupled) plant response."""
     slope = position[..., 1:]
-    move = np.abs(slope) @ width
-    joint_radius = box_error + move
+    displacement = change_error + np.abs(slope) @ width
+    grad = np.abs(jets.gradients)
+    hessian = jets.hessians
 
-    def error_at(radius, state_error):
-        return (
-            np.sum(np.abs(jets.gradients) * state_error, axis=-1)
-            + 0.5 * np.einsum("ni,nij,nj->n", radius, jets.hessians, radius)
-        )
+    def curvature(left, right):
+        return np.einsum("ni,nij,nj->n", left, hessian, right)
 
     linear = -np.einsum("ni,nij->nj", jets.gradients, slope)
-    affine = np.column_stack((-jets.values, linear))
-    error_zero = error_at(witness_error, witness_error)
-    error_full = error_at(joint_radius, box_error)
-    return upper_rows(affine, 0.0, error_zero, error_full, width)
+    anchor = jets.values - (grad * witness_error).sum(axis=1) - 0.5 * curvature(witness_error, witness_error)
+    penalty = (
+        (grad * change_error).sum(axis=1)
+        + curvature(witness_error, displacement)
+        + 0.5 * curvature(displacement, displacement)
+    )
+    return np.column_stack((linear, penalty)), anchor
 
 
-def geometry_rows(kin, limits, position, witness_error, box_error, width):
+def geometry_rows(kin, limits, position, witness_error, change_error, width):
     values, gradients, joint_count = box_geometry(kin, limits, position[..., 0])
     # Each signed body coordinate is a sum of DH translations. In each
     # second derivative, rotation factors have operator norm at most one.
     length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
     active = np.arange(6) < joint_count[:, None]
     initial = witness_error @ active.T
-    full = (box_error + np.abs(position[..., 1:]) @ width) @ active.T
+    displacement = (change_error + np.abs(position[..., 1:]) @ width) @ active.T
     remainder_zero = 0.5 * length * initial[:, :, None] ** 2
-    remainder_full = 0.5 * length * full[:, :, None] ** 2
+    remainder_change = length * (initial * displacement + 0.5 * displacement**2)[:, :, None]
     linear = -np.einsum("sbpi,sij->sbpj", gradients, position[..., 1:])
-    affine = np.concatenate((-values[..., None], linear), axis=-1)
     absolute = np.abs(gradients)
     error_zero = absolute @ witness_error[:, None, :, None]
-    error_full = absolute @ box_error[:, None, :, None]
-    return upper_rows(
-        affine, 0, error_zero[..., 0] + remainder_zero, error_full[..., 0] + remainder_full, width
+    error_change = absolute @ change_error[:, None, :, None]
+    return (
+        np.concatenate((linear, error_change + remainder_change[..., None]), axis=-1),
+        values - error_zero[..., 0] - remainder_zero,
     )
 
 
-def plant_rows(prediction, predictor, kin, sca, environment, scene, pairs, speed_sign_rows, speed_caps):
+@dataclass(frozen=True)
+class PlantRows:
+    dynamic: dict[str, tuple[np.ndarray, np.ndarray]]
+    static_a: np.ndarray
+    static_b: np.ndarray
+    width: np.ndarray
+
+    def matrices(self) -> tuple[np.ndarray, np.ndarray]:
+        a, b = [self.static_a], [self.static_b]
+        for left, right in self.dynamic.values():
+            keep = np.abs(left[..., :6]) @ self.width + left[..., 6] > right
+            a.append(left[keep])
+            b.append(right[keep])
+        return np.vstack(a), np.concatenate(b)
+
+    def continuation(self, action: np.ndarray, substeps: int) -> dict[str, np.ndarray]:
+        result = {}
+        for name, (left, right) in self.dynamic.items():
+            margin = right - left @ action
+            tail = len(margin) - 1
+            result[name] = margin[np.minimum(np.arange(len(margin)) + substeps, tail)]
+        return result
+
+
+def plant_rows(prediction, predictor, kin, sca, environment, scene, pairs, speed_sign_rows, speed_caps, prior=None):
     """Build one hold-reference program's linear plant inequalities."""
     width = prediction.action_width
     position = prediction.position
@@ -73,30 +100,44 @@ def plant_rows(prediction, predictor, kin, sca, environment, scene, pairs, speed
     actuator = predictor.tool
     limits = predictor.limits
     target = prediction.actuator_target
-    rows = [
-        upper_rows(position.affine, kin.q_max, position.witness_error, position.box_error, width),
-        upper_rows(-position.affine, -kin.q_min, position.witness_error, position.box_error, width),
-        upper_rows(torque.affine, actuator.force_high, torque.witness_error, torque.box_error, width),
-        upper_rows(-torque.affine, -actuator.force_low, torque.witness_error, torque.box_error, width),
-        upper_rows(target, actuator.control_high, 0, 0, width),
-        upper_rows(-target, -actuator.control_low, 0, 0, width),
-        upper_rows(
+    def dynamic_upper(affine, upper, witness_error, change_error):
+        return np.concatenate((affine[..., 1:], change_error[..., None]), axis=-1), (
+            upper - affine[..., 0] - witness_error
+        )
+
+    def learned(jets, count):
+        a, b = margin_rows(
+            jets,
+            np.repeat(position.affine, count, axis=0),
+            np.repeat(position.witness_error, count, axis=0),
+            np.repeat(position.change_error, count, axis=0),
+            width,
+        )
+        return a.reshape(len(q_centre), count, 7), b.reshape(len(q_centre), count)
+
+    dynamic = {
+        "joint_upper": dynamic_upper(position.affine, kin.q_max, position.witness_error, position.change_error),
+        "joint_lower": dynamic_upper(-position.affine, -kin.q_min, position.witness_error, position.change_error),
+        "force_upper": dynamic_upper(torque.affine, actuator.force_high, torque.witness_error, torque.change_error),
+        "force_lower": dynamic_upper(-torque.affine, -actuator.force_low, torque.witness_error, torque.change_error),
+        "speed": dynamic_upper(
             speed_sign_rows @ velocity.affine,
             speed_caps,
             velocity.witness_error @ np.abs(speed_sign_rows).T,
-            velocity.box_error @ np.abs(speed_sign_rows).T,
-            width,
+            velocity.change_error @ np.abs(speed_sign_rows).T,
         ),
-        geometry_rows(kin, limits, position.affine, position.witness_error, position.box_error, width),
-        margin_rows(sca_jets, position.affine, position.witness_error, position.box_error, width),
-        margin_rows(
-            env_jets,
-            np.repeat(position.affine, n_pairs, axis=0),
-            np.repeat(position.witness_error, n_pairs, axis=0),
-            np.repeat(position.box_error, n_pairs, axis=0),
-            width,
-        ),
+        "box": geometry_rows(kin, limits, position.affine, position.witness_error, position.change_error, width),
+        "sca": learned(sca_jets, 1),
+        "environment": learned(env_jets, n_pairs),
+    }
+    if prior is not None:
+        for name, carried in prior.items():
+            left, fresh = dynamic[name]
+            dynamic[name] = left, np.maximum(fresh, carried)
+    rows = [
+        upper_rows(target, actuator.control_high, 0, 0, width),
+        upper_rows(-target, -actuator.control_low, 0, 0, width),
     ]
     action_box = np.column_stack((np.vstack((np.eye(6), -np.eye(6))), -np.tile(width, 2)))
     rows.append((np.vstack((action_box, np.r_[np.zeros(6), 1.0])), np.r_[np.zeros(12), 1.0]))
-    return np.vstack([a for a, _ in rows]), np.concatenate([b for _, b in rows])
+    return PlantRows(dynamic, np.vstack([a for a, _ in rows]), np.concatenate([b for _, b in rows]), width)

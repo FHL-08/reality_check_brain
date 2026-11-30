@@ -20,7 +20,7 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libosmesa6", "libgl1")
     .uv_pip_install("torch==2.7.1", index_url="https://download.pytorch.org/whl/cpu")
-    .uv_pip_install("mujoco==4.0.1", "numpy==2.4.6", "scipy==1.17.1", "pillow==13.0.0")
+    .uv_pip_install("mujoco==4.0.1", "numpy==2.4.6", "scipy==1.17.1", "pillow==13.0.0", "clarabel==0.11.1")
     .env({
         "MUJOCO_GL": "osmesa", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
         "RC_PACK_DIR": REMOTE_PACK, "PYTHONPATH": "/opt/track-b:/opt/track-b/scripts",
@@ -45,7 +45,10 @@ volume = modal.Volume.from_name("track-b-dynamic-labels", create_if_missing=True
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
-def label_shard(run: str, population: str, index: int, count: int, seed: int, pack_sha: str, copies: int, held: bool):
+def label_shard(
+    run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
+    copies: int, held: bool, hard_boundaries: bool,
+):
     import mujoco
     import numpy as np
     from eval_control_env_labels import label_scene_block
@@ -59,7 +62,10 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
 
     ranks = max(sum(part.shape == shape for part in KIT.values()) for shape in {p.shape for p in KIT.values()})
     rank = index % ranks
-    result = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held))
+    result = label_scene_block(
+        (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
+        hard_boundaries=hard_boundaries,
+    )
     target = DATA / run / population / f"{index:06d}.npz"
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -73,6 +79,7 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
         kit_rank=rank,
         copies_per_type=copies,
         held_part=held,
+        sampling="contact-boundary" if hard_boundaries else "random",
         brake_policy="hold-reference",
         label_source="dynamic",
     )
@@ -89,17 +96,19 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
 @app.local_entrypoint()
 def main(
     run: str, samples_per_population: int = 300_000, seed: int = 419751,
-    shard_size: int = 256, copies: int = 1, held_part: bool = False,
+    shard_size: int = 256, copies: int = 1, held_part: bool = False, hard_boundaries: bool = False,
 ):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
+    if held_part and hard_boundaries:
+        raise ValueError("the boundary sampler currently targets the unladen arm")
     totals = {name: [0, 0, 0] for name in POPULATIONS}
     pack_sha = (PACK / "PUBLISHED_FROM").read_text().strip()
     shards = (samples_per_population + shard_size - 1) // shard_size
     work = [
         (
             run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop,
-            pack_sha, copies, held_part,
+            pack_sha, copies, held_part, hard_boundaries,
         )
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)
@@ -187,12 +196,71 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
     env_accept = pairs.all(axis=1)
     roles = np.column_stack([pairs[:, role_index == i].all(axis=1) for i in range(kinds * groups)])
     collided = np.column_stack([env_hit[:, role_index == i].any(axis=1) for i in range(kinds * groups)])
-    return population, n, {
+    measured = {
         "role_accepted": roles.sum(axis=0).tolist(),
         "role_false_viable": (roles & collided).sum(axis=0).tolist(),
         "environment": [int(env_accept.sum()), int((env_accept & env_hit.any(axis=1)).sum())],
         "sca": [int(sca_accept.sum()), int((sca_accept & sca_hit).sum())],
     }
+    if thresholds.get("diagnostics"):
+        env_margin = env - np.asarray(thresholds["role"])[role_index]
+        measured["diagnostics"] = {
+            "global_environment": [
+                [int(i), float(env_margin[i].min())] for i in np.flatnonzero(env_accept & env_hit.any(axis=1))
+            ],
+            "roles": [
+                [int(i), int(role_index[j]), float(env_margin[i, j])]
+                for i, j in zip(*np.nonzero(pairs & env_hit), strict=True)
+            ],
+            "sca": [
+                [int(i), float(sca[i] - thresholds["sca"])] for i in np.flatnonzero(sca_accept & sca_hit)
+            ],
+            "shard": index,
+        }
+    return population, n, measured
+
+
+@app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
+def diagnose_shard(run: str, population: str, index: int, thresholds: dict):
+    import numpy as np
+    from eval_control_env_labels import label_scene_block
+
+    from brain.control.engine_limits import engine_limits
+
+    _, _, result = score_shard.local(run, population, index, {**thresholds, "diagnostics": True})
+    details = result["diagnostics"]
+    if not any(details[name] for name in ("global_environment", "roles", "sca")):
+        return None
+    engine_limits()
+    with np.load(DATA / run / population / f"{index:06d}.npz") as source:
+        count = len(source["q"])
+        seed, rank = int(source["seed"]), int(source["kit_rank"])
+        records = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, 1, False))
+        if not np.array_equal(source["collision"], records["collision"]) or not np.array_equal(
+            source["self_collision"], records["self_collision"]
+        ):
+            raise ValueError(f"diagnostic replay differs from labelled shard {population}/{index}")
+    for item in details["roles"]:
+        trial, role, _ = item
+        item.append(float(records["contact_depth_m"][trial].ravel()[role]))
+    for item in details["sca"]:
+        item.append(float(records["self_depth_m"][item[0]]))
+    for item in details["global_environment"]:
+        item.append(float(records["contact_depth_m"][item[0]].max()))
+    return {"population": population, "kit_rank": rank, **details}
+
+
+@app.local_entrypoint()
+def diagnose(run: str, score_report: str, output: str, shards: int = 1172):
+    thresholds = json.loads(Path(score_report).read_text())["thresholds"]
+    work = [(run, name, index, thresholds) for index in range(shards) for name in POPULATIONS]
+    measured = []
+    for done, row in enumerate(diagnose_shard.starmap(work, order_outputs=False), 1):
+        if row is not None:
+            measured.append(row)
+        if done % 192 == 0:
+            print(f"{done}/{len(work)} audited shards", file=sys.stderr, flush=True)
+    Path(output).write_text(json.dumps(measured, indent=2) + "\n")
 
 
 @app.local_entrypoint()
@@ -294,7 +362,11 @@ def score(
                 "environment": summary(*items["environment"], n),
                 "sca": summary(*items["sca"], n),
                 "roles": {
-                    key: summary(accepted, false, n, role_confidence)
+                    key: {
+                        **summary(accepted, false, n, role_confidence),
+                        "pointwise_upper_per_trial": upper(false, n, 0.95),
+                        "pointwise_upper_given_acceptance": upper(false, accepted, 0.95),
+                    }
                     for key, accepted, false in zip(
                         names, items["role_accepted"], items["role_false_viable"], strict=True
                     )

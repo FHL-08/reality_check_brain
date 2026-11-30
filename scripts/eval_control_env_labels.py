@@ -23,7 +23,7 @@ from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
 
-def label_scene_block(block):
+def label_scene_block(block, *, hard_boundaries=False):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     from rc_engine import cell
     from rc_engine.embodiment import (
@@ -231,8 +231,75 @@ def label_scene_block(block):
         closest = np.abs((score[..., 0].min(axis=-1) + layers["last.bias"][0]) - state["threshold"])
         q = proposal[np.arange(count), closest.argmin(axis=-1)]
     contact = np.zeros((count, objects, groups), dtype=bool)
+    contact_depth = np.zeros(contact.shape, dtype=np.float32)
     payload_contact = np.zeros((count, objects), dtype=bool)
     self_collision = np.zeros(count, dtype=bool)
+    self_depth = np.zeros(count, dtype=np.float32)
+
+    def locate_boundary(i, initial):
+        """Sample on both sides of a real contact surface before dynamic labelling."""
+        focus = index % 3
+        selected = 0
+        member = groups - 1
+        if focus == 2:
+            selected = 2 + (i % len(parts))
+            member = (i // len(parts) + index) % groups
+            geom_ids = np.flatnonzero((group == member) & (model.geom_contype != 0) & ~payload_geom)
+            if len(geom_ids):
+                mujoco.mj_kinematics(model, data)
+                low = geom_ids[np.argmin(data.geom_xpos[geom_ids, 2] - model.geom_rbound[geom_ids])]
+                part = parts[selected - 2].part
+                # Place the part around the chosen link footprint, within the table.
+                xy = data.geom_xpos[low, :2] + rng.uniform(-1, 1, 2) * (
+                    model.geom_rbound[low] + part.footprint
+                )
+                table_xy = np.asarray(table["centre_xy"])
+                table_yaw = Rotation.from_euler("z", table["yaw_deg"], degrees=True).as_matrix()[:2, :2]
+                half_size = np.maximum(0, np.asarray(table["size"]) / 2 - part.footprint)
+                local_xy = np.clip(table_yaw.T @ (xy - table_xy), -half_size, half_size)
+                move_xy = table_xy + table_yaw @ local_xy - nominal[i, selected - 1, :2]
+                move_z = -(table_normal[i, :2] @ move_xy) / table_normal[i, 2]
+                move = np.r_[move_xy, move_z]
+                nominal[i, selected - 1] += move
+                actual[i, selected - 1] += move
+                scene[i, selected, :3] = nominal[i, selected - 1]
+                data.qpos[part_qpos[selected - 2] : part_qpos[selected - 2] + 3] = actual[i, selected - 1]
+
+        def hits(angles):
+            data.qpos[:6] = angles
+            mujoco.mj_kinematics(model, data)
+            mujoco.mj_comPos(model, data)
+            mujoco.mj_collision(model, data)
+            for c in data.contact:
+                if c.dist >= 0:
+                    continue
+                a, b = c.geom
+                if robot[b]:
+                    a, b = b, a
+                if focus == 0:
+                    if robot[a] and robot[b] and not (tool[a] and tool[b]):
+                        return True
+                elif group[a] == member and object_ids[b] == selected:
+                    return True
+            return False
+
+        # Search endpoints from the same bounded joint domain. The
+        # selected pair, not the learned score, determines the surface.
+        lower = np.asarray(HOME_Q)
+        endpoints = np.vstack((initial, rng.uniform(limits.joint_min, limits.joint_max, (len(initial), 6))))
+        upper = next((candidate for candidate in endpoints if hits(candidate)), None)
+        if upper is None or hits(lower):
+            return initial
+        resolution = limits.physics_dt * limits.joint_step_cap / limits.dt
+        while np.max(np.abs(upper - lower)) > resolution:
+            centre = (upper + lower) / 2
+            if hits(centre):
+                upper = centre
+            else:
+                lower = centre
+        return np.clip(
+            (upper + lower) / 2 + rng.uniform(-1, 1) * (upper - lower), limits.joint_min, limits.joint_max
+        )
 
     def touch(i, angles, elapsed):
         data.qpos[:6] = angles
@@ -253,10 +320,13 @@ def label_scene_block(block):
                     if payload_geom[a]:
                         payload_contact[i, object_ids[b]] = True
                     else:
-                        contact[i, object_ids[b], group[a]] = True
+                        pair = (i, object_ids[b], group[a])
+                        contact[pair] = True
+                        contact_depth[pair] = max(contact_depth[pair], -c.dist)
                 internal = (tool[a] or payload_geom[a]) and (tool[b] or payload_geom[b])
                 if robot[a] and robot[b] and not internal:
                     self_collision[i] = True
+                    self_depth[i] = max(self_depth[i], -c.dist)
 
     slew = limits.dt * UR12E_Q_DDOT_MAX
     substeps = round(limits.dt / PHYSICS_DT)
@@ -285,6 +355,9 @@ def label_scene_block(block):
             data.qpos[adr : adr + 3] = actual[i, j + 1]
             data.qpos[adr + 3 : adr + 7] = actual_quat[i, j + 1]
         if dynamic:
+            if hard_boundaries:
+                angles = locate_boundary(i, angles)
+                q[i] = data.qpos[:6] = angles
             for dof, velocity in zip(part_dof, moving[i], strict=True):
                 data.qvel[dof : dof + 2] = velocity
             sample = 0
@@ -316,9 +389,12 @@ def label_scene_block(block):
                 elapsed += PHYSICS_DT
                 angles = angles + PHYSICS_DT * rate
                 touch(i, angles, elapsed)
-    result = {"q": q.astype("f"), "qdot": v.astype("f"), "scene": scene, "collision": contact}
+    result = {
+        "q": q.astype("f"), "qdot": v.astype("f"), "scene": scene,
+        "collision": contact, "contact_depth_m": contact_depth,
+    }
     if dynamic:
-        result.update(path=paths, opening=openings, self_collision=self_collision)
+        result.update(path=paths, opening=openings, self_collision=self_collision, self_depth_m=self_depth)
     if held:
         mass, _, _ = carried.mass_properties(PART_DENSITY)
         result.update(
@@ -348,9 +424,12 @@ def main() -> None:
     parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
     parser.add_argument("--copies-per-type", type=int, default=1)
     parser.add_argument("--held-part", action="store_true", help="Rigidly attach a catalogue part at the hand")
+    parser.add_argument("--hard-boundaries", action="store_true", help="Sample around real contact surfaces")
     args = parser.parse_args()
-    if (args.hold_reference or args.held_part) and not args.dynamic:
-        parser.error("--hold-reference and --held-part require --dynamic")
+    if (args.hold_reference or args.held_part or args.hard_boundaries) and not args.dynamic:
+        parser.error("--hold-reference, --held-part and --hard-boundaries require --dynamic")
+    if args.held_part and args.hard_boundaries:
+        parser.error("the boundary sampler currently targets the unladen arm")
     if not 0 <= args.closure <= 1 or args.kit_rank < 0 or args.copies_per_type < 1:
         parser.error("closure must be in [0, 1], kit rank nonnegative and copies positive")
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
@@ -369,7 +448,9 @@ def main() -> None:
     ]
     records = []
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for block in pool.map(label_scene_block, specs):
+        from functools import partial
+
+        for block in pool.map(partial(label_scene_block, hard_boundaries=args.hard_boundaries), specs):
             records.append(block)
             if len(records) % 16 == 0:
                 print(f"{len(records)}/{len(specs)} scene blocks", file=sys.stderr, flush=True)
@@ -384,6 +465,7 @@ def main() -> None:
         closure=args.closure,
         kit_rank=args.kit_rank,
         copies_per_type=args.copies_per_type,
+        sampling="contact-boundary" if args.hard_boundaries else "random",
     )
     print(f"{len(combined['q'])} scenes, {combined['collision'].any(axis=(1, 2)).sum()} collision scenes")
 

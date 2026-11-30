@@ -101,13 +101,21 @@ def path_scores(model, q, v, scene, dt, substeps, *, plant_path=None, opening=No
     return trajectory_scores(model, q_path, None if scene is None else contexts(scene), opening)
 
 
-def train(model, data, dt, substeps, epochs, batch_size, seed):
+def train(model, data, dt, substeps, epochs, batch_size, seed, *, role_balanced=False):
     q, v, scene, contact, plant, opening = data
     opt = torch.optim.AdamW(model.parameters(), lr=0.003)
     gen = torch.Generator(device=q.device).manual_seed(seed)
-    fraction = contact.float().mean()
-    # Class-balanced loss keeps rare contact pairs represented.
-    safe_weight = (fraction / (1 - fraction)).clamp_max(1)
+    flattened = contact if scene is None else contact.flatten(1, 2)
+    if role_balanced:
+        # Jeffreys smoothing keeps the positive weight finite for a role
+        # with no observed contact. Rare contact roles get equal class mass.
+        fraction = (flattened.sum(dim=0) + 0.5) / (len(flattened) + 1)
+        safe_weight = 0.5 / (1 - fraction)
+        contact_weight = 0.5 / fraction
+    else:
+        fraction = contact.float().mean()
+        safe_weight = (fraction / (1 - fraction)).clamp_max(1)
+        contact_weight = 1
     for epoch in range(epochs):
         indices = torch.randperm(len(q), generator=gen, device=q.device)
         errors = []
@@ -118,7 +126,7 @@ def train(model, data, dt, substeps, epochs, batch_size, seed):
             score = path_scores(model, q[idx], v[idx], ctx, dt, 1, plant_path=path, opening=aperture)
             hit = contact[idx]
             target = ~hit if scene is None else ~hit.flatten(1, 2)
-            weights = torch.where(target, safe_weight, 1)
+            weights = torch.where(target, safe_weight, contact_weight)
             loss = F.binary_cross_entropy_with_logits(score, target.float(), weight=weights)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -195,6 +203,7 @@ def main():
     cli.add_argument("--calibration", type=int, default=100_000)
     cli.add_argument("--epochs", type=int, default=20)
     cli.add_argument("--hidden", type=int, default=80)
+    cli.add_argument("--role-balanced", action="store_true")
     cli.add_argument("--batch", type=int, default=512)
     cli.add_argument("--seed", type=int, default=6302)
     cli.add_argument("--device", default="cuda")
@@ -234,7 +243,10 @@ def main():
         weights = torch.load(args.existing_model, weights_only=True, map_location=args.device)
         model.load_state_dict(weights["state"])
     else:
-        train(model, train_data, limits.dt, substeps, args.epochs, args.batch, args.seed)
+        train(
+            model, train_data, limits.dt, substeps, args.epochs, args.batch, args.seed,
+            role_balanced=args.role_balanced,
+        )
     evaluated = [measure(model, population, limits.dt, substeps, args.batch) for population in val]
     scores, collision = evaluated[0]
     split = args.calibration

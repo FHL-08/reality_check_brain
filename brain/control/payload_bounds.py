@@ -17,6 +17,7 @@ class PayloadBounds:
     mass_matrix: np.ndarray
     connection: np.ndarray
     gravity: np.ndarray
+    inertia_hessian: np.ndarray
 
 
 @cache
@@ -42,9 +43,10 @@ def rigid_payload_bounds(scene, tcp_offset: np.ndarray, gravity: float) -> Paylo
     mass_matrix = np.zeros((6, 6))
     connection = np.zeros((6, 6, 6))
     gravitational_torque = np.zeros(6)
+    hessian = np.zeros((6, 6, 6, 6))
     hypotheses = [item for item in getattr(scene, "held_parts", ()) if item.probability > 0]
     if not hypotheses:
-        return PayloadBounds(mass_matrix, connection, gravitational_torque)
+        return PayloadBounds(mass_matrix, connection, gravitational_torque, hessian)
     by_id = {obj.id: obj for obj in scene.objects}
     catalogue = _catalogue()
     for hypothesis in hypotheses:
@@ -67,10 +69,12 @@ def rigid_payload_bounds(scene, tcp_offset: np.ndarray, gravity: float) -> Paylo
             # bounded by the full lever. A world inertia derivative adds
             # at most 2 Imax, and the two angular axes add Imax apiece.
             derivative = mass * lever[0] * (lever[:, None] + lever[None]) + 4 * inertia
+            second = derivative + 2 * mass * lever[0] ** 2 + 12 * inertia
             candidate_connection = 0.5 * (
                 derivative[:, :, None] + derivative[:, None, :] + derivative[None, :, :]
             )
             mass_matrix = np.maximum(mass_matrix, candidate_mass)
             connection = np.maximum(connection, candidate_connection)
             gravitational_torque = np.maximum(gravitational_torque, mass * gravity * lever)
-    return PayloadBounds(mass_matrix, connection, gravitational_torque)
+            hessian = np.maximum(hessian, second[..., None, None])
+    return PayloadBounds(mass_matrix, connection, gravitational_torque, hessian)

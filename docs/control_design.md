@@ -427,8 +427,9 @@ noisy velocity observation with covariance (2Sigma_p/h^2), the
 covariance of two independent pose observations separated by one tick.
 The observed mean and its Gaussian support give a speed radius. The
 smaller of the part and table friction coefficients gives the assumed
-Coulomb deceleration for passive horizontal sliding. The support radius
-is independent of the configured kick. Across four moving-part episodes
+Coulomb deceleration for passive horizontal sliding. The estimator uses
+the noisy velocity observation and friction to set the support radius.
+Across four moving-part episodes
 the maximum radius was 109.3 mm, the part moved 27.6 mm, and all 240
 ticks completed with zero kernel errors and protective stops. This test
 uses a synthetic velocity sensor. Track A's current contract supplies
@@ -441,4 +442,68 @@ uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$
   --seeds 23,29 --profiles nominal,public --groups moving-part --steps 60
 uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
   --run hold-reference-v1 --samples-per-population 300000 --seed 419751
+```
+
+### Conditional plant QP replay
+
+The plant experiment uses the requested catalogue gravity envelope as
+its external torque box. It matches the disturbance in the zero-action
+and proposed-action trajectories when it bounds their difference. The
+matched difference bound vanishes with the action. An accepted command
+shifts each certified substep margin by one tick and uses the terminal
+bound for the remaining samples. The next QP may reuse that zero-action
+margin after it checks that the measured arm lies in the predicted
+state interval. The workspace and learned rows account for sensitivity
+around the uncertain zero-action trajectory.
+
+In the first open stretched-arm comparison, all 120 hold replays stayed
+within the measured limits. The original reference QP had two J3
+violations on the same cases. The matched-disturbance version had zero
+live stops, brake stops, position or velocity tube misses, and actuator
+saturation samples on 240 half-closure fixture and stretched-arm ticks.
+Its flange peak was 0.295 m/s. These are simulation results for the
+declared torque box. The articulated-gripper disturbance domain and the
+threshold calibration for the plant QP still require a separate proof.
+
+### Held geometry and first large holdout
+
+The held-part sampler attaches each catalogue part at a sampled
+hand-frame pose and records its contacts separately from the gripper.
+The training inputs include the relative transform, part dimensions,
+mass and measured pad gap in metres. The pilot trained on 5,400 trials
+and observed false-viable counts of 1/73 open, 0/132 half and 1/135
+closed among accepted trials. These trials used two parts per loose
+family. The fitted interval support and the pilot model remain offline.
+
+The unladen hold-reference audit used 30,000 training trials, 50,000
+calibration trials per aperture and 300,000 held-out trials per aperture.
+It cycled through the full catalogue of part sizes. The table gives
+false-viable counts and one-sided 95% upper probabilities per trial.
+
+| Aperture | Γ_env count and bound | SCA count and bound | Worst simultaneous role bound |
+|---|---:|---:|---:|
+| Open | 1, 1.915e-5 | 2, 2.563e-5 | 9.130e-5 |
+| Half | 1, 1.915e-5 | 1, 1.915e-5 | 1.119e-4 |
+| Closed | 0, 9.986e-6 | 1, 1.915e-5 | 1.017e-4 |
+
+The bound uses the Bernoulli KL tail inequality for independent
+non-identical size strata. Simultaneous role bounds include the three
+apertures and 25 roles. The open and half global Γ_env errors had 7.12
+and 3.34 mm penetration. The worst per-role error reached 64.7 mm.
+Several part–shoulder roles had at most one labelled contact in the
+30,000 original training trials. Supplementary training samples now
+place parts around arm links and bracket actual MuJoCo contact
+surfaces. For example, the washer–upper-arm role increased from three
+contact trials to 128 after adding 36,000 boundary-focused trials.
+The new fit balances safe and contact labels within each role.
+
+```sh
+uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
+  --run boundary-training-v2 --samples-per-population 12000 --seed 823509 --hard-boundaries
+uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::diagnose \
+  --run hold-reference-v1 --score-report /tmp/control_R3_full_modal_scores.json \
+  --output /tmp/control_R3_false_viable_diagnostics.json
+uv run --locked --extra modal modal run --detach scripts/eval_control_plant_modal.py \
+  --output /tmp/control_R3_plant_matched_half.json --seeds 631,937 --closure 0.5 \
+  --groups stretched-coherent,fixture
 ```

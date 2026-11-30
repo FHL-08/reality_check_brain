@@ -111,6 +111,41 @@ def test_iss_tube_encloses_a_nonlinear_held_reference_continuation(rigid_tool):
             assert np.all(np.abs(measured - output.affine[s] @ coeff) <= radius + 1e-11)
 
 
+def test_change_tube_cancels_shared_disturbance_through_terminal_hold(rigid_tool):
+    limits = engine_limits()
+    predictor = PlantPredictor(limits, rigid_tool)
+    dt = limits.physics_dt
+    q = CELL_HOME_Q.copy()
+    v = np.array([0.03, 0.16, 0.11, 0.09, -0.04, 0.035])
+    f = q - v * limits.dt
+    force = np.linspace(0.03, 0.09, 6)
+    model = predictor.predict(q, v, f, q, np.full(6, 0.2), force)
+    u = np.array([0.35, -0.7, 0.25, 0.6, -0.2, 0.4]) * model.action_width
+    rho = 0.7
+    actual_q = np.repeat(q[None], 2, axis=0)
+    actual_v = np.repeat(v[None], 2, axis=0)
+    actual_f = np.repeat(f[None], 2, axis=0)
+    targets = np.vstack((q, q + limits.dt * u))
+    rng = np.random.default_rng(52817)
+    kp, kv = predictor.kp, predictor.kv
+    for i in range(3 * predictor.horizon):
+        actual_f += predictor.alpha * (targets - actual_f)
+        actions = np.vstack((np.zeros(6), u if i < predictor.substeps else np.zeros(6)))
+        actual_tau = kp * (actual_f - actual_q) + kv * (actions - actual_v)
+        external = rng.uniform(-force, force)
+        for j in range(2):
+            local = rigid_tool.local(actual_q[j])
+            actual_v[j] += dt * np.linalg.solve(
+                local.mass + dt * np.diag(kv),
+                actual_tau[j] - local.coriolis(actual_v[j]) + external,
+            )
+            actual_q[j] += dt * actual_v[j]
+        s = min(i, predictor.horizon)
+        for actual, output in ((actual_q, model.position), (actual_v, model.velocity), (actual_tau, model.torque)):
+            diff = actual[1] - actual[0] - output.affine[s, :, 1:] @ u
+            assert np.all(np.abs(diff) <= rho * output.change_error[s] + 1e-12)
+
+
 def test_plant_row_accounts_for_a_disturbance_at_the_witness_and_box_radius():
     value = np.array([[0.4, -0.1, 0.6, 0, 0, 0, 0]])
     width = np.full(6, 0.8)
@@ -138,14 +173,23 @@ def test_plant_rows_reject_coasting_across_the_j3_stop(rigid_tool):
     clear = Clear()
     kin = UR12eDQKinematics.official_cell()
     speed_rows = np.vstack((np.eye(6), -np.eye(6)))
-    stopped_a, stopped_b = plant_rows(
+    stopped_rows = plant_rows(
         stopped, predictor, kin, clear, clear, None, frozenset(), speed_rows, 1.0,
     )
+    stopped_a, stopped_b = stopped_rows.matrices()
     coast_a, coast_b = plant_rows(
         coasting, predictor, kin, clear, clear, None, frozenset(), speed_rows, 1.0,
-    )
+    ).matrices()
     assert np.all(stopped_a @ np.zeros(7) <= stopped_b + np.finfo(float).eps)
     assert np.any(coast_a @ np.zeros(7) > coast_b)
+    old_upper = stopped_rows.dynamic["joint_upper"][1]
+    carry = stopped_rows.continuation(np.zeros(7), predictor.substeps)
+    np.testing.assert_array_equal(
+        carry["joint_upper"][:-predictor.substeps], old_upper[predictor.substeps:]
+    )
+    np.testing.assert_array_equal(
+        carry["joint_upper"][-predictor.substeps:], np.broadcast_to(old_upper[-1], (predictor.substeps, 6))
+    )
 
 
 def test_held_pose_hypothesis_changes_gravity_and_inertial_bounds():

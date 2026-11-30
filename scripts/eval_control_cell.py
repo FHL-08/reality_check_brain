@@ -140,6 +140,7 @@ def main():
     )
     ap.add_argument("--brake-records", type=Path, help="Store aligned plant paths and pair labels in an NPZ")
     ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
+    ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
@@ -179,6 +180,11 @@ def main():
             super()._check_box(data)
             self.box_samples += 1
             self.flange_speed = max(self.flange_speed, self._box.speed(data))
+            torque_min, torque_max = self.model.actuator_forcerange[:6].T
+            torque = data.qfrc_actuator[:6]
+            ratio = np.maximum(torque / torque_max, torque / torque_min).max()
+            self.torque_peak_ratio = max(self.torque_peak_ratio, float(ratio))
+            self.torque_saturations += int(ratio >= 1 - np.finfo(float).eps)
             for contact in data.contact:
                 if contact.dist >= 0:
                     continue
@@ -211,7 +217,12 @@ def main():
             print(json.dumps(report, indent=2))
             return
         env.render = False
-        controller = VPPController(kinematics=kin)
+        if args.plant_program:
+            from eval_control_plant import PlantRateExperiment
+
+            controller = PlantRateExperiment(kin)
+        else:
+            controller = VPPController(kinematics=kin)
         if args.audit_plant:
             from brain.control.plant_prediction import PlantPredictor
             from brain.control.rigid_dynamics import RigidToolInertia
@@ -270,6 +281,8 @@ def main():
                     reference_stop_labels = Counter()
                     audit = DynamicBrakeAudit(env, limits) if audit_braking else None
                     env.flange_speed = 0.0
+                    env.torque_peak_ratio = 0.0
+                    env.torque_saturations = 0
                     env.box_samples = 0
                     stop = admission = None
                     for step in range(args.steps):
@@ -298,7 +311,9 @@ def main():
                             break
                         wall_ms.append((time.perf_counter() - start) * 1000)
                         if audit is not None:
-                            previous_rate = cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
+                            previous_rate = (
+                                np.zeros(6) if args.plant_program else cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
+                            )
                             label = audit.label(previous_rate, controller.slew, cmd.gripper_norm)
                             audits.update(dynamic_counts(label, cmd.brake_sca_margin, cmd.brake_env_margin))
                             audit_peak = max(audit_peak, label.flange_peak)
@@ -309,14 +324,16 @@ def main():
                             if args.brake_records is not None:
                                 pairs, context = scene_contexts(scene, frozenset())
                                 records.append((f"{profile}/{seed}/{group}/{index}", step, context, pairs, label))
-                            direct_stop = audit.label(np.zeros(6), controller.slew, cmd.gripper_norm)
+                            direct_stop = label if args.plant_program else audit.label(
+                                np.zeros(6), controller.slew, cmd.gripper_norm
+                            )
                             reference_stop_peak = max(reference_stop_peak, direct_stop.flange_peak)
                             if direct_stop.stop_reason is not None:
                                 reference_stop_labels[direct_stop.stop_reason] += 1
                             if args.audit_plant:
                                 prediction = plant.predict(
                                     state.q, state.q_dot, cmd.servo.filtered_target, env.target,
-                                    np.zeros(6), np.zeros(6),
+                                    np.zeros(6), controller.test_torque if args.plant_program else np.zeros(6),
                                 )
                                 output = prediction.position
                                 samples = np.minimum(np.arange(len(direct_stop.plant_path) - 1), plant.horizon)
@@ -325,6 +342,12 @@ def main():
                                 excess = np.abs(direct_stop.plant_path[1:] - center) - bound
                                 maximum = float(excess.max())
                                 audits["rigid_tube_position_misses"] += int(maximum > np.sqrt(np.finfo(float).eps))
+                                rate = np.diff(direct_stop.plant_path, axis=0) / limits.physics_dt
+                                velocity = prediction.velocity
+                                audits["rigid_tube_velocity_misses"] += int(np.any(
+                                    np.abs(rate - velocity.affine[samples, :, 0])
+                                    > velocity.witness_error[samples] + np.sqrt(np.finfo(float).eps)
+                                ))
                                 audit_peak_excess = max(audit_peak_excess, maximum)
                                 if direct_stop.stop_reason == "joint:J3":
                                     predicted_j3 = np.max(center[:, 2] + bound[:, 2])
@@ -364,9 +387,10 @@ def main():
                         counts["joint_measured"] += int(
                             np.any(obs.joint_pos < kin.q_min) or np.any(obs.joint_pos > kin.q_max)
                         )
-                        counts["acceleration"] += int(
-                            np.any(np.abs(cmd.q_ddot_cmd) > UR12E_Q_DDOT_MAX + np.sqrt(np.finfo(float).eps))
-                        )
+                        if not args.plant_program:
+                            counts["acceleration"] += int(
+                                np.any(np.abs(cmd.q_ddot_cmd) > UR12E_Q_DDOT_MAX + np.sqrt(np.finfo(float).eps))
+                            )
                         counts["qp_residual"] += int(
                             cmd.max_constraint_residual > np.sqrt(np.finfo(float).eps)
                         )
@@ -387,6 +411,8 @@ def main():
                         "terminal_mm": p * 1e3,
                         "terminal_rad": a,
                         "flange_peak_mps": env.flange_speed,
+                        "torque_peak_ratio": env.torque_peak_ratio,
+                        "torque_saturations": env.torque_saturations,
                         "filter_error_rad": filter_error,
                         "servo_position_error_rad": servo_position_error,
                         "servo_velocity_error_rad_s": servo_velocity_error,
@@ -433,6 +459,8 @@ def main():
                 "max_terminal_mm": max(r["terminal_mm"] for r in rows),
                 "max_terminal_rad": max(r["terminal_rad"] for r in rows),
                 "max_flange_mps": max((r["flange_peak_mps"] for r in rows if r["ticks"]), default=None),
+                "max_torque_peak_ratio": max(r["torque_peak_ratio"] for r in rows),
+                "actuator_saturation_samples": sum(r["torque_saturations"] for r in rows),
                 "max_filter_error_rad": max(r["filter_error_rad"] for r in rows),
                 "max_servo_position_error_rad": max(r["servo_position_error_rad"] for r in rows),
                 "max_servo_velocity_error_rad_s": max(r["servo_velocity_error_rad_s"] for r in rows),

@@ -16,6 +16,15 @@ def christoffel(gradient: np.ndarray) -> np.ndarray:
     return 0.5 * (gradient + gradient.swapaxes(1, 2) - gradient.transpose(2, 0, 1))
 
 
+def positive_inverse(gain: np.ndarray) -> np.ndarray:
+    """Inverse of a nonsingular M-matrix, checked by positivity."""
+    identity = np.eye(len(gain))
+    inverse = np.linalg.solve(identity - gain, identity)
+    if not np.isfinite(inverse).all() or np.any(inverse < 0):
+        raise ValueError("local dynamics do not have a nonnegative comparison inverse")
+    return inverse
+
+
 @dataclass(frozen=True)
 class LocalInertia:
     mass: np.ndarray
@@ -74,10 +83,7 @@ class LocalInertia:
         # d = (M0 - M) a + C0 - C + external. The actual implicit
         # acceleration changes by (M0 + dt Kv)^-1 d. A nonnegative
         # inverse certifies the componentwise Neumann majorant.
-        relative = mass_error @ inverse
-        majorant = np.linalg.solve(np.eye(6) - relative, np.eye(6))
-        if not np.isfinite(majorant).all() or np.any(majorant < 0):
-            raise ValueError("local inertia variation cannot certify the implicit update")
+        majorant = positive_inverse(mass_error @ inverse)
         return majorant @ forcing
 
     def servo_tube(
@@ -125,7 +131,7 @@ class LocalInertia:
         prefix_steps: int,
         minimum_radius: np.ndarray,
         payload: PayloadBounds | None,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Verify a forward-invariant error box around the held equilibrium."""
         final_state = np.vstack((
             path.position[-1] - path.equilibrium,
@@ -150,9 +156,93 @@ class LocalInertia:
             )
             needed = np.maximum(minimum_radius, initial + gain @ residual)
             if np.all(needed <= radius):
-                return radius
+                return radius, residual
             radius += 2 * np.maximum(needed - radius, 0)
         raise ValueError("local rigid dynamics do not admit a bounded terminal tube")
+
+    def difference_tube(
+        self,
+        servo,
+        path,
+        q: np.ndarray,
+        velocity: np.ndarray,
+        width: np.ndarray,
+        witness_error: np.ndarray,
+        witness_force: np.ndarray,
+        full_error: np.ndarray,
+        witness_tail: np.ndarray,
+        witness_tail_force: np.ndarray,
+        full_tail: np.ndarray,
+        prefix_steps: int,
+        payload: PayloadBounds | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Bound the error of the change from the hold action under matched disturbances."""
+        inverse = np.abs(servo.gain) / servo.dt**2
+        connection = np.abs(christoffel(self.gradient))
+        hessian = self.hessian_bound
+        if payload is not None:
+            connection = connection + payload.connection
+            hessian = hessian + payload.inertia_hessian
+        connection_rate = 0.5 * (hessian + hessian.swapaxes(1, 2) + hessian.transpose(2, 0, 1, 3))
+
+        def gains(q_region, v_region, acceleration):
+            mass = self.mass_variation(q_region)
+            gradient = np.abs(self.gradient) + self.hessian_bound @ q_region
+            if payload is not None:
+                mass = mass + payload.mass_matrix
+                gradient = gradient + payload.connection + payload.connection.swapaxes(0, 1)
+            majorant = positive_inverse(mass @ inverse)
+            position = np.einsum("ijk,j->ik", gradient, acceleration) + (
+                np.einsum("ijkh,j,k->ih", connection_rate, v_region, v_region)
+            )
+            rate = 2 * (connection + connection_rate @ q_region) @ v_region
+            return majorant @ mass, majorant @ position, majorant @ rate
+
+        def feedback(r):
+            return servo.kp * r[:6] + servo.kv * r[6:12] / servo.dt
+
+        n = len(path.position)
+        response = servo.force_response(n)
+        forces = np.empty((n, 6))
+        changes = np.zeros((n + 1, 18))
+        q0 = np.column_stack((q, np.zeros((6, 6))))
+        v0 = np.column_stack((velocity, np.zeros((6, 6))))
+        for s in range(n):
+            error = changes[s]
+            dq = np.abs(q0[:, 1:]) @ width
+            dv = np.abs(v0[:, 1:]) @ width
+            q_region = np.abs(q0[:, 0] - q) + dq + full_error[s, :6]
+            v_region = np.abs(v0[:, 0]) + dv + full_error[s, 6:12] / servo.dt
+            acceleration = (path.velocity[s] - v0) / servo.dt
+            a_witness = np.abs(acceleration[:, 0]) + inverse @ (feedback(witness_error[s]) + witness_force[s])
+            mass, angle, rate = gains(q_region, v_region, a_witness)
+            forces[s] = (
+                mass @ (np.abs(acceleration[:, 1:]) @ width + inverse @ feedback(error))
+                + angle @ (dq + error[:6])
+                + rate @ (dv + error[6:12] / servo.dt)
+            )
+            changes[s + 1] = np.einsum("sij,sj->i", response[:s + 1], forces[s::-1])
+            q0, v0 = path.position[s], path.velocity[s]
+
+        equilibrium = path.equilibrium[:, 1:]
+        q_region = np.abs(path.equilibrium[:, 0] - q) + np.abs(equilibrium) @ width + full_tail[:6]
+        v_region = full_tail[6:12] / servo.dt
+        a_witness = inverse @ (feedback(witness_tail) + servo.kp * witness_tail[12:] + witness_tail_force)
+        mass, angle, rate = gains(q_region, v_region, a_witness)
+        deviation = np.vstack((
+            path.position[-1, :, 1:] - equilibrium,
+            servo.dt * path.velocity[-1, :, 1:],
+            path.target[-1, :, 1:] - path.reference[:, 1:],
+        ))
+        start, gain = servo.tail_gains(
+            np.column_stack((np.zeros(18), deviation)), changes[-1], width, prefix_steps,
+        )
+        torque_gain = mass @ inverse
+        stiffness = torque_gain * servo.kp
+        damping = (torque_gain * servo.kv + rate) / servo.dt
+        coupling = np.column_stack((stiffness + angle, damping, stiffness))
+        tail = positive_inverse(gain @ coupling) @ (start + gain @ angle @ (np.abs(equilibrium) @ width))
+        return changes, tail
 
 
 class RigidToolInertia:
