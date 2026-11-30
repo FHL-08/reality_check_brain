@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 QP_TESTS = "tests/control/test_rate_qp.py"
 BOUND_TESTS = "tests/control/test_barrier_certificates.py"
+SERVO_TESTS = "tests/control/test_ur_driver.py"
 
 MUTANTS = {
     "box plane signs": (
@@ -66,6 +67,11 @@ inject(
     environment, "_pose_radius", "linear + remainder + drift * np.linalg.norm(weights[:, :3], axis=1)",
     "linear + remainder",
 )""",
+    ),
+    "servoJ lookahead damping omitted": (
+        f"{SERVO_TESTS}::test_servoj_speedj_and_latched_cell_stop",
+        """import brain.control.ur_servo as ur_servo
+inject(ur_servo, "ServoJ", "return self.lookahead_s * self.stiffness", "return np.zeros(6)")""",
     ),
 }
 

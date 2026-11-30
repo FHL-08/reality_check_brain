@@ -1,0 +1,190 @@
+"""Hard servoJ rows cached for multiple control ticks on one bounded domain."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.linalg import cholesky, solve_discrete_lyapunov
+
+from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D, UR12E_Q_DOT_MAX
+from brain.control.hard_barrier import box_geometry
+from brain.control.plant_servo import AffineServo
+from brain.control.ur_servo import UR_SERVO_DT
+
+
+@dataclass(frozen=True)
+class ServoChartRows:
+    plant: np.ndarray
+    reference: np.ndarray
+    limits: np.ndarray
+
+
+class ServoJChart:
+    """Enclose any history of references inside one refresh interval.
+
+    The nominal state is [q - anchor_reference, dt * qdot]. Its additive
+    torque error bound is shared by every fast tick and hold continuation.
+    """
+
+    def __init__(
+        self, inertia, servo, q, velocity, reference, reference_width,
+        external_torque, refresh_ticks, payload=None,
+    ) -> None:
+        if refresh_ticks < 1:
+            raise ValueError("servoJ chart requires a positive refresh interval")
+        self.q = np.asarray(q, dtype=float).copy()
+        self.reference = np.asarray(reference, dtype=float).copy()
+        self.reference_width = np.asarray(reference_width, dtype=float).copy()
+        self.kp, self.kv = servo.stiffness, servo.damping
+        self.refresh_ticks = refresh_ticks
+        self.elapsed = 0
+        self.x = np.r_[self.q - self.reference, UR_SERVO_DT * velocity]
+        self.applied_reference = self.reference.copy()
+        self.lti = AffineServo(inertia.mass, self.kp, self.kv, UR_SERVO_DT, 1.0, velocity_feedforward=False)
+        self.transition = self.lti.transition[:12, :12]
+        self.force_input = self.lti.force_input[:12]
+        self.position_input = self.force_input * self.kp
+        prefix = int(np.ceil(-servo.lookahead_s * np.log(np.sqrt(np.finfo(float).eps)) / UR_SERVO_DT))
+        # The split controls computation. The Lyapunov inequality supplies
+        # the infinite tail independently of this split.
+        self.horizon = refresh_ticks + int(np.ceil(servo.lookahead_s / UR_SERVO_DT))
+        base, gain = self.lti.tail_gains(
+            np.r_[self.x, np.zeros(6)][:, None], np.zeros(18), np.empty(0), prefix,
+        )
+        force = np.asarray(external_torque, dtype=float).copy()
+        inverse = np.abs(self.lti.gain) / UR_SERVO_DT**2
+        equilibrium_offset = np.abs(self.reference - self.q)
+        for _ in range(np.finfo(float).nmant):
+            reachable = base + gain @ (self.kp * self.reference_width + force)
+            position, velocity = reachable[:6], reachable[6:12] / UR_SERVO_DT
+            nominal_acceleration = inverse @ (
+                self.kp * (position + self.reference_width) + self.kv * velocity
+            )
+            needed = inertia.torque_error(
+                self.lti, equilibrium_offset + position, np.zeros(6), velocity, nominal_acceleration,
+                np.zeros(18), external_torque, payload,
+            )
+            if np.all(needed <= force):
+                break
+            force += 2 * np.maximum(needed - force, 0)
+        else:
+            raise ValueError("servoJ refresh interval has no certified inertia tube")
+        self.state_width = reachable[:12]
+        self.joint_width = equilibrium_offset + self.state_width[:6]
+        self.infinite_error = gain[:12] @ force
+        p = solve_discrete_lyapunov(self.transition.T, np.eye(12))
+        self.metric = cholesky(p)
+        self.metric_inverse = np.linalg.solve(self.metric, np.eye(12))
+        if np.linalg.norm(self.metric @ self.transition @ self.metric_inverse, ord=2) >= 1:
+            raise ValueError("servoJ refresh interval has no contractive tail metric")
+        powers = [np.eye(12)]
+        for _ in range(self.horizon):
+            powers.append(self.transition @ powers[-1])
+        self.powers = np.asarray(powers)
+        impulse = self.powers[:-1] @ self.force_input
+        self.error = np.vstack((np.zeros(12), (np.abs(impulse) @ force).cumsum(axis=0)))
+
+    def attach(self, rows: ServoChartRows) -> None:
+        """Cache the plant rows that can become active over this chart."""
+        plant, direct, limit = rows.plant, rows.reference, rows.limits
+        keep = np.abs(plant) @ self.state_width + np.abs(direct) @ self.reference_width > limit
+        c, d, limit = plant[keep], direct[keep], limit[keep]
+        self.state_rows = c @ self.powers
+        self.steady_rows = c[:, :6] + d
+        self.target_rows = self.steady_rows - self.state_rows[..., :6]
+        self.sample_bounds = limit - self.error @ np.abs(c).T
+        self.tail_bounds = limit - np.abs(c) @ self.infinite_error
+        self.tail_rows = np.linalg.norm(c @ self.metric_inverse, axis=1)
+        self.epigraph_scale = max(1.0, float(self.tail_rows.max(initial=0)))
+
+    def matrices(self, rate_cap: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the hard inequalities over [rate, tail norm epigraph]."""
+        if self.elapsed >= self.refresh_ticks:
+            raise ValueError("servoJ plant chart exceeded its refresh interval")
+        remaining = self.horizon - self.elapsed
+        ref = self.applied_reference - self.reference
+        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT)
+        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT)
+        centre = (lower + upper) / 2
+        width = np.maximum(0, (upper - lower) / 2)
+        samples = UR_SERVO_DT * self.target_rows[:remaining]
+        rhs = self.sample_bounds[self.elapsed:-1] - self.state_rows[:remaining] @ self.x
+        rhs -= self.target_rows[:remaining] @ ref
+        keep = samples @ centre + np.abs(samples) @ width > rhs
+        a = np.pad(samples[keep], ((0, 0), (0, 12)))
+        b = rhs[keep]
+        tail_gradient = self.epigraph_scale * self.metric @ self.powers[remaining]
+        tail_center = tail_gradient @ np.r_[self.x[:6] - ref, self.x[6:]]
+        tail_epigraph = np.column_stack((-UR_SERVO_DT * tail_gradient[:, :6], -np.eye(12)))
+        tail_upper = np.column_stack((
+            UR_SERVO_DT * self.steady_rows, np.repeat(self.tail_rows[:, None] / self.epigraph_scale, 12, axis=1),
+        ))
+        tail_rhs = self.tail_bounds - self.steady_rows @ ref
+        eta_upper = np.abs(tail_center + tail_epigraph[:, :6] @ centre) + np.abs(tail_epigraph[:, :6]) @ width
+        tail_keep = (
+            tail_upper[:, :6] @ centre + np.abs(tail_upper[:, :6]) @ width
+            + tail_upper[:, 6:] @ eta_upper > tail_rhs
+        )
+        rate_box = np.pad(np.vstack((np.eye(6), -np.eye(6))), ((0, 0), (0, 12)))
+        constraints = np.vstack((a, tail_epigraph, np.c_[-tail_epigraph[:, :6], tail_epigraph[:, 6:]],
+                                 tail_upper[tail_keep], rate_box))
+        bounds = np.r_[b, -tail_center, tail_center, tail_rhs[tail_keep], upper, -lower]
+        return constraints, bounds
+
+    def decision(self, rate: np.ndarray) -> np.ndarray:
+        rem = self.horizon - self.elapsed
+        ref = self.applied_reference - self.reference + UR_SERVO_DT * rate
+        tail = self.metric @ self.powers[rem] @ np.r_[self.x[:6] - ref, self.x[6:]]
+        return np.r_[rate, self.epigraph_scale * np.abs(tail)]
+
+    def witness(self) -> np.ndarray:
+        return self.decision(np.zeros(6))
+
+    def contains_measurement(self, q: np.ndarray, velocity: np.ndarray, tolerance: float) -> bool:
+        measurement = np.r_[q - self.reference, UR_SERVO_DT * velocity]
+        return bool(np.all(np.abs(measurement - self.x) <= self.error[self.elapsed] + tolerance))
+
+    def advance(self, rate: np.ndarray) -> np.ndarray:
+        self.applied_reference += UR_SERVO_DT * rate
+        self.x = self.transition @ self.x + self.position_input @ (self.applied_reference - self.reference)
+        self.elapsed += 1
+        return self.applied_reference.copy()
+
+
+def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, speed_bounds, *margin_jets):
+    """Compile bounds before the fast loop, including the learned Taylor remainder."""
+    eye = np.eye(6)
+    joints = np.vstack((eye, -eye))
+    c_torque = np.column_stack((-np.diag(chart.kp), -np.diag(chart.kv / UR_SERVO_DT)))
+    plant = [
+        np.pad(joints, ((0, 0), (0, 6))),
+        np.pad(joints / UR_SERVO_DT, ((0, 0), (6, 0))),
+        np.pad(speed_rows / UR_SERVO_DT, ((0, 0), (6, 0))),
+        np.vstack((c_torque, -c_torque)),
+    ]
+    reference = [
+        np.zeros((12, 6)), np.zeros((12, 6)), np.zeros_like(speed_rows),
+        np.vstack((np.diag(chart.kp), -np.diag(chart.kp))),
+    ]
+    bounds = [
+        np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
+        np.tile(UR12E_Q_DOT_MAX, 2),
+        speed_bounds,
+        np.r_[force_high, -force_low],
+    ]
+
+    def add_margin(value, gradient, remainder):
+        plant.append(np.pad(-gradient, ((0, 0), (0, 6))))
+        reference.append(np.zeros_like(gradient))
+        bounds.append(value + gradient @ (chart.reference - chart.q) - remainder)
+
+    box, gradient, joint_count = box_geometry(kin, limits, chart.q[None])
+    active = np.arange(6) < joint_count[:, None]
+    length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
+    box_error = 0.5 * length * (active @ chart.joint_width) ** 2
+    add_margin(box.ravel(), gradient.reshape(-1, 6), np.repeat(box_error, len(limits.box_axes)))
+    for jets in margin_jets:
+        remainder = 0.5 * np.einsum("i,nij,j->n", chart.joint_width, jets.hessians, chart.joint_width)
+        add_margin(jets.values, jets.gradients, remainder)
+    return ServoChartRows(np.vstack(plant), np.vstack(reference), np.concatenate(bounds))

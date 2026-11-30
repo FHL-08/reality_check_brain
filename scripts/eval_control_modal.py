@@ -17,27 +17,29 @@ REMOTE_PACK = "/opt/rc-pack"
 DATA = Path("/track-b")
 POPULATIONS = {"open": 0.0, "half": 0.5, "closed": 1.0}
 
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install("libosmesa6", "libgl1")
-    .uv_pip_install("torch==2.7.1", index_url="https://download.pytorch.org/whl/cpu")
-    .uv_pip_install("mujoco==4.0.1", "numpy==2.4.6", "scipy==1.17.1", "pillow==13.0.0", "clarabel==0.11.1")
-    .env({
-        "MUJOCO_GL": "osmesa", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
-        "RC_PACK_DIR": REMOTE_PACK, "PYTHONPATH": "/opt/track-b:/opt/track-b/scripts",
-    })
-)
-if modal.is_local():
+def control_image(torch_platform: str):
     image = (
-        image.add_local_dir(
-            PACK / "engine" / "rc_engine", f"{REMOTE_PACK}/engine/rc_engine", ignore=["**/__pycache__"]
-        )
-        .add_local_dir(ROOT / "brain" / "control", "/opt/track-b/brain/control", ignore=["**/__pycache__"])
-        .add_local_file(ROOT / "brain" / "__init__.py", "/opt/track-b/brain/__init__.py")
-        .add_local_file(ROOT / "brain" / "types.py", "/opt/track-b/brain/types.py")
-        .add_local_file(ROOT / "scripts" / "eval_control_dynamic.py", "/opt/track-b/scripts/eval_control_dynamic.py")
-        .add_local_file(ROOT / "scripts" / "eval_control_env_labels.py", "/opt/track-b/scripts/eval_control_env_labels.py")
+        modal.Image.debian_slim(python_version="3.12")
+        .apt_install("libosmesa6", "libgl1")
+        .uv_pip_install("torch==2.7.1", index_url=f"https://download.pytorch.org/whl/{torch_platform}")
+        .uv_pip_install("mujoco==4.0.1", "numpy==2.4.6", "scipy==1.17.1", "pillow==13.0.0", "clarabel==0.11.1")
+        .env({
+            "MUJOCO_GL": "osmesa", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+            "RC_PACK_DIR": REMOTE_PACK, "PYTHONPATH": "/opt/track-b:/opt/track-b/scripts",
+        })
     )
+    if modal.is_local():
+        image = image.add_local_dir(
+            PACK / "engine" / "rc_engine", f"{REMOTE_PACK}/engine/rc_engine", ignore=["**/__pycache__"]
+        ).add_local_dir(ROOT / "brain" / "control", "/opt/track-b/brain/control", ignore=["**/__pycache__"])
+        for name in ("brain/__init__.py", "brain/types.py", "scripts/eval_control_dynamic.py",
+                     "scripts/eval_control_env_labels.py"):
+            image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
+    return image
+
+
+image = control_image("cpu")
+if modal.is_local():
     for kind in ("env", "sca"):
         if model := os.environ.get(f"TRACK_B_{kind.upper()}_MODEL"):
             image = image.add_local_file(model, f"/opt/track-b/{kind}.pt")

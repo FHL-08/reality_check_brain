@@ -142,6 +142,7 @@ def main():
     ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
     ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
     ap.add_argument("--servoj", action="store_true", help="Exercise the plant program with the 2 ms servoJ model")
+    ap.add_argument("--refresh-ticks", type=int, help="Use a cached servoJ plant chart for this many ticks")
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
@@ -149,6 +150,8 @@ def main():
     args = ap.parse_args()
     if args.servoj and not args.plant_program:
         ap.error("--servoj requires --plant-program")
+    if args.refresh_ticks is not None and not (args.servoj and args.refresh_ticks > 0):
+        ap.error("--refresh-ticks requires --servoj and a positive interval")
     audit_braking = args.audit_braking or args.audit_plant or args.brake_records is not None
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
@@ -223,12 +226,15 @@ def main():
             return
         env.render = False
         if args.plant_program:
-            from eval_control_plant import PlantRateExperiment
+            from eval_control_plant import CachedPlantRateExperiment, PlantRateExperiment
             from brain.control.mujoco_driver import MujocoURDriver
             from brain.control.ur_servo import ServoJ
 
             servoj = ServoJ.cell_model() if args.servoj else None
-            controller = PlantRateExperiment(kin, servoj=servoj)
+            controller = (
+                CachedPlantRateExperiment(kin, servoj=servoj, refresh_ticks=args.refresh_ticks)
+                if args.refresh_ticks is not None else PlantRateExperiment(kin, servoj=servoj)
+            )
             limits = controller.limits
         else:
             servoj = None
@@ -240,6 +246,7 @@ def main():
             plant = PlantPredictor(cell_limits, RigidToolInertia(), servoj=servoj)
         report["control_period_s"] = limits.dt
         report["servo"] = "servoj-2ms" if args.servoj else "a4979fc"
+        report["refresh_ticks"] = args.refresh_ticks
         metrics = {}
         records = []
         for profile in profiles:
@@ -288,7 +295,7 @@ def main():
                         pose = env.fixture_pose
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
 
-                    solver_ms, wall_ms = [], []
+                    solver_ms, wall_ms, refresh_ms, sequential_ms = [], [], [], []
                     filter_error = servo_position_error = servo_velocity_error = 0.0
                     counts = Counter()
                     audits = Counter()
@@ -320,13 +327,18 @@ def main():
                             group,
                         )
                         scene = estimator.estimate(env)
-                        start = time.perf_counter()
+                        refresh_start = time.perf_counter()
                         try:
+                            if args.refresh_ticks is not None and controller.refresh_due():
+                                controller.refresh(state, scene)
+                                refresh_ms.append((time.perf_counter() - refresh_start) * 1000)
+                            start = time.perf_counter()
                             cmd = controller.step(state, twist, scene=scene)
                         except (CommandKernelError, SceneSupportError) as exc:
                             admission = str(exc)
                             break
                         wall_ms.append((time.perf_counter() - start) * 1000)
+                        sequential_ms.append((time.perf_counter() - refresh_start) * 1000)
                         if audit is not None:
                             previous_rate = (
                                 np.zeros(6) if args.plant_program else cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
@@ -458,10 +470,12 @@ def main():
                         "inadmissible": admission,
                     }
                     print(group, row, file=sys.stderr, flush=True)
-                    agg = metrics.setdefault(group, {"runs": [], "qp": [], "wall": []})
+                    agg = metrics.setdefault(group, {"runs": [], "qp": [], "wall": [], "refresh": [], "sequential": []})
                     agg["runs"].append(row)
                     agg["qp"].extend(solver_ms)
                     agg["wall"].extend(wall_ms)
+                    agg["refresh"].extend(refresh_ms)
+                    agg["sequential"].extend(sequential_ms)
 
         report["rollouts"] = {}
         if args.brake_records is not None:
@@ -513,6 +527,9 @@ def main():
                 else None,
                 "qp_ms_p50_p95_p99_max": percentiles(data["qp"]) if data["qp"] else None,
                 "controller_ms_p50_p95_p99_max": percentiles(data["wall"]) if data["wall"] else None,
+                "refresh_ms_p50_p95_p99_max": percentiles(data["refresh"]) if data["refresh"] else None,
+                "fast_deadline_misses": sum(ms > limits.dt * 1000 for ms in data["wall"]),
+                "sequential_deadline_misses": sum(ms > limits.dt * 1000 for ms in data["sequential"]),
             }
         for label, key in (("qp", "qp_ms_p50_p95_p99_max"), ("wall", "controller_ms_p50_p95_p99_max")):
             values = [ms for data in metrics.values() for ms in data[label]]

@@ -8,6 +8,7 @@ from brain.control.engine_limits import engine_limits
 from brain.control.mujoco_driver import MujocoURDriver
 from brain.control.plant_prediction import PlantPredictor
 from brain.control.rigid_dynamics import RigidToolInertia
+from brain.control.servo_chart import ServoChartRows, ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 
 
@@ -32,9 +33,10 @@ def test_servoj_speedj_and_latched_cell_stop():
     acceleration = 1.2
     delta = rate - actual.q_dot
     expected_change = delta * (UR_SERVO_DT * acceleration / np.max(np.abs(delta)))
-    driver.speedj(rate, acceleration)
+    speedj_state = driver.speedj(rate, acceleration)
     np.testing.assert_allclose(driver.speed_reference, actual.q_dot + expected_change)
     np.testing.assert_allclose(driver.reference, actual.q + servo.lookahead_s * driver.speed_reference)
+    np.testing.assert_allclose(speedj_state.tau, servo.stiffness * servo.lookahead_s * expected_change, atol=1e-11)
     assert driver.stop is None
 
     data.qpos[driver.qadr[2]] = engine_limits().joint_max[2] + 0.001
@@ -72,3 +74,40 @@ def test_servoj_plant_prediction_has_direct_target_and_covers_hold_tail():
         s = min(step, predictor.horizon)
         for measured, output in ((q, prediction.position), (v, prediction.velocity), (torque, prediction.torque)):
             assert np.all(np.abs(measured - output.affine[s] @ coefficients) <= output.box_error[s] + 1e-11)
+
+
+def test_servoj_refresh_rows_preserve_a_hard_hold_witness():
+    servo = ServoJ.cell_model()
+    tool = RigidToolInertia()
+    rate_cap = np.full(6, 0.4)
+    refresh = 8
+    q = CELL_HOME_Q.copy()
+    v = np.zeros(6)
+    force = np.linspace(0.01, 0.04, 6)
+    chart = ServoJChart(tool.local(q), servo, q, v, q, refresh * UR_SERVO_DT * rate_cap, force, refresh)
+    directions = np.eye(12)[[2, 8]]
+    limits = np.array([0.0035, 0.12 * UR_SERVO_DT])
+    chart.attach(ServoChartRows(directions, np.zeros((2, 6)), limits))
+    rng = np.random.default_rng(239)
+    blocked = 0
+    for tick in range(refresh):
+        a, b = chart.matrices(rate_cap)
+        witness = chart.witness()
+        assert (a @ witness <= b + 1e-13).all()
+        u = rng.uniform(-rate_cap, rate_cap)
+        u[2] = rate_cap[2]
+        if tick % 2 == 0:
+            u *= 0.05
+        variables = chart.decision(u)
+        if np.any(a @ variables > b + 1e-13):
+            blocked += 1
+            u = witness[:6]
+        r = chart.advance(u)
+        local = tool.local(q)
+        tau = servo.stiffness * (r - q - servo.lookahead_s * v)
+        mass = local.mass + UR_SERVO_DT * np.diag(servo.damping)
+        v += UR_SERVO_DT * np.linalg.solve(mass, tau - local.coriolis(v) + rng.uniform(-force, force))
+        q += UR_SERVO_DT * v
+        assert chart.contains_measurement(q, v, 1e-13)
+        assert (directions @ np.r_[q - chart.reference, UR_SERVO_DT * v] <= limits).all()
+    assert 0 < blocked < refresh

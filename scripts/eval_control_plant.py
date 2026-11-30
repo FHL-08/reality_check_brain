@@ -10,10 +10,12 @@ import numpy as np
 from scipy import sparse
 
 from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
+from brain.control.hard_barrier import box_geometry
 from brain.control.payload_bounds import rigid_payload_bounds
 from brain.control.plant_barrier import plant_rows
 from brain.control.plant_prediction import PlantPredictor
 from brain.control.rigid_dynamics import RigidToolInertia
+from brain.control.servo_chart import ServoJChart, servo_chart_rows
 from brain.control.servo_filter import ServoEstimate, filtered_substeps
 from brain.control.vpp_controller import (
     _ELBOW_LEVER,
@@ -139,4 +141,99 @@ class PlantRateExperiment(VPPController):
             float((worst_rate @ _ELBOW_LEVER).max()),
             float(program.dynamic["box"][1].min()),
             sca, env, residual, servo, f[-1].copy(),
+        )
+
+
+class CachedPlantRateExperiment(PlantRateExperiment):
+    """Measure the fast QP with an explicitly refreshed plant chart."""
+
+    def __init__(self, kinematics, *, servoj, refresh_ticks: int) -> None:
+        super().__init__(kinematics, servoj=servoj)
+        self.refresh_ticks = refresh_ticks
+        self.uniform_rate = float(np.min(self.speed_bounds / np.abs(self.speed_rows).sum(axis=1)))
+        self.settings.tol_feas = np.finfo(float).eps ** (2 / 3)
+
+    def reset(self, q_reference=None) -> None:
+        super().reset(q_reference)
+        self.chart = None
+
+    def refresh_due(self) -> bool:
+        return self.chart is None or self.chart.elapsed == self.chart.refresh_ticks
+
+    def refresh(self, state, scene, allowed_contact_pairs=frozenset()) -> None:
+        reference = state.q if self._q_ref is None else self._q_ref
+        try:
+            chart = ServoJChart(
+                self.predictor.tool.local(state.q), self.predictor.servoj, state.q, state.q_dot, reference,
+                # The maximum uniform joint-rate box inside the Cartesian
+                # speed rows determines the reference support of one chart.
+                self.refresh_ticks * self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate),
+                self.test_torque, self.refresh_ticks,
+            )
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            raise CommandKernelError(str(exc)) from exc
+        q, width = chart.q[None], chart.joint_width[None]
+        sca = self.sca.jets(q, np.empty((1, 0)), width)
+        env = self.environment.jets(q, width, scene, allowed_contact_pairs)
+        tool = self.predictor.tool
+        chart.attach(
+            servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high,
+                             self.speed_rows, self.speed_bounds, sca, env)
+        )
+        a, b = chart.matrices(self.rate_cap)
+        excess = float(np.max(a @ chart.witness() - b))
+        if excess > _NUMERIC_TOL:
+            raise CommandKernelError(f"new servoJ chart does not admit the held reference, residual={excess:g}")
+        self.chart = chart
+        self.sca_margin = float(sca.values.min())
+        self.environment_margin = float(env.values.min(initial=np.inf))
+        self.safety_box_margin = float(box_geometry(self.kin, self.limits, q)[0].min())
+        self._exemptions = frozenset(allowed_contact_pairs)
+
+    def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset()):
+        chart = self.chart
+        if chart is None or allowed_contact_pairs != self._exemptions:
+            raise CommandKernelError("servoJ plant chart requires the current scene and planner contact pairs")
+        self.environment.checked_context(scene, allowed_contact_pairs)
+        if not chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * self.limits.dt):
+            raise CommandKernelError("encoder state left the certified servoJ refresh tube")
+        dt = self.limits.dt
+        reference = chart.applied_reference.copy()
+        servo = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
+        a, b = chart.matrices(self.rate_cap)
+        witness_excess = float((a @ chart.witness() - b).max())
+        if witness_excess > _NUMERIC_TOL:
+            raise CommandKernelError(f"servoJ chart lost its held-reference continuation, residual={witness_excess:g}")
+        jacobian = self.kin.jacobian(state.q)
+        scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
+        normalized = jacobian / scale[:, None]
+        ridge = (dt * self.rate_cap.sum() / self.rate_cap) ** 2
+        variables = a.shape[1]
+        p = np.pad(np.triu(normalized.T @ normalized + np.diag(ridge)), ((0, variables - 6), (0, variables - 6)))
+        twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
+        linear = np.r_[-normalized.T @ (twist / scale), np.zeros(variables - 6)]
+        solver = clarabel.DefaultSolver(
+            sparse.csc_matrix(p), linear, sparse.csc_matrix(a), b, [clarabel.NonnegativeConeT(len(b))], self.settings
+        )
+        started = time.perf_counter()
+        result = solver.solve()
+        solve_ms = (time.perf_counter() - started) * 1000
+        decision = np.asarray(result.x)
+        residual = max(0.0, float(np.max(a @ chart.decision(decision[:6]) - b)))
+        if (
+            result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
+            or residual > _NUMERIC_TOL
+        ):
+            raise RuntimeError(f"cached servoJ plant QP failed: {result.status}, residual={residual:g}")
+        u = decision[:6]
+        q_cmd = chart.advance(u)
+        acceleration = (u - self._previous_rate) / dt
+        self._q_ref, self._previous_rate = q_cmd.copy(), u.copy()
+        speed = (np.abs(chart.x[6:]) + chart.error[chart.elapsed, 6:]) / dt
+        return VPPCommand(
+            q_cmd, u, acceleration, twist_cmd.gripper_norm,
+            SafetyStatus(solve_ms, self.sca_margin, np.inf, True, True, True, True,
+                         solver_status=str(result.status), min_env_margin=self.environment_margin),
+            float(_FLANGE_LEVER @ speed), float(_ELBOW_LEVER @ speed), self.safety_box_margin,
+            self.sca_margin, self.environment_margin, residual, servo, q_cmd.copy(),
         )

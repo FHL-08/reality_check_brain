@@ -109,17 +109,22 @@ class AffineServo:
         if not contraction < 1.0:
             raise ValueError("held-reference servo is not contractive in the Lyapunov metric")
         axis = np.linalg.norm(inverse, axis=1)
-        power = np.eye(len(metric))
-        force_gain = np.zeros_like(self.force_input)
-        initial = np.zeros(len(metric))
-        for _ in range(prefix_steps):
-            moved = power @ state
-            initial = np.maximum(
-                initial, np.abs(moved[:, 0]) + np.abs(moved[:, 1:]) @ action_width + np.abs(power) @ state_radius
-            )
-            force_gain += np.abs(power @ self.force_input)
-            power = self.transition @ power
-        weighted = transform @ power
+        powers = np.empty((prefix_steps + 1, *self.transition.shape))
+        powers[0] = np.eye(len(metric))
+        stride = 1
+        block = self.transition
+        while stride <= prefix_steps:
+            count = min(stride, prefix_steps + 1 - stride)
+            powers[stride:stride + count] = powers[:count] @ block
+            block = block @ block
+            stride *= 2
+        samples = powers[:-1]
+        moved = samples @ state
+        initial = (
+            np.abs(moved[..., 0]) + np.abs(moved[..., 1:]) @ action_width + np.abs(samples) @ state_radius
+        ).max(axis=0, initial=0)
+        force_gain = np.abs(samples @ self.force_input).sum(axis=0)
+        weighted = transform @ powers[-1]
         tail_state = weighted @ state
         initial_tail = (
             np.linalg.norm(tail_state[:, 0])

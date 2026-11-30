@@ -623,3 +623,49 @@ speedJ acceleration, J3 latching, and predicted plant state and effort
 for a nonlinear 2 ms hold. The servoJ profile is a simulation model.
 The 500 Hz controller and model calibration are separate acceptance
 checks.
+
+### Cached plant rows
+
+The cached program uses an exact nominal state update per 2 ms tick
+and an outer bound on its error. Write the scaled nominal state as
+\(x=(q-r_0,hv)\), with \(r_0\) the reference at refresh, and let
+\(d=r-r_0\). The frozen-mass system is
+\(x^+=A x+(I-A)E d+G w\), where \(E d=(d,0)\).
+The local inertia comparison checks a componentwise torque bound
+\(\bar w\) for every state and reference in the chart. The set of
+arbitrary reference histories inside the chart is bounded with
+\(\sum_{j\ge0}|A^j G|\), applied to the reference torque range plus
+\(\bar w\). The chart checks that the resulting joint and velocity
+range in turn bounds the inertia and Coriolis residual. This yields an
+enclosure by induction up to the refresh time and through the hold.
+
+The workspace and learned lines subtract the Hessian remainder
+over that entire joint range. A new posterior estimate must belong
+to the support used to compute the learned lines. Contact
+permissions stay fixed for a chart. Independent bounds on joint,
+Cartesian and actuator effort lead to rows of the form
+\(c^\top x+e^\top d\le b\). The measured state must stay in the
+accumulated error tube.
+
+At a fast tick the next reference is affine in the QP rate. The
+program tests the hold at each remaining 2 ms sample in the chart's
+prefix. At its terminal sample it applies a discrete Lyapunov
+metric with \(\lVert S A S^{-1}\rVert_2<1\). A linear epigraph of
+\(\lVert S(x_H-E d)\rVert_1\) bounds the homogeneous tail, and the
+infinite absolute impulse sum bounds the forced tail. All rows are
+hard. The fast QP removes a row only when its maximum over the
+current reference-constrained action box is already within its
+bound. When the proposed reference is held at the next tick, the
+nominal continuation and absolute error bounds are the previous
+solution's suffix. This preserves the hold witness within the
+current chart.
+
+The replay evaluates an eight-tick refresh interval. Its reference
+width is eight ticks of the largest uniform joint-rate box contained
+in the Cartesian speed rows. Its external torque box is the same
+explicit catalogue gravity premise used for the earlier plant
+experiment. Results are conditional on that bound and on the
+simulated servo. Fresh charts are admitted before use. The replay
+schedules them synchronously and reports both the fast path and the
+serial deadline misses. A real-time refresh worker still needs a
+proof that its chart remains admissible at handoff.

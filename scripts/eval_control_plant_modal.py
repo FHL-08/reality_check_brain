@@ -23,13 +23,14 @@ app = modal.App("track-b-plant-replay")
 
 
 @app.function(image=image, cpu=1, memory=4096, timeout=900)
-def replay(seed: int, profile: str, groups: str, steps: int, closure: float, servoj: bool):
+def replay(seed: int, profile: str, groups: str, steps: int, closure: float, servoj: bool, refresh_ticks: int):
     result = subprocess.run(
         [
             sys.executable, "/opt/track-b/scripts/eval_control_cell.py", "--pack-dir", REMOTE_PACK,
             "--seeds", str(seed), "--profiles", profile, "--groups", groups, "--steps", str(steps),
             "--gripper-closure", str(closure), "--plant-program", "--audit-plant",
             *(["--servoj"] if servoj else []),
+            *(["--refresh-ticks", str(refresh_ticks)] if refresh_ticks else []),
         ],
         capture_output=True, text=True, check=False,
     )
@@ -40,7 +41,9 @@ def replay(seed: int, profile: str, groups: str, steps: int, closure: float, ser
 
 @app.local_entrypoint()
 def main(output: str, seeds: str = "631,937", profile: str = "public", groups: str = "stretched-coherent",
-         steps: int = 60, closure: float = 0, servoj: bool = False):
-    runs = replay.starmap([(int(seed), profile, groups, steps, closure, servoj) for seed in seeds.split(",")])
+         steps: int = 60, closure: float = 0, servoj: bool = False, refresh_ticks: int = 0):
+    runs = replay.starmap([
+        (int(seed), profile, groups, steps, closure, servoj, refresh_ticks) for seed in seeds.split(",")
+    ])
     reports = {seed: result for seed, result in runs}
     Path(output).write_text(json.dumps(reports, indent=2) + "\n")

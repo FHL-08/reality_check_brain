@@ -238,14 +238,18 @@ class EnvViability:
         scene: ViabilityScene,
         allowed_contact_pairs: AbstractSet[ContactPair],
     ) -> MarginJets:
-        # Keep a single uncertainty set for the admitted episode. Recentring
-        # a fresh k-sigma set at each measurement loses recursive feasibility.
-        if self._support is None:
-            self._support = _SceneSupport.from_estimate(self.envelope, scene)
-        context, radius = self._support.checked_context(scene, allowed_contact_pairs)
+        context, radius = self.checked_context(scene, allowed_contact_pairs)
         n = len(context)
         q = np.repeat(q, n, axis=0)
         width = np.repeat(q_width, n, axis=0)
         return self.envelope.jets(
             q, np.tile(context, (len(q_width), 1)), width, np.tile(radius, (len(q_width), 1))
         )
+
+    def checked_context(self, scene: ViabilityScene, allowed_contact_pairs: AbstractSet[ContactPair]):
+        """Check posterior support without evaluating learned derivatives."""
+        # Keep a single uncertainty set for the admitted episode. Recentring
+        # a fresh k-sigma set at each measurement loses recursive feasibility.
+        if self._support is None:
+            self._support = _SceneSupport.from_estimate(self.envelope, scene)
+        return self._support.checked_context(scene, allowed_contact_pairs)
