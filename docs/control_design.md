@@ -513,7 +513,7 @@ uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::
 uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::diagnose \
   --run hold-reference-v1 --score-report /tmp/control_R3_full_modal_scores.json \
   --output /tmp/control_R3_false_viable_diagnostics.json
-uv run --locked --extra modal modal run --detach scripts/eval_control_plant_modal.py \
+uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_modal \
   --output /tmp/control_R3_plant_matched_half.json --seeds 631,937 --closure 0.5 \
   --groups stretched-coherent,fixture
 ```

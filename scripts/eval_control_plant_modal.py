@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import modal
-from eval_control_modal import PACK, REMOTE_PACK, ROOT, image
+from scripts.eval_control_modal import PACK, REMOTE_PACK, ROOT, image
 
 files = (
     "scripts/eval_control_modal.py", "scripts/eval_control_plant.py", "scripts/eval_control_cell.py", "assets/official/cell/cell.json",

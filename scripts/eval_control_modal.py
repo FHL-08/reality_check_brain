@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from hashlib import file_digest
 from pathlib import Path
 
 import modal
@@ -122,7 +123,9 @@ def main(
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
-def score_shard(run: str, population: str, index: int, thresholds: dict | None):
+def score_shard(
+    run: str, population: str, index: int, thresholds: dict | None, expected_pack: str | None = None,
+):
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -133,6 +136,18 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
     with np.load(path) as records:
         if "payload_collision" in records:
             raise ValueError("this scoring program requires the unladen environment schema")
+        if (
+            (expected_pack is not None and str(records["pack"]) != expected_pack)
+            or str(records["mujoco"]) != "4.0.1"
+            or str(records["label_source"]) != "dynamic"
+            or str(records["brake_policy"]) != "hold-reference"
+            or float(records["closure"]) != POPULATIONS[population]
+            or int(records["shard"]) != index
+            or str(records.get("sampling", "random")) != "random"
+        ):
+            raise ValueError(f"{path} does not match the holdout protocol")
+        seed = int(records["seed"])
+        copies = int(records["copies_per_type"])
         q = torch.tensor(records["path"], dtype=torch.double)
         aperture = torch.tensor(records["opening"], dtype=torch.double)
         scene = torch.tensor(records["scene"], dtype=torch.double)
@@ -141,7 +156,7 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
     n, o, groups = len(q), scene.shape[1], len(ARM_CONTACT_GROUPS)
     kinds = len(SCENE_TYPES)
     type_index = [0, 1] + list(range(2, kinds)) * ((o - 2) // (kinds - 2))
-    if len(type_index) != o:
+    if len(type_index) != o or o != 2 + copies * (kinds - 2):
         raise ValueError("invalid labelled scene layout")
     role_index = np.repeat(type_index, groups) * groups + np.tile(np.arange(groups), o)
     types = torch.eye(kinds, dtype=q.dtype)[None, type_index, None].expand(n, o, groups, kinds)
@@ -189,11 +204,17 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
         np.maximum.at(role, role_index, maximum)
         sca_max = sca[sca_hit].max(initial=-np.inf)
         return population, n, {
-            "role": role.tolist(), "sca": max(sca_baseline, float(sca_max)),
+            "role": role.tolist(), "sca": max(sca_baseline, float(sca_max)), "seed": seed, "copies": copies,
         }
-    pairs = env > np.asarray(thresholds["role"])[role_index]
-    sca_accept = sca > thresholds["sca"]
+    from eval_control_dynamic import NEAR_THRESHOLD_LOGIT
+
+    env_margin = env - np.asarray(thresholds["role"])[role_index]
+    sca_margin = sca - thresholds["sca"]
+    pairs = env_margin > 0
+    sca_accept = sca_margin > 0
     env_accept = pairs.all(axis=1)
+    env_near = env_accept & (env_margin.min(axis=1) <= NEAR_THRESHOLD_LOGIT)
+    sca_near = sca_accept & (sca_margin <= NEAR_THRESHOLD_LOGIT)
     roles = np.column_stack([pairs[:, role_index == i].all(axis=1) for i in range(kinds * groups)])
     collided = np.column_stack([env_hit[:, role_index == i].any(axis=1) for i in range(kinds * groups)])
     measured = {
@@ -201,9 +222,10 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
         "role_false_viable": (roles & collided).sum(axis=0).tolist(),
         "environment": [int(env_accept.sum()), int((env_accept & env_hit.any(axis=1)).sum())],
         "sca": [int(sca_accept.sum()), int((sca_accept & sca_hit).sum())],
+        "near_environment": [int(env_near.sum()), int((env_near & env_hit.any(axis=1)).sum())],
+        "near_sca": [int(sca_near.sum()), int((sca_near & sca_hit).sum())],
     }
     if thresholds.get("diagnostics"):
-        env_margin = env - np.asarray(thresholds["role"])[role_index]
         measured["diagnostics"] = {
             "global_environment": [
                 [int(i), float(env_margin[i].min())] for i in np.flatnonzero(env_accept & env_hit.any(axis=1))
@@ -217,7 +239,7 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
             ],
             "shard": index,
         }
-    return population, n, measured
+    return population, n, {**measured, "seed": seed, "copies": copies}
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
@@ -284,18 +306,33 @@ def score(
         raise ValueError("calibration and holdout runs must be independent")
     if not all(os.environ.get(f"TRACK_B_{kind.upper()}_MODEL") for kind in ("env", "sca")):
         raise ValueError("set TRACK_B_ENV_MODEL and TRACK_B_SCA_MODEL to the frozen aperture-conditioned weights")
+    model_hashes = {}
+    for kind in ("env", "sca"):
+        with open(os.environ[f"TRACK_B_{kind.upper()}_MODEL"], "rb") as model:
+            model_hashes[kind] = file_digest(model, "sha256").hexdigest()
+    pack = (PACK / "PUBLISHED_FROM").read_text().strip()
+    run_seeds = {}
 
-    def observations(run, per_population, thresholds):
+    def observations(run, per_population, copies, thresholds):
         shards = (per_population + shard_size - 1) // shard_size
         work = [
-            (run, pop, index, thresholds)
+            (run, pop, index, thresholds, pack)
             for index in range(shards)
             for pop in POPULATIONS
         ]
-        for done, item in enumerate(score_shard.starmap(work, order_outputs=False), 1):
+        seeds = {}
+        for done, (pop, count, item) in enumerate(score_shard.starmap(work, order_outputs=False), 1):
             if done % 48 == 0:
                 print(f"{run} scores {done}/{len(work)} shards", file=sys.stderr, flush=True)
-            yield item
+            seed = item.pop("seed")
+            if seed != seeds.setdefault(pop, seed) or item.pop("copies") != copies:
+                raise ValueError(f"{run}/{pop} contains mixed seeds or scene populations")
+            if any(seed in other.values() for other in run_seeds.values()):
+                raise ValueError(f"{run}/{pop} reuses a seed from another data split")
+            yield pop, count, item
+        if len(set(seeds.values())) != len(POPULATIONS):
+            raise ValueError(f"{run} reuses a seed across apertures")
+        run_seeds[run] = seeds
 
     def require_shards(run, per_population):
         n = (per_population + shard_size - 1) // shard_size
@@ -314,7 +351,7 @@ def score(
     calib = dict.fromkeys(POPULATIONS, 0)
     role_cut = np.full(len(names), -np.inf)
     sca_cut = -np.inf
-    for pop, count, fitted in observations(calibration_run, calibration_per_population, None):
+    for pop, count, fitted in observations(calibration_run, calibration_per_population, 1, None):
         calib[pop] += count
         role_cut = np.maximum(role_cut, fitted["role"])
         sca_cut = max(sca_cut, fitted["sca"])
@@ -342,14 +379,15 @@ def score(
         }
 
     role_confidence = 1 - 0.05 / (len(names) * len(POPULATIONS))
-    def measure(run, per_population):
+    def measure(run, per_population, copies):
         observed = dict.fromkeys(POPULATIONS, 0)
         results = {
             pop: {"role_accepted": np.zeros(len(names)), "role_false_viable": np.zeros(len(names)),
-                  "environment": np.zeros(2), "sca": np.zeros(2)}
+                  "environment": np.zeros(2), "sca": np.zeros(2),
+                  "near_environment": np.zeros(2), "near_sca": np.zeros(2)}
             for pop in POPULATIONS
         }
-        for pop, count, measured in observations(run, per_population, cuts):
+        for pop, count, measured in observations(run, per_population, copies, cuts):
             observed[pop] += count
             for key, value in measured.items():
                 results[pop][key] += value
@@ -361,6 +399,8 @@ def score(
             populations[pop] = {
                 "environment": summary(*items["environment"], n),
                 "sca": summary(*items["sca"], n),
+                "near_environment": summary(*items["near_environment"], int(items["near_environment"][0])),
+                "near_sca": summary(*items["near_sca"], int(items["near_sca"][0])),
                 "roles": {
                     key: {
                         **summary(accepted, false, n, role_confidence),
@@ -374,8 +414,12 @@ def score(
             }
         return {"holdout": observed, "populations": populations}
 
-    report = {"calibration": calib, "thresholds": cuts, **measure(holdout_run, holdout_per_population)}
+    report = {
+        "pack": pack, "model_sha256": model_hashes, "seeds": run_seeds,
+        "calibration": calib, "thresholds": cuts,
+        **measure(holdout_run, holdout_per_population, 1),
+    }
     if repeated_holdout_run:
-        report["repeated_parts"] = measure(repeated_holdout_run, repeated_per_population)
+        report["repeated_parts"] = measure(repeated_holdout_run, repeated_per_population, 2)
     Path(output).write_text(json.dumps(report, indent=2) + "\n")
     print(output)
