@@ -56,19 +56,25 @@ def engine_build(pack: Path | None = None) -> str:
     return f.read_text().strip()
 
 
+# Commit on main the cleaned team task suite was extracted from (manifest pinned to the
+# a4979fc contest pack). Extract with:
+#   git archive 40901e9 evals/tasks | tar -x -C out/symskill_evals/
+TASK_SUITE_COMMIT = "40901e9"
+
+
 def task_packs_dir() -> Path:
-    """Task pack tree: RC_TASK_PACKS_DIR, else the cleaned suite at <repo>/evals/tasks when it
-    exists, else the predicted packs tree."""
+    """Task pack tree: RC_TASK_PACKS_DIR, else the cleaned team suite extracted from main commit
+    40901e9 into out/symskill_evals (see TASK_SUITE_COMMIT)."""
     env = os.environ.get("RC_TASK_PACKS_DIR")
     if env:
         p = Path(env)
-    elif (_REPO / "evals" / "tasks").is_dir():
-        p = _REPO / "evals" / "tasks"
     else:
-        p = _REPO / "out" / "unified_evals" / "assets" / "predicted" / "packs"
+        p = _REPO / "out" / "symskill_evals" / "evals" / "tasks" / "packs"
     if not p.is_dir():
         raise FileNotFoundError(
-            f"task packs not found at {p}. Set RC_TASK_PACKS_DIR or link out/unified_evals."
+            f"task packs not found at {p}. Extract the cleaned suite with:\n"
+            f"  mkdir -p out/symskill_evals && git archive {TASK_SUITE_COMMIT} evals/tasks | tar -x -C out/symskill_evals/\n"
+            f"or set RC_TASK_PACKS_DIR."
         )
     return p
 

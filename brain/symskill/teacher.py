@@ -1,963 +1,1030 @@
 """Motion-planned demonstration teacher for the MuJoCo cell (OFFLINE ONLY).
 
-This module reads simulator state (part poses, contacts, seat poses) as demonstration LABELS:
-that is exactly what offline demo generation may do. It is never imported at runtime, and the
-episodes it writes are data — downstream learning code reads only the recorded arrays.
+GROUND-TRUTH USE, stated exactly. This module reads simulator state as demonstration labels and
+for nothing else: part and fixture poses (`env.part_pose`, mocap), seat targets
+(`env.seated_pose`), the compiled collision geometry, contact lists in a scratch MjData copy used
+as a collision oracle, and the engine's own success/protective-stop verdict. It is never
+imported at runtime; downstream learning reads only the recorded arrays and the
+perception-contract tracks file.
 
-Pipeline per (spec, seed): reset the env, per goal synthesise antipodal grasps from the part's
-collision geometry (sampled from the compiled model's geoms, pads measured from the model),
-pick the feasible grasp + symmetry-equivalent target with the shortest joint-space path, execute
-through env.step only (never teleporting anything in the live env; scratch planning MjData
-copies are collision oracle only), measure the actual grasp and re-plan the place closed-loop,
-verify success held for HOLD_STEPS with no protective stop under RC_SAFETY_STOP=enforce.
+Physics: every motion goes through `env.step(JointDelta)` under RC_SAFETY_STOP=enforce. Nothing
+is teleported, welded or kinematically attached in the live env; a part moves only because the
+pads squeeze it. A protective stop or a missed engine success makes the episode a failure, which
+is kept (under failed/) as data about the generator.
+
+Per goal: synthesise antipodal pad grasps on the part's collision surface (sampled from the
+compiled colliders, union-boundary only), seat targets modulo the part's measured mesh symmetry,
+choose the feasible grasp x target with the cheapest joint path (analytic IK + scratch collision
+checks with a clearance margin), execute closed-loop (re-measure the part in the hand after
+lift-off and re-plan the release), release above the seat by the smallest collision-free offset
+and let gravity seat the part. A goal whose part ends up elsewhere is re-planned from the new
+state (at most MAX_ATTEMPTS per goal).
 """
 from __future__ import annotations
 
-import json
+import copy
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-os.environ.setdefault("RC_SAFETY_STOP", "enforce")  # force/momentum/power stops count in teacher demos
+os.environ["RC_SAFETY_STOP"] = "enforce"  # teacher demos must survive the protective stops
 
 from brain.symskill import cell  # noqa: E402
 
 cell.import_engine()
 import mujoco  # noqa: E402
 import trimesh  # noqa: E402
+from rc_engine.arm_limits import BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES, STOP_SPEED  # noqa: E402
 from rc_engine.cell import BASE_Z  # noqa: E402
 from rc_engine.schema import JointDelta  # noqa: E402
-from rc_engine.tasks.tabletop import HOLD_STEPS, TabletopEnv  # noqa: E402
+from rc_engine.tasks.tabletop import HOLD_STEPS, TabletopEnv, load_task_file  # noqa: E402
 
-from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: E402
-from brain.symskill.kinematics import T_TOOL_POS, T_TOOL_QUAT_XYZW, quat_xyzw_to_mat, mat_to_quat_xyzw  # noqa: E402
-from brain.types import PoseSE3  # noqa: E402
+from brain.symskill import ur_ik  # noqa: E402
+from brain.symskill.kinematics import mat_to_quat_xyzw  # noqa: E402
+from brain.symskill.symmetry import analyze_mesh  # noqa: E402
 
-# Teacher margins under the published engine limits (constants justified by rc_engine/arm_limits):
-DQ_STEP_MAX = 0.04  # rad per control step, under the engine's 0.05 clamp
-FLANGE_SPEED_MAX = 0.4  # m/s, under the 0.6 protective stop with margin
-TCP_SLOW_SPEED = 0.05  # m/s on approach/insert/lift-off centimetres
-CONTROL_DT = 0.05  # 20 Hz control rate of the engine
-APPROACH_CLEAR = 0.10  # m: pregrasp/preplace standoff along the approach axis
-LIFT_CLEAR = 0.08  # m: vertical lift after grasp before transport
-SLOW_ZONE = 0.03  # m: final centimetres of approach/insert/lift-off are slow
-INSERT_RELEASE_OFFSET = 0.012  # m: release the part this far above its seated pose along the
-# approach axis and let gravity seat it — pushing a rigidly held part to exact seat depth is what
-# triggers the engine's tcp_force protective stop; the offset is a teacher margin, not task knowledge
-SETTLE_STEPS = 30  # max wait frames for the gripper opening to go stationary
-GRASP_SAMPLES = 3000  # surface samples on collision geometry for antipodal search
-MAX_GRASP_CANDIDATES = 60  # pair samples evaluated per part per goal
-N_APPROACH_DIRS = 8  # approach directions sampled around the closing axis
-SO2_DISCRETIZE_DEG = 10.0  # symmetry discretisation for continuous-symmetry parts
+# ---------------------------------------------------------------- teacher constants
+# Margins under the engine's published limits (rc_engine/arm_limits.py), not task knowledge.
+DQ_STEP_MAX = 0.035  # rad per 20 Hz step, under the 0.05 clamp
+FLANGE_SPEED_TRANSIT = 0.25  # m/s, under the 0.6 m/s flange stop
+TCP_SPEED_SLOW = 0.03  # m/s on the final centimetres of approach, descent and release
+ACCEL_STEPS = 8  # steps to ramp speed up/down (keeps power and momentum peaks low)
+CONTROL_DT = 0.05
+PLANE_MARGIN = 0.01  # m inside the safety planes
+CLEAR_TRANSIT = 0.006  # m clearance robot/held part vs scene while moving freely
+CLEAR_NEAR = 0.0015  # m clearance on approach/descent segments next to the target
+PEN_TOL = 0.0005  # m penetration counted as a collision where touching is expected
+PRESHAPE_GAP = 0.012  # m extra pad opening each side before closing on a part
+APPROACH_BACKOFF = 0.07  # m pregrasp standoff along the approach axis
+LIFT = 0.05  # m vertical lift-off after closing
+PREPLACE_HEIGHT = 0.07  # m above the release pose
+RELEASE_OFFSETS = (0.003, 0.008, 0.014, 0.022, 0.032, 0.045)  # m, smallest collision-free wins
+SAFE_TCP_HEIGHTS = (0.26, 0.33, 0.40)  # m above the table for via-waypoint transits
+CART_STEP = 0.002  # m per Cartesian interpolation sample
+SURFACE_SAMPLES = 2500
+APPROACH_TILTS_DEG = (0.0, 30.0, 60.0, 90.0)
+APPROACH_AZIMUTHS = 8
+CLOSING_ANGLES = 12
+SLAB_STEP = 0.008  # m between pad positions along the part
+FRICTION_CONE_DEG = 35.0  # pad friction 0.7 -> atan(0.7) = 35 deg
+MAX_PLAN_CANDIDATES = 400  # ranked grasp candidates examined per goal
+SO2_STEP_DEG = 30.0
+MAX_ATTEMPTS = 3
+SETTLE_MAX = 40
+CONTACT_FORCE_STOP = 25.0  # N: stop a descent when the held part pushes on the scene
 
-ARM = (
-    "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-    "wrist_1_joint", "wrist_2_joint", "wrist_3_joint",
-)
-
-
-# ---------------------------------------------------------------------- small SE3 helpers
-
-def _quat_mul_xyzw(q1, q2):
-    x1, y1, z1, w1 = q1
-    x2, y2, z2, w2 = q2
-    return np.array([
-        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-    ])
+W2B = np.array([0.0, 0.0, BASE_Z])  # world = base + W2B
+TABLE_Z = -BASE_Z  # table top in the robot base frame
 
 
-def _quat_inv(q):
-    return np.array([-q[0], -q[1], -q[2], q[3]])
+# ---------------------------------------------------------------- small SE3 helpers
+
+def _wxyz_to_mat(q) -> np.ndarray:
+    R = np.empty(9)
+    mujoco.mju_quat2Mat(R, np.asarray(q, dtype=np.float64))
+    return R.reshape(3, 3)
 
 
-def _rot(axis, angle):
-    axis = np.asarray(axis, dtype=np.float64)
-    axis = axis / np.linalg.norm(axis)
-    x, y, z = axis
-    c, s = math.cos(angle), math.sin(angle)
-    C = 1 - c
-    return np.array([
-        [x * x * C + c, x * y * C - z * s, x * z * C + y * s],
-        [y * x * C + z * s, y * y * C + c, y * z * C - x * s],
-        [z * x * C - y * s, z * y * C + x * s, z * z * C + c],
-    ])
-
-
-def _wxyz_to_xyzw(q):
-    return np.array([q[1], q[2], q[3], q[0]], dtype=np.float64)
-
-
-def _xyzw_to_wxyz(q):
-    return np.array([q[3], q[0], q[1], q[2]], dtype=np.float64)
-
-
-# ---------------------------------------------------------------------- pad measurement
-
-@dataclass(frozen=True)
-class PadModel:
-    """Gripper pad geometry measured from the compiled model: pad inner-face centre offset in
-    the gripperframe frame as a function of opening (0 closed..1 open), and the closing axis."""
-
-    close_axis_tcp: np.ndarray  # unit axis in the gripperframe frame along which the pads close
-    pad_z_tcp: float  # pad face centre offset along the approach axis (gripperframe z)
-    gap: tuple  # (opening_values, pad_half_gaps): half the inner-face distance per opening
-    pad_half_thickness: float  # pad half-height along the closing axis (contact face depth)
-
-    def half_gap_at(self, opening: float) -> float:
-        xs, ys = self.gap
-        return float(np.interp(opening, xs, ys))
-
-
-def measure_pads(model: mujoco.MjModel) -> PadModel:
-    """Step the gripper through its stroke in a scratch MjData; measure pad face positions in
-    the gripperframe frame. No hand-measured numbers anywhere downstream of this."""
-    scratch = mujoco.MjData(model)
-    act = None
-    for a in range(model.nu):
-        if mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, a) == "gripper/fingers_actuator":
-            act = a
-    site = model.site("gripperframe").id
-    pads = []
-    for g in range(model.ngeom):
-        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
-        if name.endswith("_pad1"):
-            pads.append(g)
-    assert len(pads) == 2, f"pad geoms not found: {pads}"
-    lo, hi = (float(x) for x in model.actuator_ctrlrange[act])
-    closed_ctrl, open_ctrl = (lo, hi) if hi > lo else (hi, lo)
-    openings = np.linspace(0.0, 1.0, 12)
-    half_gaps = []
-    z_off = None
-    axes = []
-    for op in openings:
-        mujoco.mj_resetData(model, scratch)
-        scratch.ctrl[act] = closed_ctrl + op * (open_ctrl - closed_ctrl)
-        for _ in range(2000):
-            mujoco.mj_step(model, scratch)
-        centres = []
-        for g in pads:
-            pos = np.array(scratch.geom_xpos[g])
-            centres.append(pos)
-        spos = np.array(scratch.site_xpos[site])
-        xs, ys, zs = scratch.site_xmat[site].reshape(3, 3).T  # columns: site axes in world... careful: xmat rows
-        R = np.array(scratch.site_xmat[site]).reshape(3, 3)
-        rel0 = R.T @ (centres[0] - spos)
-        rel1 = R.T @ (centres[1] - spos)
-        mid = 0.5 * (rel0 + rel1)
-        half = 0.5 * float(np.linalg.norm(rel0 - rel1))
-        half_gaps.append(half)
-        axis = rel0 - rel1
-        axes.append(axis / np.linalg.norm(axis))
-        z_off = float(mid[2])
-    close_axis = np.mean(axes, axis=0)
-    close_axis /= np.linalg.norm(close_axis)
-    # pad face half-depth along the closing axis from geom size
-    size = model.geom_size[pads[0]]
-    pad_half = float(size[np.argmax(np.abs(close_axis))]) if close_axis is not None else 0.01
-    return PadModel(
-        close_axis_tcp=close_axis,
-        pad_z_tcp=z_off,
-        gap=(tuple(float(v) for v in openings), tuple(half_gaps)),
-        pad_half_thickness=pad_half,
-    )
-
-
-# ---------------------------------------------------------------------- collision geometry
-
-def part_collision_mesh(model: mujoco.MjModel, body_name: str) -> trimesh.Trimesh:
-    """Collision geometry of one part body as a trimesh in the body frame: cylinders and boxes
-    meshed analytically, mesh geoms read back from the compiled model with the geom transform."""
-    bid = model.body(body_name).id
-    meshes = []
-    for g in range(model.ngeom):
-        if int(model.geom_bodyid[g]) != bid:
-            continue
-        if int(model.geom_contype[g]) == 0 and int(model.geom_conaffinity[g]) == 0:
-            continue  # visual only
-        gtype = int(model.geom_type[g])
-        pos = np.array(model.geom_pos[g], dtype=np.float64)
-        quat_wxyz = np.array(model.geom_quat[g], dtype=np.float64)
-        size = np.array(model.geom_size[g], dtype=np.float64)
-        if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
-            geo = trimesh.creation.cylinder(radius=size[0], height=2 * size[1], sections=32)
-        elif gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
-            geo = trimesh.creation.box(extents=2 * size)
-        elif gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
-            mesh_id = int(model.geom_dataid[g])
-            vadr, vn = int(model.mesh_vertadr[mesh_id]), int(model.mesh_vertnum[mesh_id])
-            fadr, fn = int(model.mesh_faceadr[mesh_id]), int(model.mesh_facenum[mesh_id])
-            verts = np.array(model.mesh_vert[vadr : vadr + vn], dtype=np.float64)
-            # undo mujoco's mesh centering: verts stored centered, geom_pos/quat compensate;
-            # collision shape in body frame = geom transform applied to stored verts
-            faces = np.array(model.mesh_face[fadr : fadr + fn], dtype=np.int64)
-            geo = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-        else:
-            continue
-        R = quat_xyzw_to_mat(_wxyz_to_xyzw(quat_wxyz))
-        geo.apply_transform(np.vstack([np.hstack([R, pos[:, None]]), [0, 0, 0, 1]]))
-        meshes.append(geo)
-    assert meshes, f"no collision geoms on {body_name}"
-    return trimesh.util.concatenate(meshes)
-
-
-@dataclass(frozen=True)
-class Grasp:
-    """One antipodal grasp: the part pose in the TCP (gripperframe) frame at the grasp."""
-
-    pos_in_tcp: np.ndarray  # part origin in TCP frame at grasp
-    quat_xyzw_in_tcp: np.ndarray  # part orientation in TCP frame
-    width: float  # antipodal pair width (m)
-    approach_tcp: np.ndarray  # approach direction in world at grasp time is the TCP z; stored for scoring
-    pair_world_dist: float = 0.0
-
-
-def synthesize_grasps(collision: trimesh.Trimesh, pads: PadModel, part_z_min: float,
-                      n_samples: int = GRASP_SAMPLES) -> list[tuple[np.ndarray, np.ndarray, float, float]]:
-    """Antipodal surface-point pairs: normals anti-parallel within the friction cone, width in
-    the pad stroke. Returns (pair_centre, closing_axis, width, score) in the part body frame.
-
-    mu comes from the part geom friction: the caller passes it through friction_cone."""
-    pts, face_idx = trimesh.sample.sample_surface(collision, n_samples, seed=0)
-    normals = collision.face_normals[face_idx]
-    return pts, normals
-
-
-def antipodal_pairs(pts, normals, min_width, max_width, cone_cos):
-    """Yield (centre, axis, width) for pairs whose normals are anti-parallel within the cone."""
-    out = []
-    n = len(pts)
-    idx = np.arange(n)
-    for i in range(0, n, 1):
-        d = pts - pts[i]
-        dist = np.linalg.norm(d, axis=1)
-        sel = (dist > min_width) & (dist < max_width) & (idx > i)
-        if not sel.any():
-            continue
-        js = np.flatnonzero(sel)
-        align = -normals[js] @ normals[i]
-        # normals anti-parallel: n_j . n_i ~ -1; each within friction cone of the pair axis
-        anti = align > cone_cos
-        for j in js[anti]:
-            axis = pts[j] - pts[i]
-            w = float(np.linalg.norm(axis))
-            axis = axis / w
-            # friction cone: normal within cone angle of the closing axis
-            c1 = abs(float(normals[i] @ axis))
-            c2 = abs(float(normals[j] @ axis))
-            if min(c1, c2) < cone_cos:
-                continue
-            out.append((0.5 * (pts[i] + pts[j]), axis, w))
-            if len(out) >= MAX_GRASP_CANDIDATES:
-                return out
-    return out
-
-
-# ---------------------------------------------------------------------- the teacher proper
-
-class Teacher:
-    def __init__(self, task_id_or_spec, variation_profile: str = "public"):
-        if isinstance(task_id_or_spec, (str,)):
-            self.env = TabletopEnv(task_id_or_spec)
-            self.spec_path = None
-        else:
-            from rc_engine.tasks.tabletop import load_task_file, TabletopEnv as TE  # noqa: PLC0415
-            # construct env from a spec file path
-            self.env = _env_from_spec(task_id_or_spec)
-            self.spec_path = str(task_id_or_spec)
-        self.env.render = False
-        self.kin = UR12eDQKinematics(base_pos=(0, 0, 0), tcp_offset=(0, 0, 0))
-        self.pads = measure_pads(self.env.model)
-        self._scratch = mujoco.MjData(self.env.model)
-
-    # ---------------- ik / fk utilities
-
-    def ik_tcp(self, tcp_pos, tcp_quat_xyzw, q_init):
-        """IK for a gripperframe pose: target tool0 = tcp composed with inverse T_TOOL."""
-        # T_tcp = T_tool0 ∘ T_TOOL: R_tcp = R0 @ Rt, p_tcp = p0 + R0 @ T_TOOL_POS
-        R_tcp = quat_xyzw_to_mat(tcp_quat_xyzw)
-        Rt = quat_xyzw_to_mat(T_TOOL_QUAT_XYZW)
-        R0 = R_tcp @ Rt.T
-        p0 = np.asarray(tcp_pos, dtype=np.float64) - R0 @ T_TOOL_POS
-        pose = PoseSE3(p0, mat_to_quat_xyzw(R0))
-        res = self.kin.solve_ik(pose, q_init=q_init, tcp_offset=np.zeros(3))
-        return res
-
-    # ---------------- collision oracle (scratch copies only)
-
-    def _set_scratch(self, q, held=None):
-        """q: 6 arm joints; held: (part_body, part_pos_world, part_quat_wxyz) or None. Places
-        the arm and all objects in the scratch data at their current live poses except the held
-        part at its would-be pose; runs collision detection; returns contacts."""
-        m, d, s = self.env.model, self.env.data, self._scratch
-        mujoco.mj_resetData(m, s)
-        s.qpos[:] = d.qpos
-        s.qvel[:] = 0.0
-        adr = [int(m.joint(j).qposadr[0]) for j in ARM]
-        s.qpos[adr] = q
-        if held is not None:
-            body, pos, quat = held
-            env = self.env
-            jadr = int(env.part_qpos[body])
-            dof = int(env.part_dof[body])
-            s.qpos[jadr : jadr + 3] = pos
-            s.qpos[jadr + 3 : jadr + 7] = quat
-            s.qvel[dof : dof + 6] = 0.0
-        mujoco.mj_forward(m, s)
-        return s
-
-    def collision_free(self, q, held=None, allow_part: str | None = None, allow_part_scene_contact=False) -> bool:
-        """True when no penetration contact involves the robot/held part vs scene in scratch.
-        Allowed contacts: held-part vs gripper pads (the grasp itself)."""
-        s = self._set_scratch(q, held)
-        m = self.env.model
-        mujoco.mj_collision(m, s)
-        gripper_bodies = set()
-        for b in range(m.nbody):
-            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or ""
-            if name.startswith("gripper"):
-                gripper_bodies.add(b)
-        robot_bodies = set(gripper_bodies)
-        for b in range(m.nbody):
-            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or ""
-            if name in ("base_link", "base_link_inertia", "shoulder_link", "upper_arm_link", "forearm_link",
-                        "wrist_1_link", "wrist_2_link", "wrist_3_link", "flange", "tool0", "tool_mount") or name.startswith("wrist"):
-                robot_bodies.add(b)
-        held_body = self.env.part_body.get(held[0]) if held else None
-        for i in range(s.ncon):
-            if float(s.contact.dist[i]) > -1e-6:
-                continue  # near contact, not penetration
-            g1, g2 = int(s.contact.geom1[i]), int(s.contact.geom2[i])
-            b1, b2 = int(m.geom_bodyid[g1]), int(m.geom_bodyid[g2])
-            pair = {b1, b2}
-            involves_robot = bool(pair & robot_bodies)
-            involves_held = held_body is not None and held_body in pair
-            if not (involves_robot or involves_held):
-                continue
-            # the grasp itself: held part vs gripper
-            if involves_held and pair <= (robot_bodies | {held_body}) and not (pair & robot_bodies - gripper_bodies):
-                continue
-            # part resting on the table at start is fine only if neither robot nor held involved — unreachable here
-            return False
-        return True
-
-    # ---------------- waypoint planning
-
-    def fk_points_base(self, q):
-        """BOX_BODIES joint origins in the base frame for a joint vector (scratch FK)."""
-        from rc_engine.arm_limits import BOX_BODIES  # noqa: PLC0415
-
-        s = self._set_scratch(q)
-        base = self.env.model.body("base_link").id
-        ids = [self.env.model.body(b).id for b in BOX_BODIES]
-        return s.xpos[ids] - s.xpos[base]
-
-    def limits_ok(self, q) -> bool:
-        from rc_engine.arm_limits import joint_violation, plane_violation  # noqa: PLC0415
-
-        if joint_violation(q):
-            return False
-        if plane_violation(self.fk_points_base(q)):
-            return False
-        return True
-
-    def plan_goal(self, goal, slots):
-        raise NotImplementedError  # implemented in generate path below
-
-
-def _env_from_spec(spec_path):
-    from rc_engine.tasks.tabletop import TabletopEnv, load_task_file  # noqa: PLC0415
-
-    task = load_task_file(Path(spec_path), default_visibility="hidden")
-    return TabletopEnv(task)
-
-
-
-
-# ---------------------------------------------------------------------- geometry helpers
-
-def _frame_from_axes(y, z):
-    """Rotation matrix whose columns are x=y×z orthonormalised, y, z."""
-    z = z / np.linalg.norm(z)
-    y = y - z * (y @ z)
-    ny = np.linalg.norm(y)
-    if ny < 1e-9:
-        return None
-    y = y / ny
-    x = np.cross(y, z)
-    return np.column_stack([x, y, z])
-
-
-def _part_world(env, name):
-    pos, xmat = env.part_pose(name)
-    return np.asarray(pos, dtype=np.float64), np.asarray(xmat, dtype=np.float64)
-
-
-# ---------------------------------------------------------------------- planning pieces
-
-@dataclass
-class Plan:
-    qpath: list  # dense joint path (list of (6,) arrays), from current q to final waypoint
-    grasp_tcp: tuple  # (pos, quat_xyzw) tcp pose at the grasp
-    part_in_tcp: tuple  # (pos, quat_xyzw) part pose in tcp frame at grasp time (planned)
-    width: float
-    meta: dict
-
-
-def _ik_ok(teacher, tcp_pos, tcp_quat, q_init):
-    try:
-        res = teacher.ik_tcp(np.asarray(tcp_pos, dtype=np.float64), np.asarray(tcp_quat, dtype=np.float64), q_init)
-    except Exception:
-        return None
-    if not getattr(res, "converged", False):
-        return None
-    q = np.asarray(res.q, dtype=np.float64)
-    if not teacher.limits_ok(q):
-        return None
+def _mat_to_wxyz(R) -> np.ndarray:
+    q = np.empty(4)
+    mujoco.mju_mat2Quat(q, np.asarray(R, dtype=np.float64).ravel())
     return q
 
 
-def _dense_path(q0, q1, step=DQ_STEP_MAX):
-    """Linear joint interpolation dense enough that each step moves <= step rad in any joint."""
-    q0, q1 = np.asarray(q0), np.asarray(q1)
-    d = np.abs(q1 - q0)
-    n = max(2, int(np.ceil(d.max() / step)) + 1)
-    return [q0 + (q1 - q0) * t for t in np.linspace(0, 1, n)]
+def _rot(axis, angle) -> np.ndarray:
+    axis = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+    K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    return np.eye(3) + math.sin(angle) * K + (1 - math.cos(angle)) * K @ K
 
 
-def _flange_pos(kin, q):
-    """tool0 origin in base frame — the point the engine's flange speed limit watches."""
-    pose = kin.fk_tool0(np.asarray(q, dtype=np.float64))
-    return np.asarray(pose.pos, dtype=np.float64)
+def _T(R, p) -> np.ndarray:
+    return ur_ik.pose(np.asarray(p, dtype=np.float64), np.asarray(R, dtype=np.float64))
 
 
-def dense_path_speed(kin, q0, q1, slow=False):
-    """Joint-linear path subdivided so no control step moves the flange faster than the teacher
-    margin FLANGE_SPEED_MAX (or TCP_SLOW_SPEED in slow zones) at the 20 Hz control rate."""
-    q0, q1 = np.asarray(q0, dtype=np.float64), np.asarray(q1, dtype=np.float64)
-    vmax = TCP_SLOW_SPEED if slow else FLANGE_SPEED_MAX
-    step_pos = vmax * CONTROL_DT
-    d = np.abs(q1 - q0)
-    n = max(2, int(np.ceil(d.max() / DQ_STEP_MAX)) + 1)
-    # refine until flange per-step displacement fits
-    for _ in range(12):
-        qs = [q0 + (q1 - q0) * t for t in np.linspace(0, 1, n)]
-        worst = 0.0
-        pa = _flange_pos(kin, qs[0])
-        ok = True
-        for qb in qs[1:]:
-            pb = _flange_pos(kin, qb)
-            worst = max(worst, float(np.linalg.norm(pb - pa)))
-            pa = pb
-        if worst <= step_pos:
-            return qs
-        n = int(n * worst / step_pos) + 2
-    return qs
+def _slerp_R(R0, R1, s):
+    dR = R0.T @ R1
+    c = max(-1.0, min(1.0, 0.5 * (np.trace(dR) - 1.0)))
+    th = math.acos(c)
+    if th < 1e-9:
+        return R0
+    w = np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]]) / (2 * math.sin(th))
+    return R0 @ _rot(w, s * th)
 
 
-def _path_collides(teacher, qpath, held=None, start_idx=0):
-    for q in qpath[start_idx:]:
-        if not teacher.limits_ok(q):
-            return True
-        if not teacher.collision_free(q, held):
-            return True
-    return False
+# ---------------------------------------------------------------- gripper measurement
+
+@dataclass(frozen=True)
+class GripperGeometry:
+    """Pad geometry of the 2F-140 measured from the compiled model, in the TCP (gripperframe)
+    frame: approach = +z, closing axis = +-y. Pads sweep along +z while closing (linkage)."""
+
+    openings: np.ndarray  # measured opening (0 closed .. 1 open), increasing
+    inner: np.ndarray  # pad inner-face |y| per opening
+    z_lo: np.ndarray  # pad extent along the approach per opening
+    z_hi: np.ndarray
+    half_width: float  # pad half extent along TCP x
+    qpos: np.ndarray  # (n_openings, n_gripper_qpos) steady-state linkage configuration
+    qadr: np.ndarray  # gripper joint qpos addresses
+
+    def opening_for_gap(self, half_gap: float) -> float:
+        return float(np.interp(half_gap, self.inner, self.openings))
+
+    def at(self, opening: float):
+        o = float(np.clip(opening, self.openings[0], self.openings[-1]))
+        return (float(np.interp(o, self.openings, self.z_lo)), float(np.interp(o, self.openings, self.z_hi)))
+
+    def linkage(self, opening: float) -> np.ndarray:
+        o = float(np.clip(opening, self.openings[0], self.openings[-1]))
+        return np.array([np.interp(o, self.openings, self.qpos[:, k]) for k in range(self.qpos.shape[1])])
 
 
-def _held_state(teacher, body, tcp_pos, tcp_quat, part_in_tcp):
-    """Would-be world pose of the held part given a TCP pose."""
-    R_tcp = quat_xyzw_to_mat(np.asarray(tcp_quat, dtype=np.float64))
-    R_pi = quat_xyzw_to_mat(np.asarray(part_in_tcp[1], dtype=np.float64))
-    R_part = R_tcp @ R_pi
-    p_part = np.asarray(tcp_pos) + R_tcp @ np.asarray(part_in_tcp[0])
-    return (body, p_part, _xyzw_to_wxyz(mat_to_quat_xyzw(R_part)))
+def measure_gripper(env: TabletopEnv) -> GripperGeometry:
+    m = env.model
+    s = mujoco.MjData(m)
+    site = m.site("gripperframe").id
+    pads = [m.geom("gripper/right_pad1").id, m.geom("gripper/left_pad1").id]
+    qadr = np.array([int(m.jnt_qposadr[j]) for j in range(m.njnt)
+                     if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, j) or "").startswith("gripper/")])
+    rows = []
+    for cmd in np.linspace(0.0, 1.0, 21):
+        mujoco.mj_resetData(m, s)
+        s.qpos[:6] = env.target
+        s.ctrl[:6] = env.target
+        s.ctrl[env.grip_act] = env.grip_closed_ctrl + cmd * (env.grip_open_ctrl - env.grip_closed_ctrl)
+        for _ in range(1500):
+            mujoco.mj_step(m, s)
+        R, p = s.site_xmat[site].reshape(3, 3), s.site_xpos[site]
+        ys, zl, zh = [], [], []
+        for g in pads:
+            Rg, c, h = s.geom_xmat[g].reshape(3, 3), s.geom_xpos[g], m.geom_size[g]
+            corners = np.array([c + Rg @ (np.array(sg) * h) for sg in
+                                [(a, b, d) for a in (-1, 1) for b in (-1, 1) for d in (-1, 1)]])
+            loc = (corners - p) @ R
+            ys.append(np.abs(loc[:, 1]).min())
+            zl.append(loc[:, 2].min())
+            zh.append(loc[:, 2].max())
+        meas = (s.qpos[env.grip_qadr] - env.grip_closed_q) / (env.grip_open_q - env.grip_closed_q)
+        rows.append((float(meas), float(np.mean(ys)), float(np.min(zl)), float(np.max(zh)), s.qpos[qadr].copy()))
+    rows.sort(key=lambda r: r[0])
+    half_w = float(m.geom_size[pads[0]][0])
+    return GripperGeometry(
+        openings=np.array([r[0] for r in rows]), inner=np.array([r[1] for r in rows]),
+        z_lo=np.array([r[2] for r in rows]), z_hi=np.array([r[3] for r in rows]),
+        half_width=half_w, qpos=np.array([r[4] for r in rows]), qadr=qadr)
 
 
-W2B = np.array([0.0, 0.0, BASE_Z])  # world -> robot base frame: subtract (axes aligned)
+# ---------------------------------------------------------------- collision surface of a part
 
-
-def plan_pick_place(teacher, part_name, target_pos_world, target_quat_wxyz, q_cur, rng):
-    """Search grasp candidates x approach directions for a feasible pick+place plan.
-    Returns Plan or None. Inputs world frame; internally everything is the robot base frame."""
-    env = teacher.env
-    body = env.part_body[part_name]
-    body_name = env.model.body(body).name
-    collision = part_collision_mesh(env.model, body_name)
-    pts, normals = synthesize_grasps(collision, teacher.pads, 0.0)
-    # stroke: pad gap range across openings
-    gaps = teacher.pads.gap[1]
-    min_w, max_w = 2 * min(gaps) + 1e-3, 2 * max(gaps) - 2e-3
-    # friction cone from geom friction of the part (tangential mu)
-    fric = float(np.max(env.model.geom_friction[:, 0]))
-    cone_cos = math.cos(math.atan(fric) * 0.8)  # margin inside the cone
-    pairs = antipodal_pairs(pts, normals, min_w, max_w, cone_cos)
-    if not pairs:
+def _geom_mesh(m, g) -> trimesh.Trimesh | None:
+    gtype = int(m.geom_type[g])
+    size = np.array(m.geom_size[g], dtype=np.float64)
+    if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+        geo = trimesh.creation.cylinder(radius=size[0], height=2 * size[1], sections=48)
+    elif gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+        geo = trimesh.creation.box(extents=2 * size)
+    elif gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
+        mid = int(m.geom_dataid[g])
+        va, vn = int(m.mesh_vertadr[mid]), int(m.mesh_vertnum[mid])
+        verts = np.array(m.mesh_vert[va:va + vn], dtype=np.float64)
+        geo = trimesh.convex.convex_hull(verts)  # MuJoCo collides with the convex hull of a mesh
+    else:
         return None
-    p_pos, p_R = _part_world(env, part_name)
-    p_pos = p_pos - W2B
-    target_pos_world = np.asarray(target_pos_world) - W2B
-    z_off = teacher.pads.pad_z_tcp
-
-    best = None
-    for centre, axis, w in pairs:
-        c_w = p_R @ centre + p_pos
-        u_w = p_R @ axis
-        for k in range(N_APPROACH_DIRS):
-            ang = 2 * math.pi * k / N_APPROACH_DIRS
-            # approach direction: prefer vertical-down; sample yaw tilt around closing axis
-            down = np.array([0.0, 0.0, -1.0])
-            tilt = _rot(u_w, ang * 0.0)  # keep vertical approach; rotation about z for yaw freedom below
-            a_w = down
-            z_tcp = a_w  # tcp z is the approach direction: fingers extend along +z of the gripperframe
-            # rotate closing axis around world z for yaw variety
-            yaw = ang
-            u_rot = _rot([0, 0, 1], yaw) @ u_w
-            R = _frame_from_axes(u_rot, z_tcp)
-            if R is None:
-                continue
-            tcp_quat = mat_to_quat_xyzw(R)
-            tcp_pos = c_w - z_off * z_tcp
-            pregrasp_pos = tcp_pos - APPROACH_CLEAR * z_tcp
-            # part-in-tcp at grasp (planned)
-            Rpi = R.T @ p_R
-            pi_pos = R.T @ (p_pos - tcp_pos)
-            part_in_tcp = (pi_pos, mat_to_quat_xyzw(Rpi))
-            # place tcp pose: T_tcp_place = T_target ∘ inv(part_in_tcp)
-            Rt = quat_xyzw_to_mat(_wxyz_to_xyzw(np.asarray(target_quat_wxyz)))
-            R_place = Rt @ Rpi.T
-            p_place = target_pos_world - R_place @ pi_pos
-            place_pos, place_quat = p_place, mat_to_quat_xyzw(R_place)
-            z_pl = quat_xyzw_to_mat(place_quat)[:, 2]
-            preplace_pos = place_pos - APPROACH_CLEAR * z_pl
-            retreat_pos = place_pos - (APPROACH_CLEAR + LIFT_CLEAR) * z_pl
-            # ik chain
-            q_grasp = _ik_ok(teacher, tcp_pos, tcp_quat, q_cur)
-            if q_grasp is None:
-                continue
-            q_pre = _ik_ok(teacher, pregrasp_pos, tcp_quat, q_cur)
-            if q_pre is None:
-                continue
-            q_lift = _ik_ok(teacher, tcp_pos + np.array([0, 0, LIFT_CLEAR]), tcp_quat, q_grasp)
-            if q_lift is None:
-                continue
-            q_preplace = _ik_ok(teacher, preplace_pos, place_quat, q_lift)
-            if q_preplace is None:
-                continue
-            q_place = _ik_ok(teacher, place_pos, place_quat, q_preplace)
-            if q_place is None:
-                continue
-            q_retreat = _ik_ok(teacher, retreat_pos, place_quat, q_place)
-            if q_retreat is None:
-                continue
-            # dense joint paths per leg; collision check with held part state interpolated
-            legs = [
-                (q_cur, q_pre, "approach", None),
-                (q_pre, q_grasp, "grasp", None),
-                (q_grasp, q_lift, "lift", (tcp_pos, tcp_quat, tcp_pos + np.array([0, 0, LIFT_CLEAR]), tcp_quat)),
-                (q_lift, q_preplace, "transport", None),
-                (q_preplace, q_place, "insert", None),
-                (q_place, q_retreat, "retreat", None),
-            ]
-            full_path = []
-            collision = False
-            held_pose_now = (tcp_pos, tcp_quat)
-            for a, b, kind, _ in legs:
-                seg = _dense_path(a, b)
-                for qa in seg:
-                    full_path.append((qa, kind))
-            # collision-check the dense path with the held part attached after the grasp leg
-            seen_grasp = False
-            tcp_at = {id(q_grasp): (tcp_pos, tcp_quat)}
-            for qa, kind in full_path:
-                if kind in ("lift", "transport", "insert"):
-                    # approximate held-pose check: part fixed in tcp at the leg's tcp pose — use
-                    # interpolation of tcp pos between grasp and place for collision oracle
-                    held = (body_name, None, None)
-                    if not teacher.limits_ok(qa):
-                        collision = True
-                        break
-                    if not teacher.collision_free(qa, None):
-                        collision = True
-                        break
-                else:
-                    if not teacher.limits_ok(qa) or not teacher.collision_free(qa, None):
-                        collision = True
-                        break
-            if collision:
-                continue
-            cost = float(sum(np.abs(np.asarray(b) - np.asarray(a)).sum() for a, b, _, _ in legs))
-            plan = Plan(
-                qpath=full_path,
-                grasp_tcp=(tcp_pos, tcp_quat),
-                part_in_tcp=part_in_tcp,
-                width=w,
-                meta={
-                    "legs": legs, "q_waypoints": [q_pre, q_grasp, q_lift, q_preplace, q_place, q_retreat],
-                    "tcp_waypoints": {
-                        "pregrasp": (pregrasp_pos, tcp_quat), "grasp": (tcp_pos, tcp_quat),
-                        "lift": (tcp_pos + np.array([0, 0, LIFT_CLEAR]), tcp_quat),
-                        "preplace": (preplace_pos, place_quat), "place": (place_pos, place_quat),
-                        "retreat": (retreat_pos, place_quat),
-                    },
-                },
-            )
-            if best is None or cost < best[0]:
-                best = (cost, plan)
-    return best[1] if best else None
+    geo.apply_transform(_T(_wxyz_to_mat(m.geom_quat[g]), m.geom_pos[g]))
+    return geo
 
 
-# ---------------------------------------------------------------------- execution + recording
-
-CONTACT_CLASSES = ("gripper", "arm", "fixture", "table")
-
-
-def _contact_class(model, geom):
-    body = int(model.geom_bodyid[geom])
-    name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body) or ""
-    gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or ""
-    if name.startswith("gripper"):
-        return "gripper"
-    if gname.startswith("part_"):
-        return gname.split("_hit")[0].replace("part_", "", 1) if "_hit" in gname or "_visual" in gname else gname
-    if "fixture" in name or "fixture" in gname:
-        return "fixture"
-    if "table" in name or "table" in gname:
-        return "table"
-    if name in ("base_link", "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
-                "wrist_2_link", "wrist_3_link", "flange", "tool0", "tool_mount", "base_link_inertia"):
-        return "arm"
-    if "clutter" in name or "clutter" in gname:
-        return "clutter"
-    return name or gname or "?"
+def _inside(geo: trimesh.Trimesh, pts: np.ndarray, tol: float = 1e-4) -> np.ndarray:
+    """Strictly-inside test for a convex collider mesh (halfspace intersection)."""
+    n = geo.face_normals
+    d = np.einsum("ij,ij->i", n, geo.triangles[:, 0])
+    return np.all(pts @ n.T - d < -tol, axis=1)
 
 
-def _record_contacts(env, t, out):
+@dataclass(frozen=True)
+class PartSurface:
+    points: np.ndarray  # (N,3) outer collision surface samples, body frame
+    normals: np.ndarray  # (N,3) outward normals
+    com: np.ndarray  # body-frame centre of mass
+
+
+def part_surface(m, body_id: int) -> PartSurface:
+    geos = []
+    for g in range(m.ngeom):
+        if int(m.geom_bodyid[g]) != body_id or (m.geom_contype[g] == 0 and m.geom_conaffinity[g] == 0):
+            continue
+        geo = _geom_mesh(m, g)
+        if geo is not None:
+            geos.append(geo)
+    areas = np.array([geo.area for geo in geos])
+    pts_all, nrm_all = [], []
+    for k, geo in enumerate(geos):
+        n = max(50, int(SURFACE_SAMPLES * areas[k] / areas.sum()))
+        pts, fi = trimesh.sample.sample_surface(geo, n, seed=k)
+        nrm = geo.face_normals[fi]
+        keep = np.ones(len(pts), dtype=bool)
+        for j, other in enumerate(geos):
+            if j != k:
+                keep &= ~_inside(other, pts)
+        pts_all.append(pts[keep])
+        nrm_all.append(nrm[keep])
+    return PartSurface(np.concatenate(pts_all), np.concatenate(nrm_all), np.array(m.body_ipos[body_id], dtype=np.float64))
+
+
+# ---------------------------------------------------------------- planning scene (scratch copy)
+
+class PlanScene:
+    """Collision oracle on a scratch MjData of a margin-inflated model copy. Reads the live state
+    (offline label) on `sync`; never writes the live env."""
+
+    def __init__(self, env: TabletopEnv, grip: GripperGeometry):
+        self.env = env
+        self.grip = grip
+        self.m = copy.copy(env.model)
+        m = self.m
+        self.robot = np.asarray(env._robot_geom, dtype=bool)
+        self.part_of = np.full(m.ngeom, -1, dtype=np.int64)
+        self.part_names = list(env.part_body)
+        for g, name in env._geom_part.items():
+            self.part_of[g] = self.part_names.index(name)
+        m.geom_margin[:] = 0.0
+        m.geom_margin[self.robot] = CLEAR_TRANSIT
+        m.geom_margin[self.part_of >= 0] = CLEAR_TRANSIT
+        self.d = mujoco.MjData(m)
+        self.arm_adr = np.array([int(m.joint(j).qposadr[0]) for j in
+                                 ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+                                  "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")])
+        self.box_ids = np.array([m.body(b).id for b in BOX_BODIES])
+        self.base_id = m.body("base_link").id
+        self.sync()
+
+    def sync(self):
+        live = self.env.data
+        self.qpos0 = np.array(live.qpos)
+        self.d.mocap_pos[:] = live.mocap_pos
+        self.d.mocap_quat[:] = live.mocap_quat
+
+    def _set(self, q, opening, held=None):
+        d = self.d
+        d.qpos[:] = self.qpos0  # the synced world; only arm, gripper and held part differ
+        d.qpos[self.arm_adr] = q
+        d.qpos[self.grip.qadr] = self.grip.linkage(opening)
+        if held is not None:
+            name, T_world = held
+            adr = self.env.part_qpos[name]
+            d.qpos[adr:adr + 3] = T_world[:3, 3] + W2B
+            d.qpos[adr + 3:adr + 7] = _mat_to_wxyz(T_world[:3, :3])
+        mujoco.mj_kinematics(self.m, d)
+
+    def limits_ok(self, q) -> bool:
+        if not (J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]):
+            return False
+        if np.any(np.abs(q) > 2 * math.pi):
+            return False
+        return True
+
+    def free(self, q, opening, held=None, clearance=CLEAR_TRANSIT, held_touch_ok=False,
+             ignore_part: str | None = None) -> bool:
+        """True when the arm at q with the gripper at `opening` (and the held part, given as
+        (name, T_base)) keeps `clearance` from the scene and every joint origin stays inside the
+        safety planes. held_touch_ok: the held part may touch the scene (it is still resting)."""
+        if not self.limits_ok(q):
+            return False
+        self._set(q, opening, held)
+        d, m = self.d, self.m
+        pts = d.xpos[self.box_ids] - d.xpos[self.base_id]
+        for _name, (axis, bound, sign) in SAFETY_PLANES.items():
+            if np.min(sign * (pts[:, axis] - bound)) < PLANE_MARGIN:
+                return False
+        mujoco.mj_collision(m, d)
+        ok = True
+        n = int(d.ncon)
+        if n:
+            geoms = np.asarray(d.contact.geom[:n])
+            dist = np.asarray(d.contact.dist[:n])
+            hp = self.part_names.index(held[0]) if held is not None else -2
+            ip = self.part_names.index(ignore_part) if ignore_part is not None else -2
+            for (g1, g2), dd in zip(geoms, dist):
+                r1, r2 = self.robot[g1], self.robot[g2]
+                p1, p2 = self.part_of[g1], self.part_of[g2]
+                if r1 and r2:
+                    continue
+                if ip >= 0 and (p1 == ip or p2 == ip):
+                    continue
+                if (r1 and p2 == hp) or (r2 and p1 == hp):
+                    continue  # the grasp itself
+                involves_held = hp >= 0 and (p1 == hp or p2 == hp)
+                if not (r1 or r2 or involves_held):
+                    continue
+                if involves_held and not (r1 or r2) and held_touch_ok:
+                    continue
+                if dd < clearance:
+                    ok = False
+                    break
+        return ok
+
+
+# ---------------------------------------------------------------- grasp candidates
+
+@dataclass(frozen=True)
+class Grasp:
+    T_tcp_part: np.ndarray  # part body pose in the TCP frame
+    width: float  # m between pad faces at contact
+    preshape: float  # commanded opening before closing
+    contact_opening: float
+    score: float
+    approach_tilt: float  # rad from vertical
+
+
+def grasp_candidates(surface: PartSurface, T_base_part: np.ndarray, grip: GripperGeometry) -> list[Grasp]:
+    R_p, p_p = T_base_part[:3, :3], T_base_part[:3, 3]
+    P = surface.points @ R_p.T + p_p
+    Nw = surface.normals @ R_p.T
+    com = R_p @ surface.com + p_p
+    cone = math.cos(math.radians(FRICTION_CONE_DEG))
+    max_half = float(grip.inner.max()) - 0.004
+    hw = grip.half_width - 0.002
+    out = []
+    down = np.array([0.0, 0.0, -1.0])
+    approaches = [(down, 0.0)]
+    for tilt in APPROACH_TILTS_DEG[1:]:
+        for k in range(APPROACH_AZIMUTHS):
+            az = 2 * math.pi * k / APPROACH_AZIMUTHS
+            a = np.array([math.sin(math.radians(tilt)) * math.cos(az), math.sin(math.radians(tilt)) * math.sin(az),
+                          -math.cos(math.radians(tilt))])
+            approaches.append((a, math.radians(tilt)))
+    for a, tilt in approaches:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(a, ref)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(a, e1)
+        for k in range(CLOSING_ANGLES):
+            ang = math.pi * k / CLOSING_ANGLES
+            y = math.cos(ang) * e1 + math.sin(ang) * e2
+            x = np.cross(y, a)
+            R = np.column_stack([x, y, a])
+            u, v, w = P @ x, P @ y, P @ a
+            ny = Nw @ y
+            lo, hi = u.min() + hw, u.max() - hw
+            xs = [0.5 * (u.min() + u.max())] if hi <= lo else list(np.arange(lo, hi + 1e-9, SLAB_STEP))
+            for x0 in xs:
+                sl = np.abs(u - x0) <= hw
+                if sl.sum() < 20:
+                    continue
+                vs = v[sl]
+                vmax, vmin = vs.max(), vs.min()
+                width = vmax - vmin
+                if width / 2 > max_half or width < 0.004:
+                    continue
+                top = sl & (v > vmax - 0.0015)
+                bot = sl & (v < vmin + 0.0015)
+                if top.sum() < 3 or bot.sum() < 3:
+                    continue
+                if np.mean(ny[top]) < cone or np.mean(-ny[bot]) < cone:
+                    continue
+                o_c = grip.opening_for_gap(width / 2)
+                o_pre = grip.opening_for_gap(min(width / 2 + PRESHAPE_GAP, float(grip.inner.max())))
+                zl, zh = grip.at(o_c)
+                d_contact = float(np.concatenate([w[top], w[bot]]).mean())
+                yc = 0.5 * (vmax + vmin)
+                for frac in (0.3, 0.55, 0.8):  # contact this far from the pad tips toward the palm
+                    t = d_contact - (zh - frac * (zh - zl))
+                    p_tcp = x0 * x + yc * y + t * a
+                    T_tcp = _T(R, p_tcp)
+                    T_tcp_part = np.linalg.inv(T_tcp) @ T_base_part
+                    torque_arm = float(np.linalg.norm(np.cross(y, com - (x0 * x + yc * y + d_contact * a))))
+                    score = tilt + 8.0 * torque_arm + 0.3 * abs(frac - 0.55)
+                    out.append(Grasp(T_tcp_part, float(width), o_pre, o_c, score, tilt))
+    out.sort(key=lambda g: g.score)
+    return out
+
+
+# ---------------------------------------------------------------- symmetric seat targets
+
+def symmetry_rotations(mesh_id: str) -> list[np.ndarray]:
+    """Body-frame rotations mapping the part onto itself (measured mesh symmetry)."""
+    sym = analyze_mesh(cell.contact_mesh_path(mesh_id))
+    axis = sym.axis / np.linalg.norm(sym.axis)
+    n = int(round(360.0 / SO2_STEP_DEG)) if sym.order is None else int(sym.order)
+    base = [_rot(axis, 2 * math.pi * k / n) for k in range(max(n, 1))]
+    if sym.flip:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        perp = np.cross(axis, ref)
+        F = _rot(perp, math.pi)
+        base += [B @ F for B in base]
+    return base
+
+
+# ---------------------------------------------------------------- trajectories
+
+def _flange(q):
+    return ur_ik.fk_tool0(q)[:3, 3]
+
+
+def time_parameterize(path: list[np.ndarray], v_lin: float) -> list[np.ndarray]:
+    """Resample a dense joint path into 20 Hz targets with a trapezoidal speed profile: no step
+    moves any joint more than DQ_STEP_MAX or the flange/TCP faster than v_lin."""
+    if len(path) < 2:
+        return [np.asarray(path[-1])]
+    Q = np.asarray(path)
+    seg = np.abs(np.diff(Q, axis=0)).max(axis=1)
+    cart = np.array([max(np.linalg.norm(_flange(Q[i + 1]) - _flange(Q[i])),
+                         np.linalg.norm(ur_ik.fk_tcp(Q[i + 1])[:3, 3] - ur_ik.fk_tcp(Q[i])[:3, 3]))
+                     for i in range(len(Q) - 1)])
+    # per-step budget in path parameter units: each path interval costs max(joint, cart) fractions
+    cost = np.maximum(seg / DQ_STEP_MAX, cart / (v_lin * CONTROL_DT))
+    total = float(cost.sum())
+    if total <= 1e-9:
+        return [Q[-1]]
+    n_cruise = total
+    ramp = ACCEL_STEPS
+    # trapezoid: speed (in cost units per step) rises 0->1 over ramp steps, cruise, falls
+    n_steps = int(math.ceil(n_cruise + ramp))
+    speeds = np.ones(n_steps)
+    for i in range(n_steps):
+        speeds[i] = min(1.0, (i + 1) / ramp, (n_steps - i) / ramp)
+    speeds *= total / speeds.sum()
+    cum_cost = np.concatenate([[0.0], np.cumsum(cost)])
+    targets = []
+    s = 0.0
+    for sp in speeds:
+        s = min(total, s + sp)
+        k = int(np.searchsorted(cum_cost, s, side="right") - 1)
+        k = min(k, len(Q) - 2)
+        f = (s - cum_cost[k]) / max(cost[k], 1e-12)
+        targets.append(Q[k] + f * (Q[k + 1] - Q[k]))
+    targets[-1] = Q[-1]
+    return targets
+
+
+@dataclass
+class Leg:
+    kind: str  # teacher phase label (evaluation-only metadata)
+    path: list  # dense joint path
+    gripper: float  # gripper command while moving
+    v_lin: float
+    held: str | None = None
+
+
+class PlanFailure(Exception):
+    pass
+
+
+class Planner:
+    def __init__(self, scene: PlanScene):
+        self.scene = scene
+
+    # ---- IK helpers
+    def ik(self, T_tcp, q_ref) -> list[np.ndarray]:
+        sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_tcp), q_ref)
+        return [q for q in sols if self.scene.limits_ok(q)]
+
+    def cartesian(self, q0, T1, opening, held_part=None, T_tcp_part=None, clearance=CLEAR_NEAR,
+                  held_touch_ok=False, ignore_part=None):
+        """Straight TCP line from FK(q0) to T1 by IK continuation; None if infeasible."""
+        T0 = ur_ik.fk_tcp(q0)
+        dist = float(np.linalg.norm(T1[:3, 3] - T0[:3, 3]))
+        dR = T0[:3, :3].T @ T1[:3, :3]
+        ang = math.acos(max(-1.0, min(1.0, 0.5 * (np.trace(dR) - 1.0))))
+        n = max(2, int(math.ceil(max(dist / CART_STEP, ang / math.radians(1.0)))) + 1)
+        path = [np.asarray(q0, dtype=np.float64)]
+        for i in range(1, n):
+            s = i / (n - 1)
+            T = _T(_slerp_R(T0[:3, :3], T1[:3, :3], s), (1 - s) * T0[:3, 3] + s * T1[:3, 3])
+            sols = self.ik(T, path[-1])
+            if not sols or np.abs(sols[0] - path[-1]).max() > 0.15:
+                return None
+            q = sols[0]
+            held = (held_part, T @ T_tcp_part) if held_part is not None else None
+            if (i % 3 == 0 or i == n - 1) and not self.scene.free(q, opening, held, clearance, held_touch_ok,
+                                                                 ignore_part):
+                return None
+            path.append(q)
+        return path
+
+    def joint(self, q0, q1, opening, held_part=None, T_tcp_part=None, clearance=CLEAR_TRANSIT):
+        q0, q1 = np.asarray(q0), np.asarray(q1)
+        n = max(2, int(math.ceil(np.abs(q1 - q0).max() / 0.02)) + 1)
+        path = [q0 + (q1 - q0) * s for s in np.linspace(0.0, 1.0, n)]
+        for q in path[1:]:
+            held = (held_part, ur_ik.fk_tcp(q) @ T_tcp_part) if held_part is not None else None
+            if not self.scene.free(q, opening, held, clearance):
+                return None
+        return path
+
+    def transit(self, q0, q1, opening, held_part=None, T_tcp_part=None):
+        """Joint path q0 -> q1; when the direct path collides, go via raised copies of both
+        endpoints (straight up, across, straight down)."""
+        direct = self.joint(q0, q1, opening, held_part, T_tcp_part)
+        if direct is not None:
+            return direct
+        T0, T1 = ur_ik.fk_tcp(q0), ur_ik.fk_tcp(q1)
+        for h in SAFE_TCP_HEIGHTS:
+            z = TABLE_Z + h
+            if z < max(T0[2, 3], T1[2, 3]):
+                continue
+            U0, U1 = T0.copy(), T1.copy()
+            U0[2, 3] = z
+            U1[2, 3] = z
+            up = self.cartesian(q0, U0, opening, held_part, T_tcp_part, CLEAR_TRANSIT)
+            if up is None:
+                continue
+            sols = self.ik(U1, up[-1])
+            for qu1 in sols[:2]:
+                across = self.joint(up[-1], qu1, opening, held_part, T_tcp_part)
+                if across is None:
+                    continue
+                down = self.cartesian(qu1, T1, opening, held_part, T_tcp_part, CLEAR_TRANSIT)
+                if down is None or np.abs(down[-1] - q1).max() > 1e-3:
+                    # the descent may land on another branch than q1: re-join in joint space
+                    if down is None:
+                        continue
+                    tail = self.joint(down[-1], q1, opening, held_part, T_tcp_part)
+                    if tail is None:
+                        continue
+                    down = down + tail[1:]
+                return up + across[1:] + down[1:]
+        return None
+
+
+# ---------------------------------------------------------------- the teacher
+
+@dataclass
+class GoalPlan:
+    grasp: Grasp
+    target_T: np.ndarray  # part target pose (base frame) chosen modulo symmetry
+    release_offset: float
+    q_pregrasp: np.ndarray
+    approach: list
+    cost: float
+
+
+def _part_T(env, name) -> np.ndarray:
+    pos, R = env.part_pose(name)
+    return _T(R, np.asarray(pos) - W2B)
+
+
+def _arm_q(env) -> np.ndarray:
+    return np.array(env.data.qpos[:6], dtype=np.float64)
+
+
+class Teacher:
+    def __init__(self, env: TabletopEnv):
+        self.env = env
+        self.grip = measure_gripper(env)
+        self.scene = PlanScene(env, self.grip)
+        self.planner = Planner(self.scene)
+        self._surf: dict[str, PartSurface] = {}
+        self._sym: dict[str, list] = {}
+
+    def surface(self, name) -> PartSurface:
+        if name not in self._surf:
+            self._surf[name] = part_surface(self.env.model, self.env.part_body[name])
+        return self._surf[name]
+
+    def sym(self, name) -> list:
+        mid = self.env._parts[name].part.part_id
+        if mid not in self._sym:
+            self._sym[mid] = symmetry_rotations(mid)
+        return self._sym[mid]
+
+    # ---- seat targets
+    def targets(self, goal, slot, nslots) -> list[np.ndarray]:
+        pos, quat = self.env.seated_pose(goal, slot, nslots)
+        T = _T(_wxyz_to_mat(quat), np.asarray(pos) - W2B)
+        yaws = [0.0]
+        seat = self.env.seats.get(goal.seat) if goal.seat else None
+        if seat is not None and seat.kind == "tray":
+            yaws = [0.0, math.pi]  # tray containment is pose-free: either end first
+        out = []
+        for yaw in yaws:
+            Ry = _rot([0, 0, 1], yaw)
+            for S in self.sym(goal.part):
+                R = Ry @ T[:3, :3] @ S
+                out.append(_T(R, T[:3, 3]))
+        return out
+
+    # ---- planning one goal
+    def plan_goal(self, goal, slot, nslots, q_now) -> GoalPlan:
+        env, sc, pl = self.env, self.scene, self.planner
+        sc.sync()
+        name = goal.part
+        T_part = _part_T(env, name)
+        cands = grasp_candidates(self.surface(name), T_part, self.grip)[:MAX_PLAN_CANDIDATES]
+        targets = self.targets(goal, slot, nslots)
+        best = None
+        tried = 0
+        for g in cands:
+            T_grasp = T_part @ np.linalg.inv(g.T_tcp_part)
+            for q_g in pl.ik(T_grasp, q_now)[:2]:
+                if not sc.free(q_g, g.preshape, None, CLEAR_NEAR):
+                    continue
+                # pregrasp standoff along -approach, straight-line approach to the grasp
+                T_pre = T_grasp.copy()
+                T_pre[:3, 3] -= APPROACH_BACKOFF * T_grasp[:3, 2]
+                pre = pl.ik(T_pre, q_g)
+                if not pre or not sc.free(pre[0], g.preshape, None, CLEAR_TRANSIT):
+                    continue
+                approach = pl.cartesian(pre[0], T_grasp, g.preshape, clearance=CLEAR_NEAR)
+                if approach is None:
+                    continue
+                # lift-off with the part (it may touch the table at the start)
+                T_lift = T_grasp.copy()
+                T_lift[2, 3] += LIFT
+                lift = pl.cartesian(approach[-1], T_lift, g.contact_opening, name, g.T_tcp_part,
+                                    clearance=CLEAR_NEAR, held_touch_ok=True)
+                if lift is None:
+                    continue
+                tried += 1
+                place = self._place(g, targets, lift[-1], name)
+                if place is None:
+                    continue
+                target_T, offset, q_rel, place_cost = place
+                cost = float(np.abs(approach[-1] - q_now).sum()) + place_cost + 2.0 * g.score
+                if best is None or cost < best.cost:
+                    best = GoalPlan(g, target_T, offset, pre[0], approach, cost)
+                break
+            if best is not None and tried >= 6:
+                break
+        if best is None:
+            raise PlanFailure(f"no feasible grasp+place ({len(cands)} grasp candidates, {tried} liftable)")
+        return best
+
+    def _place(self, g: Grasp, targets, q_lift, name):
+        """Best (target, release offset, q_release, cost) for a grasp, or None."""
+        sc, pl = self.scene, self.planner
+        best = None
+        for T_t in targets:
+            for h in RELEASE_OFFSETS:
+                T_rel_part = T_t.copy()
+                T_rel_part[2, 3] += h
+                T_tcp = T_rel_part @ np.linalg.inv(g.T_tcp_part)
+                sols = pl.ik(T_tcp, q_lift)
+                if not sols:
+                    break  # higher offsets do not change reachability much
+                q = sols[0]
+                if not sc.free(q, g.contact_opening, (name, T_rel_part), CLEAR_NEAR):
+                    continue
+                cost = float(np.abs(q - q_lift).sum()) + 20.0 * h
+                if best is None or cost < best[3]:
+                    best = (T_t, h, q, cost)
+                break
+        return best
+
+    # ---- execution
+    def exec_path(self, rec, path, gripper, v_lin, phase, held=None, force_stop=False):
+        targets = time_parameterize(path, v_lin)
+        for q in targets:
+            rec.step(np.asarray(q) - self.env.target, gripper, phase)
+            if rec.stopped:
+                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
+            if force_stop and held is not None and _held_push(self.env, held) > CONTACT_FORCE_STOP:
+                return False
+        return True
+
+    def settle_arm(self, rec, gripper, phase, tol=0.003, max_steps=SETTLE_MAX):
+        for _ in range(max_steps):
+            if np.abs(_arm_q(self.env) - self.env.target).max() < tol:
+                return
+            rec.step(np.zeros(6), gripper, phase)
+            if rec.stopped:
+                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
+
+    def actuate(self, rec, cmd, phase):
+        prev = None
+        for _ in range(SETTLE_MAX):
+            rec.step(np.zeros(6), cmd, phase)
+            if rec.stopped:
+                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
+            cur = rec.gopen[-1]
+            if prev is not None and abs(cur - prev) < 5e-4:
+                break
+            prev = cur
+        for _ in range(3):
+            rec.step(np.zeros(6), cmd, phase)
+
+    def do_goal(self, rec, goal, slot, nslots) -> dict:
+        env, pl = self.env, self.planner
+        name = goal.part
+        q_now = _arm_q(env)
+        plan = self.plan_goal(goal, slot, nslots, q_now)
+        g = plan.grasp
+        to_pre = pl.transit(env.target.copy(), plan.q_pregrasp, max(g.preshape, rec.gcmd[-1]))
+        if to_pre is None:
+            raise PlanFailure("no transit to pregrasp")
+        self.exec_path(rec, to_pre, max(g.preshape, rec.gcmd[-1]), FLANGE_SPEED_TRANSIT, "transit_empty")
+        self.actuate(rec, g.preshape, "preshape")
+        self.exec_path(rec, plan.approach, g.preshape, TCP_SPEED_SLOW * 2, "approach")
+        self.settle_arm(rec, g.preshape, "approach")
+        self.actuate(rec, 0.0, "close")
+        # measured grasp (offline label): the part pose in the TCP frame now
+        T_tcp = ur_ik.fk_tcp(_arm_q(env))
+        T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
+        T_lift = ur_ik.fk_tcp(env.target.copy())
+        T_lift[2, 3] += LIFT
+        lift = pl.cartesian(env.target.copy(), T_lift, 0.0, name, T_tcp_part, CLEAR_NEAR, held_touch_ok=True)
+        if lift is None:
+            raise PlanFailure("lift infeasible after closing")
+        self.exec_path(rec, lift, 0.0, TCP_SPEED_SLOW * 2, "lift", held=name)
+        self.settle_arm(rec, 0.0, "lift")
+        if not _in_hand(env, name):
+            raise ExecFailure("part not in hand after lift")
+        # closed loop: re-measure the grasp and re-plan the release from it
+        self.scene.sync()
+        T_tcp = ur_ik.fk_tcp(_arm_q(env))
+        T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
+        g2 = Grasp(T_tcp_part, g.width, g.preshape, 0.0, g.score, g.approach_tilt)
+        place = self._place(g2, [plan.target_T] + self.targets(goal, slot, nslots), env.target.copy(), name)
+        if place is None:
+            raise PlanFailure("no release pose for the measured grasp")
+        T_t, h, q_rel, _ = place
+        T_rel = T_t.copy()
+        T_rel[2, 3] += h
+        T_tcp_rel = T_rel @ np.linalg.inv(T_tcp_part)
+        T_tcp_pre = T_tcp_rel.copy()
+        T_tcp_pre[2, 3] += PREPLACE_HEIGHT
+        pre = pl.ik(T_tcp_pre, q_rel)
+        if not pre:
+            raise PlanFailure("preplace unreachable")
+        descent = pl.cartesian(pre[0], T_tcp_rel, 0.0, name, T_tcp_part, CLEAR_NEAR)
+        if descent is None:
+            raise PlanFailure("descent collides")
+        to_place = pl.transit(env.target.copy(), pre[0], 0.0, name, T_tcp_part)
+        if to_place is None:
+            raise PlanFailure("no transit to preplace")
+        self.exec_path(rec, to_place, 0.0, FLANGE_SPEED_TRANSIT, "transit_held", held=name)
+        self.settle_arm(rec, 0.0, "transit_held")
+        self.exec_path(rec, descent, 0.0, TCP_SPEED_SLOW, "descend", held=name, force_stop=True)
+        self.settle_arm(rec, 0.0, "descend", max_steps=10)
+        self.actuate(rec, g.preshape, "release")
+        # retreat along -approach then up
+        T_now = ur_ik.fk_tcp(env.target.copy())
+        T_back = T_now.copy()
+        T_back[:3, 3] -= 0.05 * T_now[:3, 2]
+        self.scene.sync()
+        back = pl.cartesian(env.target.copy(), T_back, g.preshape, clearance=-PEN_TOL, ignore_part=name)
+        if back is not None:
+            self.exec_path(rec, back, g.preshape, TCP_SPEED_SLOW * 2, "retreat")
+        T_up = ur_ik.fk_tcp(env.target.copy())
+        T_up[2, 3] = max(T_up[2, 3] + 0.04, TABLE_Z + 0.2)
+        up = pl.cartesian(env.target.copy(), T_up, g.preshape, clearance=-PEN_TOL, ignore_part=name)
+        if up is not None:
+            self.exec_path(rec, up, g.preshape, FLANGE_SPEED_TRANSIT, "retreat")
+        return {"grasp_width": g.width, "approach_tilt_deg": math.degrees(g.approach_tilt),
+                "release_offset": h, "preshape": g.preshape}
+
+
+class ExecFailure(Exception):
+    pass
+
+
+def _held_push(env, name) -> float:
+    """Net contact force (N) between a held part and anything that is not the robot."""
     d, m = env.data, env.model
+    b = env.part_body[name]
+    f = np.zeros(6)
+    tot = np.zeros(3)
     for i in range(d.ncon):
         c = d.contact[i]
-        if float(c.dist) > 0.0:
+        g1, g2 = int(c.geom1), int(c.geom2)
+        on1, on2 = m.geom_bodyid[g1] == b, m.geom_bodyid[g2] == b
+        if on1 == on2 or env._robot_geom[g1] or env._robot_geom[g2]:
             continue
-        a = _contact_class(m, int(c.geom1))
-        b = _contact_class(m, int(c.geom2))
-        if a == b == "arm":
-            continue
-        out.append((t, a[:32], b[:32]))
+        mujoco.mj_contactForce(m, d, i, f)
+        tot += np.asarray(c.frame).reshape(3, 3).T @ f[:3]
+    return float(np.linalg.norm(tot))
+
+
+def _in_hand(env, name) -> bool:
+    """Both pads touch the part (offline label from the contact list)."""
+    d, m = env.data, env.model
+    b = env.part_body[name]
+    pads = {m.geom("gripper/right_pad1").id, m.geom("gripper/left_pad1").id}
+    touched = set()
+    for i in range(d.ncon):
+        g1, g2 = int(d.contact[i].geom1), int(d.contact[i].geom2)
+        if g1 in pads and m.geom_bodyid[g2] == b:
+            touched.add(g1)
+        if g2 in pads and m.geom_bodyid[g1] == b:
+            touched.add(g2)
+    return len(touched) == 2
+
+
+# ---------------------------------------------------------------- recording
+
+def _contact_class(model, geom, env):
+    if env._robot_geom[geom]:
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, int(model.geom_bodyid[geom])) or ""
+        return "gripper" if name.startswith("gripper") else "arm"
+    if geom in env._geom_part:
+        return env._geom_part[geom]
+    bname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, int(model.geom_bodyid[geom])) or ""
+    return "fixture" if "fixture" in bname else "table"
 
 
 class Recorder:
-    def __init__(self, env):
-        self.env = env
-        self.q, self.qdot, self.gcmd, self.gopen = [], [], [], []
-        self.contacts = []
-        self.t = 0
-        self.stopped = None
-        self.peaks = {}
-        self.success = False
-        self.speed_scaled = 0
+    """Per-control-step record of proprioception, object poses (labels) and contacts."""
 
-    def capture(self, obs, gcmd):
-        d = self.env.data
-        if not hasattr(self, "poses"):
-            self.poses = {}
-        for name in self.env.part_body:
-            pos, xmat = self.env.part_pose(name)
-            self.poses.setdefault(name, []).append((np.array(pos, dtype=np.float64), np.array(xmat, dtype=np.float64)))
-        fid = self.env.model.body("fixture").id
-        self.poses.setdefault("fixture", []).append(
-            (np.array(d.xpos[fid], dtype=np.float64), np.array(d.xmat[fid], dtype=np.float64).reshape(3, 3)))
+    def __init__(self, env: TabletopEnv):
+        self.env = env
+        self.q, self.qdot, self.gcmd, self.gopen, self.phase = [], [], [], [], []
+        self.contacts: list[tuple[int, str, str]] = []
+        self.poses: dict[str, list] = {}
+        self.stopped = None
+        self.peaks: dict = {}
+        self.speed_scaled = 0
+        self.success = False
+        self.t = 0
+
+    def capture(self, obs, gcmd, phase):
+        env, d = self.env, self.env.data
+        names = [tp.name for tp in env.task.parts] + list(env.active_clutter)
+        for name in names:
+            pos, R = env.part_pose(name)
+            self.poses.setdefault(name, []).append((np.asarray(pos) - W2B, np.asarray(R)))
+        fid = env.model.body("fixture").id
+        self.poses.setdefault("fixture", []).append((np.array(d.xpos[fid]) - W2B, np.array(d.xmat[fid]).reshape(3, 3)))
         self.q.append(np.array(obs.joint_pos, dtype=np.float64))
         self.qdot.append(np.array(obs.joint_vel, dtype=np.float64))
         self.gcmd.append(float(gcmd))
         self.gopen.append(float(obs.gripper))
-        _record_contacts(self.env, self.t, self.contacts)
+        self.phase.append(phase)
+        seen = set()
+        for i in range(d.ncon):
+            c = d.contact[i]
+            a = _contact_class(env.model, int(c.geom1), env)
+            b = _contact_class(env.model, int(c.geom2), env)
+            if a == b or (a, b) in seen:
+                continue
+            seen.add((a, b))
+            self.contacts.append((self.t, a[:32], b[:32]))
         self.t += 1
 
-    def step(self, values, gripper):
-        res = self.env.step(JointDelta(np.asarray(values, dtype=np.float64), float(gripper)))
-        self.capture(res.obs, gripper)
-        if res.limits.get("protective_stop"):
-            self.stopped = res.limits["protective_stop"]
-        if res.limits.get("speed_scaled"):
+    def step(self, delta, gripper, phase):
+        res = self.env.step(JointDelta(np.asarray(delta, dtype=np.float64), float(gripper)))
+        self.capture(res.obs, gripper, phase)
+        lim = res.limits or {}
+        if lim.get("protective_stop"):
+            self.stopped = lim["protective_stop"]
+        if any(int(v) for v in (lim.get("speed_scaled") or {}).values()):
             self.speed_scaled += 1
-        self.peaks = dict(res.limits.get("safety_peaks") or self.env.safety_peaks)
+        self.peaks = dict(lim.get("safety_peaks") or {})
         self.success = bool(res.success)
         return res
 
-    def idle(self, n, gripper):
-        last = None
-        for _ in range(n):
-            last = self.step(np.zeros(6), gripper)
-        return last
 
-
-def _gripper_stationary(env, gcmd, rec, max_steps=SETTLE_STEPS):
-    """Wait until measured opening stops changing (one control step granularity)."""
-    prev = None
-    for _ in range(max_steps):
-        rec.step(np.zeros(6), gcmd)
-        cur = float(rec.gopen[-1])
-        if prev is not None and abs(cur - prev) < 1e-4:
-            return True
-        prev = cur
-    return False
-
-
-def _exec_path(rec, teacher, qpath, gripper):
-    """Drive env.target along a dense joint path; per-step delta is the clamped difference."""
-    env = teacher.env
-    for q in qpath:
-        q = np.asarray(q, dtype=np.float64)
-        delta = q - env.target
-        rec.step(delta, gripper)
-        if rec.stopped:
-            return False
-    return True
-
-
-def _tcp_now(teacher):
-    q = np.asarray(teacher.env.data.qpos[:6], dtype=np.float64)
-    # measured tcp from sim state (offline label)
-    return q
-
-
-def execute_goal(teacher, rec, part_name, target_pos, target_quat_wxyz, rng):
-    """Plan and execute one pick+place. Returns dict with outcome info."""
-    env = teacher.env
-    q_cur = np.asarray(env.data.qpos[:6], dtype=np.float64)
-    plan = plan_pick_place(teacher, part_name, np.asarray(target_pos, dtype=np.float64),
-                           np.asarray(target_quat_wxyz, dtype=np.float64), q_cur, rng)
-    if plan is None:
-        return {"ok": False, "failure": "no feasible grasp/ik/collision plan"}
-    wp = plan.meta["tcp_waypoints"]
-    # approach: open gripper
-    legs = plan.meta["q_waypoints"]
-    q_pre, q_grasp, q_lift, q_preplace, q_place, q_retreat = [np.asarray(x, dtype=np.float64) for x in legs]
-    # 1. move to pregrasp, gripper open
-    if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, np.asarray(env.data.qpos[:6]), q_pre), 1.0):
-        return {"ok": False, "failure": "protective stop: approach"}
-    # 2. descend to grasp slowly
-    if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, q_pre, q_grasp, slow=True), 1.0):
-        return {"ok": False, "failure": "protective stop: descend"}
-    # 3. close + wait stationary
-    _gripper_stationary(env, 0.0, rec)
-    if rec.stopped:
-        return {"ok": False, "failure": "protective stop: close"}
-    # 4. measure actual part-in-tcp from sim state (offline label)
-    p_pos, p_R = _part_world(env, part_name)
-    p_pos = p_pos - W2B
-    q_now = np.asarray(env.data.qpos[:6], dtype=np.float64)
-    tcp_p, tcp_q = _tcp_pose_from_q(teacher, q_now)
-    R_tcp = quat_xyzw_to_mat(tcp_q)
-    pi_R = R_tcp.T @ p_R
-    pi_p = R_tcp.T @ (p_pos - tcp_p)
-    part_in_tcp_meas = (pi_p, mat_to_quat_xyzw(pi_R))
-    # 5. re-plan place tcp from measured grasp
-    Rt = quat_xyzw_to_mat(_wxyz_to_xyzw(np.asarray(target_quat_wxyz)))
-    R_place = Rt @ pi_R.T
-    p_place = np.asarray(target_pos) - W2B - R_place @ pi_p
-    place_quat = mat_to_quat_xyzw(R_place)
-    z_pl = R_place[:, 2]
-    preplace = p_place - APPROACH_CLEAR * z_pl
-    # lift first
-    lift_tcp_p = tcp_p + np.array([0, 0, LIFT_CLEAR])
-    q_lift2 = _ik_ok(teacher, lift_tcp_p, tcp_q, q_now)
-    if q_lift2 is None:
-        return {"ok": False, "failure": "ik infeasible: lift"}
-    if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, q_now, q_lift2, slow=True), 0.0):
-        return {"ok": False, "failure": "protective stop: lift"}
-    q_preplace2 = _ik_ok(teacher, preplace, place_quat, q_lift2)
-    q_place2 = _ik_ok(teacher, p_place, place_quat, q_preplace2) if q_preplace2 is not None else None
-    if q_preplace2 is None or q_place2 is None:
-        return {"ok": False, "failure": "ik infeasible: place"}
-    if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, q_lift2, q_preplace2), 0.0):
-        return {"ok": False, "failure": "protective stop: transport"}
-    # closed-loop again at preplace: the part can slip/rotate in the fingers during transport,
-    # so re-measure part-in-tcp here and re-plan the insert from the fresh measurement
-    q_pre_now = np.asarray(env.data.qpos[:6], dtype=np.float64)
-    p_pos2, p_R2 = _part_world(env, part_name)
-    p_pos2 = p_pos2 - W2B
-    tcp_p2, tcp_q2 = _tcp_pose_from_q(teacher, q_pre_now)
-    R_tcp2 = quat_xyzw_to_mat(tcp_q2)
-    pi_R2 = R_tcp2.T @ p_R2
-    pi_p2 = R_tcp2.T @ (p_pos2 - tcp_p2)
-    R_place = Rt @ pi_R2.T
-    p_place = np.asarray(target_pos) - W2B - R_place @ pi_p2
-    place_quat = mat_to_quat_xyzw(R_place)
-    z_pl = R_place[:, 2]
-    # descend to a release pose INSERT_RELEASE_OFFSET above the seated pose, open there and let
-    # gravity finish the seat; never push the held part against the seat
-    release_pos = p_place - INSERT_RELEASE_OFFSET * z_pl
-    q_release = _ik_ok(teacher, release_pos, place_quat, q_preplace2)
-    if q_release is None:
-        return {"ok": False, "failure": "ik infeasible: release pose"}
-    if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, q_preplace2, q_release, slow=True), 0.0):
-        return {"ok": False, "failure": "protective stop: insert"}
-    # 6. release + wait
-    _gripper_stationary(env, 1.0, rec)
-    if rec.stopped:
-        return {"ok": False, "failure": "protective stop: release"}
-    # 7. retreat
-    retreat = release_pos - (APPROACH_CLEAR + LIFT_CLEAR) * z_pl
-    q_retreat2 = _ik_ok(teacher, retreat, place_quat, q_release)
-    if q_retreat2 is not None:
-        if not _exec_path(rec, teacher, dense_path_speed(teacher.kin, np.asarray(env.data.qpos[:6]), q_retreat2), 1.0):
-            return {"ok": False, "failure": "protective stop: retreat"}
-    return {"ok": True, "width": float(plan.width)}
-
-
-def _tcp_pose_from_q(teacher, q):
-    from brain.symskill.kinematics import tcp_pose  # noqa: PLC0415
-
-    return tcp_pose(q)
-
-
-# ---------------------------------------------------------------------- episode generation
+# ---------------------------------------------------------------- episode generation
 
 def goal_order(task):
-    """Respect `ordered` and `on:` dependencies; otherwise task order."""
-    goals = list(task.goals)
-    if getattr(task, "ordered", False):
-        base = goals
-    else:
-        base = goals
-    out = []
-    remaining = list(base)
-    placed = set()
+    """Goals in task order, a goal `on` another goal's part after that goal."""
+    remaining, out = list(task.goals), []
     while remaining:
         progressed = False
         for g in list(remaining):
-            if g.on and g.on in {x.part for x in remaining}:
-                continue  # dependency still unplaced
+            if g.on and any(x.part == g.on for x in remaining if x is not g):
+                continue
             out.append(g)
             remaining.remove(g)
             progressed = True
-        if not progressed:  # cycle safety: append rest in order
-            out.extend(remaining)
-            break
+        if not progressed:
+            raise ValueError(f"cyclic goal dependencies in {task.task_id}")
     return out
 
 
-def generate_episode(spec_path, seed, profile="public", max_steps=1180):
-    """Run one (spec, seed) job. Returns (episode arrays dict, meta). Never teleports/welds the
-    live env; all motion goes through env.step."""
-    env = _env_from_spec(spec_path)
+def primitive_key(env, goal, start_pose: str) -> str:
+    part = env._parts[goal.part].part
+    if goal.seat:
+        seat_kind = env.seats[goal.seat].kind
+    else:
+        seat_kind = "on_standing_bolt"
+    extra = ("+standing" if goal.pose == "standing" else "") + ("+on_washer" if goal.on and goal.seat else "")
+    return f"{part.shape}:{start_pose}->{seat_kind}{extra}"
+
+
+def env_from_spec(spec_path) -> TabletopEnv:
+    cell.check_task_spec_allowed(Path(spec_path))
+    task = load_task_file(Path(spec_path), default_visibility="hidden")
+    env = TabletopEnv(task)
     env.render = False
-    teacher = Teacher.__new__(Teacher)  # share nothing mutable across jobs
-    teacher.env = env
-    teacher.kin = UR12eDQKinematics(base_pos=(0, 0, 0), tcp_offset=(0, 0, 0))
-    teacher.pads = measure_pads(env.model)
-    teacher._scratch = mujoco.MjData(env.model)
+    return env
+
+
+def generate_episode(spec_path, seed: int, profile: str = "public"):
+    env = env_from_spec(spec_path)
     obs = env.reset(seed, {"profile": profile})
-    rng = np.random.default_rng(seed)
+    teacher = Teacher(env)
     rec = Recorder(env)
-    rec.capture(obs, 1.0)
-
-    task = env.task
-    failures = []
-    primitives = []
+    rec.capture(obs, 1.0, "start")
+    start_pose = {tp.name: _start_pose_name(env, tp.name) for tp in env.task.parts}
+    primitives, failures = [], []
     slots = env._tray_slots()
-    counts = {}
-    ok_all = True
+    counts: dict[str, int] = {}
     try:
-        for goal in goal_order(task):
-            tp = task.part(goal.part)
-            count = sum(1 for g in task.goals if g.part == goal.part)
-            idx = counts.get(goal.part, 0)
-            counts[goal.part] = idx + 1
+        for goal in goal_order(env.task):
             slot, nslots = slots.get(goal.part, (0, 1))
-            tpos, tquat = env.seated_pose(goal, slot + idx, max(nslots, count))
-            r = execute_goal(teacher, rec, goal.part, np.asarray(tpos, dtype=np.float64),
-                             np.asarray(tquat, dtype=np.float64), rng)
-            primitives.append({"goal": {"part": goal.part, "seat": goal.seat, "on": goal.on, "pose": goal.pose},
-                               "start_pose": getattr(tp.spawn, "pose", "") or "lying",
-                               "outcome": r})
-            if not r.get("ok"):
-                failures.append(r.get("failure", "unknown"))
-                ok_all = False
+            key = primitive_key(env, goal, start_pose.get(goal.part, "lying"))
+            entry = {"goal": {"part": goal.part, "seat": goal.seat, "on": goal.on, "pose": goal.pose},
+                     "part_id": env._parts[goal.part].part.part_id, "primitive": key,
+                     "t_start": rec.t, "attempts": []}
+            done = False
+            for attempt in range(MAX_ATTEMPTS):
+                try:
+                    info = teacher.do_goal(rec, goal, slot, nslots)
+                    for _ in range(10):
+                        rec.step(np.zeros(6), rec.gcmd[-1], "settle")
+                    ok = bool(env._goal_ok(goal))
+                    entry["attempts"].append({"ok": ok, **info})
+                    if ok:
+                        done = True
+                        break
+                except (PlanFailure, ExecFailure) as exc:
+                    entry["attempts"].append({"ok": False, "failure": f"{type(exc).__name__}: {exc}"})
+                    if rec.stopped or isinstance(exc, PlanFailure):
+                        break
+            entry["t_end"] = rec.t
+            entry["ok"] = done
+            primitives.append(entry)
+            counts[goal.part] = counts.get(goal.part, 0) + 1
+            if not done:
+                failures.append(f"{key}: {entry['attempts'][-1].get('failure', 'part not seated')}")
                 break
-            if rec.stopped:
-                failures.append(f"protective stop: {rec.stopped}")
-                ok_all = False
-                break
-        # idle for success hold
-        if ok_all:
-            res = rec.idle(HOLD_STEPS + 20, 1.0)
-    except Exception as exc:  # teacher bug or sim failure — record honestly
+        if not failures:
+            for _ in range(HOLD_STEPS + 10):
+                rec.step(np.zeros(6), rec.gcmd[-1], "hold")
+                if rec.stopped:
+                    break
+    except Exception as exc:  # simulator failure: recorded honestly as generator data
         failures.append(f"exception: {type(exc).__name__}: {exc}")
-        ok_all = False
-
-    success_held = bool(env.hold >= HOLD_STEPS)
-    verified = bool(success_held and rec.stopped is None and ok_all)
-    T = len(rec.q)
-    ep = {
-        "q": np.asarray(rec.q), "qdot": np.asarray(rec.qdot),
-        "gripper_cmd": np.asarray(rec.gcmd), "gripper_open": np.asarray(rec.gopen),
-        "contacts": rec.contacts, "T": T,
-    }
+    verified = bool(rec.success and rec.stopped is None and not failures)
     meta = {
         "spec_path": str(spec_path), "seed": int(seed), "engine_build": cell.engine_build(),
         "variation_profile": profile, "safety_stop_mode": os.environ.get("RC_SAFETY_STOP", ""),
+        "fixture_pose": {"x": env.fixture_pose.x, "y": env.fixture_pose.y, "yaw": env.fixture_pose.yaw},
+        "start_poses": start_pose,
         "primitives": primitives,
-        "outcome": {
-            "verified": verified, "checker": "engine:hold+protective_stop",
-            "failure_reason": "; ".join(failures) if failures else None,
-            "protective_stop": rec.stopped, "safety_peaks": {k: float(v) for k, v in (rec.peaks or {}).items()},
-            "hold": int(env.hold), "speed_scaled_steps": rec.speed_scaled,
-        },
+        "teacher_phases_note": "evaluation-only labels; learning never reads them",
+        "outcome": {"verified": verified, "checker": "engine:success(hold)+protective_stop(enforce)",
+                    "failure_reason": "; ".join(failures) if failures else None,
+                    "protective_stop": rec.stopped, "safety_peaks": rec.peaks,
+                    "hold": int(env.hold), "speed_scaled_steps": rec.speed_scaled},
     }
-    meta["_tracks"] = tracks_from_recorder(env, rec)
-    return env, ep, meta
+    return env, rec, meta
+
+
+def _start_pose_name(env, name) -> str:
+    """The start posture drawn for a part this episode (engine variation)."""
+    tp = env.task.part(name)
+    poses = tp.spawn.poses
+    if len(poses) == 1:
+        return poses[0][0]
+    # classify the settled start pose geometrically (same tests the engine uses)
+    pos, R = env.part_pose(name)
+    part = tp.part
+    if part.shape == "bolt":
+        ax = R[:, 0]
+        if abs(ax[2]) < math.sin(math.radians(15)):
+            return "lying"
+        return "standing" if math.acos(min(1.0, -ax[2])) < math.radians(10) else "leaning"
+    if part.shape == "nut":
+        return "lying" if abs(R[2, 2]) > math.cos(math.radians(15)) else "on_edge"
+    return "lying"
 
 
 def tracks_from_recorder(env, rec):
-    """ObjectTrack dict in the robot base frame (world minus (0,0,BASE_Z)); cov zeros, valid all True —
-    sim ground truth written through the same perception contract as real-estimate tracks."""
+    """Perception-contract tracks (robot base frame): sim ground truth with cov = 0."""
     from brain.symskill.episode import ObjectTrack  # noqa: PLC0415
 
     out = {}
     for name, frames in rec.poses.items():
         T = len(frames)
-        pos = np.zeros((T, 3))
-        quat = np.zeros((T, 4))
-        for i, (p, xmat) in enumerate(frames):
-            pos[i] = p - np.array([0.0, 0.0, BASE_Z])
-            quat[i] = mat_to_quat_xyzw(np.asarray(xmat).reshape(3, 3))
-        part_id = "fixture" if name == "fixture" else env._parts[name].part.part_id
-        out[name] = ObjectTrack(
-            mesh_id=part_id, pos=pos, quat_xyzw=quat,
-            cov=np.zeros((T, 6, 6)), valid=np.ones(T, dtype=bool),
-        )
+        pos = np.array([f[0] for f in frames])
+        quat = np.array([mat_to_quat_xyzw(f[1]) for f in frames])
+        mesh_id = "fixture" if name == "fixture" else env._parts[name].part.part_id
+        out[name] = ObjectTrack(mesh_id=mesh_id, pos=pos, quat_xyzw=quat, cov=np.zeros((T, 6, 6)),
+                                valid=np.ones(T, dtype=bool))
     return out
 
 
-def save_generated(spec_path, seed, out_root, profile="public"):
-    """Full job: generate, verify, write Episode + tracks under verified/ or failed/. Returns meta."""
-    from brain.symskill.episode import Episode, save_episode, write_tracks  # noqa: PLC0415
+def save_generated(spec_path, seed, out_root, profile="public") -> dict:
+    """Generate one (spec, seed) job and write it under verified/ or failed/. Returns meta."""
+    from brain.symskill.episode import Episode, save_episode  # noqa: PLC0415
 
-    env, ep, meta = generate_episode(spec_path, seed, profile)
-    rec = meta.pop("_recorder", None)
-    # rebuild recorder-independent tracks: regenerate poses are in ep via recorder attached below
-    tracks = meta.pop("_tracks", {})
+    env, rec, meta = generate_episode(spec_path, seed, profile)
     verified = meta["outcome"]["verified"]
-    spec_name = Path(spec_path).stem
-    ep_id = f"sim_{spec_name}_s{seed}"
+    ep_id = f"sim_{Path(spec_path).parent.name}_{Path(spec_path).stem}_s{seed}"
     root = Path(out_root) / ("verified" if verified else "failed")
-    root.mkdir(parents=True, exist_ok=True)
+    meta["teacher_phases"] = rec.phase
+    contacts = (np.array(rec.contacts, dtype=[("t", "<i4"), ("a", "<U32"), ("b", "<U32")])
+                if rec.contacts else None)
     episode = Episode(
         episode_id=ep_id, source="sim:mujoco-teacher", task_id=env.task.task_id, fps=20.0,
-        q=ep["q"], qdot=ep["qdot"], gripper_cmd=ep["gripper_cmd"], gripper_open=ep["gripper_open"],
-        objects=tracks,
-        contacts=np.array(ep["contacts"], dtype=[("t", "<i4"), ("a", "<U32"), ("b", "<U32")]) if ep["contacts"] else None,
-        meta=meta,
-    )
-    save_episode(root, episode)
-    if tracks:
-        write_tracks(root, ep_id, tracks)
+        q=np.asarray(rec.q), qdot=np.asarray(rec.qdot), gripper_cmd=np.asarray(rec.gcmd),
+        gripper_open=np.asarray(rec.gopen), objects=tracks_from_recorder(env, rec), contacts=contacts, meta=meta)
+    save_episode(episode, root)
+    meta = dict(meta)
+    meta.pop("teacher_phases")
     meta["episode_id"] = ep_id
-    meta["frames"] = int(ep["T"])
+    meta["frames"] = len(rec.q)
     return meta
