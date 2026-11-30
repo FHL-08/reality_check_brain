@@ -88,7 +88,7 @@ def save_episode(ep: Episode, root: Path | str) -> Path:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     path = episode_path(root, ep.episode_id)
-    np.savez(
+    np.savez_compressed(
         path,
         schema=np.array(SCHEMA),
         episode_id=np.array(ep.episode_id),
@@ -120,7 +120,7 @@ def write_tracks(root: Path | str, episode_id: str, objects: dict[str, ObjectTra
         arrays[f"{name}/quat_xyzw"] = np.asarray(tr.quat_xyzw, dtype=np.float64)
         arrays[f"{name}/cov"] = np.asarray(tr.cov, dtype=np.float64)
         arrays[f"{name}/valid"] = np.asarray(tr.valid, dtype=bool)
-    np.savez(path, **arrays)
+    np.savez_compressed(path, **arrays)
     return path
 
 

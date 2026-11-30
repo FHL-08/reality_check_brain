@@ -145,6 +145,8 @@ def ik_tool0_dh(T06: np.ndarray) -> list[np.ndarray]:
 
 def ik_tcp_all(T_tcp: np.ndarray) -> list[np.ndarray]:
     """Every exact solution (<=8, polished) for a TCP pose in the robot base frame."""
+    if not np.all(np.isfinite(T_tcp)):
+        raise ValueError("non-finite TCP target")
     T_tool0 = T_tcp @ T_TOOL_INV
     T06 = T_tool0.copy()
     T06[:3, :3] = _RZ_PI.T @ T_tool0[:3, :3]

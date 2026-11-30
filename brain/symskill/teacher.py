@@ -56,12 +56,15 @@ CONTROL_DT = 0.05
 PLANE_MARGIN = 0.01  # m inside the safety planes
 CLEAR_TRANSIT = 0.006  # m clearance robot/held part vs scene while moving freely
 CLEAR_NEAR = 0.0015  # m clearance on approach/descent segments next to the target
+CLEAR_GRASP = 0.0004  # m pad/gripper clearance to the table and scene at the grasp itself
 PEN_TOL = 0.0005  # m penetration counted as a collision where touching is expected
 PRESHAPE_GAP = 0.012  # m extra pad opening each side before closing on a part
 APPROACH_BACKOFF = 0.07  # m pregrasp standoff along the approach axis
 LIFT = 0.05  # m vertical lift-off after closing
-PREPLACE_HEIGHT = 0.07  # m above the release pose
-RELEASE_OFFSETS = (0.003, 0.008, 0.014, 0.022, 0.032, 0.045)  # m, smallest collision-free wins
+PREPLACE_HEIGHTS = (0.07, 0.12, 0.18)  # m above the release pose, lowest feasible wins
+# m above the seated pose; the smallest collision-free one wins (a part gripped far from its
+# seated end is released higher, still engaged in the seat it drops into)
+RELEASE_OFFSETS = (0.003, 0.008, 0.014, 0.022, 0.032, 0.045, 0.06, 0.075, 0.09)
 SAFE_TCP_HEIGHTS = (0.26, 0.33, 0.40)  # m above the table for via-waypoint transits
 CART_STEP = 0.002  # m per Cartesian interpolation sample
 SURFACE_SAMPLES = 2500
@@ -69,6 +72,9 @@ APPROACH_TILTS_DEG = (0.0, 30.0, 60.0, 90.0)
 APPROACH_AZIMUTHS = 8
 CLOSING_ANGLES = 12
 SLAB_STEP = 0.008  # m between pad positions along the part
+# contact patch centre this far from the pad tip (m): thin parts (washers) can only be pinched at
+# the very tip of the pads, thick ones deeper
+PAD_CONTACT_FROM_TIP = (0.001, 0.0025, 0.005, 0.009, 0.015, 0.025, 0.04)
 FRICTION_CONE_DEG = 35.0  # pad friction 0.7 -> atan(0.7) = 35 deg
 MAX_PLAN_CANDIDATES = 400  # ranked grasp candidates examined per goal
 SO2_STEP_DEG = 30.0
@@ -105,13 +111,17 @@ def _T(R, p) -> np.ndarray:
 
 
 def _slerp_R(R0, R1, s):
-    dR = R0.T @ R1
-    c = max(-1.0, min(1.0, 0.5 * (np.trace(dR) - 1.0)))
-    th = math.acos(c)
-    if th < 1e-9:
-        return R0
-    w = np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]]) / (2 * math.sin(th))
-    return R0 @ _rot(w, s * th)
+    """Rotation interpolation by quaternion slerp (stable at any angle, including pi)."""
+    q0, q1 = _mat_to_wxyz(R0), _mat_to_wxyz(R1)
+    d = float(q0 @ q1)
+    if d < 0.0:
+        q1, d = -q1, -d
+    if d > 0.9995:
+        q = q0 + s * (q1 - q0)
+    else:
+        th = math.acos(d)
+        q = (math.sin((1 - s) * th) * q0 + math.sin(s * th) * q1) / math.sin(th)
+    return _wxyz_to_mat(q / np.linalg.norm(q))
 
 
 # ---------------------------------------------------------------- gripper measurement
@@ -286,7 +296,7 @@ class PlanScene:
         return True
 
     def free(self, q, opening, held=None, clearance=CLEAR_TRANSIT, held_touch_ok=False,
-             ignore_part: str | None = None) -> bool:
+             ignore_part: str | None = None, held_clearance: float | None = None) -> bool:
         """True when the arm at q with the gripper at `opening` (and the held part, given as
         (name, T_base)) keeps `clearance` from the scene and every joint origin stays inside the
         safety planes. held_touch_ok: the held part may touch the scene (it is still resting)."""
@@ -318,8 +328,14 @@ class PlanScene:
                 involves_held = hp >= 0 and (p1 == hp or p2 == hp)
                 if not (r1 or r2 or involves_held):
                     continue
-                if involves_held and not (r1 or r2) and held_touch_ok:
-                    continue
+                if involves_held and not (r1 or r2):
+                    if held_touch_ok:
+                        continue
+                    if held_clearance is not None:
+                        if dd < held_clearance:
+                            ok = False
+                            break
+                        continue
                 if dd < clearance:
                     ok = False
                     break
@@ -378,8 +394,10 @@ def grasp_candidates(surface: PartSurface, T_base_part: np.ndarray, grip: Grippe
                 width = vmax - vmin
                 if width / 2 > max_half or width < 0.004:
                     continue
-                top = sl & (v > vmax - 0.0015)
-                bot = sl & (v < vmin + 0.0015)
+                # contact patches: samples within 1.5 mm of each pad face that face that pad
+                # (flat faces meeting the rim carry no pad force and are left out)
+                top = sl & (v > vmax - 0.0015) & (ny > 0.2)
+                bot = sl & (v < vmin + 0.0015) & (ny < -0.2)
                 if top.sum() < 3 or bot.sum() < 3:
                     continue
                 if np.mean(ny[top]) < cone or np.mean(-ny[bot]) < cone:
@@ -389,13 +407,15 @@ def grasp_candidates(surface: PartSurface, T_base_part: np.ndarray, grip: Grippe
                 zl, zh = grip.at(o_c)
                 d_contact = float(np.concatenate([w[top], w[bot]]).mean())
                 yc = 0.5 * (vmax + vmin)
-                for frac in (0.3, 0.55, 0.8):  # contact this far from the pad tips toward the palm
-                    t = d_contact - (zh - frac * (zh - zl))
+                for from_tip in PAD_CONTACT_FROM_TIP:
+                    if from_tip > zh - zl:
+                        continue
+                    t = d_contact - (zh - from_tip)
                     p_tcp = x0 * x + yc * y + t * a
                     T_tcp = _T(R, p_tcp)
                     T_tcp_part = np.linalg.inv(T_tcp) @ T_base_part
                     torque_arm = float(np.linalg.norm(np.cross(y, com - (x0 * x + yc * y + d_contact * a))))
-                    score = tilt + 8.0 * torque_arm + 0.3 * abs(frac - 0.55)
+                    score = tilt + 8.0 * torque_arm + 3.0 * abs(from_tip - 0.02)
                     out.append(Grasp(T_tcp_part, float(width), o_pre, o_c, score, tilt))
     out.sort(key=lambda g: g.score)
     return out
@@ -482,7 +502,7 @@ class Planner:
         return [q for q in sols if self.scene.limits_ok(q)]
 
     def cartesian(self, q0, T1, opening, held_part=None, T_tcp_part=None, clearance=CLEAR_NEAR,
-                  held_touch_ok=False, ignore_part=None):
+                  held_touch_ok=False, ignore_part=None, held_clearance=None):
         """Straight TCP line from FK(q0) to T1 by IK continuation; None if infeasible."""
         T0 = ur_ik.fk_tcp(q0)
         dist = float(np.linalg.norm(T1[:3, 3] - T0[:3, 3]))
@@ -499,7 +519,7 @@ class Planner:
             q = sols[0]
             held = (held_part, T @ T_tcp_part) if held_part is not None else None
             if (i % 3 == 0 or i == n - 1) and not self.scene.free(q, opening, held, clearance, held_touch_ok,
-                                                                 ignore_part):
+                                                                 ignore_part, held_clearance):
                 return None
             path.append(q)
         return path
@@ -528,7 +548,7 @@ class Planner:
             U0, U1 = T0.copy(), T1.copy()
             U0[2, 3] = z
             U1[2, 3] = z
-            up = self.cartesian(q0, U0, opening, held_part, T_tcp_part, CLEAR_TRANSIT)
+            up = self.cartesian(q0, U0, opening, held_part, T_tcp_part, 0.0)
             if up is None:
                 continue
             sols = self.ik(U1, up[-1])
@@ -536,7 +556,7 @@ class Planner:
                 across = self.joint(up[-1], qu1, opening, held_part, T_tcp_part)
                 if across is None:
                     continue
-                down = self.cartesian(qu1, T1, opening, held_part, T_tcp_part, CLEAR_TRANSIT)
+                down = self.cartesian(qu1, T1, opening, held_part, T_tcp_part, CLEAR_NEAR)
                 if down is None or np.abs(down[-1] - q1).max() > 1e-3:
                     # the descent may land on another branch than q1: re-join in joint space
                     if down is None:
@@ -616,30 +636,43 @@ class Teacher:
         targets = self.targets(goal, slot, nslots)
         best = None
         tried = 0
+        why: dict[str, int] = {}
+
+        def reject(reason):
+            why[reason] = why.get(reason, 0) + 1
+
         for g in cands:
             T_grasp = T_part @ np.linalg.inv(g.T_tcp_part)
-            for q_g in pl.ik(T_grasp, q_now)[:2]:
-                if not sc.free(q_g, g.preshape, None, CLEAR_NEAR):
+            sols = pl.ik(T_grasp, q_now)[:2]
+            if not sols:
+                reject("grasp_ik")
+            for q_g in sols:
+                if not sc.free(q_g, g.preshape, None, CLEAR_GRASP):
+                    reject("grasp_collision")
                     continue
                 # pregrasp standoff along -approach, straight-line approach to the grasp
                 T_pre = T_grasp.copy()
                 T_pre[:3, 3] -= APPROACH_BACKOFF * T_grasp[:3, 2]
                 pre = pl.ik(T_pre, q_g)
                 if not pre or not sc.free(pre[0], g.preshape, None, CLEAR_TRANSIT):
+                    reject("pregrasp")
                     continue
-                approach = pl.cartesian(pre[0], T_grasp, g.preshape, clearance=CLEAR_NEAR)
+                approach = pl.cartesian(pre[0], T_grasp, g.preshape, clearance=CLEAR_GRASP)
                 if approach is None:
+                    reject("approach_line")
                     continue
                 # lift-off with the part (it may touch the table at the start)
                 T_lift = T_grasp.copy()
                 T_lift[2, 3] += LIFT
                 lift = pl.cartesian(approach[-1], T_lift, g.contact_opening, name, g.T_tcp_part,
-                                    clearance=CLEAR_NEAR, held_touch_ok=True)
+                                    clearance=CLEAR_GRASP, held_touch_ok=True)
                 if lift is None:
+                    reject("lift")
                     continue
                 tried += 1
                 place = self._place(g, targets, lift[-1], name)
                 if place is None:
+                    reject("place")
                     continue
                 target_T, offset, q_rel, place_cost = place
                 cost = float(np.abs(approach[-1] - q_now).sum()) + place_cost + 2.0 * g.score
@@ -649,7 +682,8 @@ class Teacher:
             if best is not None and tried >= 6:
                 break
         if best is None:
-            raise PlanFailure(f"no feasible grasp+place ({len(cands)} grasp candidates, {tried} liftable)")
+            raise PlanFailure(f"no feasible grasp+place ({len(cands)} grasp candidates, {tried} liftable, "
+                              f"rejections {why})")
         return best
 
     def _place(self, g: Grasp, targets, q_lift, name):
@@ -664,9 +698,13 @@ class Teacher:
                 sols = pl.ik(T_tcp, q_lift)
                 if not sols:
                     break  # higher offsets do not change reachability much
-                q = sols[0]
-                if not sc.free(q, g.contact_opening, (name, T_rel_part), CLEAR_NEAR):
+                # the held part may graze its seat (a shank in a bore or a washer's bore);
+                # the gripper keeps its clearance
+                free = [q for q in sols[:2] if sc.free(q, g.contact_opening, (name, T_rel_part), CLEAR_NEAR,
+                                                        held_clearance=0.0)]
+                if not free:
                     continue
+                q = free[0]
                 cost = float(np.abs(q - q_lift).sum()) + 20.0 * h
                 if best is None or cost < best[3]:
                     best = (T_t, h, q, cost)
@@ -705,6 +743,26 @@ class Teacher:
         for _ in range(3):
             rec.step(np.zeros(6), cmd, phase)
 
+    def retreat(self, rec, name, opening):
+        """Back the open gripper away from a just-released part: along -approach, else straight
+        up; then up to a transit height. Touching the released part is tolerated, pushing it
+        (penetration) is not."""
+        pl = self.planner
+        self.scene.sync()
+        T_now = ur_ik.fk_tcp(self.env.target.copy())
+        for direction in (-T_now[:3, 2], np.array([0.0, 0.0, 1.0])):
+            T_back = T_now.copy()
+            T_back[:3, 3] += 0.05 * direction
+            back = pl.cartesian(self.env.target.copy(), T_back, opening, clearance=-PEN_TOL, ignore_part=name)
+            if back is not None:
+                self.exec_path(rec, back, opening, TCP_SPEED_SLOW * 2, "retreat")
+                break
+        T_up = ur_ik.fk_tcp(self.env.target.copy())
+        T_up[2, 3] = max(T_up[2, 3] + 0.03, TABLE_Z + 0.2)
+        up = pl.cartesian(self.env.target.copy(), T_up, opening, clearance=-PEN_TOL, ignore_part=name)
+        if up is not None:
+            self.exec_path(rec, up, opening, FLANGE_SPEED_TRANSIT, "retreat")
+
     def do_goal(self, rec, goal, slot, nslots) -> dict:
         env, pl = self.env, self.planner
         name = goal.part
@@ -719,12 +777,13 @@ class Teacher:
         self.exec_path(rec, plan.approach, g.preshape, TCP_SPEED_SLOW * 2, "approach")
         self.settle_arm(rec, g.preshape, "approach")
         self.actuate(rec, 0.0, "close")
+        held_open = float(rec.gopen[-1])  # pads stopped by the part: the linkage pose while holding
         # measured grasp (offline label): the part pose in the TCP frame now
         T_tcp = ur_ik.fk_tcp(_arm_q(env))
         T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
         T_lift = ur_ik.fk_tcp(env.target.copy())
         T_lift[2, 3] += LIFT
-        lift = pl.cartesian(env.target.copy(), T_lift, 0.0, name, T_tcp_part, CLEAR_NEAR, held_touch_ok=True)
+        lift = pl.cartesian(env.target.copy(), T_lift, held_open, name, T_tcp_part, CLEAR_GRASP, held_touch_ok=True)
         if lift is None:
             raise PlanFailure("lift infeasible after closing")
         self.exec_path(rec, lift, 0.0, TCP_SPEED_SLOW * 2, "lift", held=name)
@@ -735,7 +794,7 @@ class Teacher:
         self.scene.sync()
         T_tcp = ur_ik.fk_tcp(_arm_q(env))
         T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
-        g2 = Grasp(T_tcp_part, g.width, g.preshape, 0.0, g.score, g.approach_tilt)
+        g2 = Grasp(T_tcp_part, g.width, g.preshape, held_open, g.score, g.approach_tilt)
         place = self._place(g2, [plan.target_T] + self.targets(goal, slot, nslots), env.target.copy(), name)
         if place is None:
             raise PlanFailure("no release pose for the measured grasp")
@@ -743,35 +802,28 @@ class Teacher:
         T_rel = T_t.copy()
         T_rel[2, 3] += h
         T_tcp_rel = T_rel @ np.linalg.inv(T_tcp_part)
-        T_tcp_pre = T_tcp_rel.copy()
-        T_tcp_pre[2, 3] += PREPLACE_HEIGHT
-        pre = pl.ik(T_tcp_pre, q_rel)
-        if not pre:
-            raise PlanFailure("preplace unreachable")
-        descent = pl.cartesian(pre[0], T_tcp_rel, 0.0, name, T_tcp_part, CLEAR_NEAR)
-        if descent is None:
-            raise PlanFailure("descent collides")
-        to_place = pl.transit(env.target.copy(), pre[0], 0.0, name, T_tcp_part)
-        if to_place is None:
-            raise PlanFailure("no transit to preplace")
+        descent = to_place = None
+        for h_pre in PREPLACE_HEIGHTS:
+            T_tcp_pre = T_tcp_rel.copy()
+            T_tcp_pre[2, 3] += h_pre
+            for q_pre in pl.ik(T_tcp_pre, q_rel)[:2]:
+                descent = pl.cartesian(q_pre, T_tcp_rel, held_open, name, T_tcp_part, CLEAR_NEAR,
+                                       held_clearance=0.0)
+                if descent is None:
+                    continue
+                to_place = pl.transit(env.target.copy(), q_pre, held_open, name, T_tcp_part)
+                if to_place is not None:
+                    break
+            if to_place is not None and descent is not None:
+                break
+        if to_place is None or descent is None:
+            raise PlanFailure("no preplace with a free descent and transit")
         self.exec_path(rec, to_place, 0.0, FLANGE_SPEED_TRANSIT, "transit_held", held=name)
         self.settle_arm(rec, 0.0, "transit_held")
         self.exec_path(rec, descent, 0.0, TCP_SPEED_SLOW, "descend", held=name, force_stop=True)
         self.settle_arm(rec, 0.0, "descend", max_steps=10)
         self.actuate(rec, g.preshape, "release")
-        # retreat along -approach then up
-        T_now = ur_ik.fk_tcp(env.target.copy())
-        T_back = T_now.copy()
-        T_back[:3, 3] -= 0.05 * T_now[:3, 2]
-        self.scene.sync()
-        back = pl.cartesian(env.target.copy(), T_back, g.preshape, clearance=-PEN_TOL, ignore_part=name)
-        if back is not None:
-            self.exec_path(rec, back, g.preshape, TCP_SPEED_SLOW * 2, "retreat")
-        T_up = ur_ik.fk_tcp(env.target.copy())
-        T_up[2, 3] = max(T_up[2, 3] + 0.04, TABLE_Z + 0.2)
-        up = pl.cartesian(env.target.copy(), T_up, g.preshape, clearance=-PEN_TOL, ignore_part=name)
-        if up is not None:
-            self.exec_path(rec, up, g.preshape, FLANGE_SPEED_TRANSIT, "retreat")
+        self.retreat(rec, name, g.preshape)
         return {"grasp_width": g.width, "approach_tilt_deg": math.degrees(g.approach_tilt),
                 "release_offset": h, "preshape": g.preshape}
 
