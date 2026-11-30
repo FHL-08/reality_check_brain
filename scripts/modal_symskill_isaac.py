@@ -60,7 +60,7 @@ import numpy as np
 from sim.env.official_cell_env import OfficialCellIsaacEnv
 from brain.symskill.invention import Library
 from brain.symskill.executor import Executor
-from brain.symskill.isaac_cell import IsaacCell, setup_scenario
+from brain.symskill.isaac_cell import IsaacAdapter, setup_scenario
 from brain.symskill.cell import table_top_z_base
 scenarios = json.load(open(sys.argv[1]))
 lib = Library.load("/workspace/library.pkl")
@@ -71,11 +71,11 @@ for sc in scenarios:
     rec = {"spec": sc["spec"], "seed": sc["seed"], "task_id": sc["task_id"]}
     try:
         name_map = setup_scenario(ienv, sc)
-        cell = IsaacCell(ienv, name_map, budget=sc["budget"], plane_z=table_top_z_base())
-        ex = Executor(cell, lib)
+        sim = IsaacAdapter(ienv, name_map, budget_s=sc["budget_s"], plane_z=table_top_z_base())
+        ex = Executor(sim, lib)
         goal = frozenset((a[0], tuple(a[1])) for a in sc["goal"])
         log = ex.run(goal)
-        rec.update(goal_reached=log.goal_reached, steps=log.steps, actions=log.actions, failure=log.failure)
+        rec.update(goal_reached=log.goal_reached, seconds=log.seconds, actions=log.actions, failure=log.failure)
     except Exception as exc:
         rec.update(goal_reached=False, failure=f"crash: {type(exc).__name__}: {exc}", tb=traceback.format_exc()[-800:])
     rec["wall_s"] = round(time.time() - t0, 1)

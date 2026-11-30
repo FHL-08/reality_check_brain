@@ -80,7 +80,10 @@ def scenario(spec: str, seed: int) -> dict | None:
         parts[tp.name] = (mid, (np.array(env.data.xpos[b]) - [0, 0, BASE_Z]).tolist(), np.array(env.data.xquat[b]).tolist())
     goal, missing = goal_atoms(env.task_def.scenes[env.variant], seed, lib)
     fp = env.fixture_pose
-    return {"spec": spec, "seed": seed, "task_id": env.task.task_id, "budget": int(env.spec.episode_length),
+    from rc_engine.tasks.tabletop import CONTROL_DT
+
+    return {"spec": spec, "seed": seed, "task_id": env.task.task_id,
+            "budget_s": float(env.spec.episode_length) * float(CONTROL_DT),
             "fixture_xy_yaw": [fp.x, fp.y, fp.yaw], "parts": parts,
             "goal": [[a[0], list(a[1])] for a in goal], "goal_unmapped_parts": missing}
 

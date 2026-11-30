@@ -1,7 +1,8 @@
-"""Isaac Sim 6.2 PhysX twin (sim/env/official_cell_env.py) as an execution backend.
+"""Isaac Sim 6.2 PhysX twin (sim/env/official_cell_env.py) as a sim interface.
 
-The same Executor (planner + learned skills) drives it through the same interface as the MuJoCo
-engine: joint deltas at 20 Hz clamped to 0.05 rad, gripper command 0 closed .. 1 open.
+The same Executor (planner + learned rate-free skills) drives it through the same adapter API as
+the MuJoCo engine (sim_interface.ServoAdapter): the twin's own control period and per-step joint
+clamp (read from the twin, not copied), gripper command 0 closed .. 1 open.
 
 Audit of the twin for this use (read from sim/env/official_cell_env.py):
 - Parts are free rigid bodies (RigidBodyAPI + convex colliders); grasping is pad friction only.
@@ -19,6 +20,7 @@ import numpy as np
 
 from brain.symskill.invention import class_model
 from brain.symskill.scene import FIXTURE, Scene, SceneObject, TablePlane, _T
+from brain.symskill.sim_interface import ServoAdapter
 from brain.types import PoseSE3
 
 
@@ -29,37 +31,49 @@ def _quat_wxyz_to_R(q) -> np.ndarray:
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-class IsaacCell:
-    def __init__(self, ienv, name_map: dict, budget: int, plane_z: float):
+class IsaacAdapter(ServoAdapter):
+    def __init__(self, ienv, name_map: dict, budget_s: float, plane_z: float):
         """name_map: scenario part name -> Isaac body id (one kit body per part id)."""
+        super().__init__()
+        from sim.env.official_cell_env import MAX_JOINT_DELTA  # noqa: PLC0415
+
         self.e = ienv
+        self.PERIOD = float(ienv.control_dt)
+        self.CLAMP = float(MAX_JOINT_DELTA)
         self.name_map = name_map
-        self.budget = budget
+        self.budget_s = budget_s
         self.plane_z = plane_z
         self.base_z = float(ienv.base_z)
+        self.t = 0.0
+        self.q_meas = self._q()
+        self.g_meas = self._gripper()
 
-    def q(self) -> np.ndarray:
+    def _q(self) -> np.ndarray:
         qa = self.e.robot.get_joint_positions()
         return np.array([qa[i] for i in self.e.arm_dof_indices], dtype=np.float64)
 
-    def target(self) -> np.ndarray:
-        return np.array(self.e.q_target, dtype=np.float64)
-
-    def gripper(self) -> float:
+    def _gripper(self) -> float:
         qa = self.e.robot.get_joint_positions()
         idx, sign = self.e.gripper_dof_signs[0]
         return float(np.clip(1.0 - float(qa[idx]) * sign / 0.695, 0.0, 1.0))
 
-    def step(self, dq, g) -> dict:
+    def target(self) -> np.ndarray:
+        return np.array(self.e.q_target, dtype=np.float64)
+
+    def time(self) -> float:
+        return self.t
+
+    def _send(self, delta, g) -> None:
         e = self.e
-        dq = np.clip(np.asarray(dq, dtype=np.float64), -0.05, 0.05)
-        e.q_target = e.q_target + dq
+        e.q_target = e.q_target + np.clip(np.asarray(delta, dtype=np.float64), -self.CLAMP, self.CLAMP)
         e.gripper_target = float(np.clip(g, 0.0, 1.0))
         e._apply_targets(teleport=False)
         for _ in range(e.substeps):
             e.world.step(render=False)
         e.step_count += 1
-        return {"q": self.q(), "gripper": self.gripper(), "success": False, "stop": None}
+        self.t += self.PERIOD
+        self.q_meas = self._q()
+        self.g_meas = self._gripper()
 
     def scene(self) -> Scene:
         objs = []

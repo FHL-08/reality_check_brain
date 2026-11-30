@@ -39,20 +39,24 @@ import mujoco  # noqa: E402
 import trimesh  # noqa: E402
 from rc_engine.arm_limits import BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES, STOP_SPEED  # noqa: E402
 from rc_engine.cell import BASE_Z  # noqa: E402
-from rc_engine.schema import JointDelta  # noqa: E402
-from rc_engine.tasks.tabletop import HOLD_STEPS, TabletopEnv, load_task_file  # noqa: E402
+from rc_engine.tasks.tabletop import TabletopEnv, load_task_file  # noqa: E402
 
 from brain.symskill import ur_ik  # noqa: E402
 from brain.symskill.kinematics import mat_to_quat_xyzw  # noqa: E402
 from brain.symskill.symmetry import analyze_mesh  # noqa: E402
 
 # ---------------------------------------------------------------- teacher constants
-# Margins under the engine's published limits (rc_engine/arm_limits.py), not task knowledge.
-DQ_STEP_MAX = 0.035  # rad per 20 Hz step, under the 0.05 clamp
+# Physical margins under the robot's published limits (rc_engine/arm_limits.py, UR12e joint
+# speeds); the teacher has no control period: it plans timed trajectories (Trajectory) that the sim
+# interface (sim_interface.EngineAdapter) samples at its own rate and per-step limit.
+JOINT_SPEED_FRACTION = 2.0 / 3.0  # of the UR12e joint speed limits
 FLANGE_SPEED_TRANSIT = 0.25  # m/s, under the 0.6 m/s flange stop
 TCP_SPEED_SLOW = 0.03  # m/s on the final centimetres of approach, descent and release
-ACCEL_STEPS = 8  # steps to ramp speed up/down (keeps power and momentum peaks low)
-CONTROL_DT = 0.05
+ACCEL_TIME = 0.4  # s to ramp speed up/down (keeps power and momentum peaks low)
+SETTLE_TIME = 2.0  # s at most waiting for the arm or the gripper to come to rest
+GRIP_DWELL = 0.15  # s holding the gripper command after its opening stopped changing
+EPISODE_SETTLE = 0.5  # s after a goal before judging its seat
+SUCCESS_WAIT = 2.0  # s at most waiting for the engine's success hold at the end
 PLANE_MARGIN = 0.01  # m inside the safety planes
 CLEAR_TRANSIT = 0.006  # m clearance robot/held part vs scene while moving freely
 CLEAR_NEAR = 0.0015  # m clearance on approach/descent segments next to the target
@@ -85,7 +89,6 @@ FRICTION_CONE_DEG = 35.0  # pad friction 0.7 -> atan(0.7) = 35 deg
 MAX_PLAN_CANDIDATES = 600  # ranked grasp candidates examined per goal
 SO2_STEP_DEG = 30.0
 MAX_ATTEMPTS = 3
-SETTLE_MAX = 40
 CONTACT_FORCE_STOP = 25.0  # N: stop a descent when the held part pushes on the scene
 
 W2B = np.array([0.0, 0.0, BASE_Z])  # world = base + W2B
@@ -499,40 +502,38 @@ def _flange(q):
     return ur_ik.fk_tool0(q)[:3, 3]
 
 
-def time_parameterize(path: list[np.ndarray], v_lin: float) -> list[np.ndarray]:
-    """Resample a dense joint path into 20 Hz targets with a trapezoidal speed profile: no step
-    moves any joint more than DQ_STEP_MAX or the flange/TCP faster than v_lin."""
-    if len(path) < 2:
-        return [np.asarray(path[-1])]
-    Q = np.asarray(path)
-    seg = np.abs(np.diff(Q, axis=0)).max(axis=1)
+def time_parameterize(path: list[np.ndarray], v_lin: float):
+    """A timed trajectory along a dense joint path: trapezoidal speed profile (ACCEL_TIME ramps)
+    under the joint speed limits (JOINT_SPEED_FRACTION of the UR12e's) and the Cartesian speed
+    v_lin of both flange and TCP. Times in seconds; no sampling rate."""
+    from brain.control.dq_kinematics import UR12E_Q_DOT_MAX  # noqa: PLC0415
+
+    from brain.symskill.sim_interface import Trajectory  # noqa: PLC0415
+
+    Q = np.asarray(path, dtype=np.float64)
+    if len(Q) < 2:
+        return Trajectory(np.array([0.0, 1e-3]), np.vstack([Q[-1], Q[-1]]))
+    joint = np.max(np.abs(np.diff(Q, axis=0)) / (JOINT_SPEED_FRACTION * UR12E_Q_DOT_MAX), axis=1)
     cart = np.array([max(np.linalg.norm(_flange(Q[i + 1]) - _flange(Q[i])),
                          np.linalg.norm(ur_ik.fk_tcp(Q[i + 1])[:3, 3] - ur_ik.fk_tcp(Q[i])[:3, 3]))
-                     for i in range(len(Q) - 1)])
-    # per-step budget in path parameter units: each path interval costs max(joint, cart) fractions
-    cost = np.maximum(seg / DQ_STEP_MAX, cart / (v_lin * CONTROL_DT))
-    total = float(cost.sum())
-    if total <= 1e-9:
-        return [Q[-1]]
-    n_cruise = total
-    ramp = ACCEL_STEPS
-    # trapezoid: speed (in cost units per step) rises 0->1 over ramp steps, cruise, falls
-    n_steps = int(math.ceil(n_cruise + ramp))
-    speeds = np.ones(n_steps)
-    for i in range(n_steps):
-        speeds[i] = min(1.0, (i + 1) / ramp, (n_steps - i) / ramp)
-    speeds *= total / speeds.sum()
-    cum_cost = np.concatenate([[0.0], np.cumsum(cost)])
-    targets = []
-    s = 0.0
-    for sp in speeds:
-        s = min(total, s + sp)
-        k = int(np.searchsorted(cum_cost, s, side="right") - 1)
-        k = min(k, len(Q) - 2)
-        f = (s - cum_cost[k]) / max(cost[k], 1e-12)
-        targets.append(Q[k] + f * (Q[k + 1] - Q[k]))
-    targets[-1] = Q[-1]
-    return targets
+                     for i in range(len(Q) - 1)]) / v_lin
+    cruise = np.maximum(joint, cart)  # seconds per interval at full speed
+    c = np.concatenate([[0.0], np.cumsum(cruise)])
+    C = float(c[-1])
+    if C <= 1e-9:
+        return Trajectory(np.array([0.0, 1e-3]), np.vstack([Q[-1], Q[-1]]))
+    # trapezoid in path-time: ramps of length r at both ends (shortened for short paths)
+    r = min(ACCEL_TIME, C)
+    T = C + r
+
+    def t_of(cc):  # time at which cruise-progress cc is reached
+        if cc <= r / 2:
+            return math.sqrt(2 * r * cc)
+        if cc >= C - r / 2:
+            return T - math.sqrt(max(2 * r * (C - cc), 0.0))
+        return cc + r / 2
+
+    return Trajectory(np.array([t_of(x) for x in c]), Q)
 
 
 @dataclass
@@ -687,8 +688,9 @@ def _arm_q(env) -> np.ndarray:
 
 
 class Teacher:
-    def __init__(self, env: TabletopEnv):
+    def __init__(self, env: TabletopEnv, sim=None):
         self.env = env
+        self.sim = sim  # sim_interface adapter executing the teacher's timed trajectories
         self.grip = measure_gripper(env)
         self.scene = PlanScene(env, self.grip)
         self.planner = Planner(self.scene)
@@ -829,37 +831,35 @@ class Teacher:
                 break
         return best
 
-    # ---- execution
-    def exec_path(self, rec, path, gripper, v_lin, phase, held=None, force_stop=False):
-        targets = time_parameterize(path, v_lin)
-        for q in targets:
-            rec.step(np.asarray(q) - self.env.target, gripper, phase)
-            if rec.stopped:
-                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
-            if force_stop and held is not None and _held_push(self.env, held) > CONTACT_FORCE_STOP:
-                return False
-        return True
+    # ---- execution (through the sim interface; no step counting here)
+    def _check(self, rec, phase):
+        if self.sim.stop is not None:
+            raise ExecFailure(f"protective stop during {phase}: {self.sim.stop}")
 
-    def settle_arm(self, rec, gripper, phase, tol=0.003, max_steps=SETTLE_MAX):
-        for _ in range(max_steps):
-            if np.abs(_arm_q(self.env) - self.env.target).max() < tol:
-                return
-            rec.step(np.zeros(6), gripper, phase)
-            if rec.stopped:
-                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
+    def exec_path(self, rec, path, gripper, v_lin, phase, held=None, force_stop=False):
+        rec.phase_now = phase
+        pushing = (lambda: _held_push(self.env, held) > CONTACT_FORCE_STOP) if (force_stop and held) else None
+        ok = self.sim.play(time_parameterize(path, v_lin), gripper, on_tick=pushing)
+        self._check(rec, phase)
+        return ok
+
+    def settle_arm(self, rec, gripper, phase, tol=0.003, seconds=SETTLE_TIME):
+        rec.phase_now = phase
+        self.sim.hold(gripper, seconds, until=lambda: np.abs(_arm_q(self.env) - self.sim.target()).max() < tol)
+        self._check(rec, phase)
 
     def actuate(self, rec, cmd, phase):
-        prev = None
-        for _ in range(SETTLE_MAX):
-            rec.step(np.zeros(6), cmd, phase)
-            if rec.stopped:
-                raise ExecFailure(f"protective stop during {phase}: {rec.stopped}")
-            cur = rec.gopen[-1]
-            if prev is not None and abs(cur - prev) < 5e-4:
-                break
-            prev = cur
-        for _ in range(3):
-            rec.step(np.zeros(6), cmd, phase)
+        rec.phase_now = phase
+        last = [None]
+
+        def still():
+            cur, prev = rec.gopen[-1], last[0]
+            last[0] = cur
+            return prev is not None and abs(cur - prev) < 5e-4
+
+        self.sim.hold(cmd, SETTLE_TIME, until=still)
+        self.sim.hold(cmd, GRIP_DWELL)
+        self._check(rec, phase)
 
     def retreat(self, rec, name, opening):
         """Back the open gripper away from a just-released part: along -approach, else straight
@@ -867,17 +867,17 @@ class Teacher:
         (penetration) is not."""
         pl = self.planner
         self.scene.sync()
-        T_now = ur_ik.fk_tcp(self.env.target.copy())
+        T_now = ur_ik.fk_tcp(self.sim.target())
         for direction in (-T_now[:3, 2], np.array([0.0, 0.0, 1.0])):
             T_back = T_now.copy()
             T_back[:3, 3] += 0.05 * direction
-            back = pl.cartesian(self.env.target.copy(), T_back, opening, clearance=-PEN_TOL, ignore_part=name)
+            back = pl.cartesian(self.sim.target(), T_back, opening, clearance=-PEN_TOL, ignore_part=name)
             if back is not None:
                 self.exec_path(rec, back, opening, TCP_SPEED_SLOW * 2, "retreat")
                 break
-        T_up = ur_ik.fk_tcp(self.env.target.copy())
+        T_up = ur_ik.fk_tcp(self.sim.target())
         T_up[2, 3] = max(T_up[2, 3] + 0.03, TABLE_Z + 0.2)
-        up = pl.cartesian(self.env.target.copy(), T_up, opening, clearance=-PEN_TOL, ignore_part=name)
+        up = pl.cartesian(self.sim.target(), T_up, opening, clearance=-PEN_TOL, ignore_part=name)
         if up is not None:
             self.exec_path(rec, up, opening, FLANGE_SPEED_TRANSIT, "retreat")
 
@@ -888,7 +888,7 @@ class Teacher:
         to_pre = None
         for plan in self.plan_goal(name, targets_fn, q_now):
             g = plan.grasp
-            to_pre = pl.transit(env.target.copy(), plan.q_pregrasp, max(g.preshape, rec.gcmd[-1]))
+            to_pre = pl.transit(self.sim.target(), plan.q_pregrasp, max(g.preshape, rec.gcmd[-1]))
             if to_pre is not None:
                 break
         if to_pre is None:
@@ -902,9 +902,9 @@ class Teacher:
         # measured grasp (offline label): the part pose in the TCP frame now
         T_tcp = ur_ik.fk_tcp(_arm_q(env))
         T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
-        T_lift = ur_ik.fk_tcp(env.target.copy())
+        T_lift = ur_ik.fk_tcp(self.sim.target())
         T_lift[2, 3] += LIFT
-        lift = pl.cartesian(env.target.copy(), T_lift, held_open, name, T_tcp_part, CLEAR_GRASP, held_touch_ok=True)
+        lift = pl.cartesian(self.sim.target(), T_lift, held_open, name, T_tcp_part, CLEAR_GRASP, held_touch_ok=True)
         if lift is None:
             raise PlanFailure("lift infeasible after closing")
         self.exec_path(rec, lift, 0.0, TCP_SPEED_SLOW * 2, "lift", held=name)
@@ -916,7 +916,7 @@ class Teacher:
         T_tcp = ur_ik.fk_tcp(_arm_q(env))
         T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
         g2 = Grasp(T_tcp_part, g.width, g.preshape, held_open, g.score, g.approach_tilt)
-        place = self._place(g2, [plan.target_T] + targets_fn(_part_T(env, name)[:3, :3]), env.target.copy(), name)
+        place = self._place(g2, [plan.target_T] + targets_fn(_part_T(env, name)[:3, :3]), self.sim.target(), name)
         if place is None:
             raise PlanFailure("no release pose for the measured grasp")
         T_t, h, q_rel, _ = place
@@ -933,7 +933,7 @@ class Teacher:
                                        held_clearance=0.0)
                 if descent is None:
                     continue
-                to_place = pl.transit(env.target.copy(), q_pre, held_open, name, T_tcp_part)
+                to_place = pl.transit(self.sim.target(), q_pre, held_open, name, T_tcp_part)
                 if to_place is not None:
                     break
             if to_place is not None and descent is not None:
@@ -943,7 +943,7 @@ class Teacher:
         self.exec_path(rec, to_place, 0.0, FLANGE_SPEED_TRANSIT, "transit_held", held=name)
         self.settle_arm(rec, 0.0, "transit_held")
         self.exec_path(rec, descent, 0.0, TCP_SPEED_SLOW, "descend", held=name, force_stop=True)
-        self.settle_arm(rec, 0.0, "descend", max_steps=10)
+        self.settle_arm(rec, 0.0, "descend", seconds=EPISODE_SETTLE)
         self.actuate(rec, g.preshape, "release")
         self.retreat(rec, name, g.preshape)
         return {"grasp_width": g.width, "approach_tilt_deg": math.degrees(g.approach_tilt),
@@ -1011,6 +1011,7 @@ class Recorder:
         self.speed_scaled = 0
         self.success = False
         self.t = 0
+        self.phase_now = "start"
 
     def capture(self, obs, gcmd, phase):
         env, d = self.env, self.env.data
@@ -1036,9 +1037,9 @@ class Recorder:
             self.contacts.append((self.t, a[:32], b[:32]))
         self.t += 1
 
-    def step(self, delta, gripper, phase):
-        res = self.env.step(JointDelta(np.asarray(delta, dtype=np.float64), float(gripper)))
-        self.capture(res.obs, gripper, phase)
+    def on_step(self, res, gripper):
+        """Per-step hook of the sim interface: record the step and the engine's verdicts."""
+        self.capture(res.obs, gripper, self.phase_now)
         lim = res.limits or {}
         if lim.get("protective_stop"):
             self.stopped = lim["protective_stop"]
@@ -1046,7 +1047,6 @@ class Recorder:
             self.speed_scaled += 1
         self.peaks = dict(lim.get("safety_peaks") or {})
         self.success = bool(res.success)
-        return res
 
 
 # ---------------------------------------------------------------- episode generation
@@ -1088,9 +1088,12 @@ def env_from_spec(spec_path) -> TabletopEnv:
 def generate_episode(spec_path, seed: int, profile: str = "public"):
     env = env_from_spec(spec_path)
     obs = env.reset(seed, {"profile": profile})
-    teacher = Teacher(env)
+    from brain.symskill.sim_interface import EngineAdapter  # noqa: PLC0415
+
     rec = Recorder(env)
     rec.capture(obs, 1.0, "start")
+    sim = EngineAdapter(env, on_step=rec.on_step)
+    teacher = Teacher(env, sim)
     start_pose = {tp.name: _start_pose_name(env, tp.name) for tp in env.task.parts}
     primitives, failures = [], []
     slots = env._tray_slots()
@@ -1108,8 +1111,8 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
             for attempt in range(MAX_ATTEMPTS):
                 try:
                     info = teacher.do_goal(rec, goal.part, seat_targets)
-                    for _ in range(10):
-                        rec.step(np.zeros(6), rec.gcmd[-1], "settle")
+                    rec.phase_now = "settle"
+                    sim.hold(rec.gcmd[-1], EPISODE_SETTLE)
                     ok = bool(env._goal_ok(goal))
                     entry["attempts"].append({"ok": ok, **info})
                     if ok:
@@ -1129,8 +1132,8 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
                         try:
                             info = teacher.do_goal(rec, goal.part,
                                                    lambda R, n=goal.part: teacher.lay_down_targets(n, R))
-                            for _ in range(10):
-                                rec.step(np.zeros(6), rec.gcmd[-1], "settle")
+                            rec.phase_now = "settle"
+                            sim.hold(rec.gcmd[-1], EPISODE_SETTLE)
                             primitives.append({"goal": {"part": goal.part, "seat": "", "on": "", "pose": "lay_down"},
                                                "part_id": env._parts[goal.part].part.part_id,
                                                "primitive": f"{env._parts[goal.part].part.shape}:{before}->table",
@@ -1147,10 +1150,8 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
                 failures.append(f"{key}: {entry['attempts'][-1].get('failure', 'part not seated')}")
                 break
         if not failures:
-            for _ in range(HOLD_STEPS + 10):
-                rec.step(np.zeros(6), rec.gcmd[-1], "hold")
-                if rec.stopped:
-                    break
+            rec.phase_now = "hold"
+            sim.hold(rec.gcmd[-1], SUCCESS_WAIT, until=lambda: rec.success)
     except Exception as exc:  # simulator failure: recorded honestly as generator data
         failures.append(f"exception: {type(exc).__name__}: {exc}")
     verified = bool(rec.success and rec.stopped is None and not failures)

@@ -1,0 +1,213 @@
+"""Sim interface: runs rate-free commands on a simulator at the simulator's own rate.
+
+Skills (continuous-time SE(3) fields) and teacher trajectories (time-parameterised joint paths)
+contain no control period or per-step limit. This module is the only place that knows them:
+
+- `ServoAdapter.advance(tick)` integrates a skill field exactly over one adapter period
+  (`SE3LPVDS.flow`), maps the integrated controlled-frame pose to a TCP target, and moves the
+  joints there by a damped-least-squares step, clamped by the simulator's per-step joint limit and
+  the robot's flange-speed stop, and admitted only inside the robot's safety box and J1/J3 ranges.
+- `ServoAdapter.play(trajectory)` samples a timed joint trajectory at the adapter period,
+  dilating time where the simulator's per-step clamp would otherwise cut the path.
+- `ServoAdapter.hold(gripper, seconds, until)` holds the arm and commands the gripper.
+
+`EngineAdapter` drives the a4979fc competition engine (20 Hz joint deltas). Track B's 2 ms UR servo
+driver replaces it by implementing the same small interface; nothing above this module changes.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+from brain.symskill import ur_ik
+
+FLANGE_MARGIN = 2.0 / 3.0  # fraction of the robot's flange-speed stop commanded at most
+PLANE_MARGIN = 0.01  # m inside the safety planes
+DLS_DAMPING = 0.01
+
+
+@dataclass
+class SkillTick:
+    """One request to follow a skill field: the controlled frame's pose X in the skill frame, the
+    field, and how a controlled-frame pose maps to a TCP pose in the robot base frame."""
+
+    X: np.ndarray
+    skill: object  # lpv_ds.SE3LPVDS
+    to_tcp: Callable[[np.ndarray], np.ndarray]
+    gripper: float
+
+
+@dataclass
+class Trajectory:
+    """A timed joint path: q(t) piecewise linear through (t[i], q[i])."""
+
+    t: np.ndarray
+    q: np.ndarray
+
+    def at(self, tau: float) -> np.ndarray:
+        tau = min(max(tau, float(self.t[0])), float(self.t[-1]))
+        return np.array([np.interp(tau, self.t, self.q[:, j]) for j in range(self.q.shape[1])])
+
+
+_KIN = None
+
+
+def robot_limits_ok(q) -> bool:
+    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges and
+    every UR joint origin inside the safety planes (PLANE_MARGIN inside), URDF link chain."""
+    global _KIN
+    from rc_engine.arm_limits import BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES  # noqa: PLC0415
+
+    if not (J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]):
+        return False
+    if _KIN is None:
+        from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: PLC0415
+
+        _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
+    frames, _, _ = _KIN.fk_chain(np.asarray(q, dtype=np.float64))
+    pts = np.array([frames[b][0] for b in BOX_BODIES])
+    return all(np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values())
+
+
+def _pose_err(T_from, T_to) -> np.ndarray:
+    return ur_ik._pose_err(T_from, T_to)
+
+
+class ServoAdapter:
+    """Shared servo logic; subclasses set PERIOD (s), CLAMP (rad per period) and implement _send."""
+
+    PERIOD: float
+    CLAMP: float
+
+    def __init__(self):
+        self.success = False
+        self.stop = None
+        self.q_meas = np.zeros(6)
+        self.g_meas = 1.0
+
+    # ---- to implement
+    def _send(self, delta: np.ndarray, g: float) -> None: ...
+    def target(self) -> np.ndarray: ...
+    def time(self) -> float: ...
+    def scene(self): ...
+
+    def q(self) -> np.ndarray:
+        return self.q_meas.copy()
+
+    def gripper(self) -> float:
+        return self.g_meas
+
+    def done(self) -> bool:
+        return self.success or self.stop is not None
+
+    # ---- motion
+    def _admissible_step(self, dq: np.ndarray) -> np.ndarray:
+        """dq scaled into the per-period clamp and the flange-speed limit, then shortened until the
+        resulting configuration is inside the robot's limits (zero if no fraction is)."""
+        from rc_engine.arm_limits import STOP_SPEED  # noqa: PLC0415
+
+        s = 1.0
+        m = float(np.abs(dq).max())
+        if m > self.CLAMP:
+            s = self.CLAMP / m
+        f0 = ur_ik.fk_tool0(self.q_meas)[:3, 3]
+        f1 = ur_ik.fk_tool0(self.q_meas + dq * s)[:3, 3]
+        v = float(np.linalg.norm(f1 - f0)) / self.PERIOD
+        vmax = FLANGE_MARGIN * STOP_SPEED
+        if v > vmax:
+            s *= vmax / v
+        for frac in (1.0, 0.5, 0.25):
+            if robot_limits_ok(self.q_meas + dq * s * frac):
+                return dq * s * frac
+        return np.zeros(6)
+
+    def advance(self, tick: SkillTick) -> bool:
+        """Integrate the skill field over one period and servo toward the resulting TCP pose.
+        Returns False when the robot's limits admit no motion."""
+        X = tick.X
+        x1, R1 = tick.skill.flow(X[:3, 3], X[:3, :3], self.PERIOD)
+        X1 = np.eye(4)
+        X1[:3, :3], X1[:3, 3] = R1, x1
+        T_goal = tick.to_tcp(X1)
+        T_now = ur_ik.fk_tcp(self.q_meas)
+        J = ur_ik.jacobian_tcp(self.q_meas)
+        err = _pose_err(T_now, T_goal)
+        dq = J.T @ np.linalg.solve(J @ J.T + DLS_DAMPING ** 2 * np.eye(6), err)
+        step = self._admissible_step(dq)
+        self._send(self.q_meas + step - self.target(), tick.gripper)
+        return bool(np.any(step))
+
+    def hold(self, g: float, seconds: float, until: Callable[[], bool] | None = None) -> None:
+        for _ in range(max(1, int(math.ceil(seconds / self.PERIOD)))):
+            if self.done():
+                return
+            self._send(np.zeros(6), g)
+            if until is not None and until():
+                return
+
+    def play(self, traj: Trajectory, g: float, on_tick: Callable[[], bool] | None = None) -> bool:
+        """Follow a timed joint trajectory from the current servo target. Time is dilated wherever a
+        period of the trajectory would exceed the per-step clamp. on_tick() returning True stops
+        early (e.g. a force threshold). Returns False if it stopped early or the episode ended."""
+        tau = float(traj.t[0])
+        while tau < float(traj.t[-1]):
+            if self.done():
+                return False
+            q_now = self.target()
+            dt = self.PERIOD
+            while True:
+                q_next = traj.at(tau + dt)
+                if float(np.abs(q_next - q_now).max()) <= self.CLAMP or dt < 1e-6:
+                    break
+                dt *= 0.5
+            tau += dt
+            self._send(traj.at(tau) - q_now, g)
+            if on_tick is not None and on_tick():
+                return False
+        return not self.done()
+
+
+class EngineAdapter(ServoAdapter):
+    """The a4979fc engine (RC_SAFETY_STOP governs protective stops): 20 Hz joint deltas."""
+
+    def __init__(self, env, on_step: Callable | None = None):
+        super().__init__()
+        from rc_engine.arm_limits import JOINT_STEP_CLAMP  # noqa: PLC0415
+        from rc_engine.tasks.tabletop import CONTROL_DT  # noqa: PLC0415
+
+        self.env = env
+        self.PERIOD = float(CONTROL_DT)
+        self.CLAMP = float(JOINT_STEP_CLAMP)
+        self.on_step = on_step
+        self.budget_s = float(env.spec.episode_length) * self.PERIOD
+        self.q_meas = np.array(env.data.qpos[:6], dtype=np.float64)
+        self.g_meas = 1.0
+        self.g_cmd = 1.0
+
+    def _send(self, delta, g):
+        from rc_engine.schema import JointDelta  # noqa: PLC0415
+
+        res = self.env.step(JointDelta(np.asarray(delta, dtype=np.float64), float(g)))
+        self.g_cmd = float(g)
+        self.q_meas = np.array(res.obs.joint_pos, dtype=np.float64)
+        self.g_meas = float(res.obs.gripper)
+        lim = res.limits or {}
+        if lim.get("protective_stop") and self.stop is None:
+            self.stop = lim["protective_stop"]
+        self.success = bool(res.success) or self.success
+        if self.on_step is not None:
+            self.on_step(res, float(g))
+
+    def target(self) -> np.ndarray:
+        return np.array(self.env.target, dtype=np.float64)
+
+    def time(self) -> float:
+        return self.env.step_count * self.PERIOD
+
+    def scene(self):
+        from brain.symskill.scene import sim_scene  # noqa: PLC0415
+
+        return sim_scene(self.env)

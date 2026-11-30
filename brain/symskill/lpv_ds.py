@@ -10,6 +10,11 @@ P: Lyapunov matrix of V(x) = (x - x*)^T P (x - x*), estimated from the demonstra
 A_k: least squares on demonstrated velocities subject to A_k^T P + P A_k <= -eps I (SDP).
 B_k: least squares on demonstrated angular velocities subject to B_k + B_k^T <= -eps I.
 
+Skills are continuous-time vector fields: they are fitted from timestamped demonstrations,
+certified in continuous time, and contain no control period or step size. Whoever executes a field
+(the sim interface today, Track B's 500 Hz driver later) integrates it at its own rate
+(`flow` integrates it exactly over any duration with an adaptive ODE solver).
+
 The certificate (max eigenvalues of the symmetric parts) is computed and stored; a skill without
 a certificate is never returned. There is no transit envelope, clearance override or speed
 shaping here: clearance comes from what the demonstrations did, speed limits belong to the
@@ -29,9 +34,16 @@ EPS = 1e-3  # strict negative-definiteness margin of the Lyapunov inequalities
 CONVERGED_POS = 0.002  # m: servo tracking resolution, lower bound of a skill's convergence radius
 CONVERGED_ANG = 0.02  # rad
 ROLLOUT_DEMOS = 10  # demonstrations rolled out to learn the time scale
+ROLLOUT_HORIZON = 20.0  # x demo duration: rollouts that have not converged by then count as that slow
 CHI2_3 = 11.344866730144373  # 99% quantile of chi-square with 3 dof
 MAX_FIT_POINTS = 1500
 BIC_MAX_K = 6
+
+
+def _noise_floor(x: np.ndarray) -> float:
+    """3 x 1.4826 x MAD of the lower half of x (robust noise scale of a non-negative signal)."""
+    lower = x[x <= np.median(x)]
+    return float(3.0 * 1.4826 * np.median(np.abs(lower - np.median(lower)))) if len(lower) else 0.0
 
 
 def _bic_gmm(X: np.ndarray):
@@ -78,25 +90,6 @@ def certify(ds) -> dict:
     pmin = np.linalg.eigvalsh(ds.P).min()
     return {"ok": bool(pos < 0 and rot < 0 and pmin > 0), "pos_max_eig": float(pos), "rot_max_eig": float(rot),
             "P_min_eig": float(pmin)}
-
-
-def _discrete_lmi(A, P, h):
-    """Discrete-time Lyapunov condition at the execution period h, (I+hA)^T P (I+hA) < P, as an
-    LMI by Schur complement: [[P, (I+hA)^T P], [P (I+hA), P]] > 0 -- the skill stays contractive
-    when its velocity is applied for one control period."""
-    M = np.eye(3) + h * A
-    blk = cp.bmat([[P, M.T @ P], [P @ M, P]])
-    return 0.5 * (blk + blk.T) >> EPS * np.eye(6)
-
-
-def discrete_contractive(ds, s: float, h: float) -> bool:
-    """(I + s h A_k)^T P (I + s h A_k) < P and the same for B_k with identity: the skill, sped up
-    by s, stays contractive at the execution period h."""
-    for A, P in [(a, ds.P) for a in ds.A] + ([(b, np.eye(3)) for b in ds.B] if ds.orientation else []):
-        M = np.eye(3) + s * h * A
-        if np.linalg.eigvalsh(M.T @ P @ M - P).max() >= 0:
-            return False
-    return True
 
 
 def estimate_P(dX: np.ndarray, V: np.ndarray) -> np.ndarray:
@@ -180,43 +173,56 @@ class SE3LPVDS:
         v, w = self.velocity(x, R)
         return self.time_scale * v, self.time_scale * w
 
-    def rollout(self, x0, R0, dt, steps) -> list[tuple[np.ndarray, np.ndarray]]:
-        x, R = np.array(x0, dtype=np.float64), np.array(R0, dtype=np.float64)
-        out = [(x.copy(), R.copy())]
-        for _ in range(steps):
-            v, om = self.velocity(x, R)
-            x = x + v * dt
-            R = exp_so3(om * dt) @ R
-            out.append((x.copy(), R.copy()))
-        return out
+    def _ode(self, scale: float):
+        def f(_t, y):
+            x, R = y[:3], y[3:].reshape(3, 3)
+            U, _, Vt = np.linalg.svd(R)
+            R = U @ Vt
+            v, w = self.velocity(x, R)
+            Wx = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
+            return scale * np.concatenate([v, (Wx @ R).ravel()])
+        return f
+
+    def flow(self, x, R, duration: float, scale: float | None = None):
+        """The field's flow over `duration` seconds from (x, R) (adaptive ODE integration; any
+        stiffness is resolved by the solver, not by a fixed step)."""
+        from scipy.integrate import solve_ivp  # noqa: PLC0415
+
+        s = self.time_scale if scale is None else scale
+        sol = solve_ivp(self._ode(s), (0.0, float(duration)), np.concatenate([x, np.asarray(R).ravel()]),
+                        method="LSODA", rtol=1e-6, atol=1e-9)
+        y = sol.y[:, -1]
+        U, _, Vt = np.linalg.svd(y[3:].reshape(3, 3))
+        return y[:3], U @ Vt
 
     @staticmethod
-    def fit(trajs: list[np.ndarray], dt: float, orientation: bool = True) -> "SE3LPVDS":
-        """trajs: list of (T, 4, 4) poses of the controlled frame in the reference frame.
-        orientation=False fits a position-only skill (the controller holds orientation)."""
-        trajs = [np.asarray(t) for t in trajs if len(t) >= 3]
+    def fit(demos: list, orientation: bool = True) -> "SE3LPVDS":
+        """demos: list of (times (T,) seconds, poses (T, 4, 4)) of the controlled frame in the
+        reference frame -- timestamped, so any sampling rate works. orientation=False fits a
+        position-only skill (the executor holds orientation)."""
+        demos = [(np.asarray(t, dtype=np.float64), np.asarray(P)) for t, P in demos if len(t) >= 3]
+        times = [d[0] for d in demos]
+        trajs = [d[1] for d in demos]
         if not trajs:
             raise ValueError("no trajectories")
         ends = np.array([t[-1][:3, 3] for t in trajs])
         x_att = ends.mean(axis=0)
         R_att = chordal_mean([t[-1][:3, :3] for t in trajs])
         Xs, Vs, Es, Ws = [], [], [], []
-        for t in trajs:
+        for ts, t in zip(times, trajs):
             p = t[:, :3, 3]
-            v = np.gradient(p, dt, axis=0)
-            om = np.array([log_so3(t[i + 1][:3, :3] @ t[i][:3, :3].T) / dt for i in range(len(t) - 1)]
-                          + [np.zeros(3)])
+            v = np.gradient(p, ts, axis=0)
+            om = np.array([log_so3(t[i + 1][:3, :3] @ t[i][:3, :3].T) / (ts[i + 1] - ts[i])
+                           for i in range(len(t) - 1)] + [np.zeros(3)])
             e = np.array([log_so3(Ri[:3, :3] @ R_att.T) for Ri in t])
             Xs.append(p)
             Vs.append(v)
             Es.append(e)
             Ws.append(om)
         X, V, E, W = (np.concatenate(a) for a in (Xs, Vs, Es, Ws))
-        # moving samples only: speed above the robust noise floor of the data itself
-        sp = np.linalg.norm(V, axis=1) + np.linalg.norm(W, axis=1) * 0.05
-        med = np.median(sp)
-        floor = 3.0 * 1.4826 * np.median(np.abs(sp[sp <= med] - np.median(sp[sp <= med])))
-        mov = sp > floor
+        # moving samples only: linear or angular speed above its own robust noise floor
+        mov = (np.linalg.norm(V, axis=1) > _noise_floor(np.linalg.norm(V, axis=1))) | \
+              (np.linalg.norm(W, axis=1) > _noise_floor(np.linalg.norm(W, axis=1)))
         X, V, E, W = X[mov], V[mov], E[mov], W[mov]
         if len(X) > MAX_FIT_POINTS:
             idx = np.linspace(0, len(X) - 1, MAX_FIT_POINTS).astype(int)
@@ -232,13 +238,11 @@ class SE3LPVDS:
         A = [cp.Variable((3, 3)) for _ in range(K)]
         pred = sum(cp.multiply(G[:, [k]], dX @ A[k].T) for k in range(K))
         cons = [A[k].T @ P + P @ A[k] << -EPS * np.eye(3) for k in range(K)]
-        cons += [_discrete_lmi(A[k], P, dt) for k in range(K)]
         _solve(cp.Problem(cp.Minimize(cp.sum_squares(pred - V) / len(X)), cons))
         A = np.array([a.value for a in A])
         Bv = [cp.Variable((3, 3)) for _ in range(K)]
         predw = sum(cp.multiply(G[:, [k]], E @ Bv[k].T) for k in range(K))
         consw = [Bv[k] + Bv[k].T << -EPS * np.eye(3) for k in range(K)]
-        consw += [_discrete_lmi(Bv[k], np.eye(3), dt) for k in range(K)]
         _solve(cp.Problem(cp.Minimize(cp.sum_squares(predw - W) / len(X)), consw))
         B = np.array([b.value for b in Bv])
         cert = {
@@ -262,32 +266,41 @@ class SE3LPVDS:
         ds.orientation = orientation
         ev = np.array([log_so3(t[-1][:3, :3] @ R_att.T) for t in trajs])
         ds.end_cov = (np.cov((ends - x_att).T, bias=True), np.cov(ev.T, bias=True))
-        ds.time_scale = ds._learn_time_scale(trajs, dt)
+        ds.time_scale = ds._learn_time_scale(times, trajs)
         return ds
 
-    def _learn_time_scale(self, trajs, dt) -> float:
-        """Uniform time scaling s (v -> s v keeps the flow and its Lyapunov certificate) matching
-        the demonstrated durations: median over demos of (DS time to converge from the demo's
-        start) / (demo duration), capped by the largest s that keeps the skill contractive at the
-        execution period (discrete Lyapunov condition, bisection)."""
+    def _learn_time_scale(self, times, trajs) -> float:
+        """Uniform time scaling s >= 1 (v -> s v keeps the flow and its Lyapunov certificate)
+        matching the demonstrated durations: median over demos of (time for the unscaled field
+        to bring the demo's start into the demonstrated end distribution) / (demo duration).
+        Continuous time: adaptive ODE integration with a terminal event, no step size."""
+        from scipy.integrate import solve_ivp  # noqa: PLC0415
+
+        Sp = np.linalg.inv(self.end_cov[0] + CONVERGED_POS ** 2 * np.eye(3))
+        Sr = np.linalg.inv(self.end_cov[1] + CONVERGED_ANG ** 2 * np.eye(3))
+
+        def inside(_t, y):
+            dp = y[:3] - self.x_att
+            g = float(dp @ Sp @ dp) - CHI2_3
+            if self.orientation:
+                U, _, Vt = np.linalg.svd(y[3:].reshape(3, 3))
+                dr = log_so3(U @ Vt @ self.R_att.T)
+                g = max(g, float(dr @ Sr @ dr) - CHI2_3)
+            return g
+
+        inside.terminal = True
+        inside.direction = -1
         idx = np.linspace(0, len(trajs) - 1, min(ROLLOUT_DEMOS, len(trajs))).astype(int)
         ratios = []
         for i in idx:
-            t = trajs[i]
-            x, R = t[0][:3, 3].copy(), t[0][:3, :3].copy()
-            limit = 20 * len(t)
-            k = 0
-            while k < limit and not self.converged(x, R):
-                v, w = self.velocity(x, R)
-                x = x + v * dt
-                R = exp_so3(w * dt) @ R
-                k += 1
-            ratios.append(k / max(len(t) - 1, 1))
-        want = max(float(np.median(ratios)), 1.0)
-        if discrete_contractive(self, want, dt):
-            return want
-        lo, hi = 1.0, want
-        for _ in range(30):
-            mid = 0.5 * (lo + hi)
-            lo, hi = (mid, hi) if discrete_contractive(self, mid, dt) else (lo, mid)
-        return lo
+            t, T = times[i], trajs[i]
+            dur = float(t[-1] - t[0])
+            y0 = np.concatenate([T[0][:3, 3], T[0][:3, :3].ravel()])
+            if inside(0.0, y0) < 0:
+                ratios.append(1.0)
+                continue
+            sol = solve_ivp(self._ode(1.0), (0.0, ROLLOUT_HORIZON * dur), y0, method="LSODA",
+                            events=inside, rtol=1e-5, atol=1e-8)
+            t_ds = float(sol.t_events[0][0]) if len(sol.t_events[0]) else ROLLOUT_HORIZON * dur
+            ratios.append(t_ds / max(dur, 1e-9))
+        return max(float(np.median(ratios)), 1.0)

@@ -19,8 +19,9 @@ def env():
 
 def test_pad_geometry_is_measured_and_monotone(env):
     g = T.measure_gripper(env)
-    assert np.all(np.diff(g.openings) > 0)
-    assert np.all(np.diff(g.inner) > 0), "pads must open as the opening grows"
+    # non-decreasing: the most-closed commands both stop at the pads' mutual contact (~0.073)
+    assert np.all(np.diff(g.openings) >= 0)
+    assert np.all(np.diff(g.inner) >= -1e-6) and g.inner[-1] > g.inner[0], "pads must open as the opening grows"
     # the 2F-140 linkage sweeps the pads forward while closing (measured, not assumed)
     assert g.z_hi[0] > g.z_hi[-1]
     assert 0.12 < 2 * g.inner.max() < 0.15  # ~140 mm stroke

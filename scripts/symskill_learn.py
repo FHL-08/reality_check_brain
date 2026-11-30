@@ -57,7 +57,8 @@ def _gripper_arrays(path):
 def extract(path) -> dict | None:
     ep = load_episode(path)
     events = L.episode_events(ep, _GM)
-    x = {"episode_id": ep.episode_id, "source": L._source(ep), "events": events, "records": {}, "grasps": [],
+    x = {"episode_id": ep.episode_id, "source": L._source(ep), "fps": float(ep.fps), "events": events,
+         "records": {}, "grasps": [],
          "classes": {n: t.mesh_id for n, t in ep.objects.items()}, "traj": [], "seg_eval": None}
     held_at = {ev.t_m: ev.o_int for ev in events}
     for t in sorted({t for ev in events for t in (ev.t_a, ev.t_m, ev.t_e)}):
@@ -95,6 +96,11 @@ def _sym_T(cm, S):
     return T
 
 
+def _timed(poses, fps):
+    """(timestamps in seconds, poses): demonstrations are fitted from timestamps, not a step."""
+    return np.arange(len(poses)) / fps, np.array(poses)
+
+
 def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
     """Demonstrations of one operator in its reference frame (see brain/symskill/skills.py for
     the identical runtime frames)."""
@@ -114,9 +120,9 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
             T_g = tj["tcp"][o(ev.t_g)]
             S = _canonical_S(cm, (inv(T_g) @ T_obj)[:3, :3], R0g[cm.family])
             F = skills.approach_frame(T_obj, cm, S)
-            main.append(np.array([inv(F) @ T for T in tj["tcp"][: o(ev.t_g) + 1]]))
+            main.append(_timed([inv(F) @ T for T in tj["tcp"][: o(ev.t_g) + 1]], x["fps"]))
             Fl = skills.displacement_frame(T_g)
-            aux.append(np.array([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g): o(ev.t_m) + 1]]))
+            aux.append(_timed([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g): o(ev.t_m) + 1]], x["fps"]))
             axes.append(T_g[:3, 2])
             n_app = o(ev.t_g)
             cmds.append({"preshape": float(np.median(tj["cmd"][max(0, n_app - settle): max(n_app, 1)])),
@@ -132,26 +138,26 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
                 key = (cm.family, x["classes"][ref])
                 S = _canonical_S(cm, (inv(F) @ T_obj_end)[:3, :3], lib_R0[key]) if key in lib_R0 else np.eye(3)
             TS = _sym_T(cm, S)
-            main.append(np.array([inv(F) @ T @ TS for T in tj["obj"][o(ev.t_m): o(ev.t_r) + 1]]))
+            main.append(_timed([inv(F) @ T @ TS for T in tj["obj"][o(ev.t_m): o(ev.t_r) + 1]], x["fps"]))
             axes.append(tj["tcp"][o(ev.t_r)][:3, 2])
             Fr = skills.displacement_frame(tj["tcp"][o(ev.t_r)])
-            aux.append(np.array([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r): o(ev.t_e) + 1]]))
+            aux.append(_timed([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r): o(ev.t_e) + 1]], x["fps"]))
             cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1: o(ev.t_r) + settle + 1]))})
     return main, aux, cmds, axes
 
 
 def _fit_skills(job):
     name, main_t, aux_t = job
-    main_t = [t for t in main_t if len(t) >= 3]
-    aux_t = [t for t in aux_t if len(t) >= 3]
+    main_t = [d for d in main_t if len(d[0]) >= 3]
+    aux_t = [d for d in aux_t if len(d[0]) >= 3]
     try:
-        skill = SE3LPVDS.fit(main_t, dt=1.0 / 20.0)
+        skill = SE3LPVDS.fit(main_t)
     except (RuntimeError, ValueError) as exc:
         return name, (None, None, str(exc))
     try:  # a place whose demos never moved away after release has no retreat skill
         # lift/retreat displacements are position-only: their rotation belongs to the transport
         # that follows, which owns reorientation in the reference frame
-        retreat = SE3LPVDS.fit(aux_t, dt=1.0 / 20.0, orientation=False) if aux_t else None
+        retreat = SE3LPVDS.fit(aux_t, orientation=False) if aux_t else None
     except (RuntimeError, ValueError):
         retreat = None
     return name, (skill, retreat, None)
