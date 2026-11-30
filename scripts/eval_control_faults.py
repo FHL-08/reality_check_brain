@@ -59,6 +59,14 @@ ctl.VPPController.step = ctl.step""",
         f"{QP_TESTS}::test_negative_braking_witness_rejected_before_solving",
         "inject(ctl, 'VPPController', 'if witness_error > _NUMERIC_TOL:', 'if False:')",
     ),
+    "object motion support omitted": (
+        f"{QP_TESTS}::test_moving_object_uses_declared_support_in_the_qp",
+        """import brain.control.env_viability as environment
+inject(
+    environment, "_pose_radius", "linear + remainder + drift * np.linalg.norm(weights[:, :3], axis=1)",
+    "linear + remainder",
+)""",
+    ),
 }
 
 

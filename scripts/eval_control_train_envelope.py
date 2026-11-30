@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from eval_control_sca_calibration import event_summary
+from scipy.special import logit
 
 from brain.control.braking import torch_braking_positions
 from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
@@ -23,13 +25,26 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 from brain.control.learned_envelope import MarginNet
 
 
-def load_data(path, device):
+class Rollouts(NamedTuple):
+    q: torch.Tensor
+    rate: torch.Tensor
+    scene: torch.Tensor | None
+    contact: torch.Tensor
+    plant_path: torch.Tensor | None
+    opening: torch.Tensor | None
+
+
+def load_data(path, device, *, self_collision=False):
     with np.load(path) as data:
         q = torch.as_tensor(data["q"], device=device, dtype=torch.float32)
         v = torch.as_tensor(data["qdot"], device=device, dtype=torch.float32)
-        scene = torch.as_tensor(data["scene"], device=device) if "scene" in data else None
-        contact = torch.as_tensor(data["collision"], device=device)
-    return q, v, scene, contact
+        scene = None
+        if "scene" in data and not self_collision:
+            scene = torch.as_tensor(data["scene"], device=device)
+        contact = torch.as_tensor(data["self_collision" if self_collision else "collision"], device=device)
+        plant = torch.as_tensor(data["path"], device=device) if "path" in data else None
+        opening = torch.as_tensor(data["opening"], device=device) if plant is not None else None
+    return Rollouts(q, v, scene, contact, plant, opening)
 
 
 def contexts(scene):
@@ -54,23 +69,24 @@ def positions(q, v, dt, substeps):
     return torch_braking_positions(q, v, dt * a, dt, ticks, substeps)
 
 
-def path_scores(model, q, v, scene, dt, substeps):
-    q_path = positions(q, v, dt, substeps)
+def trajectory_scores(model, q_path, ctx, opening=None):
     features = torch.cat((q_path.sin(), q_path.cos()), dim=-1)
     pos = F.linear(features, model.first.weight[:, :12], model.first.bias)
-    if scene is None:
+    if opening is not None:
+        pos = pos + opening[:, :, None] * model.first.weight[:, -1]
+    if ctx is None:
         return model.last(pos.tanh()).squeeze(-1).amin(dim=1)
-    ctx = F.linear(contexts(scene), model.first.weight[:, 12:])
-    return model.last((pos[:, :, None, :] + ctx[:, None, :, :]).tanh()).squeeze(-1).amin(dim=1)
+    hidden_context = F.linear(ctx, model.first.weight[:, 12 : 12 + ctx.shape[-1]])
+    return model.last((pos[:, :, None, :] + hidden_context[:, None, :, :]).tanh()).squeeze(-1).amin(dim=1)
 
 
-def take(data, idx):
-    q, v, scene, contact = data
-    return q[idx], v[idx], None if scene is None else scene[idx], contact[idx]
+def path_scores(model, q, v, scene, dt, substeps, *, plant_path=None, opening=None):
+    q_path = positions(q, v, dt, substeps) if plant_path is None else plant_path
+    return trajectory_scores(model, q_path, None if scene is None else contexts(scene), opening)
 
 
-def train(model, data, dt, epochs, batch_size, seed):
-    q, _, scene, contact = data
+def train(model, data, dt, substeps, epochs, batch_size, seed):
+    q, v, scene, contact, plant, opening = data
     opt = torch.optim.AdamW(model.parameters(), lr=0.003)
     gen = torch.Generator(device=q.device).manual_seed(seed)
     fraction = contact.float().mean()
@@ -80,8 +96,11 @@ def train(model, data, dt, epochs, batch_size, seed):
         indices = torch.randperm(len(q), generator=gen, device=q.device)
         errors = []
         for idx in indices.split(batch_size):
-            qs, v, ctx, hit = take(data, idx)
-            score = path_scores(model, qs, v, ctx, dt, 1)
+            ctx = None if scene is None else scene[idx]
+            path = None if plant is None else plant[idx, ::substeps]
+            aperture = None if opening is None else opening[idx, ::substeps]
+            score = path_scores(model, q[idx], v[idx], ctx, dt, 1, plant_path=path, opening=aperture)
+            hit = contact[idx]
             target = ~hit if scene is None else ~hit.flatten(1, 2)
             weights = torch.where(target, safe_weight, 1)
             loss = F.binary_cross_entropy_with_logits(score, target.float(), weight=weights)
@@ -97,24 +116,64 @@ def train(model, data, dt, epochs, batch_size, seed):
 
 
 def measure(model, data, dt, substeps, batch_size):
+    q, v, scene, contact, plant, opening = data
     with torch.inference_mode():
         out = []
-        for idx in torch.arange(len(data[0]), device=data[0].device).split(batch_size):
-            q, v, scene, _ = take(data, idx)
-            out.append(path_scores(model, q, v, scene, dt, substeps).cpu())
+        for idx in torch.arange(len(q), device=q.device).split(batch_size):
+            ctx = None if scene is None else scene[idx]
+            path = None if plant is None else plant[idx]
+            aperture = None if opening is None else opening[idx]
+            out.append(path_scores(model, q[idx], v[idx], ctx, dt, substeps, plant_path=path, opening=aperture).cpu())
     scores = torch.cat(out).numpy()
-    hit = data[-1].cpu().numpy()
+    hit = contact.cpu().numpy()
     if scores.ndim == 1:
         return scores, hit
     return scores.min(axis=1), hit.any(axis=(1, 2))
 
 
+def measure_closed_loop(model, path, device, batch, threshold, self_collision, dynamic):
+    with np.load(path) as data, torch.inference_mode():
+        q = torch.as_tensor(data["path"], device=device)
+        opening = torch.as_tensor(data["opening"], device=device) if dynamic else None
+        if self_collision:
+            context = None
+            contact = data["self_contact"]
+        else:
+            context = torch.as_tensor(data["context"], device=device)
+            contact = data["environment_any_contact"]
+            valid_pairs = torch.arange(context.shape[1], device=device) < torch.as_tensor(
+                data["pair_count"], device=device
+            )[:, None]
+        scores = []
+        for idx in torch.arange(len(q), device=device).split(batch):
+            result = trajectory_scores(
+                model, q[idx], None if context is None else context[idx],
+                None if opening is None else opening[idx],
+            )
+            if context is not None:
+                result = result.masked_fill(~valid_pairs[idx], torch.inf).amin(dim=1)
+            scores.append(result.cpu().numpy())
+        scores = np.concatenate(scores)
+        accepted = scores > threshold
+        near = accepted & (scores <= threshold + logit(0.55))
+        return {
+            "episodes": len(np.unique(data["episode"])),
+            "snapshots": len(scores),
+            "accepted": int(accepted.sum()),
+            "false_viable": int((accepted & contact).sum()),
+            "near_accepted": int(near.sum()),
+            "near_false_viable": int((near & contact).sum()),
+        }
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--train", type=Path, required=True)
-    cli.add_argument("--augment", type=Path)
+    cli.add_argument("--augment", type=Path, action="append", default=[])
     cli.add_argument("--existing-model", type=Path)
-    cli.add_argument("--evaluate", type=Path, required=True)
+    cli.add_argument("--closed-loop", type=Path, help="Independent brake paths produced by eval_control_cell")
+    cli.add_argument("--self-collision", action="store_true", help="Use the self-collision field of dynamic records")
+    cli.add_argument("--evaluate", type=Path, required=True, action="append")
     cli.add_argument("--calibrate", type=Path)
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--calibration", type=int, default=100_000)
@@ -125,33 +184,40 @@ def main():
     cli.add_argument("--device", default="cuda")
     args = cli.parse_args()
     torch.manual_seed(args.seed)
-    train_data = load_data(args.train, args.device)
-    if args.augment:
-        active = load_data(args.augment, args.device)
-        train_data = tuple(
+    train_data = load_data(args.train, args.device, self_collision=args.self_collision)
+    dynamic = train_data.plant_path is not None
+    for path in args.augment:
+        active = load_data(path, args.device, self_collision=args.self_collision)
+        if dynamic != (active.plant_path is not None):
+            cli.error("training and augmentation must use the same trajectory label source")
+        train_data = Rollouts(*(
             None if old is None else torch.cat((old, add))
             for old, add in zip(train_data, active, strict=True)
-        )
-    val = load_data(args.evaluate, args.device)
-    model = MarginNet(0 if train_data[2] is None else 40, args.hidden).to(args.device)
+        ))
+    val = [load_data(p, args.device, self_collision=args.self_collision) for p in args.evaluate]
+    if any(dynamic != (population.plant_path is not None) for population in val):
+        cli.error("training and evaluation must use the same trajectory label source")
+    scene_dim = (
+        0 if train_data.scene is None else len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + train_data.scene.shape[-1]
+    )
+    model = MarginNet(scene_dim + int(dynamic), args.hidden).to(args.device)
     limits = engine_limits()
     from rc_engine.embodiment import PHYSICS_DT
 
+    substeps = round(limits.dt / PHYSICS_DT)
     if args.existing_model:
         weights = torch.load(args.existing_model, weights_only=True, map_location=args.device)
         model.load_state_dict(weights["state"])
     else:
-        train(model, train_data, limits.dt, args.epochs, args.batch, args.seed)
-    scores, collision = measure(model, val, limits.dt, round(limits.dt / PHYSICS_DT), args.batch)
+        train(model, train_data, limits.dt, substeps, args.epochs, args.batch, args.seed)
+    evaluated = [measure(model, population, limits.dt, substeps, args.batch) for population in val]
+    scores, collision = evaluated[0]
     split = args.calibration
     if args.calibrate:
-        a, b = measure(
-            model,
-            load_data(args.calibrate, args.device),
-            limits.dt,
-            round(limits.dt / PHYSICS_DT),
-            args.batch,
-        )
+        calibration = load_data(args.calibrate, args.device, self_collision=args.self_collision)
+        if dynamic != (calibration.plant_path is not None):
+            cli.error("training and calibration must use the same trajectory label source")
+        a, b = measure(model, calibration, limits.dt, substeps, args.batch)
         calibration_events = a[b]
         calibration_count = len(a)
         split = 0
@@ -168,7 +234,14 @@ def main():
         "calibration_collisions": len(calibration_events),
         "threshold": threshold,
         "holdout": summary,
+        "label_source": "dynamic" if dynamic else "kinematic",
     }
+    for path, (values, labels) in zip(args.evaluate[1:], evaluated[1:], strict=True):
+        report.setdefault("additional_holdouts", {})[path.name] = event_summary(values, labels, threshold, 0.95)
+    if args.closed_loop:
+        report["closed_loop"] = measure_closed_loop(
+            model, args.closed_loop, args.device, args.batch, threshold, train_data.scene is None, dynamic
+        )
     torch.save(
         {
             "state": model.cpu().state_dict(),

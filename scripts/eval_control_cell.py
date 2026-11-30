@@ -17,11 +17,17 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from eval_control_dynamic import NEAR_THRESHOLD_LOGIT, DynamicBrakeAudit, dynamic_counts
+from eval_control_dynamic import NEAR_THRESHOLD_LOGIT, DynamicBrakeAudit, dynamic_counts, save_brake_records
 
 from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_Q_DDOT_MAX, UR12eDQKinematics
 from brain.control.engine_limits import engine_limits
-from brain.control.env_viability import SceneObject, SceneSupportError, TablePlane, ViabilityScene
+from brain.control.env_viability import (
+    SceneObject,
+    SceneSupportError,
+    TablePlane,
+    ViabilityScene,
+    scene_contexts,
+)
 from brain.control.frame_audit import errors, frame_audit
 from brain.control.vpp_controller import CommandKernelError, VPPController
 from brain.types import PoseSE3, RobotState, TwistCommand
@@ -116,11 +122,13 @@ def main():
     ap.add_argument(
         "--audit-braking", action="store_true", help="Label each visited state with a dynamic brake replay"
     )
+    ap.add_argument("--brake-records", type=Path, help="Store aligned plant paths and pair labels in an NPZ")
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
     ap.add_argument("--moving-kick-mps", type=float, help="Override the friction-based moving-part stress kick")
     args = ap.parse_args()
+    audit_braking = args.audit_braking or args.brake_records is not None
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
     if not 0 <= args.gripper_closure <= 1:
@@ -188,6 +196,7 @@ def main():
         env.render = False
         controller = VPPController(kinematics=kin)
         metrics = {}
+        records = []
         for profile in profiles:
             for seed in seeds:
                 rng = np.random.default_rng(seed)
@@ -234,8 +243,9 @@ def main():
                     counts = Counter()
                     audits = Counter()
                     audit_peak = reference_stop_peak = 0.0
+                    brake_joint_excess = np.zeros(6)
                     reference_stop_labels = Counter()
-                    audit = DynamicBrakeAudit(env, limits) if args.audit_braking else None
+                    audit = DynamicBrakeAudit(env, limits) if audit_braking else None
                     env.flange_speed = 0.0
                     env.box_samples = 0
                     stop = admission = None
@@ -269,6 +279,13 @@ def main():
                             label = audit.label(previous_rate, controller.slew, cmd.gripper_norm)
                             audits.update(dynamic_counts(label, cmd.brake_sca_margin, cmd.brake_env_margin))
                             audit_peak = max(audit_peak, label.flange_peak)
+                            brake_joint_excess = np.maximum.reduce((
+                                brake_joint_excess, controller.q_min - label.joint_min,
+                                label.joint_max - controller.q_max,
+                            ))
+                            if args.brake_records is not None:
+                                pairs, context = scene_contexts(scene, frozenset())
+                                records.append((f"{profile}/{seed}/{group}/{index}", step, context, pairs, label))
                             direct_stop = audit.label(np.zeros(6), controller.slew, cmd.gripper_norm)
                             reference_stop_peak = max(reference_stop_peak, direct_stop.flange_peak)
                             if direct_stop.stop_reason is not None:
@@ -337,6 +354,7 @@ def main():
                         "counts": dict(counts),
                         "dynamic_labels": dict(audits),
                         "dynamic_flange_peak_mps": audit_peak,
+                        "dynamic_joint_excess_rad": brake_joint_excess.tolist(),
                         "reference_stop_violations": dict(reference_stop_labels),
                         "reference_stop_flange_peak_mps": reference_stop_peak,
                         "moving_displacement_m": moving_displacement,
@@ -351,7 +369,9 @@ def main():
                     agg["wall"].extend(wall_ms)
 
         report["rollouts"] = {}
-        if args.audit_braking:
+        if args.brake_records is not None:
+            save_brake_records(args.brake_records, records, pack_sha)
+        if audit_braking:
             report["dynamic_audit"] = {
                 "near_threshold_logit_band": NEAR_THRESHOLD_LOGIT,
                 "target_gripper_closure": args.gripper_closure,
@@ -381,11 +401,14 @@ def main():
                 "dynamic_labels": dict(audit_counts),
                 "reference_stop_violations": dict(reference_stops),
                 "reference_stop_flange_peak_mps": max(r["reference_stop_flange_peak_mps"] for r in rows)
-                if args.audit_braking else None,
+                if audit_braking else None,
                 "max_moving_displacement_m": max(r["moving_displacement_m"] for r in rows),
                 "max_moving_kick_mps": max(r["moving_kick_mps"] for r in rows),
                 "dynamic_flange_peak_mps": max(r["dynamic_flange_peak_mps"] for r in rows)
-                if args.audit_braking
+                if audit_braking
+                else None,
+                "dynamic_joint_excess_rad": np.max([r["dynamic_joint_excess_rad"] for r in rows], axis=0).tolist()
+                if audit_braking
                 else None,
                 "qp_ms_p50_p95_p99_max": percentiles(data["qp"]) if data["qp"] else None,
                 "controller_ms_p50_p95_p99_max": percentiles(data["wall"]) if data["wall"] else None,

@@ -9,6 +9,16 @@ camera uses MuJoCo optical axes. The kinematic profile reads the protective
 joint limits from the installed engine. The default local-studio calibration
 remains separate.
 
+On the final engine, 128 sampled configurations gave maximum frame errors
+of 3.43e-11 m and 5.09e-8 rad across the arm, TCP, bracket and wrist camera.
+The maximum elementwise MuJoCo TCP Jacobian discrepancy was 3.43e-11.
+In an isolated comparison over 4,096 joint samples, `dqrobotics` 26.4.0a7
+agreed with the NumPy TCP dual quaternion to 5.56e-16 and its pose Jacobian
+to 7.78e-16 after quaternion sign alignment. Its C++ bindings averaged
+2.34/1.86 µs for FK and the pose Jacobian, versus 77.1/325.5 µs for NumPy.
+The controller retains the NumPy chain because it also supplies the joint
+origins and site frames used by the hard rows in one implementation.
+
 The NumPy dual-quaternion chain supplies poses, joint axes and Jacobians. The
 goal solver enumerates UR shoulder, wrist and cosine-law elbow solutions and
 refines each bounded seed with SLSQP. It first meets the requested pose
@@ -259,7 +269,10 @@ same scene set. Track A's current contract supplies pose covariance.
 The evaluator additionally supplies a translation envelope derived from
 the controlled initial kick and Coulomb stopping distance. The
 0.805 m/s kick moved the bolt 27.6 mm. The QP completed the 24-episode
-matrix with zero kernel errors or live protective stops. Without the
+matrix with zero kernel errors or live protective stops. A separate
+39-episode, 3,315-tick mounted eval run also had zero kernel errors,
+live protective stops, contacts or hard-row residual violations.
+Both matrices peaked at 0.5439 m/s in the stretched-arm case. Without the
 motion envelope, two of the four strongly moving episodes left the
 previous scene support. A new estimate of displacement alone cannot
 certify how far the object may subsequently travel.
@@ -294,3 +307,77 @@ uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$
   --steps 60 --audit-braking --moving-kick-mps 0.12
 uv run --locked --extra policy python scripts/eval_control_servo.py --pack-dir "$RC_PACK_DIR"
 ```
+
+## Dynamic training and held-out audit
+
+`eval_control_env_labels.py --dynamic` now records the brake rollout from
+the actual actuator and physics integration. The offline sampler covers
+tilted tables, full six-dimensional pose covariances and selected kit size
+ranks. The initial randomized states have (r=f=q) and sampled encoder
+and prior command velocities. Closed-loop records instead start with the
+live encoder state and exact actuator history. Both sample every 5 ms and
+record the final integrated state. The aperture feature is the measured
+driver-joint opening fraction at each sample. Its conversion to Track A's
+aperture in meters and its plant prediction are pending.
+
+The sampled rollouts use the existing reference slew. A regression test
+compares the replay's final position and velocity with the engine's own
+`_drive` and checks that both endpoints are present in its label path.
+The replay horizon limits the filter's remaining initial deviation to
+square-root machine epsilon. The data do not establish a physical
+terminal-set bound. In 360 closed-loop snapshots, two stretched-arm brakes
+crossed J3 by 0.209 mrad. An immediate reference stop had the same two
+failures. The largest measured brake-replay flange speed was 0.5431 m/s.
+
+The two offline candidates were fitted on 9,000 sampled open rollouts,
+calibrated on 3,000 independent open rollouts and evaluated on 3,000 fresh
+rollouts per closure. The table gives false-viable counts among accepted
+rollouts and one-sided 95% upper rates conditional on acceptance.
+Each trial is a randomized initial state, separate from the serially
+correlated closed-loop snapshots.
+
+| Closure | Environment | SCA | Worst simultaneous environment role bound |
+|---|---:|---:|---:|
+| Open | 0/1,507 ≤ 0.199% | 4/2,228 ≤ 0.411% | 0.484% |
+| Half | 1/1,321 ≤ 0.359% | 0/1,799 ≤ 0.167% | 0.551% |
+| Closed | 0/1,117 ≤ 0.268% | 0/1,415 ≤ 0.212% | 0.652% |
+
+The role bounds are simultaneous across 25 roles and three populations.
+They evaluate an isolated nonexempt role and do not imply a rate for
+arbitrary planner-selected exemption policies. The dynamic environment
+candidate accepted 120 of 360 recorded closed-loop states, while SCA
+accepted all 360. Neither candidate accepted a closed-loop state in its
+near-threshold band. The existing deployed-score counts above are the
+available near-threshold evidence. The dynamic candidates were kept
+offline because their inputs include the future plant trajectory and
+aperture. Held parts, unobserved objects, repeated same-type objects and
+size-specific calibration remain outside these results.
+
+An environment training experiment added 3,000 newly simulated rollouts
+selected near the first dynamic candidate's boundary
+(`--active-model`, seed 30059). Against the same held-outs, its open,
+half and closed counts were 0/1,479, 1/1,330 and 0/1,179. The half-closed
+error persisted. This is a comparison on shared holdouts.
+
+```sh
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --seeds 631,937 --profiles public --groups fixture,moving-part,stretched-coherent \
+  --steps 60 --moving-kick-mps 0.12 --brake-records /tmp/track-b-closed-loop.npz
+for item in 'train 9000 48263 0' 'cal 3000 51371 0' 'open 3000 67181 0' \
+            'half 3000 81281 0.5' 'closed 3000 86591 1'; do
+  read -r split samples seed closure <<< "$item"
+  uv run --locked --extra policy python scripts/eval_control_env_labels.py \
+    --pack-dir "$RC_PACK_DIR" --samples "$samples" --seed "$seed" --closure "$closure" \
+    --dynamic --output "/tmp/track-b-$split.npz"
+done
+uv run --locked --extra policy python scripts/eval_control_train_envelope.py \
+  --train /tmp/track-b-train.npz --calibrate /tmp/track-b-cal.npz --evaluate /tmp/track-b-open.npz \
+  --evaluate /tmp/track-b-half.npz --evaluate /tmp/track-b-closed.npz \
+  --closed-loop /tmp/track-b-closed-loop.npz --device cuda --batch 64 --epochs 12 \
+  --output /tmp/track-b-env-candidate.pt
+```
+
+Run the same training command with `--self-collision` and a separate
+output to fit SCA. Use `eval_control_pair_calibration.py` to fit and
+audit per-role thresholds against the same dynamic calibration and
+three held-out populations.

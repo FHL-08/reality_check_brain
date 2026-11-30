@@ -15,28 +15,18 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from eval_control_dynamic import ServoBrakeReplay, arm_contact_group
+
 from brain.control.braking import brake
 from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
 
-def _group(name: str) -> int:
-    if name.startswith("gripper/"):
-        return 4
-    if "wrist" in name or name in ("tool0", "flange"):
-        return 3
-    if name == "forearm_link":
-        return 2
-    if name == "upper_arm_link":
-        return 1
-    return 0
-
-
 def label_scene_block(block):
-    index, count, seed, active_model = block
+    index, count, seed, active_model, dynamic, closure, kit_rank = block
     from rc_engine import cell
-    from rc_engine.embodiment import HOME_Q, PHYSICS_DT, robot_spec
+    from rc_engine.embodiment import GRIPPER_ACTUATOR, GRIPPER_JOINT, HOME_Q, PHYSICS_DT, robot_spec
     from rc_engine.tasks.fixture import FIXTURE_BODY, NOMINAL_POSE, add_fixture
     from rc_engine.tasks.tabletop import KIT, Spawn, TaskPart, _add_part
 
@@ -55,7 +45,7 @@ def label_scene_block(block):
     )
     add_fixture(spec)
     selected = [
-        max((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint)
+        sorted((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)[kit_rank]
         for shape in SCENE_TYPES[2:]
     ]
     parts = [TaskPart(part.shape, part, Spawn((0.6, 0.0))) for part in selected]
@@ -65,12 +55,20 @@ def label_scene_block(block):
     data = mujoco.MjData(model)
     data.qpos[:6] = HOME_Q
     data.ctrl[:6] = HOME_Q
+    grip_act = model.actuator(GRIPPER_ACTUATOR).id
+    grip_open, grip_closed = model.actuator_ctrlrange[grip_act]
+    data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
+    replay = ServoBrakeReplay(model, limits)
     rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
-    for _ in range(40):
+    for _ in range(replay.settle_ticks * replay.substeps if dynamic else 40):
         mujoco.mj_step(model, data)
     body_id = [model.body(name).id for name in ("table", FIXTURE_BODY, *(part.body for part in parts))]
     mocap = model.body_mocapid[body_id[:2]]
     part_qpos = np.array([model.joint(part.body + "_free").qposadr[0] for part in parts])
+    part_dof = np.array([model.joint(part.body + "_free").dofadr[0] for part in parts])
+    gripper_qpos = data.qpos[6:part_qpos[0]].copy()
+    grip_joint = model.joint(GRIPPER_JOINT)
+    closed_q, open_q = grip_joint.range
     part_center_z = np.empty(len(parts))
     # The feature is the body origin; labelled part placements use an engine
     # rest-height estimate from the compiled colliders rather than mesh size in inference.
@@ -79,8 +77,12 @@ def label_scene_block(block):
         part_center_z[j] = np.max(model.geom_aabb[geoms, 5] - model.geom_aabb[geoms, 2])
     robot_root = model.body("base_link").id
     robot = model.body_rootid[model.geom_bodyid] == robot_root
+    tool = np.array([model.body(b).name.startswith("gripper/") for b in model.geom_bodyid])
     group = np.array(
-        [_group(model.body(b).name) if rob else -1 for b, rob in zip(model.geom_bodyid, robot, strict=True)]
+        [
+            ARM_CONTACT_GROUPS.index(arm_contact_group(model.body(b).name)) if rob else -1
+            for b, rob in zip(model.geom_bodyid, robot, strict=True)
+        ]
     )
     object_ids = np.full(model.ngeom, -1, dtype=int)
     for j, body in enumerate(body_id):
@@ -103,14 +105,29 @@ def label_scene_block(block):
     nominal[:, 1:, :2] = rng.uniform([0.24, -0.42], [1.0, 0.42], (count, objects - 2, 2))
     nominal[:, :, 2] = table_height[:, None] + np.r_[0.0, part_center_z]
     jitter = rng.uniform(0.002, 0.015, (count, objects - 1))
-    actual = nominal + rng.normal(size=nominal.shape) * jitter[:, :, None]
+    translation_draw = rng.normal(size=nominal.shape)
     yaw = rng.uniform(-np.pi, np.pi, (count, objects - 1))
     yaw[:, 0] = NOMINAL_POSE.yaw + rng.uniform(-np.pi / 5, np.pi / 5, count)
     angular_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(12), (count, objects - 1))
     observed_rot = Rotation.from_euler("z", yaw.reshape(-1, 1)).as_matrix().reshape(count, objects - 1, 3, 3)
-    perturbed = Rotation.from_rotvec(
-        (rng.normal(size=nominal.shape) * angular_sigma[:, :, None]).reshape(-1, 3)
-    )
+    std = np.repeat(np.stack((jitter, angular_sigma), axis=-1), 3, axis=-1)
+    if dynamic:
+        # Sample a full SPD pose covariance with prescribed marginal scales.
+        correlation_factors = rng.normal(size=(*jitter.shape, 6, 6))
+        correlation_factors /= np.linalg.norm(correlation_factors, axis=-1, keepdims=True)
+        factor = std[..., None] * correlation_factors
+        uncertainty = factor @ rng.normal(size=(*jitter.shape, 6, 1))
+        covariance = factor @ factor.swapaxes(-1, -2)
+        slope_limit = np.arctan(0.02 / np.linalg.norm(np.asarray(table["size"]) / 2))
+        tilt = np.column_stack((rng.uniform(-slope_limit, slope_limit, (count, 2)), np.zeros(count)))
+    else:
+        standard_draw = np.concatenate((translation_draw, rng.normal(size=nominal.shape)), axis=-1)
+        uncertainty = (standard_draw * std)[..., None]
+        covariance = std[..., None] ** 2 * np.eye(6)
+        tilt = np.zeros((count, 3))
+    uncertainty = uncertainty[..., 0]
+    actual = nominal + uncertainty[..., :3]
+    perturbed = Rotation.from_rotvec(uncertainty[..., 3:].reshape(-1, 3))
     actual_quat = np.roll(
         (perturbed * Rotation.from_matrix(observed_rot.reshape(-1, 3, 3))).as_quat(), 1, axis=-1
     )
@@ -118,14 +135,23 @@ def label_scene_block(block):
     # Moving-part stress distribution with independent horizontal twist.
     moving = rng.uniform(-0.12, 0.12, (count, objects - 2, 2))
     scene = np.zeros((count, objects, 30), dtype=np.float32)
-    scene[:, 0, 2] = 1.0
-    scene[:, 0, 3] = table_height
-    scene[:, 0, 18] = table_sigma
+    table_rot = Rotation.from_rotvec(tilt)
+    table_normal = table_rot.apply([0, 0, 1])
+    # The model receives a normal and signed plane height. Sampled object
+    # poses follow the corresponding surface height at their own XY.
+    if dynamic:
+        height_shift = (
+            np.einsum("ni,npi->np", table_normal[:, :2], nominal[:, :, :2]) / table_normal[:, 2, None]
+        )
+        nominal[:, :, 2] -= height_shift
+        actual[:, :, 2] -= height_shift
+    scene[:, 0, :3] = table_normal
+    scene[:, 0, 3] = table_height * table_normal[:, 2]
+    scene[:, 0, 18] = table_sigma * table_normal[:, 2]
     scene[:, 1:, :3] = nominal
     scene[:, 1:, 3:9] = observed_rot[:, :, :, :2].transpose(0, 1, 3, 2).reshape(count, objects - 1, 6)
-    diagonal = np.flatnonzero(np.triu_indices(6)[0] == np.triu_indices(6)[1]) + 9
-    scene[:, 1:, diagonal[:3]] = jitter[:, :, None]
-    scene[:, 1:, diagonal[3:]] = angular_sigma[:, :, None]
+    upper = covariance[..., *np.triu_indices(6)]
+    scene[:, 1:, 9:] = np.sign(upper) * np.sqrt(np.abs(upper))
     if active_model is not None:
         # Query the current boundary on independently drawn scene means.
         # The actual posterior realization and its labels remain unseen here.
@@ -148,12 +174,16 @@ def label_scene_block(block):
             ),
             axis=-1,
         )
-        scene_features = context.reshape(count, objects * groups, -1) @ layers["first.weight"][:, 12:].T
+        features = context.reshape(count, objects * groups, -1)
+        scene_features = features @ layers["first.weight"][:, 12 : 12 + features.shape[-1]].T
+        if layers["first.weight"].shape[1] == 13 + features.shape[-1]:
+            opening = (gripper_qpos[grip_joint.qposadr[0] - 6] - closed_q) / (open_q - closed_q)
+            angle_features += np.clip(opening, 0, 1) * layers["first.weight"][:, -1]
         score = np.tanh(angle_features[:, :, None] + scene_features[:, None]) @ layers["last.weight"].T
         closest = np.abs((score[..., 0].min(axis=-1) + layers["last.bias"][0]) - state["threshold"])
         q = proposal[np.arange(count), closest.argmin(axis=-1)]
     contact = np.zeros((count, objects, groups), dtype=bool)
-    elapsed = 0.0
+    self_collision = np.zeros(count, dtype=bool)
 
     def touch(i, angles, elapsed):
         data.qpos[:6] = angles
@@ -162,6 +192,9 @@ def label_scene_block(block):
         mujoco.mj_kinematics(model, data)
         mujoco.mj_comPos(model, data)
         mujoco.mj_collision(model, data)
+        label_contacts(i)
+
+    def label_contacts(i):
         for c in data.contact:
             if c.dist < 0:
                 a, b = c.geom
@@ -169,17 +202,47 @@ def label_scene_block(block):
                     a, b = b, a
                 if robot[a] and object_ids[b] >= 0:
                     contact[i, object_ids[b], group[a]] = True
+                if robot[a] and robot[b] and not (tool[a] and tool[b]):
+                    self_collision[i] = True
 
     slew = limits.dt * UR12E_Q_DDOT_MAX
     substeps = round(limits.dt / PHYSICS_DT)
+    horizon = (int(np.ceil(limits.joint_step_cap / limits.dt / slew.min())) + replay.settle_ticks) * substeps + 1
+    if dynamic:
+        paths = np.empty((count, horizon, 6), dtype=np.float32)
+        openings = np.empty((count, horizon), dtype=np.float32)
+        table_quats = np.roll(table_rot.as_quat(), 1, axis=1)
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
-        elapsed = 0.0
+        if dynamic:
+            mujoco.mj_resetData(model, data)
+            data.qpos[:6] = angles
+            data.qvel[:6] = rate
+            data.qpos[6:part_qpos[0]] = gripper_qpos
+            data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
+            data.mocap_quat[mocap[0]] = table_quats[i]
         data.mocap_pos[mocap[0], 2] = table_actual[i]
         data.mocap_pos[mocap[1]] = actual[i, 0]
         data.mocap_quat[mocap[1]] = actual_quat[i, 0]
         for j, adr in enumerate(part_qpos):
-            data.qpos[adr + 2 : adr + 3] = actual[i, j + 1, 2]
+            data.qpos[adr : adr + 3] = actual[i, j + 1]
             data.qpos[adr + 3 : adr + 7] = actual_quat[i, j + 1]
+        if dynamic:
+            for dof, velocity in zip(part_dof, moving[i], strict=True):
+                data.qvel[dof : dof + 2] = velocity
+            sample = 0
+
+            def observe(_, qpos, _terminal, i=i):
+                nonlocal sample
+                paths[i, sample] = qpos[:6]
+                openings[i, sample] = np.clip((qpos[grip_joint.qposadr[0]] - closed_q) / (open_q - closed_q), 0, 1)
+                sample += 1
+                label_contacts(i)
+
+            replay.replay(data, angles, angles, rate, slew, observe)
+            paths[i, sample:] = paths[i, sample - 1]
+            openings[i, sample:] = openings[i, sample - 1]
+            continue
+        elapsed = 0.0
         touch(i, angles, elapsed)
         while True:
             rate = brake(rate, slew)
@@ -189,7 +252,10 @@ def label_scene_block(block):
                 elapsed += PHYSICS_DT
                 angles = angles + PHYSICS_DT * rate
                 touch(i, angles, elapsed)
-    return q.astype("f"), v.astype("f"), scene, contact
+    result = {"q": q.astype("f"), "qdot": v.astype("f"), "scene": scene, "collision": contact}
+    if dynamic:
+        result.update(path=paths, opening=openings, self_collision=self_collision)
+    return result
 
 
 def main() -> None:
@@ -200,12 +266,21 @@ def main() -> None:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--active-model", type=Path)
+    parser.add_argument("--dynamic", action="store_true", help="Label the actual filter and PD brake replay")
+    parser.add_argument("--closure", type=float, default=0, help="Initial settled closure fraction in dynamic labels")
+    parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
     args = parser.parse_args()
+    if not 0 <= args.closure <= 1 or args.kit_rank < 0:
+        parser.error("closure must be in [0, 1] and kit rank nonnegative")
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
     engine_limits()
-    block_size = 1024
+    from rc_engine.tasks.tabletop import KIT
+
+    if any(args.kit_rank >= sum(p.shape == kind for p in KIT.values()) for kind in SCENE_TYPES[2:]):
+        parser.error("kit rank exceeds the sizes available for at least one part type")
+    block_size = 256 if args.dynamic else 1024
     specs = [
-        (i, min(block_size, args.samples - j), args.seed, args.active_model)
+        (i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic, args.closure, args.kit_rank)
         for i, j in enumerate(range(0, args.samples, block_size))
     ]
     records = []
@@ -214,17 +289,17 @@ def main() -> None:
             records.append(block)
             if len(records) % 16 == 0:
                 print(f"{len(records)}/{len(specs)} scene blocks", file=sys.stderr, flush=True)
-    q, v, scene, collision = (np.concatenate(t) for t in zip(*records, strict=True))
+    combined = {key: np.concatenate([block[key] for block in records]) for key in records[0]}
     np.savez_compressed(
         args.output,
-        q=q,
-        qdot=v,
-        scene=scene,
-        collision=collision,
+        **combined,
         seed=args.seed,
         pack=(args.pack_dir / "PUBLISHED_FROM").read_text().strip(),
+        label_source="dynamic" if args.dynamic else "kinematic",
+        closure=args.closure,
+        kit_rank=args.kit_rank,
     )
-    print(f"{len(q)} scenes, {collision.any(axis=(1, 2)).sum()} collision scenes")
+    print(f"{len(combined['q'])} scenes, {combined['collision'].any(axis=(1, 2)).sum()} collision scenes")
 
 
 if __name__ == "__main__":
