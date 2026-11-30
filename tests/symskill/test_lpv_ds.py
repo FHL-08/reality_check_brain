@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from brain.symskill.invention import exp_so3, log_so3
-from brain.symskill.lpv_ds import SE3LPVDS, certify
+from brain.symskill.lpv_ds import SE3LPVDS, certify, discrete_contractive
 
 
 def _demos(n=8, seed=0):
@@ -35,7 +35,9 @@ def test_fit_is_certified_and_converges_from_demo_starts():
             x, R = x + v * 0.05, exp_so3(w * 0.05) @ R
         assert np.linalg.norm(x - ds.x_att) < 1e-3
         assert np.linalg.norm(log_so3(R @ ds.R_att.T)) < 1e-2
-    assert 1.0 <= ds.time_scale <= 1.0 / (0.05 * max(np.abs(np.linalg.eigvals(a)).max() for a in ds.A)) + 1e-9
+    # certified at the 20 Hz execution period, also after the learned speed-up
+    assert ds.time_scale >= 1.0
+    assert discrete_contractive(ds, ds.time_scale, 0.05)
 
 
 def test_injected_defect_breaks_certificate():
@@ -43,3 +45,11 @@ def test_injected_defect_breaks_certificate():
     ds = SE3LPVDS.fit(_demos(), dt=0.05)
     ds.A[0] = -ds.A[0] + np.eye(3)
     assert not certify(ds)["ok"]
+
+
+def test_injected_stiffness_breaks_discrete_certificate():
+    """Injected defect: a component 60x stiffer is still continuous-time stable but not at 20 Hz."""
+    ds = SE3LPVDS.fit(_demos(), dt=0.05)
+    ds.A[0] = 60.0 * ds.A[0]
+    assert certify(ds)["ok"]
+    assert not discrete_contractive(ds, 1.0, 0.05)

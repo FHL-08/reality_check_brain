@@ -251,6 +251,9 @@ def state_from_records(records, rels, R0, plane_z, held: str | None = None, held
     for r in records:
         if r.obj == held:
             continue
+        if r.T_ref is not None and (r.family, r.ref_class) not in R0:
+            sup[r.obj] = r.ref
+            continue  # a pair never observed in the demonstrations: no invented relation applies
         f, c = featurize(r, R0, plane_z)
         name = classify_relation(rels, r.family, r.ref_class, r.mesh_id, f, c)
         sup[r.obj] = r.ref
@@ -306,6 +309,8 @@ def instances_of(x: dict, rels, grasps, R0, plane_z) -> list[Instance]:
     for k, ev in enumerate(x["events"]):
         mesh, T_tcp_obj, cov = x["grasps"][k]
         g = classify_grasp(grasps, mesh, T_tcp_obj, cov)
+        if g is None:
+            continue  # the held part fits no grasp mode: the transition has no symbolic explanation
         S_a, sup_a = state_from_records(x["records"][ev.t_a], rels, R0, plane_z)
         S_m, sup_m = state_from_records(x["records"][ev.t_m], rels, R0, plane_z, held=ev.o_int, held_grasp=g)
         S_e, sup_e = state_from_records(x["records"][ev.t_e], rels, R0, plane_z)

@@ -149,7 +149,9 @@ def _fit_skills(job):
     except (RuntimeError, ValueError) as exc:
         return name, (None, None, str(exc))
     try:  # a place whose demos never moved away after release has no retreat skill
-        retreat = SE3LPVDS.fit(aux_t, dt=1.0 / 20.0) if aux_t else None
+        # lift/retreat displacements are position-only: their rotation belongs to the transport
+        # that follows, which owns reorientation in the reference frame
+        retreat = SE3LPVDS.fit(aux_t, dt=1.0 / 20.0, orientation=False) if aux_t else None
     except (RuntimeError, ValueError):
         retreat = None
     return name, (skill, retreat, None)

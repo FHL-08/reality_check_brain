@@ -25,6 +25,7 @@ import numpy as np
 
 from brain.symskill import ur_ik
 from brain.symskill.invention import TABLE, class_model, inv, log_so3
+from brain.symskill.lpv_ds import CONVERGED_ANG, CONVERGED_POS
 from brain.symskill.planner import ground, plan
 from brain.symskill.scene import abstract_state, object_poses, plane_height, sim_scene
 from brain.symskill.skills import approach_frame, displacement, plane_frame, sym_T
@@ -143,7 +144,7 @@ class Executor:
         """Follow a skill until its attractor is reached (within its own demonstrated end spread,
         at least the servo resolution). kind: 'rigid' (TCP in frame), 'disp' (TCP displacement
         from anchor frame), 'object' (held object in frame)."""
-        hist = deque(maxlen=2 * self.gm.settle_frames)
+        hist = deque(maxlen=2 * self.gm.settle_frames)  # controlled-frame poses over a settle window
         while not self.out_of_time():
             T_tcp = ur_ik.fk_tcp(self.q)
             if kind == "object":
@@ -153,20 +154,24 @@ class Executor:
                 X = displacement(frame, T_tcp)
             else:
                 X = inv(frame) @ T_tcp
-            if ds.converged(X[:3, 3], X[:3, :3]):
+            if ds.at_attractor(X[:3, 3], X[:3, :3]):
                 return True
-            # the certified Lyapunov value must fall along the flow; if it has not fallen over a
-            # gripper-settle window the robot is not following the skill (blocked): give the
-            # decision back to planning
+            # stopped: the controlled frame moved less than the servo resolution over a gripper-
+            # settle window (blocked, or the flow's tail is below what the servo resolves). Done if
+            # it stopped inside the demonstrated end-pose distribution, else back to planning
             V = ds.lyapunov(X[:3, 3])
-            if len(hist) == hist.maxlen and V >= hist[0]:
-                return False
-            hist.append(V)
+            if len(hist) == hist.maxlen:
+                X0 = hist[0]
+                moved = (float(np.linalg.norm(X[:3, 3] - X0[:3, 3])) >= CONVERGED_POS
+                         or (ds.orientation and float(np.linalg.norm(log_so3(X[:3, :3] @ X0[:3, :3].T))) >= CONVERGED_ANG))
+                if not moved:
+                    return bool(ds.converged(X[:3, 3], X[:3, :3]))
+            hist.append(X.copy())
             v, w = ds.scaled_velocity(X[:3, 3], X[:3, :3])
             if self.trace is not None:
                 self.trace.append((self.log.steps, kind, V, float(np.linalg.norm(v)), float(np.linalg.norm(w))))
             if kind == "disp":
-                v_b, w_b = v, frame[:3, :3] @ w
+                v_b, w_b = v, frame[:3, :3] @ w if ds.orientation else np.zeros(3)
             else:
                 v_b, w_b = frame[:3, :3] @ v, frame[:3, :3] @ w
             if kind == "object":

@@ -80,6 +80,25 @@ def certify(ds) -> dict:
             "P_min_eig": float(pmin)}
 
 
+def _discrete_lmi(A, P, h):
+    """Discrete-time Lyapunov condition at the execution period h, (I+hA)^T P (I+hA) < P, as an
+    LMI by Schur complement: [[P, (I+hA)^T P], [P (I+hA), P]] > 0 -- the skill stays contractive
+    when its velocity is applied for one control period."""
+    M = np.eye(3) + h * A
+    blk = cp.bmat([[P, M.T @ P], [P @ M, P]])
+    return 0.5 * (blk + blk.T) >> EPS * np.eye(6)
+
+
+def discrete_contractive(ds, s: float, h: float) -> bool:
+    """(I + s h A_k)^T P (I + s h A_k) < P and the same for B_k with identity: the skill, sped up
+    by s, stays contractive at the execution period h."""
+    for A, P in [(a, ds.P) for a in ds.A] + ([(b, np.eye(3)) for b in ds.B] if ds.orientation else []):
+        M = np.eye(3) + s * h * A
+        if np.linalg.eigvalsh(M.T @ P @ M - P).max() >= 0:
+            return False
+    return True
+
+
 def estimate_P(dX: np.ndarray, V: np.ndarray) -> np.ndarray:
     """P-QLF: the quadratic Lyapunov function most consistent with the demonstrations."""
     n = np.linalg.norm(dX, axis=1) * np.linalg.norm(V, axis=1)
@@ -109,6 +128,7 @@ class SE3LPVDS:
     fit_rmse: dict
     time_scale: float = 1.0  # learned: demonstrated duration / DS duration from the same starts
     end_cov: tuple = ()  # (3x3 position, 3x3 rotation-vector) covariance of the demonstrated end poses
+    orientation: bool = True  # False: position-only skill (orientation held by the controller)
 
     def __post_init__(self):
         self._cinv = np.array([np.linalg.inv(c) for c in self.cov])
@@ -125,10 +145,18 @@ class SE3LPVDS:
         """(linear velocity, spatial angular velocity) in the skill's reference frame."""
         g = self.gating(x)
         dx = np.asarray(x) - self.x_att
-        e = log_so3(R @ self.R_att.T)
         v = np.einsum("k,kij,j->i", g, self.A, dx)
+        if not self.orientation:
+            return v, np.zeros(3)
+        e = log_so3(R @ self.R_att.T)
         om = np.einsum("k,kij,j->i", g, self.B, e)
         return v, om
+
+    def at_attractor(self, x, R) -> bool:
+        """At the attractor within the servo resolution."""
+        if float(np.linalg.norm(np.asarray(x) - self.x_att)) >= CONVERGED_POS:
+            return False
+        return not self.orientation or float(np.linalg.norm(log_so3(R @ self.R_att.T))) < CONVERGED_ANG
 
     def converged(self, x, R) -> bool:
         """Inside the demonstrated end-pose distribution: squared Mahalanobis distance of position
@@ -137,8 +165,12 @@ class SE3LPVDS:
         Sp = self.end_cov[0] + CONVERGED_POS ** 2 * np.eye(3)
         Sr = self.end_cov[1] + CONVERGED_ANG ** 2 * np.eye(3)
         dp = np.asarray(x) - self.x_att
+        if float(dp @ np.linalg.solve(Sp, dp)) >= CHI2_3:
+            return False
+        if not self.orientation:
+            return True
         dr = log_so3(R @ self.R_att.T)
-        return float(dp @ np.linalg.solve(Sp, dp)) < CHI2_3 and float(dr @ np.linalg.solve(Sr, dr)) < CHI2_3
+        return float(dr @ np.linalg.solve(Sr, dr)) < CHI2_3
 
     def lyapunov(self, x) -> float:
         d = np.asarray(x) - self.x_att
@@ -159,8 +191,9 @@ class SE3LPVDS:
         return out
 
     @staticmethod
-    def fit(trajs: list[np.ndarray], dt: float) -> "SE3LPVDS":
-        """trajs: list of (T, 4, 4) poses of the controlled frame in the reference frame."""
+    def fit(trajs: list[np.ndarray], dt: float, orientation: bool = True) -> "SE3LPVDS":
+        """trajs: list of (T, 4, 4) poses of the controlled frame in the reference frame.
+        orientation=False fits a position-only skill (the controller holds orientation)."""
         trajs = [np.asarray(t) for t in trajs if len(t) >= 3]
         if not trajs:
             raise ValueError("no trajectories")
@@ -199,11 +232,13 @@ class SE3LPVDS:
         A = [cp.Variable((3, 3)) for _ in range(K)]
         pred = sum(cp.multiply(G[:, [k]], dX @ A[k].T) for k in range(K))
         cons = [A[k].T @ P + P @ A[k] << -EPS * np.eye(3) for k in range(K)]
+        cons += [_discrete_lmi(A[k], P, dt) for k in range(K)]
         _solve(cp.Problem(cp.Minimize(cp.sum_squares(pred - V) / len(X)), cons))
         A = np.array([a.value for a in A])
         Bv = [cp.Variable((3, 3)) for _ in range(K)]
         predw = sum(cp.multiply(G[:, [k]], E @ Bv[k].T) for k in range(K))
         consw = [Bv[k] + Bv[k].T << -EPS * np.eye(3) for k in range(K)]
+        consw += [_discrete_lmi(Bv[k], np.eye(3), dt) for k in range(K)]
         _solve(cp.Problem(cp.Minimize(cp.sum_squares(predw - W) / len(X)), consw))
         B = np.array([b.value for b in Bv])
         cert = {
@@ -224,6 +259,7 @@ class SE3LPVDS:
             fit_rmse={"lin": float(np.sqrt(np.mean(np.sum((Vh - V) ** 2, axis=1)))),
                       "ang": float(np.sqrt(np.mean(np.sum((Wh - W) ** 2, axis=1))))},
         )
+        ds.orientation = orientation
         ev = np.array([log_so3(t[-1][:3, :3] @ R_att.T) for t in trajs])
         ds.end_cov = (np.cov((ends - x_att).T, bias=True), np.cov(ev.T, bias=True))
         ds.time_scale = ds._learn_time_scale(trajs, dt)
@@ -232,11 +268,8 @@ class SE3LPVDS:
     def _learn_time_scale(self, trajs, dt) -> float:
         """Uniform time scaling s (v -> s v keeps the flow and its Lyapunov certificate) matching
         the demonstrated durations: median over demos of (DS time to converge from the demo's
-        start) / (demo duration), capped by the explicit-Euler stability bound s dt rho <= 1 at
-        the control rate (rho: largest spectral radius of the A_k, B_k)."""
-        rho = max(max(np.abs(np.linalg.eigvals(a)).max() for a in self.A),
-                  max(np.abs(np.linalg.eigvals(b)).max() for b in self.B))
-        cap = 1.0 / (dt * rho)
+        start) / (demo duration), capped by the largest s that keeps the skill contractive at the
+        execution period (discrete Lyapunov condition, bisection)."""
         idx = np.linspace(0, len(trajs) - 1, min(ROLLOUT_DEMOS, len(trajs))).astype(int)
         ratios = []
         for i in idx:
@@ -250,4 +283,11 @@ class SE3LPVDS:
                 R = exp_so3(w * dt) @ R
                 k += 1
             ratios.append(k / max(len(t) - 1, 1))
-        return float(min(max(np.median(ratios), 1.0), cap))
+        want = max(float(np.median(ratios)), 1.0)
+        if discrete_contractive(self, want, dt):
+            return want
+        lo, hi = 1.0, want
+        for _ in range(30):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if discrete_contractive(self, mid, dt) else (lo, mid)
+        return lo
