@@ -65,7 +65,13 @@ PREPLACE_HEIGHTS = (0.07, 0.12, 0.18)  # m above the release pose, lowest feasib
 # m above the seated pose; the smallest collision-free one wins (a part gripped far from its
 # seated end is released higher, still engaged in the seat it drops into)
 RELEASE_OFFSETS = (0.003, 0.008, 0.014, 0.022, 0.032, 0.045, 0.06, 0.075, 0.09)
-SAFE_TCP_HEIGHTS = (0.26, 0.33, 0.40)  # m above the table for via-waypoint transits
+EDGE_RES = 0.02  # rad between collision checks along a joint-space edge
+ENDPOINT_RADIUS = 0.12  # rad around a transit endpoint where CLEAR_NEAR applies
+RRT_STEP = 0.2  # rad, RRT-Connect extension length
+RRT_BOX = 1.2  # rad sampling margin around the start/goal box
+RRT_ITERS = 1500
+SHORTCUT_ITERS = 80
+MAX_PLANS = 6  # ranked grasp+place plans kept per goal (first with a transit is executed)
 CART_STEP = 0.002  # m per Cartesian interpolation sample
 SURFACE_SAMPLES = 2500
 APPROACH_TILTS_DEG = (0.0, 30.0, 60.0, 90.0)
@@ -76,7 +82,7 @@ SLAB_STEP = 0.008  # m between pad positions along the part
 # the very tip of the pads, thick ones deeper
 PAD_CONTACT_FROM_TIP = (0.001, 0.0025, 0.005, 0.009, 0.015, 0.025, 0.04)
 FRICTION_CONE_DEG = 35.0  # pad friction 0.7 -> atan(0.7) = 35 deg
-MAX_PLAN_CANDIDATES = 400  # ranked grasp candidates examined per goal
+MAX_PLAN_CANDIDATES = 600  # ranked grasp candidates examined per goal
 SO2_STEP_DEG = 30.0
 MAX_ATTEMPTS = 3
 SETTLE_MAX = 40
@@ -417,8 +423,58 @@ def grasp_candidates(surface: PartSurface, T_base_part: np.ndarray, grip: Grippe
                     torque_arm = float(np.linalg.norm(np.cross(y, com - (x0 * x + yc * y + d_contact * a))))
                     score = tilt + 8.0 * torque_arm + 3.0 * abs(from_tip - 0.02)
                     out.append(Grasp(T_tcp_part, float(width), o_pre, o_c, score, tilt))
-    out.sort(key=lambda g: g.score)
-    return out
+    # interleave approach-tilt classes (each sorted by score) so a capped search still sees side
+    # and tilted grasps when top-down ones cannot reach the seat
+    buckets: dict[float, list[Grasp]] = {}
+    for g in out:
+        buckets.setdefault(round(g.approach_tilt, 3), []).append(g)
+    for b in buckets.values():
+        b.sort(key=lambda g: g.score)
+    merged = []
+    for i in range(max((len(b) for b in buckets.values()), default=0)):
+        for key in sorted(buckets):
+            if i < len(buckets[key]):
+                merged.append(buckets[key][i])
+    return merged
+
+
+def stable_rest_rotations(points: np.ndarray, com: np.ndarray) -> list[np.ndarray]:
+    """Rotations (body -> base) resting the part on each convex-hull face plane that holds the
+    projection of its centre of mass (a statically stable rest on a flat table), one per
+    distinct face normal, largest supporting area first."""
+    hull = trimesh.convex.convex_hull(points)
+    groups: dict[tuple, list[int]] = {}
+    for i, n in enumerate(hull.face_normals):
+        groups.setdefault(tuple(np.round(n, 2)), []).append(i)
+    rests = []
+    for key, faces in groups.items():
+        n = hull.face_normals[faces[0]]
+        tri = hull.triangles[faces]
+        c = com - n * float((com - tri[0, 0]) @ n)  # COM projected onto the face plane
+        inside = False
+        for a, b, d in tri:
+            v0, v1, v2 = d - a, b - a, c - a
+            d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
+            den = d00 * d11 - d01 * d01
+            if abs(den) < 1e-14:
+                continue
+            v = (d11 * d20 - d01 * d21) / den
+            w = (d00 * d21 - d01 * d20) / den
+            if v >= -1e-9 and w >= -1e-9 and v + w <= 1 + 1e-9:
+                inside = True
+                break
+        if not inside:
+            continue
+        # rotation taking the outward face normal n to -z (face down on the table)
+        z = -np.asarray(n)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(z[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        x = np.cross(ref, z)
+        x /= np.linalg.norm(x)
+        y = np.cross(z, x)
+        R = np.vstack([x, y, z])  # rows: body vectors mapped to base x, y, z
+        rests.append((float(hull.area_faces[faces].sum()), R))
+    rests.sort(key=lambda r: -r[0])
+    return [R for _, R in rests]
 
 
 # ---------------------------------------------------------------- symmetric seat targets
@@ -524,49 +580,89 @@ class Planner:
             path.append(q)
         return path
 
-    def joint(self, q0, q1, opening, held_part=None, T_tcp_part=None, clearance=CLEAR_TRANSIT):
-        q0, q1 = np.asarray(q0), np.asarray(q1)
-        n = max(2, int(math.ceil(np.abs(q1 - q0).max() / 0.02)) + 1)
-        path = [q0 + (q1 - q0) * s for s in np.linspace(0.0, 1.0, n)]
-        for q in path[1:]:
-            held = (held_part, ur_ik.fk_tcp(q) @ T_tcp_part) if held_part is not None else None
-            if not self.scene.free(q, opening, held, clearance):
-                return None
-        return path
+    def _free_q(self, q, opening, held_part, T_tcp_part, clearance) -> bool:
+        held = (held_part, ur_ik.fk_tcp(q) @ T_tcp_part) if held_part is not None else None
+        return self.scene.free(q, opening, held, clearance)
 
-    def transit(self, q0, q1, opening, held_part=None, T_tcp_part=None):
-        """Joint path q0 -> q1; when the direct path collides, go via raised copies of both
-        endpoints (straight up, across, straight down)."""
-        direct = self.joint(q0, q1, opening, held_part, T_tcp_part)
-        if direct is not None:
-            return direct
-        T0, T1 = ur_ik.fk_tcp(q0), ur_ik.fk_tcp(q1)
-        for h in SAFE_TCP_HEIGHTS:
-            z = TABLE_Z + h
-            if z < max(T0[2, 3], T1[2, 3]):
+    def edge_free(self, q0, q1, opening, held_part=None, T_tcp_part=None, near=()) -> bool:
+        """Every EDGE_RES sample of the joint segment keeps CLEAR_TRANSIT, or CLEAR_NEAR within
+        ENDPOINT_RADIUS of a transit endpoint in `near` (pregrasp/preplace poses sit close to
+        the table or seat by construction)."""
+        n = max(2, int(math.ceil(np.abs(q1 - q0).max() / EDGE_RES)) + 1)
+        for s in np.linspace(0.0, 1.0, n)[1:]:
+            q = q0 + (q1 - q0) * s
+            close = any(np.abs(q - e).max() < ENDPOINT_RADIUS for e in near)
+            if not self._free_q(q, opening, held_part, T_tcp_part, CLEAR_NEAR if close else CLEAR_TRANSIT):
+                return False
+        return True
+
+    def transit(self, q0, q1, opening, held_part=None, T_tcp_part=None, rng=None):
+        """Collision-free joint path q0 -> q1 by RRT-Connect (a straight connection is tried
+        first, as RRT-Connect's greedy connect does), shortened by random shortcutting.
+
+        The start may sit in contact with a part the gripper just left (clearance is relaxed
+        for the first edge only by checking from q0 exclusive); everything else keeps
+        CLEAR_TRANSIT."""
+        q0, q1 = np.asarray(q0, dtype=np.float64), np.asarray(q1, dtype=np.float64)
+        rng = rng or np.random.default_rng(0)
+        free_edge = lambda a, b: self.edge_free(a, b, opening, held_part, T_tcp_part, (q0, q1))  # noqa: E731
+        if free_edge(q0, q1):
+            return [q0, q1]
+        lo = np.minimum(q0, q1) - RRT_BOX
+        hi = np.maximum(q0, q1) + RRT_BOX
+        lo[0], hi[0] = max(lo[0], J1_RANGE[0]), min(hi[0], J1_RANGE[1])
+        lo[2], hi[2] = max(lo[2], J3_RANGE[0]), min(hi[2], J3_RANGE[1])
+        trees = [([q0], [-1]), ([q1], [-1])]
+
+        def extend(tree, target):
+            nodes, parents = tree
+            k = int(np.argmin([np.abs(n - target).max() for n in nodes]))
+            d = target - nodes[k]
+            step = np.abs(d).max()
+            q_new = target if step <= RRT_STEP else nodes[k] + d * (RRT_STEP / step)
+            if not free_edge(nodes[k], q_new):
+                return None
+            nodes.append(q_new)
+            parents.append(k)
+            return len(nodes) - 1
+
+        def trace(tree, i):
+            nodes, parents = tree
+            out = []
+            while i >= 0:
+                out.append(nodes[i])
+                i = parents[i]
+            return out
+
+        for it in range(RRT_ITERS):
+            a, b = trees[it % 2], trees[(it + 1) % 2]
+            q_rand = rng.uniform(lo, hi)
+            i_new = extend(a, q_rand)
+            if i_new is None:
                 continue
-            U0, U1 = T0.copy(), T1.copy()
-            U0[2, 3] = z
-            U1[2, 3] = z
-            up = self.cartesian(q0, U0, opening, held_part, T_tcp_part, 0.0)
-            if up is None:
-                continue
-            sols = self.ik(U1, up[-1])
-            for qu1 in sols[:2]:
-                across = self.joint(up[-1], qu1, opening, held_part, T_tcp_part)
-                if across is None:
-                    continue
-                down = self.cartesian(qu1, T1, opening, held_part, T_tcp_part, CLEAR_NEAR)
-                if down is None or np.abs(down[-1] - q1).max() > 1e-3:
-                    # the descent may land on another branch than q1: re-join in joint space
-                    if down is None:
-                        continue
-                    tail = self.joint(down[-1], q1, opening, held_part, T_tcp_part)
-                    if tail is None:
-                        continue
-                    down = down + tail[1:]
-                return up + across[1:] + down[1:]
+            target = a[0][i_new]
+            while True:  # greedy connect of the other tree
+                j = extend(b, target)
+                if j is None:
+                    break
+                if np.abs(b[0][j] - target).max() < 1e-9:
+                    pa, pb = trace(a, i_new), trace(b, j)
+                    path = pa[::-1] + pb[1:] if it % 2 == 0 else pb[::-1] + pa[1:]
+                    return self._shortcut(path, free_edge, rng)
         return None
+
+    @staticmethod
+    def _shortcut(path, free_edge, rng):
+        path = list(path)
+        for _ in range(SHORTCUT_ITERS):
+            if len(path) <= 2:
+                break
+            i, j = sorted(rng.choice(len(path), 2, replace=False))
+            if j - i < 2:
+                continue
+            if free_edge(path[i], path[j]):
+                path = path[: i + 1] + path[j:]
+        return path
 
 
 # ---------------------------------------------------------------- the teacher
@@ -611,30 +707,53 @@ class Teacher:
         return self._sym[mid]
 
     # ---- seat targets
-    def targets(self, goal, slot, nslots) -> list[np.ndarray]:
+    def targets(self, goal, slot, nslots, R_held=None) -> list[np.ndarray]:
+        """Seat targets modulo the part's mesh symmetry. Tray containment is pose-free, so a
+        tray goal (without a required pose) also accepts either end first and the part in the
+        orientation it is held in (R_held: no reorientation), resting just above the floor."""
         pos, quat = self.env.seated_pose(goal, slot, nslots)
         T = _T(_wxyz_to_mat(quat), np.asarray(pos) - W2B)
-        yaws = [0.0]
         seat = self.env.seats.get(goal.seat) if goal.seat else None
-        if seat is not None and seat.kind == "tray":
-            yaws = [0.0, math.pi]  # tray containment is pose-free: either end first
+        pose_free = seat is not None and seat.kind == "tray" and goal.pose != "standing"
         out = []
-        for yaw in yaws:
+        if pose_free and R_held is not None:
+            pts = self.surface(goal.part).points
+            for k in range(4):
+                R = _rot([0, 0, 1], k * math.pi / 2) @ R_held
+                z = seat.floor_z - BASE_Z - float((pts @ R.T)[:, 2].min()) + 0.002
+                out.append(_T(R, np.array([T[0, 3], T[1, 3], z])))
+        for yaw in ([0.0, math.pi] if pose_free else [0.0]):
             Ry = _rot([0, 0, 1], yaw)
             for S in self.sym(goal.part):
-                R = Ry @ T[:3, :3] @ S
-                out.append(_T(R, T[:3, 3]))
+                out.append(_T(Ry @ T[:3, :3] @ S, T[:3, 3]))
+        return out
+
+    def lay_down_targets(self, name, R_held=None) -> list[np.ndarray]:
+        """Stable resting poses of the part on the table (convex-hull stable poses, trimesh),
+        other than the one it is in now, at free spots around its current place. Used to
+        re-grasp a part whose current posture admits no seat plan."""
+        T_now = _part_T(self.env, name)
+        pts = self.surface(name).points
+        up_now = T_now[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+        out = []
+        for R in stable_rest_rotations(pts, self.surface(name).com):
+            if float(up_now @ (R.T @ np.array([0.0, 0.0, 1.0]))) > math.cos(math.radians(30)):
+                continue  # the posture the part is already in
+            for dx, dy in ((0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06)):
+                for k in range(4):
+                    Rk = _rot([0, 0, 1], k * math.pi / 2) @ R
+                    z = TABLE_Z - float((pts @ Rk.T)[:, 2].min()) + 0.002
+                    out.append(_T(Rk, np.array([T_now[0, 3] + dx, T_now[1, 3] + dy, z])))
         return out
 
     # ---- planning one goal
-    def plan_goal(self, goal, slot, nslots, q_now) -> GoalPlan:
+    def plan_goal(self, name, targets_fn, q_now) -> list[GoalPlan]:
         env, sc, pl = self.env, self.scene, self.planner
         sc.sync()
-        name = goal.part
         T_part = _part_T(env, name)
         cands = grasp_candidates(self.surface(name), T_part, self.grip)[:MAX_PLAN_CANDIDATES]
-        targets = self.targets(goal, slot, nslots)
-        best = None
+        targets = targets_fn(T_part[:3, :3])
+        plans: list[GoalPlan] = []
         tried = 0
         why: dict[str, int] = {}
 
@@ -654,7 +773,7 @@ class Teacher:
                 T_pre = T_grasp.copy()
                 T_pre[:3, 3] -= APPROACH_BACKOFF * T_grasp[:3, 2]
                 pre = pl.ik(T_pre, q_g)
-                if not pre or not sc.free(pre[0], g.preshape, None, CLEAR_TRANSIT):
+                if not pre or not sc.free(pre[0], g.preshape, None, CLEAR_NEAR):
                     reject("pregrasp")
                     continue
                 approach = pl.cartesian(pre[0], T_grasp, g.preshape, clearance=CLEAR_GRASP)
@@ -676,15 +795,14 @@ class Teacher:
                     continue
                 target_T, offset, q_rel, place_cost = place
                 cost = float(np.abs(approach[-1] - q_now).sum()) + place_cost + 2.0 * g.score
-                if best is None or cost < best.cost:
-                    best = GoalPlan(g, target_T, offset, pre[0], approach, cost)
+                plans.append(GoalPlan(g, target_T, offset, pre[0], approach, cost))
                 break
-            if best is not None and tried >= 6:
+            if len(plans) >= MAX_PLANS:
                 break
-        if best is None:
+        if not plans:
             raise PlanFailure(f"no feasible grasp+place ({len(cands)} grasp candidates, {tried} liftable, "
                               f"rejections {why})")
-        return best
+        return sorted(plans, key=lambda p: p.cost)
 
     def _place(self, g: Grasp, targets, q_lift, name):
         """Best (target, release offset, q_release, cost) for a grasp, or None."""
@@ -697,7 +815,7 @@ class Teacher:
                 T_tcp = T_rel_part @ np.linalg.inv(g.T_tcp_part)
                 sols = pl.ik(T_tcp, q_lift)
                 if not sols:
-                    break  # higher offsets do not change reachability much
+                    continue
                 # the held part may graze its seat (a shank in a bore or a washer's bore);
                 # the gripper keeps its clearance
                 free = [q for q in sols[:2] if sc.free(q, g.contact_opening, (name, T_rel_part), CLEAR_NEAR,
@@ -763,15 +881,18 @@ class Teacher:
         if up is not None:
             self.exec_path(rec, up, opening, FLANGE_SPEED_TRANSIT, "retreat")
 
-    def do_goal(self, rec, goal, slot, nslots) -> dict:
+    def do_goal(self, rec, name, targets_fn) -> dict:
+        """Pick `name` and release it at one of targets_fn(R_held) (part poses, base frame)."""
         env, pl = self.env, self.planner
-        name = goal.part
         q_now = _arm_q(env)
-        plan = self.plan_goal(goal, slot, nslots, q_now)
-        g = plan.grasp
-        to_pre = pl.transit(env.target.copy(), plan.q_pregrasp, max(g.preshape, rec.gcmd[-1]))
+        to_pre = None
+        for plan in self.plan_goal(name, targets_fn, q_now):
+            g = plan.grasp
+            to_pre = pl.transit(env.target.copy(), plan.q_pregrasp, max(g.preshape, rec.gcmd[-1]))
+            if to_pre is not None:
+                break
         if to_pre is None:
-            raise PlanFailure("no transit to pregrasp")
+            raise PlanFailure("no transit to any planned pregrasp")
         self.exec_path(rec, to_pre, max(g.preshape, rec.gcmd[-1]), FLANGE_SPEED_TRANSIT, "transit_empty")
         self.actuate(rec, g.preshape, "preshape")
         self.exec_path(rec, plan.approach, g.preshape, TCP_SPEED_SLOW * 2, "approach")
@@ -795,7 +916,7 @@ class Teacher:
         T_tcp = ur_ik.fk_tcp(_arm_q(env))
         T_tcp_part = np.linalg.inv(T_tcp) @ _part_T(env, name)
         g2 = Grasp(T_tcp_part, g.width, g.preshape, held_open, g.score, g.approach_tilt)
-        place = self._place(g2, [plan.target_T] + self.targets(goal, slot, nslots), env.target.copy(), name)
+        place = self._place(g2, [plan.target_T] + targets_fn(_part_T(env, name)[:3, :3]), env.target.copy(), name)
         if place is None:
             raise PlanFailure("no release pose for the measured grasp")
         T_t, h, q_rel, _ = place
@@ -803,6 +924,7 @@ class Teacher:
         T_rel[2, 3] += h
         T_tcp_rel = T_rel @ np.linalg.inv(T_tcp_part)
         descent = to_place = None
+        self.scene.sync()
         for h_pre in PREPLACE_HEIGHTS:
             T_tcp_pre = T_tcp_rel.copy()
             T_tcp_pre[2, 3] += h_pre
@@ -981,9 +1103,11 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
                      "part_id": env._parts[goal.part].part.part_id, "primitive": key,
                      "t_start": rec.t, "attempts": []}
             done = False
+            reoriented = False
+            seat_targets = lambda R, g=goal, sl=slot, ns=nslots: teacher.targets(g, sl, ns, R_held=R)  # noqa: E731
             for attempt in range(MAX_ATTEMPTS):
                 try:
-                    info = teacher.do_goal(rec, goal, slot, nslots)
+                    info = teacher.do_goal(rec, goal.part, seat_targets)
                     for _ in range(10):
                         rec.step(np.zeros(6), rec.gcmd[-1], "settle")
                     ok = bool(env._goal_ok(goal))
@@ -993,8 +1117,28 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
                         break
                 except (PlanFailure, ExecFailure) as exc:
                     entry["attempts"].append({"ok": False, "failure": f"{type(exc).__name__}: {exc}"})
-                    if rec.stopped or isinstance(exc, PlanFailure):
+                    if rec.stopped:
                         break
+                    if isinstance(exc, PlanFailure) and str(exc).startswith("no feasible grasp+place"):
+                        if reoriented:
+                            break
+                        # no seat plan from this posture: lay the part down in another stable
+                        # pose (a re-grasp), then plan the seat again from there
+                        reoriented = True
+                        t0, before = rec.t, _start_pose_name(env, goal.part)
+                        try:
+                            info = teacher.do_goal(rec, goal.part,
+                                                   lambda R, n=goal.part: teacher.lay_down_targets(n, R))
+                            for _ in range(10):
+                                rec.step(np.zeros(6), rec.gcmd[-1], "settle")
+                            primitives.append({"goal": {"part": goal.part, "seat": "", "on": "", "pose": "lay_down"},
+                                               "part_id": env._parts[goal.part].part.part_id,
+                                               "primitive": f"{env._parts[goal.part].part.shape}:{before}->table",
+                                               "t_start": t0, "t_end": rec.t, "ok": True,
+                                               "attempts": [{"ok": True, **info}]})
+                        except (PlanFailure, ExecFailure) as exc2:
+                            entry["attempts"].append({"ok": False, "failure": f"lay_down {type(exc2).__name__}: {exc2}"})
+                            break
             entry["t_end"] = rec.t
             entry["ok"] = done
             primitives.append(entry)
