@@ -1,0 +1,116 @@
+{
+  "task_id": "nc_g3_all_nuts_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage g (tray, several parts): the M30 and M36 nuts go into the tray; the M16 bolt and the M33 washer are decoys for the tray.",
+  "instructions": [
+    "Put all the nuts in the tray.",
+    "Move both nuts to the tray and leave the bolt and the washer on the table.",
+    "Place every nut in the tray; nothing else goes in.",
+    "Both nuts into the tray.",
+    "Please drop the two hex nuts into the tray.",
+    "Only the nuts go in the tray."
+  ],
+  "parts": [
+    {
+      "id": "mid_nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "large_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.49,
+          -0.25
+        ],
+        "jitter": [
+          0.02,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "mid_nut",
+      "seat": "tray"
+    },
+    {
+      "part": "large_nut",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "bolt",
+      "not_in": [
+        "tray"
+      ]
+    },
+    {
+      "part": "washer",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [],
+  "wire_id": "2"
+}

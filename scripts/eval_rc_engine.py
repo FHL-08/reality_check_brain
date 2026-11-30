@@ -38,7 +38,6 @@ def _resolve_pack_dir(cli_pack: str | None) -> Path:
     candidates.extend(
         [
             REPO_ROOT / "out" / "contestant_pack_latest" / "reality-check-practice",
-            REPO_ROOT.parent / "reality_check_learn" / "out" / "contestant_pack" / "reality-check-practice",
         ]
     )
     for cand in candidates:

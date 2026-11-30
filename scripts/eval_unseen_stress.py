@@ -19,9 +19,9 @@ from typing import Any
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-LEARN_SCRIPTS = REPO_ROOT.parent / "reality_check_learn" / "scripts"
+LEARN_SCRIPTS = REPO_ROOT / "evals"
 sys.path.insert(0, str(LEARN_SCRIPTS))
-import eval_generalization_suite as e  # noqa: E402
+import generalization_suite as e  # noqa: E402
 
 sys.path.insert(0, str(REPO_ROOT / "submission"))
 from rc_engine.tasks.tabletop import TableTask, TabletopEnv  # noqa: E402

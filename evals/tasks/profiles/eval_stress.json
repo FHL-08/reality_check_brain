@@ -1,0 +1,1632 @@
+{
+  "profile": "eval",
+  "notes": "Stress phrasings (metric sizes, synonyms, negation, decoy mentions) on the eval_likely.json scene. Copy over profiles/eval.json to score it; never fold it into the main number.",
+  "light": {
+    "azimuth_deg": 60,
+    "elevation_deg": [
+      40,
+      85
+    ],
+    "intensity": [
+      0.7,
+      1.3
+    ],
+    "kelvin": [
+      3800,
+      7500
+    ],
+    "ambient": [
+      0.8,
+      1.2
+    ]
+  },
+  "table_tint": 0.1,
+  "fixture_shade": 0.1,
+  "part_shade": 0.06,
+  "camera_jitter": {
+    "pos_m": 0.03,
+    "rot_deg": 3.0
+  },
+  "fixture_pose": {
+    "xy_m": 0.06,
+    "yaw_deg": 30
+  },
+  "clutter": {
+    "max": 3,
+    "touching": true
+  },
+  "sky_rotation": true,
+  "rooms": [
+    "workshop",
+    "office",
+    "industrial_bay",
+    "real_cell"
+  ],
+  "instructions": {
+    "hv_01_bolt_m16_tray": [
+      "Move the M16 screw into the tray.",
+      "Leave the M16 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "hv_02_bolt_m24_hole": [
+      "Fit the M24 screw into the M24 socket.",
+      "Insert the M24 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M24 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size."
+    ],
+    "hv_04_nut_m24_tray": [
+      "Move the M24 hex nut into the tray.",
+      "Leave the M24 nut inside the fixture tray.",
+      {
+        "text": "Set the M24 hex nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "hv_05_nut_m36_pocket": [
+      "Fit the M36 hex nut into the M36 hex socket.",
+      "Set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M36 hex nut nearest the robot base flat in the M36 pocket.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_06_nut_m24_pocket": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the robot base flat in the M24 pocket.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_07_washer_over_bore_m16": [
+      "Centre the M33 ring flat over the M16 opening.",
+      "Cover the M16 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M16 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the smallest hole, not in the tray.",
+      "Ignore the small nuts and lay the washer flat over the smallest hole."
+    ],
+    "hv_09_bolt_m30_stand_tray": [
+      "Stand the M30 screw head-down in the tray.",
+      "Leave the M30 bolt upright on its head inside the tray.",
+      {
+        "text": "Set the bolt nearest the robot base on its head in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Stand the bolt on its head in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and stand the bolt on its head in the tray."
+    ],
+    "hv_11_bolt_m24_thru_washer": [
+      "Centre the M33 ring flat over the M24 opening, then feed the M24 screw through the M33 ring into the M24 socket.",
+      "Cover the M24 hole with the M33 washer, then insert the M24 bolt into the M24 hole through the M33 washer.",
+      {
+        "text": "Lay the M33 washer flat over the M24 socket, then lower the bolt nearest the robot base through the M33 washer into the M24 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole, not in the tray.",
+      "Ignore the small nuts and lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole."
+    ],
+    "hv_14_washer_on_m24_bolt": [
+      "Lower the M33 ring over the upright shaft of the M24 screw.",
+      "Slip the M33 washer down onto the M24 bolt.",
+      {
+        "text": "Slide the M33 washer nearest the robot base over the M24 bolt.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Slide the washer down over the standing bolt, not in the tray.",
+      "Ignore the small nuts and slide the washer down over the standing bolt."
+    ],
+    "hv_16_bolt_m30_hole_2decoys": [
+      "Fit the M30 screw into the M30 socket.",
+      "Insert the M30 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M30 hole.",
+        "when": [
+          "nearest:largest_bolt:tray"
+        ]
+      },
+      "Insert the largest bolt into the hole that matches its size, not in the tray.",
+      "Leave the M16 bolt and the M24 bolt on the table and insert the largest bolt into the hole that matches its size."
+    ],
+    "hv_17_nut_m30_pocket_decoy": [
+      "Fit the M30 hex nut into the M30 hex socket.",
+      "Set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M30 hex nut nearest the tray flat in the M30 pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      "Seat the smaller nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M36 nut on the table and seat the smaller nut in the hex pocket that matches its size."
+    ],
+    "hv_18_nut_m24_pocket_2decoys": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the tray flat in the M24 pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      "Seat the smallest nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M30 nut and the M36 nut on the table and seat the smallest nut in the hex pocket that matches its size."
+    ],
+    "hv_19_washer_tray_with_decoys": [
+      "Move the M33 ring into the tray.",
+      "Leave the M33 washer inside the fixture tray.",
+      {
+        "text": "Set the M33 washer nearest the robot base down in the tray.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Put the washer in the tray, not in a hole or a hex pocket.",
+      "Leave the M16 bolt and the M24 nut on the table and put the washer in the tray."
+    ],
+    "hv_20_m24_bolt_nut_ordered": [
+      "Fit the M24 screw into the M24 socket, then fit the M24 hex nut into the M24 hex socket.",
+      "Insert the M24 bolt into the matching hole, then set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M24 hole, then seat the M24 hex nut flat in the M24 pocket.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket."
+    ],
+    "hv_21_nut_then_bolt_ordered": [
+      "Fit the M36 hex nut into the M36 hex socket, then fit the M30 screw into the M30 socket.",
+      "Set the M36 nut flat in the matching hex slot, then insert the M30 bolt into the matching hole.",
+      {
+        "text": "Seat the M36 hex nut flat in the M36 pocket, then lower the bolt nearest the tray into the M30 hole.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, then insert the larger bolt into its matching hole, not in the tray.",
+      "Leave the M16 bolt on the table and seat the nut in the hex pocket that matches its size, then insert the larger bolt into its matching hole."
+    ],
+    "hv_24_washer_bore_and_nut_ord": [
+      "Centre the M33 ring flat over the M24 opening, then fit the M30 hex nut into the M30 hex socket.",
+      "Cover the M24 hole with the M33 washer, then set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M24 socket, then seat the M30 hex nut flat in the M30 pocket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the mid-sized hole, then seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore everything else on the table and lay the washer flat over the mid-sized hole, then seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_25_stand_bolt_and_nut_ord": [
+      "Stand the M30 screw head-down in the tray, then fit the M36 hex nut into the M36 hex socket.",
+      "Leave the M30 bolt upright on its head inside the tray, then set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Set the bolt nearest the robot base on its head in the tray, then seat the M36 hex nut flat in the M36 pocket.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Stand the bolt on its head in the tray, then seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and stand the bolt on its head in the tray, then seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_26_washer_on_bolt_and_nut": [
+      "Lower the M33 ring over the upright shaft of the M30 screw and fit the M24 hex nut into the M24 hex socket.",
+      "Slip the M33 washer down onto the M30 bolt and set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Slide the M33 washer nearest the robot base over the M30 bolt and seat the M24 hex nut flat in the M24 pocket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Slide the washer down over the standing bolt and seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore everything else on the table and slide the washer down over the standing bolt and seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_27_tray_plus_pocket_variants#0": [
+      "Move the M24 screw into the tray and fit the M30 hex nut into the M30 hex socket.",
+      "Leave the M24 bolt inside the fixture tray and set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray and seat the M30 hex nut flat in the M30 pocket.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray and seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore everything else on the table and put the bolt in the tray and seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_27_tray_plus_pocket_variants#1": [
+      "Move the M33 ring into the tray and fit the M36 hex nut into the M36 hex socket.",
+      "Leave the M33 washer inside the fixture tray and set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Set the M33 washer nearest the robot base down in the tray and seat the M36 hex nut flat in the M36 pocket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Put the washer in the tray and seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore everything else on the table and put the washer in the tray and seat the nut in the hex pocket that matches its size."
+    ],
+    "hv_28_hole_or_pocket_variants#0": [
+      "Fit the M16 screw into the M16 socket.",
+      "Insert the M16 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M16 hole.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert the smaller bolt into the hole that matches its size, not in the tray.",
+      "Leave the M30 bolt on the table and insert the smaller bolt into the hole that matches its size."
+    ],
+    "hv_28_hole_or_pocket_variants#1": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the tray flat in the M24 pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      "Seat the smaller nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M36 nut on the table and seat the smaller nut in the hex pocket that matches its size."
+    ],
+    "hv_28_hole_or_pocket_variants#2": [
+      "Centre the M33 ring flat over the M24 opening.",
+      "Cover the M24 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M24 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the mid-sized hole, not in the tray.",
+      "Leave the M24 bolt on the table and lay the washer flat over the mid-sized hole."
+    ],
+    "a1_washer_over_hole": [
+      "Centre the M33 ring flat over the M30 opening.",
+      "Cover the M30 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M30 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the largest hole, not in the tray.",
+      "Ignore the small nuts and lay the washer flat over the largest hole."
+    ],
+    "a2_washer_then_bolt": [
+      "Centre the M33 ring flat over the M30 opening, then feed the M30 screw through the M33 ring into the M30 socket.",
+      "Cover the M30 hole with the M33 washer, then insert the M30 bolt into the M30 hole through the M33 washer.",
+      {
+        "text": "Lay the M33 washer flat over the M30 socket, then lower the bolt nearest the robot base through the M33 washer into the M30 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole, not in the tray.",
+      "Ignore the small nuts and lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole."
+    ],
+    "a3_washer_on_standing_bolt": [
+      "Lower the M33 ring over the upright shaft of the M30 screw.",
+      "Slip the M33 washer down onto the M30 bolt.",
+      {
+        "text": "Slide the M33 washer nearest the robot base over the M30 bolt.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Slide the washer down over the standing bolt, not in the tray.",
+      "Ignore the small nuts and slide the washer down over the standing bolt."
+    ],
+    "a4_bolt_standing_in_tray": [
+      "Stand the M24 screw head-down in the tray.",
+      "Leave the M24 bolt upright on its head inside the tray.",
+      {
+        "text": "Set the bolt nearest the robot base on its head in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Stand the bolt on its head in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and stand the bolt on its head in the tray."
+    ],
+    "b1_large_bolt_to_fixture": [
+      "Fit the M24 screw into the M24 socket.",
+      "Insert the M24 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M24 hole.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      "Insert the larger bolt into the hole that matches its size, not in the tray.",
+      "Leave the M16 bolt on the table and insert the larger bolt into the hole that matches its size."
+    ],
+    "b2_nut_size_to_pocket#0": [
+      "Fit the M36 hex nut into the M36 hex socket.",
+      "Set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M36 hex nut nearest the tray flat in the M36 pocket.",
+        "when": [
+          "nearest:big_nut:tray"
+        ]
+      },
+      "Seat the larger nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M24 nut on the table and seat the larger nut in the hex pocket that matches its size."
+    ],
+    "b2_nut_size_to_pocket#1": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the tray flat in the M24 pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      "Seat the smaller nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M36 nut on the table and seat the smaller nut in the hex pocket that matches its size."
+    ],
+    "b3_two_nuts_to_pockets": [
+      "Fit the M24 hex nut into the M24 hex socket and fit the M36 hex nut into the M36 hex socket.",
+      "Set the M24 nut flat in the matching hex slot and set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the tray flat in the M24 pocket and seat the M36 hex nut flat in the M36 pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      "Seat each nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat each nut in the hex pocket that matches its size."
+    ],
+    "b4_mixed_pocket_and_tray": [
+      "Fit the M36 hex nut into the M36 hex socket and move the M24 screw into the tray.",
+      "Set the M36 nut flat in the matching hex slot and leave the M24 bolt inside the fixture tray.",
+      {
+        "text": "Seat the M36 hex nut flat in the M36 pocket and set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size and put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size and put the bolt in the tray."
+    ],
+    "c1_ordered_spatial": [
+      "Fit the M16 screw into the M16 socket, then fit the M30 hex nut into the M30 hex socket.",
+      "Insert the M16 bolt into the matching hole, then set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Lower the bolt nearest the tray into the M16 hole, then seat the M30 hex nut flat in the M30 pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert the smaller bolt into the hole that matches its size, then seat the nut in its matching hex pocket, not in the tray.",
+      "Leave the M24 bolt on the table and insert the smaller bolt into the hole that matches its size, then seat the nut in its matching hex pocket."
+    ],
+    "c2_two_bolts_to_holes": [
+      "Fit the M16 screw into the M16 socket and fit the M24 screw into the M24 socket.",
+      "Insert the M16 bolt into the matching hole and insert the M24 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M16 hole and lower the M24 bolt into the M24 hole.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert each bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert each bolt into the hole that matches its size."
+    ],
+    "c3_hard_pose_m30_bolt": [
+      "Fit the M30 screw into the M30 socket.",
+      "Insert the M30 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M30 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size."
+    ],
+    "c4_on_edge_nut_m36": [
+      "Fit the M36 hex nut into the M36 hex socket.",
+      "Set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M36 hex nut nearest the tray flat in the M36 pocket.",
+        "when": [
+          "nearest:big_nut:tray"
+        ]
+      },
+      "Put the larger nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M24 nut on the table and put the larger nut in the hex pocket that matches its size."
+    ],
+    "bolt_to_tray#0": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small nuts and put the bolt in the tray."
+    ],
+    "bolt_to_tray#1": [
+      "Move the M33 ring into the tray.",
+      "Leave the M33 washer inside the fixture tray.",
+      {
+        "text": "Set the M33 washer nearest the robot base down in the tray.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Put the washer in the tray, not in a hole or a hex pocket.",
+      "Ignore the small nuts and put the washer in the tray."
+    ],
+    "bolt_and_nut_to_fixture": [
+      "Fit the M16 screw into the M16 socket and fit the M30 hex nut into the M30 hex socket.",
+      "Insert the M16 bolt into the matching hole and set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Lower the bolt nearest the tray into the M16 hole and seat the M30 hex nut flat in the M30 pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert the smaller bolt into the hole that matches its size and seat the nut in its matching hex pocket, not in the tray.",
+      "Leave the M24 bolt on the table and insert the smaller bolt into the hole that matches its size and seat the nut in its matching hex pocket."
+    ],
+    "gp_01_bolt_nut_tray": [
+      "Move the M24 screw and the M36 hex nut into the fixture tray.",
+      "Leave both the bolt and the hex nut inside the tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray, along with the nut.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt and the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt and the nut in the tray."
+    ],
+    "gp_02_washer_bolt_tray": [
+      "Move the M33 ring and the M30 screw into the fixture tray.",
+      "Leave both the washer and the bolt inside the tray.",
+      {
+        "text": "Set the washer nearest the robot base down in the tray, then the bolt.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Put the washer and the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small nuts and put the washer and the bolt in the tray."
+    ],
+    "gp_03_mid_bolt_hole_2decoys": [
+      "Fit the M24 screw into the M24 socket.",
+      "Insert the mid-length bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M24 hole.",
+        "when": [
+          "nearest:mid_bolt:tray"
+        ]
+      },
+      "Insert the mid-sized bolt into the hole that matches its size, not in the tray.",
+      "Leave the M16 bolt and the M30 bolt on the table and insert the mid-sized bolt into the hole that matches its size."
+    ],
+    "gp_04_mid_nut_pocket_2decoys": [
+      "Fit the M30 hex nut into the M30 hex socket.",
+      "Set the mid-sized nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M30 hex nut nearest the tray flat in the M30 pocket.",
+        "when": [
+          "nearest:mid_nut:tray"
+        ]
+      },
+      "Seat the mid-sized nut in the hex pocket that matches its size, not in the tray.",
+      "Leave the M24 nut and the M36 nut on the table and seat the mid-sized nut in the hex pocket that matches its size."
+    ],
+    "gp_05_four_part_2goals_2decoys": [
+      "Fit the M16 screw into the M16 socket and the M36 hex nut into the M36 hex socket.",
+      "Insert the short bolt into the matching hole and set the big hex nut flat in the matching slot.",
+      {
+        "text": "Lower the bolt nearest the tray into the M16 hole and seat the M36 nut in the M36 pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert the smaller bolt into the hole that matches its size and seat the larger nut in its matching hex pocket, not in the tray.",
+      "Leave the M24 bolt and the M24 nut on the table and insert the smaller bolt into the hole that matches its size and seat the larger nut in its matching hex pocket."
+    ],
+    "gp_06_nut_pocket_3variants#0": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the nut flat in the matching hex slot.",
+      "Seat the hex nut in the smallest pocket.",
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "gp_06_nut_pocket_3variants#1": [
+      "Fit the M30 hex nut into the M30 hex socket.",
+      "Set the nut flat in the matching hex slot.",
+      "Seat the hex nut in the middle pocket.",
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "gp_06_nut_pocket_3variants#2": [
+      "Fit the M36 hex nut into the M36 hex socket.",
+      "Set the nut flat in the matching hex slot.",
+      "Seat the hex nut in the largest pocket.",
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "gp_07_m30_bolt_then_m36_nut_ord": [
+      "Fit the M30 screw into the M30 socket first, then the M36 hex nut into the M36 hex socket.",
+      "Insert the bolt into the matching hole before you set the hex nut flat in its slot.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M30 hole, then seat the M36 nut in the M36 pocket.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket."
+    ],
+    "gp_08_nuts_tray_bolt_decoy": [
+      "Move the M24 and M36 hex nuts into the fixture tray and keep the screw out of it.",
+      "Leave both hex nuts inside the tray; the bolt does not go in.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray, then the other nut.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      "Put both nuts in the tray, not in a hole or a hex pocket.",
+      "Leave the M16 bolt on the table and put both nuts in the tray."
+    ],
+    "gp_09_m24_bolt_leaning_swap": [
+      "Fit the M24 screw into the M24 socket.",
+      "Insert the shorter bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the tray into the M24 hole.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      "Insert the smaller bolt into the hole that matches its size, not in the tray.",
+      "Leave the M30 bolt on the table and insert the smaller bolt into the hole that matches its size."
+    ],
+    "gp_10_nut_m24_tray_m36_pocket": [
+      "Move the M24 hex nut into the fixture tray and fit the M36 hex nut into the M36 hex socket.",
+      "Leave the small hex nut inside the tray and set the big one flat in the matching slot.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray and seat the M36 nut in the M36 pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      "Put the smaller nut in the tray and seat the larger nut in its matching hex pocket, not in the tray.",
+      "Ignore the small washers and put the smaller nut in the tray and seat the larger nut in its matching hex pocket."
+    ],
+    "jm_01_small_washer_small_hole": [
+      "Centre the smaller washer over the smallest hole.",
+      "Cover the smallest hole with the smaller washer.",
+      "Lay the smaller washer flat on top of the smallest hole.",
+      "Move the smaller washer onto the smallest hole and lay it flat."
+    ],
+    "jm_02_small_washer_then_bolt": [
+      "Cover the smallest hole with the washer, then insert the bolt through it.",
+      "Place the washer on the smallest hole first, then put the bolt down through it.",
+      "Lay the washer over the smallest hole and insert the bolt through it, in that order.",
+      "Put the washer over the smallest hole before you insert the bolt through it."
+    ],
+    "jm_03_small_washer_on_bolt": [
+      "Fit the washer over the upright bolt.",
+      "Thread the washer onto the standing bolt.",
+      "Lower the washer around the upright bolt until it rests on the head.",
+      "Put the washer over the bolt that stands upright."
+    ],
+    "jm_04_smallest_nut_to_tray": [
+      "Pick up the smallest nut and set it in the tray.",
+      "Carry the smallest nut over to the tray.",
+      "Set the smallest nut down in the tray.",
+      "Take the smallest nut and put it in the tray."
+    ],
+    "jm_05_two_washers_over_holes": [
+      "Cover the smallest hole with the smaller washer and the largest hole with the larger washer.",
+      "Lay each washer flat: the smaller over the smallest hole, the larger over the largest hole.",
+      "Centre the larger washer over the largest hole and the smaller washer over the smallest hole.",
+      "Put the larger washer over the largest hole, then the smaller washer over the smallest hole."
+    ],
+    "jm_06_washer_hole_bolt_other": [
+      "Cover the largest hole with the washer and insert the bolt into the smallest hole.",
+      "Insert the bolt in the hole that fits it and lay the washer over the largest hole.",
+      "Lay the washer flat over the largest hole, and put the bolt in its own hole.",
+      "Put the bolt into the smallest hole and the washer on top of the largest hole."
+    ],
+    "jm_07_short_bolt_stand_tray": [
+      "Stand the short bolt head down in the tray.",
+      "Put the shorter bolt upright in the tray.",
+      "Place the smaller bolt in the tray, standing up on its head.",
+      "Set the shorter bolt on its head in the tray."
+    ],
+    "jm_08_small_nut_washer_tray": [
+      "Carry the nut and the washer over to the tray.",
+      "Pick up the washer and the nut and set them in the tray.",
+      "Put both parts, the nut and the washer, in the tray.",
+      "Take the washer and the nut to the tray."
+    ],
+    "sk_a_bolt_m16_lying": [
+      "Move the M16 screw into the tray.",
+      "Leave the M16 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m16_standing": [
+      "Move the M16 screw into the tray.",
+      "Leave the M16 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m16_leaning": [
+      "Move the M16 screw into the tray.",
+      "Leave the M16 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m24_lying": [
+      "Move the M24 screw into the tray.",
+      "Leave the M24 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m24_standing": [
+      "Move the M24 screw into the tray.",
+      "Leave the M24 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m24_leaning": [
+      "Move the M24 screw into the tray.",
+      "Leave the M24 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m30_lying": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m30_standing": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_bolt_m30_leaning": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_a_nut_m24_lying": [
+      "Move the M24 hex nut into the tray.",
+      "Leave the M24 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_nut_m24_on_edge": [
+      "Move the M24 hex nut into the tray.",
+      "Leave the M24 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_nut_m30_lying": [
+      "Move the M30 hex nut into the tray.",
+      "Leave the M30 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_nut_m30_on_edge": [
+      "Move the M30 hex nut into the tray.",
+      "Leave the M30 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_nut_m36_lying": [
+      "Move the M36 hex nut into the tray.",
+      "Leave the M36 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_nut_m36_on_edge": [
+      "Move the M36 hex nut into the tray.",
+      "Leave the M36 nut inside the fixture tray.",
+      {
+        "text": "Set the nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray."
+    ],
+    "sk_a_washer_lying": [
+      "Move the M33 ring into the tray.",
+      "Leave the M33 washer inside the fixture tray.",
+      {
+        "text": "Set the washer nearest the robot base down in the tray.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Put the washer in the tray, not in a hole or a hex pocket.",
+      "Ignore the small nuts and put the washer in the tray."
+    ],
+    "sk_b_bolt_m16_hole": [
+      "Fit the M16 screw into the M16 socket.",
+      "Insert the M16 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M16 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size."
+    ],
+    "sk_b_bolt_m24_hole": [
+      "Fit the M24 screw into the M24 socket.",
+      "Insert the M24 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M24 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size."
+    ],
+    "sk_b_bolt_m30_hole": [
+      "Fit the M30 screw into the M30 socket.",
+      "Insert the M30 bolt into the matching hole.",
+      {
+        "text": "Lower the bolt nearest the robot base into the M30 hole.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Insert the bolt into the hole that matches its size, not in the tray.",
+      "Ignore the small washers and insert the bolt into the hole that matches its size."
+    ],
+    "sk_b_nut_m24_pocket": [
+      "Fit the M24 hex nut into the M24 hex socket.",
+      "Set the M24 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M24 hex nut nearest the robot base flat in the M24 pocket.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "sk_b_nut_m30_pocket": [
+      "Fit the M30 hex nut into the M30 hex socket.",
+      "Set the M30 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M30 hex nut nearest the robot base flat in the M30 pocket.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "sk_b_nut_m36_pocket": [
+      "Fit the M36 hex nut into the M36 hex socket.",
+      "Set the M36 nut flat in the matching hex slot.",
+      {
+        "text": "Seat the M36 hex nut nearest the robot base flat in the M36 pocket.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Seat the nut in the hex pocket that matches its size, not in the tray.",
+      "Ignore the small washers and seat the nut in the hex pocket that matches its size."
+    ],
+    "sk_b_washer_bore_m16": [
+      "Centre the M33 ring flat over the M16 opening.",
+      "Cover the M16 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M16 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the smallest hole, not in the tray.",
+      "Ignore the small nuts and lay the washer flat over the smallest hole."
+    ],
+    "sk_b_washer_bore_m24": [
+      "Centre the M33 ring flat over the M24 opening.",
+      "Cover the M24 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M24 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the second-largest hole, not in the tray.",
+      "Ignore the small nuts and lay the washer flat over the second-largest hole."
+    ],
+    "sk_b_washer_bore_m30": [
+      "Centre the M33 ring flat over the M30 opening.",
+      "Cover the M30 hole with the M33 washer.",
+      {
+        "text": "Lay the M33 washer nearest the robot base flat over the M30 socket.",
+        "when": [
+          "nearest:washer:robot"
+        ]
+      },
+      "Lay the washer flat over the largest hole, not in the tray.",
+      "Ignore the small nuts and lay the washer flat over the largest hole."
+    ],
+    "sk_c_bolt_m30_far": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_c_bolt_m30_near": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_c_bolt_m30_right": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_c_bolt_m30_left": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray."
+    ],
+    "sk_d_larger_bolt": [
+      "Move the M30 screw into the tray.",
+      "Leave the M30 bolt inside the fixture tray.",
+      {
+        "text": "Set the larger bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:large_bolt:robot"
+        ]
+      },
+      "Put the larger bolt in the tray, not in a hole or a hex pocket.",
+      "Leave the M24 bolt on the table and put the larger bolt in the tray."
+    ],
+    "sk_d_smaller_bolt": [
+      "Move the M16 screw into the tray.",
+      "Leave the M16 bolt inside the fixture tray.",
+      {
+        "text": "Set the smaller bolt nearest the robot base down in the tray.",
+        "when": [
+          "nearest:small_bolt:robot"
+        ]
+      },
+      "Put the smaller bolt in the tray, not in a hole or a hex pocket.",
+      "Leave the M24 bolt on the table and put the smaller bolt in the tray."
+    ],
+    "sk_d_larger_nut": [
+      "Move the M36 hex nut into the tray.",
+      "Leave the M36 nut inside the fixture tray.",
+      {
+        "text": "Set the larger nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:large_nut:robot"
+        ]
+      },
+      "Put the larger nut in the tray, not in a hole or a hex pocket.",
+      "Leave the M30 nut on the table and put the larger nut in the tray."
+    ],
+    "sk_d_smaller_nut": [
+      "Move the M24 hex nut into the tray.",
+      "Leave the M24 nut inside the fixture tray.",
+      {
+        "text": "Set the smaller nut nearest the robot base down in the tray.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      "Put the smaller nut in the tray, not in a hole or a hex pocket.",
+      "Leave the M30 nut on the table and put the smaller nut in the tray."
+    ],
+    "sk_e_bolt_then_nut": [
+      "Move the M24 screw into the tray first, then the M30 hex nut.",
+      "Put the bolt in the fixture tray before the nut.",
+      {
+        "text": "Set the bolt nearest the robot base in the tray first, then the nut.",
+        "when": [
+          "nearest:bolt:robot"
+        ]
+      },
+      "Put the bolt in the tray first, then the nut, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the bolt in the tray first, then the nut."
+    ],
+    "sk_e_nut_then_bolt": [
+      "Move the M36 hex nut into the tray first, then the M16 screw.",
+      "Put the nut in the fixture tray before the bolt.",
+      {
+        "text": "Set the nut nearest the robot base in the tray first, then the bolt.",
+        "when": [
+          "nearest:nut:robot"
+        ]
+      },
+      "Put the nut in the tray first, then the bolt, not in a hole or a hex pocket.",
+      "Ignore the small washers and put the nut in the tray first, then the bolt."
+    ]
+  },
+  "clutter_parts": {
+    "gp_03_mid_bolt_hole_2decoys": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "gp_09_m24_bolt_leaning_swap": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "hv_01_bolt_m16_tray": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "hv_02_bolt_m24_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "hv_09_bolt_m30_stand_tray": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "hv_16_bolt_m30_hole_2decoys": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "hv_25_stand_bolt_and_nut_ord": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "a4_bolt_standing_in_tray": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "b1_large_bolt_to_fixture": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      }
+    ],
+    "c2_two_bolts_to_holes": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      }
+    ],
+    "c3_hard_pose_m30_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m16_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m16_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m16_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m24_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m24_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m30_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m30_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m36_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m36_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_washer_lying": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_bolt_m16_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_bolt_m24_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_bolt_m30_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m24_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m30_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m36_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_washer_bore_m16": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_washer_bore_m24": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_washer_bore_m30": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_c_bolt_m30_far": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_near": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_right": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_left": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_larger_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_smaller_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_larger_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_smaller_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_e_bolt_then_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_e_nut_then_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ]
+  }
+}

@@ -1,0 +1,109 @@
+{
+ "task_id": "w_59_near_tray_washer_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (nearest_tray): an M20 and an M33 washer, one clearly nearer the tray; the M20 flat over the 20 mm hole, named by its position on most seeds. The M33 over the 35 mm hole is the decoy line the engine misses (success_strict).",
+ "instructions": [
+  "Lay the smaller washer flat over the smallest hole.",
+  {
+   "text": "Place the washer nearer the tray over the smallest hole.",
+   "when": [
+    "nearest:small_washer:tray"
+   ]
+  },
+  {
+   "text": "Centre the washer farther from the tray over the smallest hole.",
+   "when": [
+    "nearest:large_washer:tray"
+   ]
+  },
+  {
+   "text": "Set the washer closest to the tray down flat over the smallest hole.",
+   "when": [
+    "nearest:small_washer:tray"
+   ]
+  },
+  {
+   "text": "Put the washer farthest from the tray over the smallest hole.",
+   "when": [
+    "nearest:large_washer:tray"
+   ]
+  },
+  {
+   "text": "Move the washer nearest the tray onto the smallest hole.",
+   "when": [
+    "nearest:small_washer:tray"
+   ]
+  },
+  {
+   "text": "Lay the washer furthest from the tray flat over the smallest hole.",
+   "when": [
+    "nearest:large_washer:tray"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "small_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "large_washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "small_washer",
+   "seat": "bore_m16"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "large_washer",
+   "not_in": [
+    "bore_m30",
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

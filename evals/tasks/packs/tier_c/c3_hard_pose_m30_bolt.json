@@ -1,0 +1,60 @@
+{
+  "task_id": "c3_hard_pose_m30_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "3",
+  "instructions": [
+    "Insert the bolt into the hole that matches its size.",
+    "Put the bolt in its matching hole.",
+    "Seat the bolt in the hole that fits it.",
+    "Place the bolt in the hole that matches its size.",
+    "Pick up the bolt and insert it into its matching hole.",
+    "Insert the bolt into the largest hole."
+  ],
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "description": "Predicted C3. The P1 bolt (ISO 4017 M30x100, about 65 g) in the P1 poses: on its side (half), leaning on its head against the fixture's -y face (a quarter) or standing on its head (a quarter), head in any direction. Insert it into the 35 mm hole.",
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180,
+        "pose": {
+          "lying": 2,
+          "leaning": 1,
+          "standing": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "bore_m30"
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: P1's start poses with P2's goal kind. Shank 30 in the 35 mm hole (2.5 mm radial play), 100 mm shank in the 105 mm deep hole; the 46 mm head (53.1 mm across corners) is wider than the 51 mm chamfer mouth, so it rests on the top face and the tip stops 5 mm above the 10 mm floor. A standing or leaning bolt is head down and must be laid flat and grasped again; with yaw jitter 180 a lying bolt's head can point any way, including toward +y, which needs the policy's yaw unwind before the 90 degree pitch. Grasp: 30 mm shank, 53 mm head (140 mm stroke). Clutter is nuts (as P1); a nut in the hole is a decoy violation."
+}

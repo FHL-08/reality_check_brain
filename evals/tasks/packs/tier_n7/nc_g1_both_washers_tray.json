@@ -1,0 +1,99 @@
+{
+  "task_id": "nc_g1_both_washers_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage g (tray, several parts): the M33 and M20 washers go into the tray; the M24 bolt is a decoy for the tray.",
+  "instructions": [
+    "Put both washers in the tray.",
+    "Move the two washers to the tray and leave the bolt on the table.",
+    "Place every washer in the tray.",
+    "Both washers into the tray.",
+    "Please drop both rings into the tray, the big one and the small one.",
+    "Clear the washers off the table into the tray; the bolt stays."
+  ],
+  "parts": [
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_washer",
+      "seat": "tray"
+    },
+    {
+      "part": "small_washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "4"
+}

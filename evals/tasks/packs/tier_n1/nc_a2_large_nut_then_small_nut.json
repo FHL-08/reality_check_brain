@@ -1,0 +1,83 @@
+{
+  "task_id": "nc_a2_large_nut_then_small_nut",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage a (ordered): M36 and M24 nuts; the larger goes into hex_m36 first, then the smaller into hex_m24.",
+  "instructions": [
+    "Seat the larger nut in its matching hex pocket first, then seat the smaller nut in its matching hex pocket.",
+    "Big nut into its hex recess, then the small nut into its hex recess.",
+    "First the larger hex nut goes flat into the pocket of its size; after that, the smaller hex nut goes into the pocket of its size.",
+    "1. Place the bigger nut in its own hex pocket. 2. Place the smaller nut in its own hex pocket.",
+    "Please put the larger nut in its hex pocket, and only then put the smaller nut in its hex pocket."
+  ],
+  "parts": [
+    {
+      "id": "large_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "small_nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_nut",
+      "seat": "hex_m36"
+    },
+    {
+      "part": "small_nut",
+      "seat": "hex_m24"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": true,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    },
+    {
+      "part": "washer_m33"
+    }
+  ],
+  "wire_id": "2"
+}

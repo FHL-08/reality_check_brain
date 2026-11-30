@@ -1,0 +1,90 @@
+{
+  "task_id": "nc_g4_nut_and_washer_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage g (tray, several parts): the M24 nut and the M33 washer go into the tray; the M30 bolt is a decoy for the tray.",
+  "instructions": [
+    "Put the nut and the washer in the tray.",
+    "Move everything except the bolt to the tray.",
+    "Place the washer and the nut in the tray and leave the bolt on the table.",
+    "Nut and washer into the tray.",
+    "Please drop the hex nut and the ring into the tray.",
+    "The bolt stays on the table; the other two parts go in the tray."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "tray"
+    },
+    {
+      "part": "washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [],
+  "wire_id": "3"
+}

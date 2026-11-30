@@ -1,0 +1,55 @@
+{
+ "task_id": "x1_02_tray_washer_reworded",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Stress (x1, wording): the public tray task's washer scene; the instruction is phrased unlike the public pool.",
+ "instructions": [
+  "The washer belongs in the tray.",
+  "Get the washer off the table and into the tray.",
+  "The tray is where the washer should end up.",
+  "Take the washer over to the tray and leave it there.",
+  "Could you move the washer into the tray, please.",
+  "Tray: the washer goes in it."
+ ],
+ "parts": [
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "tray"
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m16"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m24"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema."
+}

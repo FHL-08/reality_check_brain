@@ -1,0 +1,109 @@
+{
+ "task_id": "w_62_near_robot_bolt_stand",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (nearest_robot): an M24x70 and an M30x100 bolt, one clearly nearer the robot; the M24 standing on its head in the tray, named by its position on most seeds.",
+ "instructions": [
+  "Stand the smaller bolt upright on its head in the tray.",
+  {
+   "text": "Put the bolt nearer the robot in the tray, standing on its head.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Place the bolt farther from the robot in the tray head down, shank up.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Set the bolt closest to the robot upright in the tray on its head.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Move the bolt farthest from the robot to the tray and stand it on its head.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Stand the bolt nearest the robot on its head inside the tray.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Stand the bolt furthest from the robot upright on its head in the tray.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "small_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "large_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "small_bolt",
+   "seat": "tray",
+   "pose": "standing"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "large_bolt",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

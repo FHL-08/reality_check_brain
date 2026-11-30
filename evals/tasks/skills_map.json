@@ -1,0 +1,195 @@
+{
+  "skills": {
+    "A": "pick_carry",
+    "B": "seat",
+    "C": "reach_extremes",
+    "D": "select_size",
+    "E": "order"
+  },
+  "tasks": {
+    "sk_a_bolt_m16_lying": {
+      "skill": "A",
+      "part": "bolt_m16x50",
+      "start": "lying"
+    },
+    "sk_a_bolt_m16_standing": {
+      "skill": "A",
+      "part": "bolt_m16x50",
+      "start": "standing"
+    },
+    "sk_a_bolt_m16_leaning": {
+      "skill": "A",
+      "part": "bolt_m16x50",
+      "start": "leaning"
+    },
+    "sk_a_bolt_m24_lying": {
+      "skill": "A",
+      "part": "bolt_m24x70",
+      "start": "lying"
+    },
+    "sk_a_bolt_m24_standing": {
+      "skill": "A",
+      "part": "bolt_m24x70",
+      "start": "standing"
+    },
+    "sk_a_bolt_m24_leaning": {
+      "skill": "A",
+      "part": "bolt_m24x70",
+      "start": "leaning"
+    },
+    "sk_a_bolt_m30_lying": {
+      "skill": "A",
+      "part": "bolt_m30x100",
+      "start": "lying"
+    },
+    "sk_a_bolt_m30_standing": {
+      "skill": "A",
+      "part": "bolt_m30x100",
+      "start": "standing"
+    },
+    "sk_a_bolt_m30_leaning": {
+      "skill": "A",
+      "part": "bolt_m30x100",
+      "start": "leaning"
+    },
+    "sk_a_nut_m24_lying": {
+      "skill": "A",
+      "part": "nut_m24",
+      "start": "lying"
+    },
+    "sk_a_nut_m24_on_edge": {
+      "skill": "A",
+      "part": "nut_m24",
+      "start": "on_edge"
+    },
+    "sk_a_nut_m30_lying": {
+      "skill": "A",
+      "part": "nut_m30",
+      "start": "lying"
+    },
+    "sk_a_nut_m30_on_edge": {
+      "skill": "A",
+      "part": "nut_m30",
+      "start": "on_edge"
+    },
+    "sk_a_nut_m36_lying": {
+      "skill": "A",
+      "part": "nut_m36",
+      "start": "lying"
+    },
+    "sk_a_nut_m36_on_edge": {
+      "skill": "A",
+      "part": "nut_m36",
+      "start": "on_edge"
+    },
+    "sk_a_washer_lying": {
+      "skill": "A",
+      "part": "washer_m33",
+      "start": "lying"
+    },
+    "sk_b_bolt_m16_hole": {
+      "skill": "B",
+      "part": "bolt_m16x50",
+      "start": "lying",
+      "seat": "bore_m16"
+    },
+    "sk_b_bolt_m24_hole": {
+      "skill": "B",
+      "part": "bolt_m24x70",
+      "start": "lying",
+      "seat": "bore_m24"
+    },
+    "sk_b_bolt_m30_hole": {
+      "skill": "B",
+      "part": "bolt_m30x100",
+      "start": "lying",
+      "seat": "bore_m30"
+    },
+    "sk_b_nut_m24_pocket": {
+      "skill": "B",
+      "part": "nut_m24",
+      "start": "lying",
+      "seat": "hex_m24"
+    },
+    "sk_b_nut_m30_pocket": {
+      "skill": "B",
+      "part": "nut_m30",
+      "start": "lying",
+      "seat": "hex_m30"
+    },
+    "sk_b_nut_m36_pocket": {
+      "skill": "B",
+      "part": "nut_m36",
+      "start": "lying",
+      "seat": "hex_m36"
+    },
+    "sk_b_washer_bore_m16": {
+      "skill": "B",
+      "part": "washer_m33",
+      "start": "lying",
+      "seat": "bore_m16"
+    },
+    "sk_b_washer_bore_m24": {
+      "skill": "B",
+      "part": "washer_m33",
+      "start": "lying",
+      "seat": "bore_m24"
+    },
+    "sk_b_washer_bore_m30": {
+      "skill": "B",
+      "part": "washer_m33",
+      "start": "lying",
+      "seat": "bore_m30"
+    },
+    "sk_c_bolt_m30_far": {
+      "skill": "C",
+      "part": "bolt_m30x100",
+      "start": "lying@far"
+    },
+    "sk_c_bolt_m30_near": {
+      "skill": "C",
+      "part": "bolt_m30x100",
+      "start": "lying@near"
+    },
+    "sk_c_bolt_m30_right": {
+      "skill": "C",
+      "part": "bolt_m30x100",
+      "start": "lying@right"
+    },
+    "sk_c_bolt_m30_left": {
+      "skill": "C",
+      "part": "bolt_m30x100",
+      "start": "lying@left"
+    },
+    "sk_d_larger_bolt": {
+      "skill": "D",
+      "part": "bolt_m30x100",
+      "start": "lying"
+    },
+    "sk_d_smaller_bolt": {
+      "skill": "D",
+      "part": "bolt_m16x50",
+      "start": "lying"
+    },
+    "sk_d_larger_nut": {
+      "skill": "D",
+      "part": "nut_m36",
+      "start": "lying"
+    },
+    "sk_d_smaller_nut": {
+      "skill": "D",
+      "part": "nut_m24",
+      "start": "lying"
+    },
+    "sk_e_bolt_then_nut": {
+      "skill": "E",
+      "part": "bolt_m24x70>nut_m30",
+      "start": "lying"
+    },
+    "sk_e_nut_then_bolt": {
+      "skill": "E",
+      "part": "nut_m36>bolt_m16x50",
+      "start": "lying"
+    }
+  }
+}

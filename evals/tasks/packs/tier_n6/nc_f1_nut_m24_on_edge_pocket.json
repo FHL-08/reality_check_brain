@@ -1,0 +1,56 @@
+{
+  "task_id": "nc_f1_nut_m24_on_edge_pocket",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage f (start pose): the M24 nut always starts on its edge and goes flat into hex_m24.",
+  "instructions": [
+    "Seat the nut in the hex pocket that matches its size.",
+    "The nut is standing on its edge: lay it flat in its matching hex pocket.",
+    "Put the hex nut flat in its own hex recess.",
+    "Nut into its hex pocket, lying flat.",
+    "Please fit the nut into the pocket of its size."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "on_edge"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "hex_m24"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": false,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    },
+    {
+      "part": "washer_m33"
+    }
+  ],
+  "wire_id": "3"
+}

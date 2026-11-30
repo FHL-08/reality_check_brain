@@ -1,0 +1,73 @@
+{
+  "task_id": "a2_washer_then_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "2",
+  "instructions": [
+    "Put the washer over the hole that matches it, then insert the bolt through the washer into the hole.",
+    "Place the washer over the largest hole and insert the bolt through it.",
+    "Lay the washer over the biggest hole, then put the bolt through the washer into that hole.",
+    "Set the washer on the largest hole and seat the bolt in the hole through the washer.",
+    "First place the washer over the hole that matches it, then insert the bolt through the washer.",
+    "Insert the bolt into the largest hole through the washer, with the washer under its head."
+  ],
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "description": "Predicted A2. An ISO 4017 M30x100 bolt (about 65 g) lies on its side and a DIN 125-A M33 washer lies flat. The washer goes flat over the 35 mm hole, then the bolt goes into the hole through the washer, its head on the washer.",
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.34
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.87,
+          -0.07
+        ],
+        "jitter": [
+          0.03,
+          0.04
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m30"
+    },
+    {
+      "part": "bolt",
+      "seat": "bore_m30",
+      "on": "washer"
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: the washer fits under the head (engine fit rule bolt.diameter 30 < washer.hole 34 < bolt.across_flats 46). The washer (60 mm) cannot enter the 51 mm hole mouth. The head bears on the washer top at 115 + 5 = 120 mm, so the 100 mm shank tip stops at 20 mm, 10 mm above the hole floor (10 mm). The shank has 2 mm radial play in the washer bore and 2.5 mm in the 35 mm hole. Order: ordered is false. The bolt goal {seat, on: washer} only passes with the head on the washer, so the physics already forces the washer first, and the scorer keeps the washer's 15/2 partial credit either way. Grasp widths: shank 30 mm, head 53 mm across corners, washer 60 mm (140 mm stroke). Clutter is nuts only (no washer, no bolt), so 'the washer' and 'the bolt' stay unique. Spawn: the bolt in the P2 far region, the washer in the P2 nut region."
+}

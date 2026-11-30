@@ -1,0 +1,99 @@
+{
+  "task_id": "h4_two_nuts_hex_sort",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "1",
+  "instructions": [
+    "Seat the smallest nut and the largest nut in their matching hex pockets.",
+    "Sort the smallest and largest hex nuts into their matching hexagonal pockets.",
+    "Put the smallest nut and the largest nut each into the hex pocket that fits it; leave the middle nut on the table.",
+    "Place the two outer-size nuts, the smallest and the largest, in their matching hex pockets."
+  ],
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    }
+  ],
+  "parts": [
+    {
+      "id": "small_nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.66,
+          -0.16
+        ],
+        "jitter": [
+          0.03,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 60,
+        "pose": {
+          "lying": 3,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "big_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.76,
+          -0.32
+        ],
+        "jitter": [
+          0.03,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 60,
+        "pose": {
+          "lying": 1
+        }
+      }
+    },
+    {
+      "id": "decoy_nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.87,
+          -0.1
+        ],
+        "jitter": [
+          0.025,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 60
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_nut",
+      "seat": "hex_m24"
+    },
+    {
+      "part": "big_nut",
+      "seat": "hex_m36"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "decoy_nut",
+      "not_in": [
+        "hex_m24",
+        "hex_m30",
+        "hex_m36"
+      ]
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true
+}

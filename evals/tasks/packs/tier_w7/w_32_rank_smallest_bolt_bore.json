@@ -1,0 +1,104 @@
+{
+ "task_id": "w_32_rank_smallest_bolt_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (size_rank): three bolts; the smallest (M16x50, leaning) into the 20 mm hole. The M24 and M30 are decoys for every hole.",
+ "instructions": [
+  "Insert the smallest bolt into the hole that matches its size.",
+  "Put the smallest of the three bolts in its matching hole.",
+  "Seat the shortest bolt in its own hole.",
+  "Pick up the smallest bolt and insert it into its hole.",
+  "Stand the smallest of the three bolts head-up in the hole that fits it.",
+  "Drop the shortest bolt into its matching hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "smallest_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "leaning"
+   }
+  },
+  {
+   "id": "mid_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "largest_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "smallest_bolt",
+   "seat": "bore_m16"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "mid_bolt",
+   "not_in": [
+    "bore_m16",
+    "bore_m24",
+    "bore_m30"
+   ]
+  },
+  {
+   "part": "largest_bolt",
+   "not_in": [
+    "bore_m16",
+    "bore_m24",
+    "bore_m30"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

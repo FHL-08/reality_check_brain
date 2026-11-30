@@ -1,0 +1,74 @@
+{
+ "task_id": "w_29_ord_bolt_then_washer",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (ordered): an M16x50 bolt standing on its head and an M33 washer; the bolt into the 20 mm hole first, then the washer flat over the 35 mm hole. Order enforced.",
+ "instructions": [
+  "First insert the bolt into the hole that matches its size, then place the washer over the largest hole.",
+  "Put the bolt in its matching hole, then centre the washer over the largest hole.",
+  "Seat the bolt in its own hole first, and after that set the washer down flat over the largest hole.",
+  "First pick up the bolt and insert it into its hole. After that, put the washer over the largest hole.",
+  "Stand the bolt head-up in the hole that fits it; once that is done, move the washer onto the largest hole.",
+  "Drop the bolt into its matching hole before anything else, then lay the washer flat over the largest hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  },
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "bolt",
+   "seat": "bore_m16"
+  },
+  {
+   "part": "washer",
+   "seat": "bore_m30"
+  }
+ ],
+ "ordered": true,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

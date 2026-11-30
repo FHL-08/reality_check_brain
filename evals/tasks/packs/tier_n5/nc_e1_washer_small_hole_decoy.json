@@ -1,0 +1,81 @@
+{
+  "task_id": "nc_e1_washer_small_hole_decoy",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage e (washer over a hole): the M33 washer goes over bore_m16; the M16 bolt, which fits that hole, is a decoy.",
+  "instructions": [
+    "Lay the washer flat over the smallest hole.",
+    "Centre the washer on the smallest hole and leave the bolt on the table.",
+    "Cover the smallest hole with the washer.",
+    "Washer over the smallest hole; the bolt stays where it is.",
+    "Please rest the ring flat on top of the smallest hole."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m16"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30",
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "4"
+}

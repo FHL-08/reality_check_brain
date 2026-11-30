@@ -1,0 +1,77 @@
+{
+  "task_id": "nc_f3_two_nuts_on_edge_pockets",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage f (start pose): the M36 and M30 nuts both always start on edge; each goes flat into its own pocket.",
+  "instructions": [
+    "Seat each nut in the hex pocket that matches its size.",
+    "Both nuts are standing on edge: lay each one flat in its own hex pocket.",
+    "Put the bigger nut in the largest hex pocket and the smaller nut in the middle-sized hex pocket.",
+    "Two nuts, two hex pockets: each nut goes flat into the pocket of its own size.",
+    "Please fit both hex nuts into their matching recesses."
+  ],
+  "parts": [
+    {
+      "id": "large_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "on_edge"
+      }
+    },
+    {
+      "id": "small_nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "on_edge"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_nut",
+      "seat": "hex_m36"
+    },
+    {
+      "part": "small_nut",
+      "seat": "hex_m30"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    },
+    {
+      "part": "washer_m33"
+    }
+  ],
+  "wire_id": "1"
+}

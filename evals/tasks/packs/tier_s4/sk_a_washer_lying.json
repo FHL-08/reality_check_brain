@@ -1,0 +1,39 @@
+{
+  "task_id": "sk_a_washer_lying",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill A (pick + carry): the washer_m33 starts lying on the public bolt_to_tray pad; leave it in the tray. Tray quality is always 1, so the score measures pick and carry speed.",
+  "instructions": [
+    "Pick up the washer and place it in the tray.",
+    "Put the washer in the tray.",
+    "Move the washer to the tray.",
+    "Place the washer in the tray.",
+    "Carry the washer over to the tray."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "tray"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "4"
+}

@@ -1,0 +1,39 @@
+{
+  "task_id": "sk_c_bolt_m30_far",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill C (reach): the bolt_m30x100 lies at the far edge of the spawn region (small jitter); leave it in the tray.",
+  "instructions": [
+    "Pick up the bolt and place it in the tray.",
+    "Put the bolt in the tray.",
+    "Move the bolt to the tray.",
+    "Place the bolt in the tray.",
+    "Carry the bolt over to the tray."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.935,
+          -0.22
+        ],
+        "jitter": [
+          0.02,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "tray"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "2"
+}

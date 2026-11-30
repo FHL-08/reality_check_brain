@@ -1,0 +1,59 @@
+{
+  "task_id": "sk_e_nut_then_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill E (order): the nut_m36 then the bolt_m16x50, both to the tray, ordered (regions swap on odd seeds). Isolates order-following without seating.",
+  "instructions": [
+    "Put the nut in the tray first, then the bolt.",
+    "First place the nut in the tray, then put the bolt in the tray.",
+    "Move the nut to the tray; once that is done, move the bolt to the tray.",
+    "Place the nut in the tray. After that, place the bolt in the tray."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.1
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.34
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "tray"
+    },
+    {
+      "part": "bolt",
+      "seat": "tray"
+    }
+  ],
+  "ordered": true,
+  "spawn_swap": true,
+  "wire_id": "3"
+}

@@ -1,0 +1,63 @@
+{
+ "task_id": "x1_06_tray_washer_not_bolt",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Stress (x1, distractor): both public tray parts on the table at once, an M33 washer and an M30x100 bolt. Only the washer goes to the tray; the bolt in the tray zeroes the episode.",
+ "instructions": [
+  "Pick up the washer and place it in the tray.",
+  "Put the washer in the tray.",
+  "Move the washer to the tray.",
+  "Set the washer down in the tray."
+ ],
+ "parts": [
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.16
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.34
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "tray"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "bolt",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema."
+}

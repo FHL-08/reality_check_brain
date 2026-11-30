@@ -1,0 +1,88 @@
+{
+  "task_id": "jm_07_short_bolt_stand_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "3",
+  "description": "Tier D (Jack): the M16x50 bolt standing on its head in the tray, with the M24x70 bolt as a decoy for the tray. The short bolt has a 24 mm head and stands 60 mm tall.",
+  "instructions": [
+    "Stand the shorter bolt upright on its head in the tray.",
+    "Put the shorter bolt in the tray, standing on its head.",
+    "Place the shorter of the two bolts upright in the tray.",
+    "Set the shorter bolt down in the tray so it stands on its head.",
+    {
+      "text": "Stand the bolt nearer the tray upright in the tray.",
+      "when": [
+        "nearest:short_bolt:tray"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "short_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180,
+        "pose": {
+          "lying": 2,
+          "leaning": 1,
+          "standing": 1
+        }
+      }
+    },
+    {
+      "id": "long_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "lying"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "short_bolt",
+      "seat": "tray",
+      "pose": "standing"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "long_bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "notes": "Suite standing-in-tray tasks use the M30 (46 mm head) or M24 bolt. The M16 head is 24 mm across flats, so the bolt has a smaller base to stand on and the release must be gentler. The M24 bolt in the tray zeroes the repetition, so the size word matters."
+}

@@ -1,0 +1,81 @@
+{
+  "task_id": "nc_c1_bigger_washer_bore",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage c and e (relative size, washer over a hole): M33 and M20 washers; the bigger goes over bore_m30.",
+  "instructions": [
+    "Lay the larger of the two washers flat over the largest hole.",
+    "Place the bigger washer over the largest hole.",
+    "Centre the larger washer on the largest hole and leave the smaller washer on the table.",
+    "Bigger washer over the largest hole.",
+    "Please cover the largest hole with the bigger ring."
+  ],
+  "parts": [
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_washer",
+      "seat": "bore_m30"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_washer",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30",
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "4"
+}

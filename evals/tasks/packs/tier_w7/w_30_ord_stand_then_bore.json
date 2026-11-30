@@ -1,0 +1,75 @@
+{
+ "task_id": "w_30_ord_stand_then_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Tier W grid (ordered): an M24x70 bolt lying and an M30x100 leaning; stand the M24 on its head in the tray first, then the M30 into the 35 mm hole. Order enforced.",
+ "instructions": [
+  "First stand the smaller bolt upright on its head in the tray, then put the larger bolt in its matching hole.",
+  "Put the shorter bolt in the tray, standing on its head, then seat the longer bolt in its own hole.",
+  "Place the smaller of the two bolts in the tray head down, shank up first, and after that pick up the larger of the two bolts and insert it into its hole.",
+  "First set the smaller bolt upright in the tray on its head. After that, stand the larger bolt head-up in the hole that fits it.",
+  "Move the shorter bolt to the tray and stand it on its head; once that is done, drop the longer bolt into its matching hole.",
+  "Stand the smaller of the two bolts on its head inside the tray before anything else, then insert the larger of the two bolts into the hole that matches its size."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "small_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "large_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "leaning"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "small_bolt",
+   "seat": "tray",
+   "pose": "standing"
+  },
+  {
+   "part": "large_bolt",
+   "seat": "bore_m30"
+  }
+ ],
+ "ordered": true,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

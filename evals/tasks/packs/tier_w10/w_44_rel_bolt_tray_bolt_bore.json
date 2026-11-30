@@ -1,0 +1,74 @@
+{
+ "task_id": "w_44_rel_bolt_tray_bolt_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Tier W grid (relative_size): an M30x100 bolt and an M16x50 standing on its head; the larger to the tray, the smaller into the 20 mm hole, either order.",
+ "instructions": [
+  "Put the larger bolt in the tray and put the smaller bolt in its matching hole.",
+  "Seat the shorter bolt in its own hole and move the longer bolt to the tray.",
+  "Drop the larger of the two bolts into the tray, and pick up the smaller of the two bolts and insert it into its hole.",
+  "Stand the smaller bolt head-up in the hole that fits it, and place the larger bolt in the tray.",
+  "Pick up the longer bolt and put it in the tray; also drop the shorter bolt into its matching hole.",
+  "Set the larger of the two bolts down in the tray and then insert the smaller of the two bolts into the hole that matches its size."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_bolt",
+   "seat": "tray"
+  },
+  {
+   "part": "small_bolt",
+   "seat": "bore_m16"
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

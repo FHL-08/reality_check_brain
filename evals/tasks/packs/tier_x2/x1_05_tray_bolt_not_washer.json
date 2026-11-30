@@ -1,0 +1,67 @@
+{
+ "task_id": "x1_05_tray_bolt_not_washer",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Stress (x1, distractor): both public tray parts on the table at once, an M30x100 bolt and an M33 washer. Only the bolt goes to the tray; the washer in the tray zeroes the episode.",
+ "instructions": [
+  "Pick up the bolt and place it in the tray.",
+  "Put the bolt in the tray.",
+  "Move the bolt to the tray.",
+  "Set the bolt down in the tray."
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.16
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180,
+    "pose": {
+     "lying": 3,
+     "standing": 1
+    }
+   }
+  },
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.34
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "bolt",
+   "seat": "tray"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "washer",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema. No clutter, so that the washer is the one distractor."
+}

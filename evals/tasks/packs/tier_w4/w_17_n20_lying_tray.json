@@ -1,0 +1,52 @@
+{
+ "task_id": "w_17_n20_lying_tray",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (single): a small M20 nut (a clutter-size part) lying flat; leave it in the tray.",
+ "instructions": [
+  "Put the nut in the tray.",
+  "Move the nut to the tray.",
+  "Drop the nut into the tray.",
+  "Place the nut in the tray.",
+  "Pick up the nut and put it in the tray.",
+  "Set the nut down in the tray."
+ ],
+ "clutter": [
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "washer_m12"
+  },
+  {
+   "part": "washer_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "nut",
+   "part": "nut_m20",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "nut",
+   "seat": "tray"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

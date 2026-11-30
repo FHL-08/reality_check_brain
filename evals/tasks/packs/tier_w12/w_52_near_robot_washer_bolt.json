@@ -1,0 +1,125 @@
+{
+ "task_id": "w_52_near_robot_washer_bolt",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Tier W grid (nearest_robot): an M24x70 bolt standing on its head, an M33 and an M20 washer, one washer clearly nearer the robot; the M33 onto the bolt, named by its position on most seeds.",
+ "instructions": [
+  "Put the larger washer on the bolt.",
+  {
+   "text": "Slide the washer nearer the robot down over the standing bolt.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Drop the washer farther from the robot over the standing bolt.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  },
+  {
+   "text": "Place the washer closest to the robot onto the bolt so it rests on the head.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Put the washer farthest from the robot around the standing bolt.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  },
+  {
+   "text": "Fit the washer nearest the robot around the bolt.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Put the washer furthest from the robot on the bolt.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_washer",
+   "on": "bolt"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_washer",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

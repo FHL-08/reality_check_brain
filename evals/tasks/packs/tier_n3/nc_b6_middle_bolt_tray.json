@@ -1,0 +1,104 @@
+{
+  "task_id": "nc_b6_middle_bolt_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage b (size rank): M24, M16 and M30 bolts; only the middle size goes into the tray.",
+  "instructions": [
+    "Put the mid-sized bolt in the tray.",
+    "Place the middle-sized of the three bolts in the tray.",
+    "Move the bolt that is neither the longest nor the shortest to the tray.",
+    "Medium bolt into the tray; leave the longest and the shortest bolt on the table.",
+    "Please drop the mid-length screw into the tray."
+  ],
+  "parts": [
+    {
+      "id": "mid_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "mid_bolt",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_bolt",
+      "not_in": [
+        "tray"
+      ]
+    },
+    {
+      "part": "large_bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "3"
+}

@@ -1,0 +1,99 @@
+{
+ "task_id": "w_37_rank_largest_washer_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (size_rank): three washers (M33, M20, M16); the largest flat over the 35 mm hole. The M20 washer over the 20 mm hole, or the M16 washer in the tray, zeroes the episode.",
+ "instructions": [
+  "Lay the largest washer flat over the largest hole.",
+  "Place the largest of the three washers over the largest hole.",
+  "Centre the biggest washer over the largest hole.",
+  "Set the largest washer down flat over the largest hole.",
+  "Put the largest of the three washers over the largest hole.",
+  "Move the biggest washer onto the largest hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "largest_washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "mid_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_washer",
+   "part": "washer_m16",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "largest_washer",
+   "seat": "bore_m30"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "mid_washer",
+   "not_in": [
+    "bore_m16"
+   ]
+  },
+  {
+   "part": "small_washer",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

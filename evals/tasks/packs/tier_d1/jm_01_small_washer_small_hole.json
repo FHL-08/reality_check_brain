@@ -1,0 +1,81 @@
+{
+  "task_id": "jm_01_small_washer_small_hole",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "1",
+  "description": "Tier D (Jack): the M20 washer (ISO 7089, OD 37) flat over bore_m16, with the M33 washer as a decoy. Kit parts that no public or suite task uses as a goal.",
+  "instructions": [
+    "Lay the smaller washer flat over the smallest hole.",
+    "Put the smaller washer over the smallest hole.",
+    "Place the smaller of the two washers over the smallest hole.",
+    "Set the smaller washer down flat over the smallest hole.",
+    {
+      "text": "Lay the washer nearer the tray flat over the smallest hole.",
+      "when": [
+        "nearest:small_washer:tray"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_washer",
+      "seat": "bore_m16"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "large_washer",
+      "not_in": [
+        "bore_m16"
+      ]
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "notes": "Fit: the engine needs washer OD > hole diameter + 2 x chamfer = 20 + 16 = 36 mm; the M20 washer is 37 mm, so it rests on the chamfer rim with only 0.5 mm a side, a hard centring case. The M33 washer (OD 60) also fits over bore_m16, so it is a real decoy: only the size word picks the part. Clutter is nuts only, so 'the washer' words stay unambiguous."
+}

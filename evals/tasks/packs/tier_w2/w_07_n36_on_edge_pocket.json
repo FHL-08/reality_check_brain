@@ -1,0 +1,53 @@
+{
+ "task_id": "w_07_n36_on_edge_pocket",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (single): an M36 nut standing on a side flat; seat it flat in the 60 mm hex pocket.",
+ "instructions": [
+  "Seat the nut in the hex pocket that matches its size.",
+  "Put the nut flat in its matching hex pocket.",
+  "Place the nut in the hex pocket that fits it.",
+  "Drop the nut into the hex pocket made for it.",
+  "Set the nut flat in its hex pocket.",
+  "Fit the nut into its own hex pocket."
+ ],
+ "clutter": [
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "washer_m12"
+  },
+  {
+   "part": "washer_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "nut",
+   "part": "nut_m36",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180,
+    "pose": "on_edge"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "nut",
+   "seat": "hex_m36"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

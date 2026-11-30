@@ -1,0 +1,105 @@
+{
+  "task_id": "nc_b5_smallest_bolt_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage b (size rank): M16, M24 and M30 bolts; only the smallest goes into the tray.",
+  "instructions": [
+    "Put the smallest bolt in the tray.",
+    "Place the shortest of the three bolts in the tray.",
+    "Move only the smallest bolt to the tray.",
+    "Smallest bolt into the tray; the other two bolts stay on the table.",
+    "Please drop the shortest screw into the tray.",
+    "Find the fastener that is the shortest of the three bolts and put it in the tray."
+  ],
+  "parts": [
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "standing": 1
+        }
+      }
+    },
+    {
+      "id": "mid_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_bolt",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "mid_bolt",
+      "not_in": [
+        "tray"
+      ]
+    },
+    {
+      "part": "large_bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "2"
+}

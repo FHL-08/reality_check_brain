@@ -1,0 +1,55 @@
+{
+  "task_id": "a1_washer_over_hole",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "1",
+  "instructions": [
+    "Place the washer over the hole that matches its size.",
+    "Put the washer over the largest hole.",
+    "Lay the washer flat over the biggest hole.",
+    "Set the washer down over the widest hole.",
+    "Move the washer onto the largest hole.",
+    "Center the washer over the hole that matches its size."
+  ],
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "description": "Predicted A1. A DIN 125-A M33 washer (60 mm OD, 34 mm bore, 5 mm thick, about 7 g of grey PLA) lies flat off the fixture's -y side. Leave it lying flat over the mouth of the 35 mm hole, released and at rest.",
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m30"
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: the kit manifest names washer_m33 'the washer for the 35 mm hole'. The 35 mm hole has an 8 mm 45 degree chamfer, so its mouth is 35 + 2 x 8 = 51 mm wide. The washer is 60 mm wide (60 > 51), so it lies on the top face over the mouth and cannot fall in (engine _check_fit). On the hole axis its rim stays on the block: 3.2 mm in from the tray-side edge, 2.5 mm in from the -y edge, and 11.8 mm clear of the 41 mm pocket's lead-in. Pass: centre within 5 mm of the hole axis (WASHER_CENTRE_TOL) and face within 2 mm of the top face. Grasp: 60 mm across the jaws (140 mm stroke). Clutter is nuts only, because a second washer makes 'the washer' ambiguous; clutter in the hole is a decoy violation. Spawn: the P1 12 x 12 cm square."
+}

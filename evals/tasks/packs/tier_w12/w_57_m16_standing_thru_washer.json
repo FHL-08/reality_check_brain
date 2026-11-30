@@ -1,0 +1,75 @@
+{
+ "task_id": "w_57_m16_standing_thru_washer",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (stack): an M20 washer and an M16x50 bolt standing on its head; the washer over the 20 mm hole and the bolt through it. Order is not enforced (the stack needs the washer first).",
+ "instructions": [
+  "First lay the washer flat over the smallest hole, then push the bolt through the washer into its hole.",
+  "Place the washer over the smallest hole, then stand the bolt in the hole through the washer.",
+  "Centre the washer over the smallest hole first, and after that drop the bolt through the washer into the hole.",
+  "First set the washer down flat over the smallest hole. After that, seat the bolt through the washer in its hole.",
+  "Put the washer over the smallest hole; once that is done, put the bolt through the washer into the hole.",
+  "Move the washer onto the smallest hole before anything else, then insert the bolt through the washer into the hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "bore_m16"
+  },
+  {
+   "part": "bolt",
+   "seat": "bore_m16",
+   "on": "washer"
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

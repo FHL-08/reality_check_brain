@@ -1,0 +1,63 @@
+{
+ "task_id": "w_31_ord_small_nut_washer",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (ordered): two clutter-size parts, an M20 nut on edge and an M12 washer; the nut to the tray first, then the washer. Order enforced.",
+ "instructions": [
+  "First put the nut in the tray, then move the washer to the tray.",
+  "Move the nut to the tray, then drop the washer into the tray.",
+  "Drop the nut into the tray first, and after that place the washer in the tray.",
+  "First place the nut in the tray. After that, pick up the washer and put it in the tray.",
+  "Pick up the nut and put it in the tray; once that is done, set the washer down in the tray.",
+  "Set the nut down in the tray before anything else, then put the washer in the tray."
+ ],
+ "parts": [
+  {
+   "id": "nut",
+   "part": "nut_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "on_edge"
+   }
+  },
+  {
+   "id": "washer",
+   "part": "washer_m12",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "nut",
+   "seat": "tray"
+  },
+  {
+   "part": "washer",
+   "seat": "tray"
+  }
+ ],
+ "ordered": true,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

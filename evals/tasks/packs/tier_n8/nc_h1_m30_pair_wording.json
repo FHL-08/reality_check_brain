@@ -1,0 +1,81 @@
+{
+  "task_id": "nc_h1_m30_pair_wording",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage h (wording): the M30 bolt goes into bore_m30 and the M30 nut into hex_m30; the pool is synonyms, terse, polite, question and numbered forms.",
+  "instructions": [
+    "Insert the bolt into the hole that matches its size and seat the nut in the hex pocket that matches its size.",
+    "Screw into its socket, hex nut into its recess.",
+    "Please put each fastener where it belongs: the bolt in its own hole, the nut in its own hex pocket.",
+    "1. Lower the bolt into the hole of its size. 2. Lay the nut flat in the hex pocket of its size.",
+    "Could you seat the bolt in its hole and the nut in its hex pocket?",
+    "Bolt: matching hole. Nut: matching hex pocket."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "bore_m30"
+    },
+    {
+      "part": "nut",
+      "seat": "hex_m30"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "4"
+}

@@ -1,0 +1,101 @@
+{
+ "task_id": "w_43_rel_large_bolt_thru_wash",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (relative_size): an M30x100 bolt (leaning), an M24x70 bolt and an M33 washer; the washer over the 35 mm hole and the larger bolt through it. The M24 is a decoy for every hole.",
+ "instructions": [
+  "First lay the washer flat over the largest hole, then push the larger bolt through the washer into its hole.",
+  "Place the washer over the largest hole, then stand the longer bolt in the hole through the washer.",
+  "Centre the washer over the largest hole first, and after that drop the larger of the two bolts through the washer into the hole.",
+  "First set the washer down flat over the largest hole. After that, seat the larger bolt through the washer in its hole.",
+  "Put the washer over the largest hole; once that is done, put the longer bolt through the washer into the hole.",
+  "Move the washer onto the largest hole before anything else, then insert the larger of the two bolts through the washer into the hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "leaning"
+   }
+  },
+  {
+   "id": "small_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "bore_m30"
+  },
+  {
+   "part": "large_bolt",
+   "seat": "bore_m30",
+   "on": "washer"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_bolt",
+   "not_in": [
+    "bore_m16",
+    "bore_m24",
+    "bore_m30"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

@@ -1,0 +1,77 @@
+{
+  "task_id": "nc_a5_nut_tray_then_bolt_stand",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage a (ordered, tray): the M30 nut goes into the tray first, then the M24 bolt stands on its head in the tray.",
+  "instructions": [
+    "First put the nut in the tray, then stand the bolt on its head in the tray.",
+    "Drop the nut into the tray. After that, stand the bolt upright on its head in the tray.",
+    "Step 1: nut into the tray. Step 2: bolt standing head-down in the tray.",
+    "Put the nut in the tray, and once that is done set the bolt on its head in the tray, threads pointing up.",
+    "Please move the hex nut to the tray first, then leave the bolt standing on its head in the tray."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "tray"
+    },
+    {
+      "part": "bolt",
+      "seat": "tray",
+      "pose": "standing"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": true,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "1"
+}

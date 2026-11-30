@@ -1,0 +1,78 @@
+{
+  "task_id": "nc_c2_smaller_washer_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage c (relative size): M20 and M33 washers; the smaller goes into the tray.",
+  "instructions": [
+    "Put the smaller of the two washers in the tray.",
+    "Place the smaller washer in the tray.",
+    "Move the smaller washer to the tray and leave the larger washer where it is.",
+    "Smaller washer into the tray.",
+    "Please drop the smaller ring into the tray."
+  ],
+  "parts": [
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "large_washer",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "1"
+}

@@ -1,0 +1,39 @@
+{
+  "task_id": "sk_b_bolt_m24_hole",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill B (seat): the bolt_m24x70 starts lying on the public bolt_to_tray pad; seat it in bore_m24.",
+  "instructions": [
+    "Insert the bolt into the hole that matches its size.",
+    "Put the bolt in its matching hole.",
+    "Seat the bolt in its own hole.",
+    "Pick up the bolt and insert it into its hole.",
+    "Insert the bolt into the second-largest hole."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "2"
+}

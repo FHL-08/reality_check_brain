@@ -1,0 +1,57 @@
+{
+  "task_id": "hv_09_bolt_m30_stand_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Hidden-like variant: stand the M30x100 bolt on its head (shank up) inside the tray.",
+  "instructions": [
+    "Stand the bolt on its head in the tray.",
+    "Set the bolt upright on its head in the tray.",
+    "Put the bolt in the tray standing on its head.",
+    "Stand the bolt up in the tray, head down.",
+    "Place the bolt in the tray so it stands on its head.",
+    "Stand the bolt head-down inside the tray."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180,
+        "pose": {
+          "lying": 2,
+          "leaning": 1,
+          "standing": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "tray",
+      "pose": "standing"
+    }
+  ],
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "3"
+}

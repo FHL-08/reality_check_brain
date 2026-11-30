@@ -1,0 +1,54 @@
+{
+ "task_id": "w_13_m24_leaning_stand_tray",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (single): an M24X70 bolt starting leaning; leave it standing on its head in the tray.",
+ "instructions": [
+  "Stand the bolt upright on its head in the tray.",
+  "Put the bolt in the tray, standing on its head.",
+  "Place the bolt in the tray head down, shank up.",
+  "Set the bolt upright in the tray on its head.",
+  "Move the bolt to the tray and stand it on its head.",
+  "Stand the bolt on its head inside the tray."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180,
+    "pose": "leaning"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "bolt",
+   "seat": "tray",
+   "pose": "standing"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

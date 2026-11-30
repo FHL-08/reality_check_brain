@@ -1,0 +1,52 @@
+{
+ "task_id": "w_22_w12_tray",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (single): the smallest kit washer (M12, 24 mm across, 2.5 mm thick); leave it in the tray.",
+ "instructions": [
+  "Put the washer in the tray.",
+  "Move the washer to the tray.",
+  "Drop the washer into the tray.",
+  "Place the washer in the tray.",
+  "Pick up the washer and put it in the tray.",
+  "Set the washer down in the tray."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "washer",
+   "part": "washer_m12",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "tray"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

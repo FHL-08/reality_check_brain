@@ -1,0 +1,1583 @@
+{
+  "profile": "eval",
+  "notes": "eval_bound plus task-size extra clutter (M24/M30/M36 nuts, M33 washer) first in each pool. Stress run. Instruction pools follow the organisers' public wording (bolt/nut/washer, tray/hole/hex pocket, comparative sizes, seats by relation, position only as nearest:). Extra clutter is kind-safe: never a kind any task part has.",
+  "light": {
+    "azimuth_deg": 180,
+    "elevation_deg": [
+      30,
+      88
+    ],
+    "intensity": [
+      0.5,
+      1.5
+    ],
+    "kelvin": [
+      3000,
+      9000
+    ],
+    "ambient": [
+      0.6,
+      1.4
+    ]
+  },
+  "table_tint": 0.15,
+  "fixture_shade": 0.15,
+  "part_shade": 0.1,
+  "camera_jitter": {
+    "pos_m": 0.05,
+    "rot_deg": 5.0
+  },
+  "fixture_pose": {
+    "xy_m": 0.06,
+    "yaw_deg": 35
+  },
+  "clutter": {
+    "max": 4,
+    "touching": true
+  },
+  "sky_rotation": true,
+  "rooms": [
+    "workshop",
+    "office",
+    "industrial_bay",
+    "real_cell"
+  ],
+  "instructions": {
+    "gp_01_bolt_nut_tray": [
+      "Put the bolt and the nut in the tray.",
+      "Pick up the bolt and the nut and place them in the tray.",
+      "Place the nut in the tray, then the bolt.",
+      "Drop the nut into the tray and set the bolt down in the tray."
+    ],
+    "gp_02_washer_bolt_tray": [
+      "Put the washer and the bolt in the tray.",
+      "Pick up the bolt and place it in the tray, then put the washer in the tray.",
+      "Set the washer down in the tray and drop the bolt into the tray.",
+      "Move the washer and the bolt to the tray."
+    ],
+    "gp_03_mid_bolt_hole_2decoys": [
+      "Insert the mid-sized bolt into the hole that matches its size.",
+      "Put the mid-sized bolt in its matching hole.",
+      "Seat the mid-sized of the three bolts in its own hole.",
+      {
+        "text": "Insert the bolt nearest the tray into the hole that matches its size.",
+        "when": [
+          "nearest:mid_bolt:tray"
+        ]
+      }
+    ],
+    "gp_04_mid_nut_pocket_2decoys": [
+      "Seat the mid-sized nut in the hex pocket that matches its size.",
+      "Put the mid-sized nut in its matching hex pocket.",
+      "Place the mid-sized of the three nuts in its hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:mid_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:mid_nut:robot"
+        ]
+      }
+    ],
+    "gp_05_four_part_2goals_2decoys": [
+      "Insert the smaller bolt into the hole that matches its size and seat the larger nut in its matching hex pocket.",
+      "Put the shorter bolt in its matching hole and the larger nut in its matching hex pocket.",
+      "Seat the larger nut in its hex pocket, then insert the smaller bolt into its hole.",
+      {
+        "text": "Insert the bolt nearer the tray into its matching hole and seat the larger nut in its matching hex pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the tray in its matching hole and the larger nut in its matching hex pocket.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the smaller bolt in its hole and the nut nearer the robot in its hex pocket.",
+        "when": [
+          "nearest:large_nut:robot"
+        ]
+      }
+    ],
+    "gp_06_nut_pocket_3variants#0": [
+      "Seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket.",
+      "Place the nut in its hex pocket.",
+      "Seat the nut in the smallest hex pocket."
+    ],
+    "gp_06_nut_pocket_3variants#1": [
+      "Seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket.",
+      "Place the nut in its hex pocket.",
+      "Seat the nut in the mid-sized hex pocket."
+    ],
+    "gp_06_nut_pocket_3variants#2": [
+      "Seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket.",
+      "Place the nut in its hex pocket.",
+      "Seat the nut in the largest hex pocket."
+    ],
+    "hv_01_bolt_m16_tray": [
+      "Put the bolt in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "hv_02_bolt_m24_hole": [
+      "Insert the bolt into the hole that matches its size.",
+      "Put the bolt in its matching hole.",
+      "Seat the bolt in its own hole.",
+      "Pick up the bolt and insert it into its hole."
+    ],
+    "hv_04_nut_m24_tray": [
+      "Put the nut in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "hv_05_nut_m36_pocket": [
+      "Seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket.",
+      "Place the nut in its hex pocket.",
+      "Seat the nut in the largest hex pocket."
+    ],
+    "hv_06_nut_m24_pocket": [
+      "Seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket.",
+      "Place the nut in its hex pocket.",
+      "Seat the nut in the smallest hex pocket."
+    ],
+    "hv_07_washer_over_bore_m16": [
+      "Lay the washer flat over the smallest hole.",
+      "Place the washer over the smallest hole.",
+      "Centre the washer over the smallest hole.",
+      "Set the washer down flat over the smallest hole."
+    ],
+    "hv_09_bolt_m30_stand_tray": [
+      "Stand the bolt on its head in the tray.",
+      "Set the bolt upright in the tray, head down.",
+      "Place the bolt in the tray, standing on its head.",
+      "Put the bolt in the tray so it stands on its head."
+    ],
+    "hv_11_bolt_m24_thru_washer": [
+      "Lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole.",
+      "Place the washer flat over the bolt's matching hole and seat the bolt in that hole through the washer.",
+      "Put the washer over the mid-sized hole, then insert the bolt through the washer into the hole.",
+      "Insert the bolt into its matching hole through the washer, after laying the washer over that hole."
+    ],
+    "hv_14_washer_on_m24_bolt": [
+      "Slide the washer down over the standing bolt.",
+      "Put the washer on the bolt.",
+      "Lower the washer onto the standing bolt.",
+      "Fit the washer over the standing bolt."
+    ],
+    "hv_16_bolt_m30_hole_2decoys": [
+      "Insert the largest bolt into the hole that matches its size.",
+      "Put the longest bolt in its matching hole.",
+      "Seat the largest of the three bolts in its own hole.",
+      {
+        "text": "Insert the bolt nearest the tray into the hole that matches its size.",
+        "when": [
+          "nearest:largest_bolt:tray"
+        ]
+      }
+    ],
+    "hv_17_nut_m30_pocket_decoy": [
+      "Seat the smaller nut in the hex pocket that matches its size.",
+      "Put the smaller of the two nuts in its matching hex pocket.",
+      "Place the smaller nut in its hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      {
+        "text": "Put the nut farther from the tray in its matching hex pocket.",
+        "when": [
+          "nearest:large_nut:tray"
+        ]
+      }
+    ],
+    "hv_18_nut_m24_pocket_2decoys": [
+      "Seat the smallest nut in the hex pocket that matches its size.",
+      "Put the smallest of the three nuts in its matching hex pocket.",
+      "Place the smallest nut in its hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      }
+    ],
+    "hv_19_washer_tray_with_decoys": [
+      "Put the washer in the tray.",
+      "Pick up the washer and drop it in the tray.",
+      "Lift the washer and place it in the tray.",
+      "Lay the washer down in the tray."
+    ],
+    "hv_20_m24_bolt_nut_ordered": [
+      "Insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket.",
+      "First put the bolt in its matching hole, then put the nut in its matching hex pocket.",
+      "Seat the bolt in its own hole, then the nut in its own hex pocket.",
+      "Seat the nut in its hex pocket only after the bolt is in its hole."
+    ],
+    "hv_21_nut_then_bolt_ordered": [
+      "Seat the nut in the hex pocket that matches its size, then insert the larger bolt into its matching hole.",
+      "First put the nut in its matching hex pocket, then put the longer bolt in its matching hole.",
+      "Seat the nut in its hex pocket, then the larger of the two bolts in its hole.",
+      {
+        "text": "Seat the nut in its hex pocket, then insert the bolt nearer the tray into its matching hole.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      }
+    ],
+    "hv_24_washer_bore_and_nut_ord": [
+      "Lay the washer flat over the mid-sized hole, then seat the nut in the hex pocket that matches its size.",
+      "First place the washer over the mid-sized hole, then put the nut in its matching hex pocket.",
+      "Put the washer over the mid-sized hole, then the nut in its hex pocket."
+    ],
+    "hv_25_stand_bolt_and_nut_ord": [
+      "Stand the bolt on its head in the tray, then seat the nut in the hex pocket that matches its size.",
+      "First set the bolt upright in the tray, head down, then put the nut in its matching hex pocket.",
+      "Place the bolt in the tray standing on its head, then the nut in its hex pocket."
+    ],
+    "hv_26_washer_on_bolt_and_nut": [
+      "Slide the washer down over the standing bolt and seat the nut in the hex pocket that matches its size.",
+      "Put the nut in its matching hex pocket and the washer on the bolt.",
+      "Lower the washer onto the standing bolt, then put the nut in its hex pocket."
+    ],
+    "hv_27_tray_plus_pocket_variants#0": [
+      "Put the bolt in the tray and seat the nut in the hex pocket that matches its size.",
+      "Seat the nut in its matching hex pocket and drop the bolt into the tray.",
+      "Place the bolt in the tray, then put the nut in its hex pocket."
+    ],
+    "hv_27_tray_plus_pocket_variants#1": [
+      "Put the washer in the tray and seat the nut in the hex pocket that matches its size.",
+      "Seat the nut in its matching hex pocket and set the washer down in the tray.",
+      "Place the washer in the tray, then put the nut in its hex pocket."
+    ],
+    "hv_28_hole_or_pocket_variants#0": [
+      "Insert the smaller bolt into the hole that matches its size.",
+      "Put the shorter bolt in its matching hole.",
+      "Seat the smaller of the two bolts in its own hole.",
+      {
+        "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the tray in its matching hole.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      {
+        "text": "Seat the bolt nearer the robot in its hole.",
+        "when": [
+          "nearest:small_bolt:robot"
+        ]
+      }
+    ],
+    "hv_28_hole_or_pocket_variants#1": [
+      "Seat the smaller nut in the hex pocket that matches its size.",
+      "Put the smaller of the two nuts in its matching hex pocket.",
+      "Place the smaller nut in its hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      {
+        "text": "Put the nut farther from the tray in its matching hex pocket.",
+        "when": [
+          "nearest:large_nut:tray"
+        ]
+      }
+    ],
+    "hv_28_hole_or_pocket_variants#2": [
+      "Lay the washer flat over the mid-sized hole.",
+      "Place the washer over the mid-sized hole.",
+      "Centre the washer over the mid-sized hole."
+    ],
+    "a1_washer_over_hole": [
+      "Lay the washer flat over the largest hole.",
+      "Place the washer over the largest hole.",
+      "Centre the washer over the largest hole.",
+      "Set the washer down flat over the largest hole."
+    ],
+    "a2_washer_then_bolt": [
+      "Lay the washer over the hole that matches the bolt, then insert the bolt through it into that hole.",
+      "Place the washer flat over the bolt's matching hole and seat the bolt in that hole through the washer.",
+      "Put the washer over the largest hole, then insert the bolt through the washer into the hole.",
+      "Insert the bolt into its matching hole through the washer, after laying the washer over that hole."
+    ],
+    "a3_washer_on_standing_bolt": [
+      "Slide the washer down over the standing bolt.",
+      "Put the washer on the bolt.",
+      "Lower the washer onto the standing bolt.",
+      "Fit the washer over the standing bolt."
+    ],
+    "a4_bolt_standing_in_tray": [
+      "Stand the bolt on its head in the tray.",
+      "Set the bolt upright in the tray, head down.",
+      "Place the bolt in the tray, standing on its head.",
+      "Put the bolt in the tray so it stands on its head."
+    ],
+    "b1_large_bolt_to_fixture": [
+      "Insert the larger bolt into the hole that matches its size.",
+      "Put the longer bolt in its matching hole.",
+      "Seat the larger of the two bolts in its own hole.",
+      {
+        "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the tray in its matching hole.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Seat the bolt nearer the robot in its hole.",
+        "when": [
+          "nearest:large_bolt:robot"
+        ]
+      }
+    ],
+    "b2_nut_size_to_pocket#0": [
+      "Seat the larger nut in the hex pocket that matches its size.",
+      "Put the larger of the two nuts in its matching hex pocket.",
+      "Place the larger nut in the largest hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:big_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:big_nut:robot"
+        ]
+      },
+      {
+        "text": "Put the nut farther from the tray in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      }
+    ],
+    "b2_nut_size_to_pocket#1": [
+      "Seat the smaller nut in the hex pocket that matches its size.",
+      "Put the smaller of the two nuts in its matching hex pocket.",
+      "Place the smaller nut in its hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      {
+        "text": "Put the nut farther from the tray in its matching hex pocket.",
+        "when": [
+          "nearest:big_nut:tray"
+        ]
+      }
+    ],
+    "b3_two_nuts_to_pockets": [
+      "Seat each nut in the hex pocket that matches its size.",
+      "Put the smaller nut in the smallest hex pocket and the larger nut in the largest hex pocket.",
+      "Seat the smaller nut in its hex pocket and the larger nut in its hex pocket.",
+      {
+        "text": "Seat the nut nearer the tray in its matching hex pocket and the other nut in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      }
+    ],
+    "b4_mixed_pocket_and_tray": [
+      "Seat the nut in the hex pocket that matches its size and put the bolt in the tray.",
+      "Put the bolt in the tray and the nut in its matching hex pocket.",
+      "Drop the bolt into the tray, then seat the nut in its hex pocket."
+    ],
+    "c1_ordered_spatial": [
+      "Insert the smaller bolt into the hole that matches its size, then seat the nut in its matching hex pocket.",
+      "First put the shorter bolt in its matching hole, then put the nut in its matching hex pocket.",
+      "Seat the smaller of the two bolts in its own hole, then the nut in its own hex pocket.",
+      {
+        "text": "Insert the bolt nearer the tray into its matching hole, then seat the nut in its matching hex pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the robot in its matching hole, then the nut in its hex pocket.",
+        "when": [
+          "nearest:large_bolt:robot"
+        ]
+      }
+    ],
+    "c2_two_bolts_to_holes": [
+      "Insert each bolt into the hole that matches its size.",
+      "Put the smaller bolt in its matching hole and the larger bolt in its matching hole.",
+      "Seat the longer bolt in its own hole and the shorter bolt in its own hole.",
+      {
+        "text": "Insert the bolt nearer the tray into its matching hole and the other bolt into its matching hole.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      }
+    ],
+    "c3_hard_pose_m30_bolt": [
+      "Insert the bolt into the hole that matches its size.",
+      "Put the bolt in its matching hole.",
+      "Seat the bolt in its own hole.",
+      "Pick up the bolt and insert it into its hole."
+    ],
+    "c4_on_edge_nut_m36": [
+      "Put the larger nut in the hex pocket that matches its size.",
+      "Seat the larger of the two nuts in its matching hex pocket.",
+      "Place the larger nut in the largest hex pocket.",
+      {
+        "text": "Seat the nut nearest the tray in the hex pocket that matches its size.",
+        "when": [
+          "nearest:big_nut:tray"
+        ]
+      },
+      {
+        "text": "Put the nut nearest the robot in its matching hex pocket.",
+        "when": [
+          "nearest:big_nut:robot"
+        ]
+      },
+      {
+        "text": "Put the nut farther from the tray in its matching hex pocket.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      }
+    ],
+    "bolt_to_tray#0": [
+      "Put the bolt in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "bolt_to_tray#1": [
+      "Put the washer in the tray.",
+      "Pick up the washer and drop it in the tray.",
+      "Lift the washer and place it in the tray.",
+      "Lay the washer down in the tray."
+    ],
+    "bolt_and_nut_to_fixture": [
+      "Insert the smaller bolt into the hole that matches its size and seat the nut in its matching hex pocket.",
+      "Put the shorter bolt in its matching hole and the nut in its matching hex pocket.",
+      "Seat the nut in its hex pocket, then the smaller of the two bolts in its hole.",
+      {
+        "text": "Insert the bolt nearer the tray into its matching hole and seat the nut in its matching hex pocket.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the robot in its matching hole and the nut in its hex pocket.",
+        "when": [
+          "nearest:large_bolt:robot"
+        ]
+      }
+    ],
+    "gp_07_m30_bolt_then_m36_nut_ord": [
+      "Insert the bolt into the hole that matches its size, then seat the nut in its matching hex pocket.",
+      "First put the bolt in its matching hole, then put the nut in its matching hex pocket.",
+      "Seat the bolt in the largest hole, then the nut in the largest hex pocket.",
+      "Seat the nut in its hex pocket only after the bolt is in its hole."
+    ],
+    "gp_08_nuts_tray_bolt_decoy": [
+      "Put both nuts in the tray.",
+      "Move the two nuts into the tray.",
+      "Place the smaller nut and the larger nut in the tray.",
+      {
+        "text": "Put the nut nearer the robot in the tray, then the other nut.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      {
+        "text": "Drop the nut farther from the robot into the tray, then the other nut.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      }
+    ],
+    "gp_09_m24_bolt_leaning_swap": [
+      "Insert the smaller bolt into the hole that matches its size.",
+      "Put the shorter bolt in its matching hole.",
+      "Seat the smaller of the two bolts in its own hole.",
+      {
+        "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+        "when": [
+          "nearest:small_bolt:tray"
+        ]
+      },
+      {
+        "text": "Put the bolt farther from the tray in its matching hole.",
+        "when": [
+          "nearest:large_bolt:tray"
+        ]
+      },
+      {
+        "text": "Seat the bolt nearer the robot in its hole.",
+        "when": [
+          "nearest:small_bolt:robot"
+        ]
+      }
+    ],
+    "gp_10_nut_m24_tray_m36_pocket": [
+      "Put the smaller nut in the tray and seat the larger nut in its matching hex pocket.",
+      "Move the smaller nut to the tray and the larger nut to its hex pocket.",
+      "Seat the larger nut in the largest hex pocket, then put the smaller nut in the tray.",
+      {
+        "text": "Drop the nut nearer the robot into the tray and seat the other nut in its hex pocket.",
+        "when": [
+          "nearest:small_nut:robot"
+        ]
+      },
+      {
+        "text": "Seat the nut farther from the tray in its hex pocket and put the other nut in the tray.",
+        "when": [
+          "nearest:small_nut:tray"
+        ]
+      }
+    ],
+    "jm_01_small_washer_small_hole": [
+      "Centre the smaller washer over the smallest hole.",
+      "Cover the smallest hole with the smaller washer.",
+      "Lay the smaller washer flat on top of the smallest hole.",
+      "Move the smaller washer onto the smallest hole and lay it flat."
+    ],
+    "jm_02_small_washer_then_bolt": [
+      "Cover the smallest hole with the washer, then insert the bolt through it.",
+      "Place the washer on the smallest hole first, then put the bolt down through it.",
+      "Lay the washer over the smallest hole and insert the bolt through it, in that order.",
+      "Put the washer over the smallest hole before you insert the bolt through it."
+    ],
+    "jm_03_small_washer_on_bolt": [
+      "Fit the washer over the upright bolt.",
+      "Thread the washer onto the standing bolt.",
+      "Lower the washer around the upright bolt until it rests on the head.",
+      "Put the washer over the bolt that stands upright."
+    ],
+    "jm_04_smallest_nut_to_tray": [
+      "Pick up the smallest nut and set it in the tray.",
+      "Carry the smallest nut over to the tray.",
+      "Set the smallest nut down in the tray.",
+      "Take the smallest nut and put it in the tray."
+    ],
+    "jm_05_two_washers_over_holes": [
+      "Cover the smallest hole with the smaller washer and the largest hole with the larger washer.",
+      "Lay each washer flat: the smaller over the smallest hole, the larger over the largest hole.",
+      "Centre the larger washer over the largest hole and the smaller washer over the smallest hole.",
+      "Put the larger washer over the largest hole, then the smaller washer over the smallest hole."
+    ],
+    "jm_06_washer_hole_bolt_other": [
+      "Cover the largest hole with the washer and insert the bolt into the smallest hole.",
+      "Insert the bolt in the hole that fits it and lay the washer over the largest hole.",
+      "Lay the washer flat over the largest hole, and put the bolt in its own hole.",
+      "Put the bolt into the smallest hole and the washer on top of the largest hole."
+    ],
+    "jm_07_short_bolt_stand_tray": [
+      "Stand the short bolt head down in the tray.",
+      "Put the shorter bolt upright in the tray.",
+      "Place the smaller bolt in the tray, standing up on its head.",
+      "Set the shorter bolt on its head in the tray."
+    ],
+    "jm_08_small_nut_washer_tray": [
+      "Carry the nut and the washer over to the tray.",
+      "Pick up the washer and the nut and set them in the tray.",
+      "Put both parts, the nut and the washer, in the tray.",
+      "Take the washer and the nut to the tray."
+    ],
+    "sk_a_bolt_m16_lying": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m16_standing": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m16_leaning": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m24_lying": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m24_standing": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m24_leaning": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m30_lying": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m30_standing": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_bolt_m30_leaning": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_a_nut_m24_lying": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_nut_m24_on_edge": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_nut_m30_lying": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_nut_m30_on_edge": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_nut_m36_lying": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_nut_m36_on_edge": [
+      "Set the nut down in the tray.",
+      "Pick up the nut and drop it in the tray.",
+      "Lift the nut and place it in the tray.",
+      "Lay the nut down in the tray."
+    ],
+    "sk_a_washer_lying": [
+      "Set the washer down in the tray.",
+      "Pick up the washer and drop it in the tray.",
+      "Lift the washer and place it in the tray.",
+      "Lay the washer down in the tray."
+    ],
+    "sk_b_bolt_m16_hole": [
+      "Seat the bolt in the hole that matches its size.",
+      "Stand the bolt head-up in its matching hole.",
+      "Lower the bolt into its own hole.",
+      "Pick up the bolt and seat it in its hole."
+    ],
+    "sk_b_bolt_m24_hole": [
+      "Seat the bolt in the hole that matches its size.",
+      "Stand the bolt head-up in its matching hole.",
+      "Lower the bolt into its own hole.",
+      "Pick up the bolt and seat it in its hole."
+    ],
+    "sk_b_bolt_m30_hole": [
+      "Seat the bolt in the hole that matches its size.",
+      "Stand the bolt head-up in its matching hole.",
+      "Lower the bolt into its own hole.",
+      "Pick up the bolt and seat it in its hole."
+    ],
+    "sk_b_nut_m24_pocket": [
+      "Seat the nut in its matching hex pocket.",
+      "Put the nut in the hex pocket that matches its size.",
+      "Set the nut flat in its hex pocket.",
+      "Lower the nut flat into its own hex pocket."
+    ],
+    "sk_b_nut_m30_pocket": [
+      "Seat the nut in its matching hex pocket.",
+      "Put the nut in the hex pocket that matches its size.",
+      "Set the nut flat in its hex pocket.",
+      "Lower the nut flat into its own hex pocket."
+    ],
+    "sk_b_nut_m36_pocket": [
+      "Seat the nut in its matching hex pocket.",
+      "Put the nut in the hex pocket that matches its size.",
+      "Set the nut flat in its hex pocket.",
+      "Lower the nut flat into its own hex pocket."
+    ],
+    "sk_b_washer_bore_m16": [
+      "Put the washer flat over the smallest hole.",
+      "Cover the smallest hole with the washer.",
+      "Lay the washer centred over the smallest hole.",
+      "Place the washer flat on the smallest hole."
+    ],
+    "sk_b_washer_bore_m24": [
+      "Put the washer flat over the second-largest hole.",
+      "Cover the second-largest hole with the washer.",
+      "Lay the washer centred over the second-largest hole.",
+      "Place the washer flat on the second-largest hole."
+    ],
+    "sk_b_washer_bore_m30": [
+      "Put the washer flat over the largest hole.",
+      "Cover the largest hole with the washer.",
+      "Lay the washer centred over the largest hole.",
+      "Place the washer flat on the largest hole."
+    ],
+    "sk_c_bolt_m30_far": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_c_bolt_m30_near": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_c_bolt_m30_right": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_c_bolt_m30_left": [
+      "Set the bolt down in the tray.",
+      "Pick up the bolt and drop it in the tray.",
+      "Lift the bolt and place it in the tray.",
+      "Lay the bolt down in the tray."
+    ],
+    "sk_d_larger_bolt": [
+      "Set the larger bolt down in the tray.",
+      "Pick up the larger bolt and drop it in the tray.",
+      "Lift the larger bolt and place it in the tray.",
+      "Put the larger of the two bolts in the tray."
+    ],
+    "sk_d_smaller_bolt": [
+      "Set the smaller bolt down in the tray.",
+      "Pick up the smaller bolt and drop it in the tray.",
+      "Lift the smaller bolt and place it in the tray.",
+      "Put the smaller of the two bolts in the tray."
+    ],
+    "sk_d_larger_nut": [
+      "Set the larger nut down in the tray.",
+      "Pick up the larger nut and drop it in the tray.",
+      "Lift the larger nut and place it in the tray.",
+      "Put the larger of the two nuts in the tray."
+    ],
+    "sk_d_smaller_nut": [
+      "Set the smaller nut down in the tray.",
+      "Pick up the smaller nut and drop it in the tray.",
+      "Lift the smaller nut and place it in the tray.",
+      "Put the smaller of the two nuts in the tray."
+    ],
+    "sk_e_bolt_then_nut": [
+      "Pick up the bolt and put it in the tray, then do the same with the nut.",
+      "Drop the bolt into the tray first and the nut after it.",
+      "Carry the bolt over to the tray, then carry the nut over too.",
+      "Put the nut in the tray only after the bolt is in it."
+    ],
+    "sk_e_nut_then_bolt": [
+      "Pick up the nut and put it in the tray, then do the same with the bolt.",
+      "Drop the nut into the tray first and the bolt after it.",
+      "Carry the nut over to the tray, then carry the bolt over too.",
+      "Put the bolt in the tray only after the nut is in it."
+    ]
+  },
+  "clutter_parts": {
+    "bolt_and_nut_to_fixture": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "bolt_to_tray": [
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "gp_01_bolt_nut_tray": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_02_washer_bolt_tray": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "gp_03_mid_bolt_hole_2decoys": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_04_mid_nut_pocket_2decoys": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_05_four_part_2goals_2decoys": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_06_nut_pocket_3variants": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_07_m30_bolt_then_m36_nut_ord": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_08_nuts_tray_bolt_decoy": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_09_m24_bolt_leaning_swap": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "gp_10_nut_m24_tray_m36_pocket": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_01_bolt_m16_tray": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_02_bolt_m24_hole": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_04_nut_m24_tray": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_05_nut_m36_pocket": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_06_nut_m24_pocket": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_07_washer_over_bore_m16": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "hv_09_bolt_m30_stand_tray": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_11_bolt_m24_thru_washer": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "hv_14_washer_on_m24_bolt": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "hv_16_bolt_m30_hole_2decoys": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_17_nut_m30_pocket_decoy": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_18_nut_m24_pocket_2decoys": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_20_m24_bolt_nut_ordered": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_21_nut_then_bolt_ordered": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "hv_25_stand_bolt_and_nut_ord": [
+      {
+        "part": "washer_m33"
+      },
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "a1_washer_over_hole": [
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "a2_washer_then_bolt": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "a3_washer_on_standing_bolt": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      }
+    ],
+    "a4_bolt_standing_in_tray": [
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      },
+      {
+        "part": "washer_m12"
+      }
+    ],
+    "b1_large_bolt_to_fixture": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "b2_nut_size_to_pocket": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "b3_two_nuts_to_pockets": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "b4_mixed_pocket_and_tray": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "c1_ordered_spatial": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "c2_two_bolts_to_holes": [
+      {
+        "part": "nut_m24"
+      },
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "c3_hard_pose_m30_bolt": [
+      {
+        "part": "nut_m30"
+      },
+      {
+        "part": "nut_m36"
+      },
+      {
+        "part": "washer_m33"
+      },
+      {
+        "part": "washer_m12"
+      }
+    ],
+    "c4_on_edge_nut_m36": [
+      {
+        "part": "washer_m33"
+      }
+    ],
+    "sk_a_bolt_m16_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m16_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m16_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m24_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_standing": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_bolt_m30_leaning": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m24_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m24_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m30_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m30_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m36_lying": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_nut_m36_on_edge": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_a_washer_lying": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_bolt_m16_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_bolt_m24_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_bolt_m30_hole": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m24_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m30_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_nut_m36_pocket": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_b_washer_bore_m16": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_washer_bore_m24": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_b_washer_bore_m30": [
+      {
+        "part": "nut_m12"
+      },
+      {
+        "part": "nut_m16"
+      },
+      {
+        "part": "nut_m20"
+      },
+      {
+        "part": "nut_m24"
+      }
+    ],
+    "sk_c_bolt_m30_far": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_near": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_right": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_c_bolt_m30_left": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_larger_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_smaller_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_larger_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_d_smaller_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_e_bolt_then_nut": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ],
+    "sk_e_nut_then_bolt": [
+      {
+        "part": "washer_m12"
+      },
+      {
+        "part": "washer_m16"
+      },
+      {
+        "part": "washer_m20"
+      }
+    ]
+  }
+}

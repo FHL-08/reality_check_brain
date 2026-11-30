@@ -1,0 +1,51 @@
+{
+  "task_id": "hv_07_washer_over_bore_m16",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Hidden-like variant: lay the M33 washer flat over the M16 (20 mm) hole mouth.",
+  "instructions": [
+    "Lay the washer flat over the smallest hole.",
+    "Put the washer over the smallest hole.",
+    "Place the washer flat on top of the smallest hole.",
+    "Centre the washer over the smallest hole.",
+    "Cover the smallest hole with the washer.",
+    "Set the washer down flat over the smallest hole."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m16"
+    }
+  ],
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "2"
+}

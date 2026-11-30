@@ -1,0 +1,111 @@
+{
+ "task_id": "w_60_near_robot_bolt_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Tier W grid (nearest_robot): an M16x50 bolt standing on its head and an M24x70, one clearly nearer the robot; the M16 into the 20 mm hole, named by its position on most seeds. The M24 is a decoy for every hole.",
+ "instructions": [
+  "Insert the smaller bolt into the hole that matches its size.",
+  {
+   "text": "Put the bolt nearer the robot in its matching hole.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Seat the bolt farther from the robot in its own hole.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Pick up the bolt closest to the robot and insert it into its hole.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Stand the bolt farthest from the robot head-up in the hole that fits it.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Drop the bolt nearest the robot into its matching hole.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Insert the bolt furthest from the robot into the hole that matches its size.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "small_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  },
+  {
+   "id": "large_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "small_bolt",
+   "seat": "bore_m16"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "large_bolt",
+   "not_in": [
+    "bore_m16",
+    "bore_m24",
+    "bore_m30"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

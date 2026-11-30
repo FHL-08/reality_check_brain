@@ -1,0 +1,2163 @@
+{
+ "about": "Tier W: a covering grid over the task space the public rules allow (kit part x seat type x start pose x instruction type x decoys x clutter). Built only from contestants/RULES.md, docs/api.md, the two public task files and the engine schema; no hidden-task guess and no other team's material (RULES.md:66-67). One row per task; 'covered_elsewhere' lists grid cells left to existing tasks.",
+ "tasks": {
+  "w_01_m16_standing_bore": {
+   "pack": "tier_w1",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bore",
+     "target": "bore_m16",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_03_m30_standing_bore": {
+   "pack": "tier_w1",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bore",
+     "target": "bore_m30",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_04_m24_leaning_bore": {
+   "pack": "tier_w1",
+   "wire_id": "3",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "bore",
+     "target": "bore_m24",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_05_m30_leaning_bore": {
+   "pack": "tier_w1",
+   "wire_id": "4",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bore",
+     "target": "bore_m30",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_07_n36_on_edge_pocket": {
+   "pack": "tier_w2",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m36",
+     "seat_type": "hex_pocket",
+     "target": "hex_m36",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_08_m16_lying_stand_tray": {
+   "pack": "tier_w2",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_09_m16_standing_stand_tray": {
+   "pack": "tier_w2",
+   "wire_id": "3",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_10_m16_leaning_stand_tray": {
+   "pack": "tier_w2",
+   "wire_id": "4",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_11_m24_lying_stand_tray": {
+   "pack": "tier_w3",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_12_m24_standing_stand_tray": {
+   "pack": "tier_w3",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_13_m24_leaning_stand_tray": {
+   "pack": "tier_w3",
+   "wire_id": "3",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_14_m30_lying_stand_tray": {
+   "pack": "tier_w3",
+   "wire_id": "4",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_15_m30_standing_stand_tray": {
+   "pack": "tier_w4",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_16_m30_leaning_stand_tray": {
+   "pack": "tier_w4",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_17_n20_lying_tray": {
+   "pack": "tier_w4",
+   "wire_id": "3",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m20",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_18_n20_on_edge_tray": {
+   "pack": "tier_w4",
+   "wire_id": "4",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m20",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_19_n16_on_edge_tray": {
+   "pack": "tier_w5",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m16",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_20_n12_lying_tray": {
+   "pack": "tier_w5",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m12",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_21_n12_on_edge_tray": {
+   "pack": "tier_w5",
+   "wire_id": "3",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "nut_m12",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_22_w12_tray": {
+   "pack": "tier_w5",
+   "wire_id": "4",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "washer_m12",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_23_w20_tray": {
+   "pack": "tier_w6",
+   "wire_id": "1",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "washer_m20",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_24_w16_on_m16_bolt": {
+   "pack": "tier_w6",
+   "wire_id": "2",
+   "stage": 1,
+   "instruction": "single",
+   "goals": [
+    {
+     "part": "washer_m16",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m16x50",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_26_ord_two_nuts_pockets": {
+   "pack": "tier_w6",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "ordered",
+   "goals": [
+    {
+     "part": "nut_m30",
+     "seat_type": "hex_pocket",
+     "target": "hex_m30",
+     "start_pose": "on_edge"
+    },
+    {
+     "part": "nut_m24",
+     "seat_type": "hex_pocket",
+     "target": "hex_m24",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "bolt_m16x50"
+   ],
+   "clutter_pool": 3,
+   "ordered": true,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_28_ord_washer_on_bolt_nut": {
+   "pack": "tier_w6",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "ordered",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m30x100",
+     "start_pose": "lying"
+    },
+    {
+     "part": "nut_m30",
+     "seat_type": "hex_pocket",
+     "target": "hex_m30",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 0,
+   "ordered": true,
+   "spawn_swap": false,
+   "position_ref": null
+  },
+  "w_29_ord_bolt_then_washer": {
+   "pack": "tier_w7",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "ordered",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bore",
+     "target": "bore_m16",
+     "start_pose": "standing"
+    },
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m30",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": true,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_30_ord_stand_then_bore": {
+   "pack": "tier_w7",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "ordered",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bore",
+     "target": "bore_m30",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": true,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_31_ord_small_nut_washer": {
+   "pack": "tier_w7",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "ordered",
+   "goals": [
+    {
+     "part": "nut_m20",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "on_edge"
+    },
+    {
+     "part": "washer_m12",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 0,
+   "ordered": true,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_32_rank_smallest_bolt_bore": {
+   "pack": "tier_w7",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bore",
+     "target": "bore_m16",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [
+    "bolt_m24x70",
+    "bolt_m30x100"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_33_rank_largest_nut_pocket": {
+   "pack": "tier_w8",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "nut_m36",
+     "seat_type": "hex_pocket",
+     "target": "hex_m36",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [
+    "nut_m24",
+    "nut_m30"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_34_rank_largest_bolt_tray": {
+   "pack": "tier_w8",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [
+    "bolt_m16x50",
+    "bolt_m24x70"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_35_rank_middle_nut_tray": {
+   "pack": "tier_w8",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "nut_m30",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "nut_m24",
+    "nut_m36"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_36_rank_middle_bolt_stand": {
+   "pack": "tier_w8",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "bolt_m16x50",
+    "bolt_m30x100"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_37_rank_largest_washer_bore": {
+   "pack": "tier_w9",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m30",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m20",
+    "washer_m16"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_39_rank_largest_washer_bolt": {
+   "pack": "tier_w9",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "size_rank",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m24x70",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m20",
+    "washer_m16"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_40_rel_larger_washer_bolt": {
+   "pack": "tier_w9",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "relative_size",
+   "goals": [
+    {
+     "part": "washer_m20",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m16x50",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m16"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_41_rel_larger_bolt_stand": {
+   "pack": "tier_w9",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "relative_size",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "bolt_m24x70"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_43_rel_large_bolt_thru_wash": {
+   "pack": "tier_w10",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "relative_size",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m30",
+     "start_pose": "lying"
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bolt_through_washer",
+     "target": "bore_m30",
+     "start_pose": "leaning"
+    }
+   ],
+   "decoys": [
+    "bolt_m24x70"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_44_rel_bolt_tray_bolt_bore": {
+   "pack": "tier_w10",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "relative_size",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bore",
+     "target": "bore_m16",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_45_near_tray_bolt_bore": {
+   "pack": "tier_w10",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bore",
+     "target": "bore_m30",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "bolt_m24x70"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_46_near_tray_nut_pocket": {
+   "pack": "tier_w10",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "nut_m24",
+     "seat_type": "hex_pocket",
+     "target": "hex_m24",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [
+    "nut_m36"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_47_near_tray_washer_tray": {
+   "pack": "tier_w11",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "washer_m20",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m33"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_48_near_tray_bolt_stand": {
+   "pack": "tier_w11",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [
+    "bolt_m30x100"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_49_near_robot_bolt_tray": {
+   "pack": "tier_w11",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray",
+     "target": "tray",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [
+    "bolt_m16x50"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  },
+  "w_50_near_robot_nut_pocket": {
+   "pack": "tier_w11",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "nut_m36",
+     "seat_type": "hex_pocket",
+     "target": "hex_m36",
+     "start_pose": "on_edge"
+    }
+   ],
+   "decoys": [
+    "nut_m30"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  },
+  "w_51_near_robot_washer_bore": {
+   "pack": "tier_w12",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m16",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m20"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  },
+  "w_52_near_robot_washer_bolt": {
+   "pack": "tier_w12",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m24x70",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m20"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  },
+  "w_57_m16_standing_thru_washer": {
+   "pack": "tier_w12",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "stack",
+   "goals": [
+    {
+     "part": "washer_m20",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m16",
+     "start_pose": "lying"
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bolt_through_washer",
+     "target": "bore_m16",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_58_m30_standing_thru_washer": {
+   "pack": "tier_w12",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "stack",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m30",
+     "start_pose": "lying"
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat_type": "bolt_through_washer",
+     "target": "bore_m30",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": null
+  },
+  "w_59_near_tray_washer_bore": {
+   "pack": "tier_w13",
+   "wire_id": "1",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "washer_m20",
+     "seat_type": "washer_over_bore",
+     "target": "bore_m16",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m33"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_60_near_robot_bolt_bore": {
+   "pack": "tier_w13",
+   "wire_id": "2",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "bolt_m16x50",
+     "seat_type": "bore",
+     "target": "bore_m16",
+     "start_pose": "standing"
+    }
+   ],
+   "decoys": [
+    "bolt_m24x70"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  },
+  "w_61_near_tray_washer_bolt": {
+   "pack": "tier_w13",
+   "wire_id": "3",
+   "stage": 2,
+   "instruction": "nearest_tray",
+   "goals": [
+    {
+     "part": "washer_m33",
+     "seat_type": "washer_on_standing_bolt",
+     "target": "on bolt_m30x100",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "washer_m20"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "tray"
+  },
+  "w_62_near_robot_bolt_stand": {
+   "pack": "tier_w13",
+   "wire_id": "4",
+   "stage": 2,
+   "instruction": "nearest_robot",
+   "goals": [
+    {
+     "part": "bolt_m24x70",
+     "seat_type": "tray_standing",
+     "target": "tray",
+     "start_pose": "lying"
+    }
+   ],
+   "decoys": [
+    "bolt_m30x100"
+   ],
+   "clutter_pool": 3,
+   "ordered": false,
+   "spawn_swap": true,
+   "position_ref": "robot"
+  }
+ },
+ "left_to_tier_n": {
+  "w_02_m24_standing_bore": "nc_f4_bolt_m24_standing_hole",
+  "w_06_n24_on_edge_pocket": "nc_f1_nut_m24_on_edge_pocket",
+  "w_25_ord_two_bolts_bores": "nc_a1_small_then_large_bolt",
+  "w_27_ord_tray_then_pocket": "nc_a3_bolt_tray_then_nut_pocket",
+  "w_38_rank_smallest_washer_tray": "nc_b2_smallest_washer_tray",
+  "w_42_rel_larger_washer_bore": "nc_c1_bigger_washer_bore",
+  "w_53_two_bolts_tray": "nc_g2_both_bolts_tray",
+  "w_54_two_washers_tray": "nc_g1_both_washers_tray",
+  "w_55_nut_washer_tray": "nc_g4_nut_and_washer_tray",
+  "w_56_stand_bolt_nut_tray": "nc_a5_nut_tray_then_bolt_stand"
+ },
+ "covered_elsewhere": {
+  "single_part_cells": {
+   "total": 66,
+   "tier_w": 40,
+   "older_task_pure": 20,
+   "older_task_mixed_pose": 5,
+   "not_covered": 1,
+   "rows": [
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m16_lying",
+      "sk_d_smaller_bolt",
+      "sk_e_nut_then_bolt"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray",
+     "start_pose": "standing",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m16_standing"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray",
+     "start_pose": "leaning",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m16_leaning"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray_standing",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_08_m16_lying_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray_standing",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_48_near_tray_bolt_stand",
+      "w_09_m16_standing_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "tray_standing",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_10_m16_leaning_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bore",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "nc_a1_small_then_large_bolt",
+      "nc_d4_bolt_nut_fixture_clutter",
+      "sk_b_bolt_m16_hole"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bore",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_01_m16_standing_bore",
+      "w_44_rel_bolt_tray_bolt_bore",
+      "w_60_near_robot_bolt_bore",
+      "w_29_ord_bolt_then_washer"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bore",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_32_rank_smallest_bolt_bore",
+      "x1_11_fixture_hard_poses"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bolt_through_washer",
+     "start_pose": "lying",
+     "status": "covered by (start pose drawn among several)",
+     "tasks": [
+      "jm_02_small_washer_then_bolt"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bolt_through_washer",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_57_m16_standing_thru_washer"
+     ]
+    },
+    {
+     "part": "bolt_m16x50",
+     "seat": "bolt_through_washer",
+     "start_pose": "leaning",
+     "status": "covered by (start pose drawn among several)",
+     "tasks": [
+      "jm_02_small_washer_then_bolt"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m24_lying",
+      "sk_e_bolt_then_nut"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_49_near_robot_bolt_tray",
+      "sk_a_bolt_m24_standing"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray",
+     "start_pose": "leaning",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m24_leaning"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray_standing",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_62_near_robot_bolt_stand",
+      "w_11_m24_lying_stand_tray",
+      "w_30_ord_stand_then_bore",
+      "w_36_rank_middle_bolt_stand",
+      "nc_a5_nut_tray_then_bolt_stand"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray_standing",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_12_m24_standing_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "tray_standing",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_13_m24_leaning_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bore",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "c2_two_bolts_to_holes",
+      "sk_b_bolt_m24_hole"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bore",
+     "start_pose": "standing",
+     "status": "covered by",
+     "tasks": [
+      "nc_f4_bolt_m24_standing_hole",
+      "nc_f5_stand_bolt_edge_nut_fix"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bore",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_04_m24_leaning_bore",
+      "gp_09_m24_bolt_leaning_swap"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bolt_through_washer",
+     "start_pose": "lying",
+     "status": "covered by (start pose drawn among several)",
+     "tasks": [
+      "hv_11_bolt_m24_thru_washer"
+     ]
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bolt_through_washer",
+     "start_pose": "standing",
+     "status": "not covered",
+     "tasks": []
+    },
+    {
+     "part": "bolt_m24x70",
+     "seat": "bolt_through_washer",
+     "start_pose": "leaning",
+     "status": "covered by (start pose drawn among several)",
+     "tasks": [
+      "hv_11_bolt_m24_thru_washer"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_44_rel_bolt_tray_bolt_bore",
+      "nc_g2_both_bolts_tray",
+      "sk_a_bolt_m30_lying"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_34_rank_largest_bolt_tray",
+      "sk_a_bolt_m30_standing"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray",
+     "start_pose": "leaning",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_bolt_m30_leaning"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray_standing",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_14_m30_lying_stand_tray",
+      "w_41_rel_larger_bolt_stand"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray_standing",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_15_m30_standing_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "tray_standing",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_16_m30_leaning_stand_tray"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bore",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_45_near_tray_bolt_bore",
+      "nc_a1_small_then_large_bolt",
+      "sk_b_bolt_m30_hole"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bore",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_03_m30_standing_bore"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bore",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_05_m30_leaning_bore",
+      "w_30_ord_stand_then_bore"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bolt_through_washer",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "a2_washer_then_bolt"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bolt_through_washer",
+     "start_pose": "standing",
+     "status": "tier W",
+     "tasks": [
+      "w_58_m30_standing_thru_washer"
+     ]
+    },
+    {
+     "part": "bolt_m30x100",
+     "seat": "bolt_through_washer",
+     "start_pose": "leaning",
+     "status": "tier W",
+     "tasks": [
+      "w_43_rel_large_bolt_thru_wash"
+     ]
+    },
+    {
+     "part": "nut_m24",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_nut_m24_lying",
+      "sk_d_smaller_nut"
+     ]
+    },
+    {
+     "part": "nut_m24",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_nut_m24_on_edge"
+     ]
+    },
+    {
+     "part": "nut_m24",
+     "seat": "hex_pocket",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_26_ord_two_nuts_pockets",
+      "sk_b_nut_m24_pocket"
+     ]
+    },
+    {
+     "part": "nut_m24",
+     "seat": "hex_pocket",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_46_near_tray_nut_pocket",
+      "nc_f1_nut_m24_on_edge_pocket"
+     ]
+    },
+    {
+     "part": "nut_m30",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_35_rank_middle_nut_tray",
+      "sk_a_nut_m30_lying",
+      "sk_e_bolt_then_nut"
+     ]
+    },
+    {
+     "part": "nut_m30",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_nut_m30_on_edge"
+     ]
+    },
+    {
+     "part": "nut_m30",
+     "seat": "hex_pocket",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_b_nut_m30_pocket"
+     ]
+    },
+    {
+     "part": "nut_m30",
+     "seat": "hex_pocket",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_26_ord_two_nuts_pockets",
+      "w_28_ord_washer_on_bolt_nut",
+      "nc_f2_nut_m30_on_edge_pocket",
+      "nc_f3_two_nuts_on_edge_pockets"
+     ]
+    },
+    {
+     "part": "nut_m36",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_nut_m36_lying",
+      "sk_d_larger_nut",
+      "sk_e_nut_then_bolt"
+     ]
+    },
+    {
+     "part": "nut_m36",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "covered by",
+     "tasks": [
+      "sk_a_nut_m36_on_edge"
+     ]
+    },
+    {
+     "part": "nut_m36",
+     "seat": "hex_pocket",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_b_nut_m36_pocket",
+      "h4_two_nuts_hex_sort",
+      "h5_m24_bolt_and_m36_nut"
+     ]
+    },
+    {
+     "part": "nut_m36",
+     "seat": "hex_pocket",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_50_near_robot_nut_pocket",
+      "w_07_n36_on_edge_pocket",
+      "w_33_rank_largest_nut_pocket",
+      "nc_f3_two_nuts_on_edge_pockets",
+      "nc_f5_stand_bolt_edge_nut_fix"
+     ]
+    },
+    {
+     "part": "nut_m12",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_20_n12_lying_tray"
+     ]
+    },
+    {
+     "part": "nut_m12",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_21_n12_on_edge_tray"
+     ]
+    },
+    {
+     "part": "nut_m16",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by (start pose drawn among several)",
+     "tasks": [
+      "jm_08_small_nut_washer_tray"
+     ]
+    },
+    {
+     "part": "nut_m16",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_19_n16_on_edge_tray"
+     ]
+    },
+    {
+     "part": "nut_m20",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_17_n20_lying_tray"
+     ]
+    },
+    {
+     "part": "nut_m20",
+     "seat": "tray",
+     "start_pose": "on_edge",
+     "status": "tier W",
+     "tasks": [
+      "w_18_n20_on_edge_tray",
+      "w_31_ord_small_nut_washer"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "gp_02_washer_bolt_tray",
+      "nc_b1_largest_washer_tray",
+      "nc_d3_big_washer_tray_clutter",
+      "nc_e3_small_washer_hole_big_tray"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "washer_over_bore:bore_m16",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_51_near_robot_washer_bore",
+      "nc_e1_washer_small_hole_decoy",
+      "nc_e2_washer_hole_bolt_tray"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "washer_over_bore:bore_m24",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "sk_b_washer_bore_m24",
+      "hv_11_bolt_m24_thru_washer",
+      "hv_24_washer_bore_and_nut_ord",
+      "hv_28_hole_or_pocket_variants"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "washer_over_bore:bore_m30",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_43_rel_large_bolt_thru_wash",
+      "w_58_m30_standing_thru_washer",
+      "w_29_ord_bolt_then_washer",
+      "w_37_rank_largest_washer_bore",
+      "a1_washer_over_hole",
+      "a2_washer_then_bolt"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "washer_on_standing_bolt:bolt_m24x70",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_52_near_robot_washer_bolt",
+      "w_39_rank_largest_washer_bolt",
+      "hv_14_washer_on_m24_bolt"
+     ]
+    },
+    {
+     "part": "washer_m33",
+     "seat": "washer_on_standing_bolt:bolt_m30x100",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_61_near_tray_washer_bolt",
+      "w_28_ord_washer_on_bolt_nut",
+      "a3_washer_on_standing_bolt",
+      "hv_26_washer_on_bolt_and_nut"
+     ]
+    },
+    {
+     "part": "washer_m12",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_22_w12_tray",
+      "w_31_ord_small_nut_washer"
+     ]
+    },
+    {
+     "part": "washer_m16",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "covered by",
+     "tasks": [
+      "jm_08_small_nut_washer_tray",
+      "nc_b2_smallest_washer_tray"
+     ]
+    },
+    {
+     "part": "washer_m20",
+     "seat": "tray",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_47_near_tray_washer_tray",
+      "w_23_w20_tray",
+      "nc_b3_middle_washer_tray",
+      "nc_c2_smaller_washer_tray"
+     ]
+    },
+    {
+     "part": "washer_m20",
+     "seat": "washer_over_bore:bore_m16",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_57_m16_standing_thru_washer",
+      "w_59_near_tray_washer_bore",
+      "jm_01_small_washer_small_hole",
+      "jm_02_small_washer_then_bolt"
+     ]
+    },
+    {
+     "part": "washer_m16",
+     "seat": "washer_on_standing_bolt:bolt_m16x50",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_24_w16_on_m16_bolt"
+     ]
+    },
+    {
+     "part": "washer_m20",
+     "seat": "washer_on_standing_bolt:bolt_m16x50",
+     "start_pose": "lying",
+     "status": "tier W",
+     "tasks": [
+      "w_40_rel_larger_washer_bolt",
+      "jm_03_small_washer_on_bolt"
+     ]
+    }
+   ]
+  },
+  "instruction_x_seat": {
+   "single": {
+    "tray": [
+     "hv_01_bolt_m16_tray",
+     "hv_04_nut_m24_tray",
+     "hv_19_washer_tray_with_decoys"
+    ],
+    "tray_standing": [
+     "a4_bolt_standing_in_tray",
+     "hv_09_bolt_m30_stand_tray",
+     "w_08_m16_lying_stand_tray"
+    ],
+    "bore": [
+     "c3_hard_pose_m30_bolt",
+     "hv_02_bolt_m24_hole",
+     "nc_f4_bolt_m24_standing_hole"
+    ],
+    "hex_pocket": [
+     "gp_06_nut_pocket_3variants",
+     "hv_05_nut_m36_pocket",
+     "hv_06_nut_m24_pocket"
+    ],
+    "washer_over_bore": [
+     "a1_washer_over_hole",
+     "hv_07_washer_over_bore_m16",
+     "hv_28_hole_or_pocket_variants"
+    ],
+    "washer_on_standing_bolt": [
+     "a3_washer_on_standing_bolt",
+     "hv_14_washer_on_m24_bolt",
+     "jm_03_small_washer_on_bolt"
+    ],
+    "bolt_through_washer": []
+   },
+   "pair_plain": {
+    "tray": [
+     "b4_mixed_pocket_and_tray",
+     "hv_27_tray_plus_pocket_variants",
+     "nc_e2_washer_hole_bolt_tray"
+    ],
+    "tray_standing": [],
+    "bore": [
+     "jm_06_washer_hole_bolt_other",
+     "nc_f5_stand_bolt_edge_nut_fix",
+     "nc_h1_m30_pair_wording"
+    ],
+    "hex_pocket": [
+     "b4_mixed_pocket_and_tray",
+     "hv_26_washer_on_bolt_and_nut",
+     "hv_27_tray_plus_pocket_variants"
+    ],
+    "washer_over_bore": [
+     "a2_washer_then_bolt",
+     "hv_11_bolt_m24_thru_washer",
+     "jm_06_washer_hole_bolt_other"
+    ],
+    "washer_on_standing_bolt": [
+     "hv_26_washer_on_bolt_and_nut"
+    ],
+    "bolt_through_washer": [
+     "a2_washer_then_bolt",
+     "hv_11_bolt_m24_thru_washer",
+     "w_57_m16_standing_thru_washer"
+    ]
+   },
+   "ordered": {
+    "tray": [
+     "nc_a3_bolt_tray_then_nut_pocket",
+     "nc_a5_nut_tray_then_bolt_stand",
+     "sk_e_bolt_then_nut"
+    ],
+    "tray_standing": [
+     "hv_25_stand_bolt_and_nut_ord",
+     "nc_a5_nut_tray_then_bolt_stand",
+     "w_30_ord_stand_then_bore"
+    ],
+    "bore": [
+     "c1_ordered_spatial",
+     "gp_07_m30_bolt_then_m36_nut_ord",
+     "hv_20_m24_bolt_nut_ordered"
+    ],
+    "hex_pocket": [
+     "c1_ordered_spatial",
+     "gp_07_m30_bolt_then_m36_nut_ord",
+     "hv_20_m24_bolt_nut_ordered"
+    ],
+    "washer_over_bore": [
+     "hv_24_washer_bore_and_nut_ord",
+     "jm_02_small_washer_then_bolt",
+     "nc_a4_nut_pocket_then_washer"
+    ],
+    "washer_on_standing_bolt": [
+     "w_28_ord_washer_on_bolt_nut"
+    ],
+    "bolt_through_washer": [
+     "jm_02_small_washer_then_bolt"
+    ]
+   },
+   "size_rank": {
+    "tray": [
+     "jm_04_smallest_nut_to_tray",
+     "nc_b1_largest_washer_tray",
+     "nc_b2_smallest_washer_tray"
+    ],
+    "tray_standing": [
+     "w_36_rank_middle_bolt_stand"
+    ],
+    "bore": [
+     "gp_03_mid_bolt_hole_2decoys",
+     "hv_16_bolt_m30_hole_2decoys",
+     "w_32_rank_smallest_bolt_bore"
+    ],
+    "hex_pocket": [
+     "gp_04_mid_nut_pocket_2decoys",
+     "h4_two_nuts_hex_sort",
+     "hv_18_nut_m24_pocket_2decoys"
+    ],
+    "washer_over_bore": [
+     "w_37_rank_largest_washer_bore"
+    ],
+    "washer_on_standing_bolt": [
+     "w_39_rank_largest_washer_bolt"
+    ],
+    "bolt_through_washer": []
+   },
+   "relative_size": {
+    "tray": [
+     "gp_08_nuts_tray_bolt_decoy",
+     "gp_10_nut_m24_tray_m36_pocket",
+     "nc_c2_smaller_washer_tray"
+    ],
+    "tray_standing": [
+     "jm_07_short_bolt_stand_tray",
+     "w_30_ord_stand_then_bore",
+     "w_41_rel_larger_bolt_stand"
+    ],
+    "bore": [
+     "b1_large_bolt_to_fixture",
+     "c1_ordered_spatial",
+     "c2_two_bolts_to_holes"
+    ],
+    "hex_pocket": [
+     "b2_nut_size_to_pocket",
+     "b3_two_nuts_to_pockets",
+     "c1_ordered_spatial"
+    ],
+    "washer_over_bore": [
+     "jm_01_small_washer_small_hole",
+     "jm_05_two_washers_over_holes",
+     "nc_c1_bigger_washer_bore"
+    ],
+    "washer_on_standing_bolt": [
+     "w_40_rel_larger_washer_bolt",
+     "w_52_near_robot_washer_bolt",
+     "w_61_near_tray_washer_bolt"
+    ],
+    "bolt_through_washer": [
+     "w_43_rel_large_bolt_thru_wash"
+    ]
+   },
+   "nearest_tray": {
+    "tray": [
+     "w_47_near_tray_washer_tray"
+    ],
+    "tray_standing": [
+     "w_48_near_tray_bolt_stand"
+    ],
+    "bore": [
+     "w_45_near_tray_bolt_bore"
+    ],
+    "hex_pocket": [
+     "on_02_far_nut_to_pocket",
+     "w_46_near_tray_nut_pocket"
+    ],
+    "washer_over_bore": [
+     "w_59_near_tray_washer_bore"
+    ],
+    "washer_on_standing_bolt": [
+     "w_61_near_tray_washer_bolt"
+    ],
+    "bolt_through_washer": []
+   },
+   "nearest_robot": {
+    "tray": [
+     "w_49_near_robot_bolt_tray"
+    ],
+    "tray_standing": [
+     "w_62_near_robot_bolt_stand"
+    ],
+    "bore": [
+     "w_60_near_robot_bolt_bore"
+    ],
+    "hex_pocket": [
+     "w_50_near_robot_nut_pocket"
+    ],
+    "washer_over_bore": [
+     "w_51_near_robot_washer_bore"
+    ],
+    "washer_on_standing_bolt": [
+     "w_52_near_robot_washer_bolt"
+    ],
+    "bolt_through_washer": []
+   },
+   "multi_tray": {
+    "tray": [
+     "gp_01_bolt_nut_tray",
+     "gp_02_washer_bolt_tray",
+     "gp_08_nuts_tray_bolt_decoy"
+    ],
+    "tray_standing": [
+     "nc_a5_nut_tray_then_bolt_stand"
+    ],
+    "bore": [],
+    "hex_pocket": [],
+    "washer_over_bore": [],
+    "washer_on_standing_bolt": [],
+    "bolt_through_washer": []
+   }
+  },
+  "instruction_x_start_pose": {
+   "single": {
+    "lying": [
+     "a1_washer_over_hole",
+     "a3_washer_on_standing_bolt",
+     "a4_bolt_standing_in_tray"
+    ],
+    "standing": [
+     "c3_hard_pose_m30_bolt",
+     "hv_01_bolt_m16_tray",
+     "hv_02_bolt_m24_hole"
+    ],
+    "leaning": [
+     "a4_bolt_standing_in_tray",
+     "c3_hard_pose_m30_bolt",
+     "hv_01_bolt_m16_tray"
+    ],
+    "on_edge": [
+     "gp_06_nut_pocket_3variants",
+     "hv_04_nut_m24_tray",
+     "hv_05_nut_m36_pocket"
+    ]
+   },
+   "pair_plain": {
+    "lying": [
+     "a2_washer_then_bolt",
+     "b4_mixed_pocket_and_tray",
+     "hv_11_bolt_m24_thru_washer"
+    ],
+    "standing": [
+     "nc_f5_stand_bolt_edge_nut_fix",
+     "w_57_m16_standing_thru_washer",
+     "w_58_m30_standing_thru_washer"
+    ],
+    "leaning": [
+     "b4_mixed_pocket_and_tray",
+     "hv_11_bolt_m24_thru_washer",
+     "hv_27_tray_plus_pocket_variants"
+    ],
+    "on_edge": [
+     "b4_mixed_pocket_and_tray",
+     "hv_26_washer_on_bolt_and_nut",
+     "hv_27_tray_plus_pocket_variants"
+    ]
+   },
+   "ordered": {
+    "lying": [
+     "c1_ordered_spatial",
+     "gp_07_m30_bolt_then_m36_nut_ord",
+     "hv_20_m24_bolt_nut_ordered"
+    ],
+    "standing": [
+     "w_29_ord_bolt_then_washer"
+    ],
+    "leaning": [
+     "c1_ordered_spatial",
+     "gp_07_m30_bolt_then_m36_nut_ord",
+     "hv_20_m24_bolt_nut_ordered"
+    ],
+    "on_edge": [
+     "c1_ordered_spatial",
+     "gp_07_m30_bolt_then_m36_nut_ord",
+     "hv_20_m24_bolt_nut_ordered"
+    ]
+   },
+   "size_rank": {
+    "lying": [
+     "gp_03_mid_bolt_hole_2decoys",
+     "gp_04_mid_nut_pocket_2decoys",
+     "h4_two_nuts_hex_sort"
+    ],
+    "standing": [
+     "hv_16_bolt_m30_hole_2decoys",
+     "nc_b5_smallest_bolt_tray",
+     "w_34_rank_largest_bolt_tray"
+    ],
+    "leaning": [
+     "gp_03_mid_bolt_hole_2decoys",
+     "hv_16_bolt_m30_hole_2decoys",
+     "nc_b6_middle_bolt_tray"
+    ],
+    "on_edge": [
+     "gp_04_mid_nut_pocket_2decoys",
+     "h4_two_nuts_hex_sort",
+     "hv_18_nut_m24_pocket_2decoys"
+    ]
+   },
+   "relative_size": {
+    "lying": [
+     "b1_large_bolt_to_fixture",
+     "b2_nut_size_to_pocket",
+     "b3_two_nuts_to_pockets"
+    ],
+    "standing": [
+     "jm_07_short_bolt_stand_tray",
+     "w_44_rel_bolt_tray_bolt_bore",
+     "w_48_near_tray_bolt_stand"
+    ],
+    "leaning": [
+     "b1_large_bolt_to_fixture",
+     "c1_ordered_spatial",
+     "c2_two_bolts_to_holes"
+    ],
+    "on_edge": [
+     "b2_nut_size_to_pocket",
+     "b3_two_nuts_to_pockets",
+     "c1_ordered_spatial"
+    ]
+   },
+   "nearest_tray": {
+    "lying": [
+     "on_02_far_nut_to_pocket",
+     "w_45_near_tray_bolt_bore",
+     "w_47_near_tray_washer_tray"
+    ],
+    "standing": [
+     "w_48_near_tray_bolt_stand"
+    ],
+    "leaning": [],
+    "on_edge": [
+     "on_02_far_nut_to_pocket",
+     "w_46_near_tray_nut_pocket"
+    ]
+   },
+   "nearest_robot": {
+    "lying": [
+     "w_51_near_robot_washer_bore",
+     "w_52_near_robot_washer_bolt",
+     "w_62_near_robot_bolt_stand"
+    ],
+    "standing": [
+     "w_49_near_robot_bolt_tray",
+     "w_60_near_robot_bolt_bore"
+    ],
+    "leaning": [],
+    "on_edge": [
+     "w_50_near_robot_nut_pocket"
+    ]
+   },
+   "multi_tray": {
+    "lying": [
+     "gp_01_bolt_nut_tray",
+     "gp_02_washer_bolt_tray",
+     "gp_08_nuts_tray_bolt_decoy"
+    ],
+    "standing": [
+     "gp_02_washer_bolt_tray"
+    ],
+    "leaning": [
+     "gp_01_bolt_nut_tray",
+     "gp_02_washer_bolt_tray",
+     "nc_g2_both_bolts_tray"
+    ],
+    "on_edge": [
+     "gp_01_bolt_nut_tray",
+     "gp_08_nuts_tray_bolt_decoy",
+     "jm_08_small_nut_washer_tray"
+    ]
+   }
+  }
+ }
+}

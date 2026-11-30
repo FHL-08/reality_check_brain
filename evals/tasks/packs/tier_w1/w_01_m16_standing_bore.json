@@ -1,0 +1,53 @@
+{
+ "task_id": "w_01_m16_standing_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (single): an M16x50 bolt standing on its head; stand it head-up in the 20 mm hole.",
+ "instructions": [
+  "Insert the bolt into the hole that matches its size.",
+  "Put the bolt in its matching hole.",
+  "Seat the bolt in its own hole.",
+  "Pick up the bolt and insert it into its hole.",
+  "Stand the bolt head-up in the hole that fits it.",
+  "Drop the bolt into its matching hole."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.72,
+     -0.22
+    ],
+    "jitter": [
+     0.06,
+     0.06
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "bolt",
+   "seat": "bore_m16"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

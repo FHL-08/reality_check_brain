@@ -1,0 +1,75 @@
+{
+  "task_id": "nc_e3_small_washer_hole_big_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage e (two washers): the M20 washer goes over bore_m16 and the M33 washer into the tray.",
+  "instructions": [
+    "Lay the smaller washer flat over the smallest hole and put the larger washer in the tray.",
+    "Put the bigger washer in the tray and centre the smaller washer on the smallest hole.",
+    "Smaller washer over the smallest hole, larger washer in the tray.",
+    "Cover the smallest hole with the small washer, and drop the large washer into the tray.",
+    "Please rest the smaller ring over the smallest hole and move the bigger ring to the tray."
+  ],
+  "parts": [
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_washer",
+      "seat": "bore_m16"
+    },
+    {
+      "part": "large_washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "2"
+}

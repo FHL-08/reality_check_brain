@@ -1,0 +1,85 @@
+{
+  "task_id": "nc_c4_larger_nut_pocket_m30",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage c (relative size): M30 and M16 nuts; the larger goes into hex_m30. The M16 nut has no pocket of its own and is a decoy for every pocket and the tray.",
+  "instructions": [
+    "Seat the larger of the two nuts in the hex pocket that matches its size.",
+    "Put the bigger nut in its matching hex pocket.",
+    "Place the larger hex nut flat in its own hex recess.",
+    "Larger nut into its hex pocket.",
+    "Please fit the bigger nut into the pocket of its size and leave the smaller nut alone."
+  ],
+  "parts": [
+    {
+      "id": "large_nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    },
+    {
+      "id": "small_nut",
+      "part": "nut_m16",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_nut",
+      "seat": "hex_m30"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_nut",
+      "not_in": [
+        "hex_m24",
+        "hex_m30",
+        "hex_m36",
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    },
+    {
+      "part": "washer_m33"
+    }
+  ],
+  "wire_id": "3"
+}

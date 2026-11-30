@@ -1,0 +1,79 @@
+{
+  "task_id": "nc_e2_washer_hole_bolt_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage e (washer over a hole, mixed seats): the M33 washer goes over bore_m16 and the M30 bolt into the tray.",
+  "instructions": [
+    "Lay the washer flat over the smallest hole and put the bolt in the tray.",
+    "Cover the smallest hole with the washer, and drop the bolt into the tray.",
+    "Put the bolt in the tray and centre the washer on the smallest hole.",
+    "Washer over the smallest hole, bolt in the tray.",
+    "Please rest the ring over the smallest hole and move the screw to the tray."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m16"
+    },
+    {
+      "part": "bolt",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "1"
+}

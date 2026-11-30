@@ -1,0 +1,75 @@
+{
+  "task_id": "jm_06_washer_hole_bolt_other",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "2",
+  "description": "Tier D (Jack): the M33 washer over bore_m30 and the M16x50 bolt into bore_m16 (a different hole, not through the washer), either order.",
+  "instructions": [
+    "Lay the washer over the largest hole and put the bolt in the smallest hole.",
+    "Put the bolt in the smallest hole and the washer flat over the largest hole.",
+    "Place the washer over the largest hole, and stand the bolt in the smallest hole.",
+    "Seat the bolt in the smallest hole and lay the washer over the largest hole."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m30"
+    },
+    {
+      "part": "bolt",
+      "seat": "bore_m16"
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "notes": "Separates 'washer over a hole' from 'bolt through a washer': every suite task with a washer and a bolt puts the bolt through the washer. A planner that always stacks a bolt on the washer fails here."
+}

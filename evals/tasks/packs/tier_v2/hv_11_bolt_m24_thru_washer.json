@@ -1,0 +1,76 @@
+{
+  "task_id": "hv_11_bolt_m24_thru_washer",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Hidden-like variant: place the M33 washer over the M24 hole and insert the M24 bolt through it (unordered).",
+  "instructions": [
+    "Put the washer over the bolt's matching hole and insert the bolt through it.",
+    "Lay the washer flat over the medium-sized hole and seat the bolt through it.",
+    "Place the washer on the medium-sized hole, then push the bolt through the washer into the hole.",
+    "Cover the medium-sized hole with the washer and stand the bolt in the hole through it.",
+    "Set the washer over the hole that matches the bolt and drop the bolt through it into the hole."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m24"
+    },
+    {
+      "part": "bolt",
+      "seat": "bore_m24",
+      "on": "washer"
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "4"
+}

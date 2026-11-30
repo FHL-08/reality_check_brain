@@ -1,0 +1,100 @@
+{
+ "task_id": "w_33_rank_largest_nut_pocket",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (size_rank): three nuts; the largest (M36, on edge) into the 60 mm pocket. The M24 and M30 nuts are decoys for their own pockets (the engine misses a nut there: success_strict).",
+ "instructions": [
+  "Seat the largest nut in the hex pocket that matches its size.",
+  "Put the largest of the three nuts flat in its matching hex pocket.",
+  "Place the biggest nut in the hex pocket that fits it.",
+  "Drop the largest nut into the hex pocket made for it.",
+  "Set the largest of the three nuts flat in its hex pocket.",
+  "Fit the biggest nut into its own hex pocket."
+ ],
+ "clutter": [
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "washer_m12"
+  },
+  {
+   "part": "washer_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "largest_nut",
+   "part": "nut_m36",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "on_edge"
+   }
+  },
+  {
+   "id": "small_nut",
+   "part": "nut_m24",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "mid_nut",
+   "part": "nut_m30",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "largest_nut",
+   "seat": "hex_m36"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_nut",
+   "not_in": [
+    "hex_m24"
+   ]
+  },
+  {
+   "part": "mid_nut",
+   "not_in": [
+    "hex_m30"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

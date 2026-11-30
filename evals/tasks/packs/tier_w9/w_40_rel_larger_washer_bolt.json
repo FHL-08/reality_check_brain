@@ -1,0 +1,94 @@
+{
+ "task_id": "w_40_rel_larger_washer_bolt",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (relative_size): an M16x50 bolt standing on its head, an M20 and an M16 washer (both pass the shank); the larger washer onto the bolt. The engine has no decoy test on a bolt: the smaller washer on the bolt does not meet the goal.",
+ "instructions": [
+  "Put the larger washer on the bolt.",
+  "Slide the bigger washer down over the standing bolt.",
+  "Drop the larger of the two washers over the standing bolt.",
+  "Place the larger washer onto the bolt so it rests on the head.",
+  "Put the bigger washer around the standing bolt.",
+  "Fit the larger of the two washers around the bolt."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_washer",
+   "part": "washer_m16",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_washer",
+   "on": "bolt"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_washer",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

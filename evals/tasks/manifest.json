@@ -1,0 +1,1628 @@
+{
+  "suite": "reality-check-unified-evals",
+  "contest_pack_commit": "a4979fcf6edbb147c6e76ac9f7c1f22112e00589",
+  "task_count": 185,
+  "tasks": [
+    {
+      "task_id": "a1_washer_over_hole",
+      "tier": "A",
+      "pack": "tier_a",
+      "wire_id": "1",
+      "owner": "jack"
+    },
+    {
+      "task_id": "a2_washer_then_bolt",
+      "tier": "A",
+      "pack": "tier_a",
+      "wire_id": "2",
+      "owner": "jack",
+      "core": true
+    },
+    {
+      "task_id": "a3_washer_on_standing_bolt",
+      "tier": "A",
+      "pack": "tier_a",
+      "wire_id": "3",
+      "owner": "jack"
+    },
+    {
+      "task_id": "a4_bolt_standing_in_tray",
+      "tier": "A",
+      "pack": "tier_a",
+      "wire_id": "4",
+      "owner": "jack"
+    },
+    {
+      "task_id": "b1_large_bolt_to_fixture",
+      "tier": "B",
+      "pack": "tier_b",
+      "wire_id": "1",
+      "owner": "jack"
+    },
+    {
+      "task_id": "b2_nut_size_to_pocket",
+      "tier": "B",
+      "pack": "tier_b",
+      "wire_id": "2",
+      "owner": "jack"
+    },
+    {
+      "task_id": "b3_two_nuts_to_pockets",
+      "tier": "B",
+      "pack": "tier_b",
+      "wire_id": "3",
+      "owner": "jack",
+      "core": true
+    },
+    {
+      "task_id": "b4_mixed_pocket_and_tray",
+      "tier": "B",
+      "pack": "tier_b",
+      "wire_id": "4",
+      "owner": "jack"
+    },
+    {
+      "task_id": "c1_ordered_spatial",
+      "tier": "C",
+      "pack": "tier_c",
+      "wire_id": "1",
+      "owner": "jack"
+    },
+    {
+      "task_id": "c2_two_bolts_to_holes",
+      "tier": "C",
+      "pack": "tier_c",
+      "wire_id": "2",
+      "owner": "jack",
+      "core": true
+    },
+    {
+      "task_id": "c3_hard_pose_m30_bolt",
+      "tier": "C",
+      "pack": "tier_c",
+      "wire_id": "3",
+      "owner": "jack",
+      "core": true
+    },
+    {
+      "task_id": "c4_on_edge_nut_m36",
+      "tier": "C",
+      "pack": "tier_c",
+      "wire_id": "4",
+      "owner": "jack"
+    },
+    {
+      "task_id": "hv_01_bolt_m16_tray",
+      "tier": "V",
+      "pack": "tier_v1",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "tray",
+      "core": true
+    },
+    {
+      "task_id": "hv_02_bolt_m24_hole",
+      "tier": "V",
+      "pack": "tier_v1",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "hole"
+    },
+    {
+      "task_id": "hv_04_nut_m24_tray",
+      "tier": "V",
+      "pack": "tier_v1",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "tray"
+    },
+    {
+      "task_id": "hv_05_nut_m36_pocket",
+      "tier": "V",
+      "pack": "tier_v1",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "hex_pocket"
+    },
+    {
+      "task_id": "hv_06_nut_m24_pocket",
+      "tier": "V",
+      "pack": "tier_v2",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "hex_pocket"
+    },
+    {
+      "task_id": "hv_07_washer_over_bore_m16",
+      "tier": "V",
+      "pack": "tier_v2",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "washer_over_hole"
+    },
+    {
+      "task_id": "hv_09_bolt_m30_stand_tray",
+      "tier": "V",
+      "pack": "tier_v2",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "standing_bolt"
+    },
+    {
+      "task_id": "hv_11_bolt_m24_thru_washer",
+      "tier": "V",
+      "pack": "tier_v2",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "bolt_through_washer"
+    },
+    {
+      "task_id": "hv_14_washer_on_m24_bolt",
+      "tier": "V",
+      "pack": "tier_v3",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "washer_on_bolt",
+      "core": true
+    },
+    {
+      "task_id": "hv_16_bolt_m30_hole_2decoys",
+      "tier": "V",
+      "pack": "tier_v3",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "decoys"
+    },
+    {
+      "task_id": "hv_17_nut_m30_pocket_decoy",
+      "tier": "V",
+      "pack": "tier_v3",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "decoys"
+    },
+    {
+      "task_id": "hv_18_nut_m24_pocket_2decoys",
+      "tier": "V",
+      "pack": "tier_v3",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "decoys"
+    },
+    {
+      "task_id": "hv_19_washer_tray_with_decoys",
+      "tier": "V",
+      "pack": "tier_v4",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "decoys"
+    },
+    {
+      "task_id": "hv_20_m24_bolt_nut_ordered",
+      "tier": "V",
+      "pack": "tier_v4",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "ordered"
+    },
+    {
+      "task_id": "hv_21_nut_then_bolt_ordered",
+      "tier": "V",
+      "pack": "tier_v4",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "ordered",
+      "core": true
+    },
+    {
+      "task_id": "hv_24_washer_bore_and_nut_ord",
+      "tier": "V",
+      "pack": "tier_v4",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "ordered"
+    },
+    {
+      "task_id": "hv_25_stand_bolt_and_nut_ord",
+      "tier": "V",
+      "pack": "tier_v5",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "standing_bolt"
+    },
+    {
+      "task_id": "hv_26_washer_on_bolt_and_nut",
+      "tier": "V",
+      "pack": "tier_v5",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "washer_on_bolt"
+    },
+    {
+      "task_id": "hv_27_tray_plus_pocket_variants",
+      "tier": "V",
+      "pack": "tier_v5",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "variants"
+    },
+    {
+      "task_id": "hv_28_hole_or_pocket_variants",
+      "tier": "V",
+      "pack": "tier_v5",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "variants"
+    },
+    {
+      "task_id": "h4_two_nuts_hex_sort",
+      "tier": "V",
+      "pack": "tier_v6",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "hex_pocket"
+    },
+    {
+      "task_id": "h5_m24_bolt_and_m36_nut",
+      "tier": "V",
+      "pack": "tier_v6",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "hole"
+    },
+    {
+      "task_id": "gp_01_bolt_nut_tray",
+      "tier": "G",
+      "pack": "tier_g1",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_02_washer_bolt_tray",
+      "tier": "G",
+      "pack": "tier_g1",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "gap"
+    },
+    {
+      "task_id": "gp_03_mid_bolt_hole_2decoys",
+      "tier": "G",
+      "pack": "tier_g1",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_04_mid_nut_pocket_2decoys",
+      "tier": "G",
+      "pack": "tier_g1",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_05_four_part_2goals_2decoys",
+      "tier": "G",
+      "pack": "tier_g2",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_06_nut_pocket_3variants",
+      "tier": "G",
+      "pack": "tier_g2",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_07_m30_bolt_then_m36_nut_ord",
+      "tier": "G",
+      "pack": "tier_g2",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "gap"
+    },
+    {
+      "task_id": "gp_08_nuts_tray_bolt_decoy",
+      "tier": "G",
+      "pack": "tier_g2",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "gp_09_m24_bolt_leaning_swap",
+      "tier": "G",
+      "pack": "tier_g3",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "gap"
+    },
+    {
+      "task_id": "gp_10_nut_m24_tray_m36_pocket",
+      "tier": "G",
+      "pack": "tier_g3",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "gap",
+      "core": true
+    },
+    {
+      "task_id": "jm_01_small_washer_small_hole",
+      "tier": "D",
+      "pack": "tier_d1",
+      "wire_id": "1",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_02_small_washer_then_bolt",
+      "tier": "D",
+      "pack": "tier_d1",
+      "wire_id": "2",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_03_small_washer_on_bolt",
+      "tier": "D",
+      "pack": "tier_d1",
+      "wire_id": "3",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_04_smallest_nut_to_tray",
+      "tier": "D",
+      "pack": "tier_d1",
+      "wire_id": "4",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_05_two_washers_over_holes",
+      "tier": "D",
+      "pack": "tier_d2",
+      "wire_id": "1",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_06_washer_hole_bolt_other",
+      "tier": "D",
+      "pack": "tier_d2",
+      "wire_id": "2",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_07_short_bolt_stand_tray",
+      "tier": "D",
+      "pack": "tier_d2",
+      "wire_id": "3",
+      "owner": "jack"
+    },
+    {
+      "task_id": "jm_08_small_nut_washer_tray",
+      "tier": "D",
+      "pack": "tier_d2",
+      "wire_id": "4",
+      "owner": "jack"
+    },
+    {
+      "task_id": "sk_a_bolt_m16_leaning",
+      "tier": "S",
+      "pack": "tier_s1",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m16_lying",
+      "tier": "S",
+      "pack": "tier_s1",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m16_standing",
+      "tier": "S",
+      "pack": "tier_s1",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m24_leaning",
+      "tier": "S",
+      "pack": "tier_s1",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m24_lying",
+      "tier": "S",
+      "pack": "tier_s2",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m24_standing",
+      "tier": "S",
+      "pack": "tier_s2",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m30_leaning",
+      "tier": "S",
+      "pack": "tier_s2",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m30_lying",
+      "tier": "S",
+      "pack": "tier_s2",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_bolt_m30_standing",
+      "tier": "S",
+      "pack": "tier_s3",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m24_lying",
+      "tier": "S",
+      "pack": "tier_s3",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m24_on_edge",
+      "tier": "S",
+      "pack": "tier_s3",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m30_lying",
+      "tier": "S",
+      "pack": "tier_s3",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m30_on_edge",
+      "tier": "S",
+      "pack": "tier_s4",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m36_lying",
+      "tier": "S",
+      "pack": "tier_s4",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_nut_m36_on_edge",
+      "tier": "S",
+      "pack": "tier_s4",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_a_washer_lying",
+      "tier": "S",
+      "pack": "tier_s4",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_bolt_m16_hole",
+      "tier": "S",
+      "pack": "tier_s5",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_bolt_m24_hole",
+      "tier": "S",
+      "pack": "tier_s5",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_bolt_m30_hole",
+      "tier": "S",
+      "pack": "tier_s5",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_nut_m24_pocket",
+      "tier": "S",
+      "pack": "tier_s5",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_nut_m30_pocket",
+      "tier": "S",
+      "pack": "tier_s6",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_nut_m36_pocket",
+      "tier": "S",
+      "pack": "tier_s6",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_washer_bore_m16",
+      "tier": "S",
+      "pack": "tier_s6",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_washer_bore_m24",
+      "tier": "S",
+      "pack": "tier_s6",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_b_washer_bore_m30",
+      "tier": "S",
+      "pack": "tier_s7",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_c_bolt_m30_far",
+      "tier": "S",
+      "pack": "tier_s7",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_c_bolt_m30_left",
+      "tier": "S",
+      "pack": "tier_s7",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_c_bolt_m30_near",
+      "tier": "S",
+      "pack": "tier_s7",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_c_bolt_m30_right",
+      "tier": "S",
+      "pack": "tier_s8",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_d_larger_bolt",
+      "tier": "S",
+      "pack": "tier_s8",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_d_larger_nut",
+      "tier": "S",
+      "pack": "tier_s8",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_d_smaller_bolt",
+      "tier": "S",
+      "pack": "tier_s8",
+      "wire_id": "4",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_d_smaller_nut",
+      "tier": "S",
+      "pack": "tier_s9",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_e_bolt_then_nut",
+      "tier": "S",
+      "pack": "tier_s9",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "sk_e_nut_then_bolt",
+      "tier": "S",
+      "pack": "tier_s9",
+      "wire_id": "3",
+      "owner": "zeus",
+      "category": "skill"
+    },
+    {
+      "task_id": "on_01_nut_then_bolt_fixture",
+      "tier": "O",
+      "pack": "tier_o1",
+      "wire_id": "1",
+      "owner": "zeus",
+      "category": "ordered"
+    },
+    {
+      "task_id": "on_02_far_nut_to_pocket",
+      "tier": "O",
+      "pack": "tier_o1",
+      "wire_id": "2",
+      "owner": "zeus",
+      "category": "decoys"
+    },
+    {
+      "task_id": "x1_01_tray_bolt_reworded",
+      "tier": "X",
+      "pack": "tier_x1",
+      "wire_id": "1",
+      "owner": "x1-stress",
+      "category": "wording"
+    },
+    {
+      "task_id": "x1_02_tray_washer_reworded",
+      "tier": "X",
+      "pack": "tier_x1",
+      "wire_id": "2",
+      "owner": "x1-stress",
+      "category": "wording"
+    },
+    {
+      "task_id": "x1_03_fixture_reworded",
+      "tier": "X",
+      "pack": "tier_x1",
+      "wire_id": "3",
+      "owner": "x1-stress",
+      "category": "wording"
+    },
+    {
+      "task_id": "x1_04_fixture_negated",
+      "tier": "X",
+      "pack": "tier_x1",
+      "wire_id": "4",
+      "owner": "x1-stress",
+      "category": "wording"
+    },
+    {
+      "task_id": "x1_05_tray_bolt_not_washer",
+      "tier": "X",
+      "pack": "tier_x2",
+      "wire_id": "1",
+      "owner": "x1-stress",
+      "category": "distractor"
+    },
+    {
+      "task_id": "x1_06_tray_washer_not_bolt",
+      "tier": "X",
+      "pack": "tier_x2",
+      "wire_id": "2",
+      "owner": "x1-stress",
+      "category": "distractor"
+    },
+    {
+      "task_id": "x1_07_fixture_washer_distractor",
+      "tier": "X",
+      "pack": "tier_x2",
+      "wire_id": "3",
+      "owner": "x1-stress",
+      "category": "distractor"
+    },
+    {
+      "task_id": "x1_08_fixture_full_clutter",
+      "tier": "X",
+      "pack": "tier_x2",
+      "wire_id": "4",
+      "owner": "x1-stress",
+      "category": "clutter"
+    },
+    {
+      "task_id": "x1_09_tray_bolt_far_edge",
+      "tier": "X",
+      "pack": "tier_x3",
+      "wire_id": "1",
+      "owner": "x1-stress",
+      "category": "edge"
+    },
+    {
+      "task_id": "x1_10_tray_washer_near_edge",
+      "tier": "X",
+      "pack": "tier_x3",
+      "wire_id": "2",
+      "owner": "x1-stress",
+      "category": "edge"
+    },
+    {
+      "task_id": "x1_11_fixture_hard_poses",
+      "tier": "X",
+      "pack": "tier_x3",
+      "wire_id": "3",
+      "owner": "x1-stress",
+      "category": "pose"
+    },
+    {
+      "task_id": "x1_12_fixture_any_yaw",
+      "tier": "X",
+      "pack": "tier_x3",
+      "wire_id": "4",
+      "owner": "x1-stress",
+      "category": "yaw"
+    },
+    {
+      "task_id": "nc_a1_small_then_large_bolt",
+      "tier": "N",
+      "pack": "tier_n1",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "ordered"
+    },
+    {
+      "task_id": "nc_a2_large_nut_then_small_nut",
+      "tier": "N",
+      "pack": "tier_n1",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "ordered"
+    },
+    {
+      "task_id": "nc_a3_bolt_tray_then_nut_pocket",
+      "tier": "N",
+      "pack": "tier_n1",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "ordered"
+    },
+    {
+      "task_id": "nc_a4_nut_pocket_then_washer",
+      "tier": "N",
+      "pack": "tier_n1",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "ordered"
+    },
+    {
+      "task_id": "nc_a5_nut_tray_then_bolt_stand",
+      "tier": "N",
+      "pack": "tier_n2",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "ordered"
+    },
+    {
+      "task_id": "nc_b1_largest_washer_tray",
+      "tier": "N",
+      "pack": "tier_n2",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_b2_smallest_washer_tray",
+      "tier": "N",
+      "pack": "tier_n2",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_b3_middle_washer_tray",
+      "tier": "N",
+      "pack": "tier_n2",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_b4_largest_nut_pocket",
+      "tier": "N",
+      "pack": "tier_n3",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_b5_smallest_bolt_tray",
+      "tier": "N",
+      "pack": "tier_n3",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_b6_middle_bolt_tray",
+      "tier": "N",
+      "pack": "tier_n3",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "nc_c1_bigger_washer_bore",
+      "tier": "N",
+      "pack": "tier_n3",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "nc_c2_smaller_washer_tray",
+      "tier": "N",
+      "pack": "tier_n4",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "nc_c3_larger_bolt_hole_m30",
+      "tier": "N",
+      "pack": "tier_n4",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "nc_c4_larger_nut_pocket_m30",
+      "tier": "N",
+      "pack": "tier_n4",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "nc_d1_short_bolt_hole_clutter",
+      "tier": "N",
+      "pack": "tier_n4",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "clutter"
+    },
+    {
+      "task_id": "nc_d2_big_nut_pocket_clutter",
+      "tier": "N",
+      "pack": "tier_n5",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "clutter"
+    },
+    {
+      "task_id": "nc_d3_big_washer_tray_clutter",
+      "tier": "N",
+      "pack": "tier_n5",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "clutter"
+    },
+    {
+      "task_id": "nc_d4_bolt_nut_fixture_clutter",
+      "tier": "N",
+      "pack": "tier_n5",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "clutter"
+    },
+    {
+      "task_id": "nc_e1_washer_small_hole_decoy",
+      "tier": "N",
+      "pack": "tier_n5",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "washer_over_hole"
+    },
+    {
+      "task_id": "nc_e2_washer_hole_bolt_tray",
+      "tier": "N",
+      "pack": "tier_n6",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "washer_over_hole"
+    },
+    {
+      "task_id": "nc_e3_small_washer_hole_big_tray",
+      "tier": "N",
+      "pack": "tier_n6",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "washer_over_hole"
+    },
+    {
+      "task_id": "nc_f1_nut_m24_on_edge_pocket",
+      "tier": "N",
+      "pack": "tier_n6",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "start_pose"
+    },
+    {
+      "task_id": "nc_f2_nut_m30_on_edge_pocket",
+      "tier": "N",
+      "pack": "tier_n6",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "start_pose"
+    },
+    {
+      "task_id": "nc_f3_two_nuts_on_edge_pockets",
+      "tier": "N",
+      "pack": "tier_n7",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "start_pose"
+    },
+    {
+      "task_id": "nc_f4_bolt_m24_standing_hole",
+      "tier": "N",
+      "pack": "tier_n7",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "start_pose"
+    },
+    {
+      "task_id": "nc_f5_stand_bolt_edge_nut_fix",
+      "tier": "N",
+      "pack": "tier_n7",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "start_pose"
+    },
+    {
+      "task_id": "nc_g1_both_washers_tray",
+      "tier": "N",
+      "pack": "tier_n7",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "tray_multi"
+    },
+    {
+      "task_id": "nc_g2_both_bolts_tray",
+      "tier": "N",
+      "pack": "tier_n8",
+      "wire_id": "1",
+      "owner": "zeus-coverage",
+      "category": "tray_multi"
+    },
+    {
+      "task_id": "nc_g3_all_nuts_tray",
+      "tier": "N",
+      "pack": "tier_n8",
+      "wire_id": "2",
+      "owner": "zeus-coverage",
+      "category": "tray_multi"
+    },
+    {
+      "task_id": "nc_g4_nut_and_washer_tray",
+      "tier": "N",
+      "pack": "tier_n8",
+      "wire_id": "3",
+      "owner": "zeus-coverage",
+      "category": "tray_multi"
+    },
+    {
+      "task_id": "nc_h1_m30_pair_wording",
+      "tier": "N",
+      "pack": "tier_n8",
+      "wire_id": "4",
+      "owner": "zeus-coverage",
+      "category": "wording"
+    },
+    {
+      "task_id": "w_01_m16_standing_bore",
+      "tier": "W",
+      "pack": "tier_w1",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_03_m30_standing_bore",
+      "tier": "W",
+      "pack": "tier_w1",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_04_m24_leaning_bore",
+      "tier": "W",
+      "pack": "tier_w1",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_05_m30_leaning_bore",
+      "tier": "W",
+      "pack": "tier_w1",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_07_n36_on_edge_pocket",
+      "tier": "W",
+      "pack": "tier_w2",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_08_m16_lying_stand_tray",
+      "tier": "W",
+      "pack": "tier_w2",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_09_m16_standing_stand_tray",
+      "tier": "W",
+      "pack": "tier_w2",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_10_m16_leaning_stand_tray",
+      "tier": "W",
+      "pack": "tier_w2",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_11_m24_lying_stand_tray",
+      "tier": "W",
+      "pack": "tier_w3",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_12_m24_standing_stand_tray",
+      "tier": "W",
+      "pack": "tier_w3",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_13_m24_leaning_stand_tray",
+      "tier": "W",
+      "pack": "tier_w3",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_14_m30_lying_stand_tray",
+      "tier": "W",
+      "pack": "tier_w3",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_15_m30_standing_stand_tray",
+      "tier": "W",
+      "pack": "tier_w4",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_16_m30_leaning_stand_tray",
+      "tier": "W",
+      "pack": "tier_w4",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_17_n20_lying_tray",
+      "tier": "W",
+      "pack": "tier_w4",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_18_n20_on_edge_tray",
+      "tier": "W",
+      "pack": "tier_w4",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_19_n16_on_edge_tray",
+      "tier": "W",
+      "pack": "tier_w5",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_20_n12_lying_tray",
+      "tier": "W",
+      "pack": "tier_w5",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_21_n12_on_edge_tray",
+      "tier": "W",
+      "pack": "tier_w5",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_22_w12_tray",
+      "tier": "W",
+      "pack": "tier_w5",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_23_w20_tray",
+      "tier": "W",
+      "pack": "tier_w6",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_24_w16_on_m16_bolt",
+      "tier": "W",
+      "pack": "tier_w6",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "single"
+    },
+    {
+      "task_id": "w_26_ord_two_nuts_pockets",
+      "tier": "W",
+      "pack": "tier_w6",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "ordered"
+    },
+    {
+      "task_id": "w_28_ord_washer_on_bolt_nut",
+      "tier": "W",
+      "pack": "tier_w6",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "ordered"
+    },
+    {
+      "task_id": "w_29_ord_bolt_then_washer",
+      "tier": "W",
+      "pack": "tier_w7",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "ordered"
+    },
+    {
+      "task_id": "w_30_ord_stand_then_bore",
+      "tier": "W",
+      "pack": "tier_w7",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "ordered"
+    },
+    {
+      "task_id": "w_31_ord_small_nut_washer",
+      "tier": "W",
+      "pack": "tier_w7",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "ordered"
+    },
+    {
+      "task_id": "w_32_rank_smallest_bolt_bore",
+      "tier": "W",
+      "pack": "tier_w7",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_33_rank_largest_nut_pocket",
+      "tier": "W",
+      "pack": "tier_w8",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_34_rank_largest_bolt_tray",
+      "tier": "W",
+      "pack": "tier_w8",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_35_rank_middle_nut_tray",
+      "tier": "W",
+      "pack": "tier_w8",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_36_rank_middle_bolt_stand",
+      "tier": "W",
+      "pack": "tier_w8",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_37_rank_largest_washer_bore",
+      "tier": "W",
+      "pack": "tier_w9",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_39_rank_largest_washer_bolt",
+      "tier": "W",
+      "pack": "tier_w9",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "size_rank"
+    },
+    {
+      "task_id": "w_40_rel_larger_washer_bolt",
+      "tier": "W",
+      "pack": "tier_w9",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "w_41_rel_larger_bolt_stand",
+      "tier": "W",
+      "pack": "tier_w9",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "w_43_rel_large_bolt_thru_wash",
+      "tier": "W",
+      "pack": "tier_w10",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "w_44_rel_bolt_tray_bolt_bore",
+      "tier": "W",
+      "pack": "tier_w10",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "relative_size"
+    },
+    {
+      "task_id": "w_45_near_tray_bolt_bore",
+      "tier": "W",
+      "pack": "tier_w10",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_46_near_tray_nut_pocket",
+      "tier": "W",
+      "pack": "tier_w10",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_47_near_tray_washer_tray",
+      "tier": "W",
+      "pack": "tier_w11",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_48_near_tray_bolt_stand",
+      "tier": "W",
+      "pack": "tier_w11",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_49_near_robot_bolt_tray",
+      "tier": "W",
+      "pack": "tier_w11",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    },
+    {
+      "task_id": "w_50_near_robot_nut_pocket",
+      "tier": "W",
+      "pack": "tier_w11",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    },
+    {
+      "task_id": "w_51_near_robot_washer_bore",
+      "tier": "W",
+      "pack": "tier_w12",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    },
+    {
+      "task_id": "w_52_near_robot_washer_bolt",
+      "tier": "W",
+      "pack": "tier_w12",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    },
+    {
+      "task_id": "w_57_m16_standing_thru_washer",
+      "tier": "W",
+      "pack": "tier_w12",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "stack"
+    },
+    {
+      "task_id": "w_58_m30_standing_thru_washer",
+      "tier": "W",
+      "pack": "tier_w12",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "stack"
+    },
+    {
+      "task_id": "w_59_near_tray_washer_bore",
+      "tier": "W",
+      "pack": "tier_w13",
+      "wire_id": "1",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_60_near_robot_bolt_bore",
+      "tier": "W",
+      "pack": "tier_w13",
+      "wire_id": "2",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    },
+    {
+      "task_id": "w_61_near_tray_washer_bolt",
+      "tier": "W",
+      "pack": "tier_w13",
+      "wire_id": "3",
+      "owner": "tier-w",
+      "category": "nearest_tray"
+    },
+    {
+      "task_id": "w_62_near_robot_bolt_stand",
+      "tier": "W",
+      "pack": "tier_w13",
+      "wire_id": "4",
+      "owner": "tier-w",
+      "category": "nearest_robot"
+    }
+  ],
+  "duplicates": [
+    {
+      "removed": "hv_03_bolt_m30_hole",
+      "kept": "c3_hard_pose_m30_bolt",
+      "rule": "same parts and goals",
+      "note": ""
+    },
+    {
+      "removed": "hv_08_washer_over_bore_m30",
+      "kept": "a1_washer_over_hole",
+      "rule": "same parts and goals",
+      "note": ""
+    },
+    {
+      "removed": "hv_10_bolt_m24_stand_tray",
+      "kept": "a4_bolt_standing_in_tray",
+      "rule": "same parts and goals",
+      "note": ""
+    },
+    {
+      "removed": "hv_12_bolt_m30_thru_washer_ord",
+      "kept": "a2_washer_then_bolt",
+      "rule": "same parts and goals",
+      "note": "coverage change: hv enforced order and swapped spawn; the stack physics already needs the washer first"
+    },
+    {
+      "removed": "hv_13_washer_on_m30_bolt",
+      "kept": "a3_washer_on_standing_bolt",
+      "rule": "same parts and goals",
+      "note": "hv swapped spawn"
+    },
+    {
+      "removed": "hv_15_bolt_m24_hole_decoy",
+      "kept": "b1_large_bolt_to_fixture",
+      "rule": "same parts and goals",
+      "note": "different spawn"
+    },
+    {
+      "removed": "hv_22_two_bolts_holes_ordered",
+      "kept": "c2_two_bolts_to_holes",
+      "rule": "same parts and goals",
+      "note": "coverage change: hv enforced order, c2 accepts either order"
+    },
+    {
+      "removed": "hv_23_two_nuts_pockets_unord",
+      "kept": "b3_two_nuts_to_pockets",
+      "rule": "same parts and goals",
+      "note": "hv swapped spawn"
+    },
+    {
+      "removed": "jk_a1_washer_over_hole",
+      "kept": "a1_washer_over_hole",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_a2_washer_then_bolt",
+      "kept": "a2_washer_then_bolt",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_a3_washer_on_standing_bolt",
+      "kept": "a3_washer_on_standing_bolt",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_a4_bolt_standing_in_tray",
+      "kept": "a4_bolt_standing_in_tray",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_b1_large_bolt_to_fixture",
+      "kept": "b1_large_bolt_to_fixture",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_b2_nut_size_to_pocket",
+      "kept": "b2_nut_size_to_pocket",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_b3_two_nuts_to_pockets",
+      "kept": "b3_two_nuts_to_pockets",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_b4_mixed_pocket_and_tray",
+      "kept": "b4_mixed_pocket_and_tray",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_c1_ordered_spatial",
+      "kept": "c1_ordered_spatial",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_c2_two_bolts_to_holes",
+      "kept": "c2_two_bolts_to_holes",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_c3_hard_pose_m30_bolt",
+      "kept": "c3_hard_pose_m30_bolt",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "jk_c4_on_edge_nut_m36",
+      "kept": "c4_on_edge_nut_m36",
+      "rule": "copy of the original; only task_id, visibility and wire_id differed",
+      "note": ""
+    },
+    {
+      "removed": "h1_standing_bolt_in_tray",
+      "kept": "a4_bolt_standing_in_tray",
+      "rule": "same parts and goals",
+      "note": "inline spec in evals/generalization_suite.py, not converted"
+    },
+    {
+      "removed": "h2_washer_then_bolt_in_bore",
+      "kept": "a2_washer_then_bolt",
+      "rule": "same parts and goals",
+      "note": "inline spec in evals/generalization_suite.py, not converted; coverage change: h2 enforced order"
+    },
+    {
+      "removed": "h3_washer_on_standing_bolt",
+      "kept": "a3_washer_on_standing_bolt",
+      "rule": "same parts and goals",
+      "note": "inline spec in evals/generalization_suite.py, not converted"
+    },
+    {
+      "removed": "h6_ordered_two_bolts",
+      "kept": "c2_two_bolts_to_holes",
+      "rule": "same parts and goals",
+      "note": "inline spec in evals/generalization_suite.py, not converted; coverage change: h6 enforced order, c2 accepts either order"
+    }
+  ],
+  "suite_version": 2
+}

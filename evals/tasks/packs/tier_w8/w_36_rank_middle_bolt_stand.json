@@ -1,0 +1,101 @@
+{
+ "task_id": "w_36_rank_middle_bolt_stand",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (size_rank): three bolts; the middle one (M24x70) standing on its head in the tray. The M16 and M30 in the tray zero the episode.",
+ "instructions": [
+  "Stand the mid-sized bolt upright on its head in the tray.",
+  "Put the medium bolt in the tray, standing on its head.",
+  "Place the bolt that is neither the longest nor the shortest in the tray head down, shank up.",
+  "Set the mid-sized bolt upright in the tray on its head.",
+  "Move the medium bolt to the tray and stand it on its head.",
+  "Stand the bolt that is neither the longest nor the shortest on its head inside the tray."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "mid_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "large_bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "mid_bolt",
+   "seat": "tray",
+   "pose": "standing"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_bolt",
+   "not_in": [
+    "tray"
+   ]
+  },
+  {
+   "part": "large_bolt",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

@@ -1,0 +1,79 @@
+{
+ "task_id": "w_28_ord_washer_on_bolt_nut",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (ordered): an M30x100 bolt standing on its head, an M33 washer and an M30 nut on edge; the washer onto the bolt first, then the nut into the 51 mm pocket. Order enforced.",
+ "instructions": [
+  "First put the washer on the bolt, then put the nut flat in its matching hex pocket.",
+  "Slide the washer down over the standing bolt, then place the nut in the hex pocket that fits it.",
+  "Drop the washer over the standing bolt first, and after that drop the nut into the hex pocket made for it.",
+  "First place the washer onto the bolt so it rests on the head. After that, set the nut flat in its hex pocket.",
+  "Put the washer around the standing bolt; once that is done, fit the nut into its own hex pocket.",
+  "Fit the washer around the bolt before anything else, then seat the nut in the hex pocket that matches its size."
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  },
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "nut",
+   "part": "nut_m30",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "on_edge"
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "on": "bolt"
+  },
+  {
+   "part": "nut",
+   "seat": "hex_m30"
+  }
+ ],
+ "ordered": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

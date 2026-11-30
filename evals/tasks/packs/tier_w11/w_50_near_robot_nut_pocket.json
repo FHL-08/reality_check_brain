@@ -1,0 +1,109 @@
+{
+ "task_id": "w_50_near_robot_nut_pocket",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "4",
+ "description": "Tier W grid (nearest_robot): an M36 nut on edge and an M30 nut, one clearly nearer the robot; the M36 into the 60 mm pocket, named by its position on most seeds. The M30 in its own pocket is the decoy line (success_strict).",
+ "instructions": [
+  "Seat the larger nut in the hex pocket that matches its size.",
+  {
+   "text": "Put the nut nearer the robot flat in its matching hex pocket.",
+   "when": [
+    "nearest:large_nut:robot"
+   ]
+  },
+  {
+   "text": "Place the nut farther from the robot in the hex pocket that fits it.",
+   "when": [
+    "nearest:small_nut:robot"
+   ]
+  },
+  {
+   "text": "Drop the nut closest to the robot into the hex pocket made for it.",
+   "when": [
+    "nearest:large_nut:robot"
+   ]
+  },
+  {
+   "text": "Set the nut farthest from the robot flat in its hex pocket.",
+   "when": [
+    "nearest:small_nut:robot"
+   ]
+  },
+  {
+   "text": "Fit the nut nearest the robot into its own hex pocket.",
+   "when": [
+    "nearest:large_nut:robot"
+   ]
+  },
+  {
+   "text": "Seat the nut furthest from the robot in the hex pocket that matches its size.",
+   "when": [
+    "nearest:small_nut:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "washer_m12"
+  },
+  {
+   "part": "washer_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_nut",
+   "part": "nut_m36",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "on_edge"
+   }
+  },
+  {
+   "id": "small_nut",
+   "part": "nut_m30",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_nut",
+   "seat": "hex_m36"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_nut",
+   "not_in": [
+    "hex_m30"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

@@ -1,0 +1,77 @@
+{
+  "task_id": "c2_two_bolts_to_holes",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "2",
+  "instructions": [
+    "Insert each bolt into the hole that matches its size.",
+    "Put both bolts in their matching holes.",
+    "Seat the smaller bolt and the larger bolt in the holes that match their sizes.",
+    "Insert the shorter bolt into its hole and the longer bolt into its hole.",
+    "Place each bolt in the hole that fits it.",
+    "Put the larger bolt in its matching hole and the smaller bolt in its matching hole."
+  ],
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "description": "Predicted C2. An ISO 4017 M16x50 bolt (on its side or, 3 seeds in 10, leaning on its head against the fixture's -y face) and an M24x70 bolt on its side. Insert the M16 into the 20 mm hole and the M24 into the 28 mm hole. Either order counts.",
+  "parts": [
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.15
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.34
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_bolt",
+      "seat": "bore_m16"
+    },
+    {
+      "part": "large_bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "notes": "Why it is real: P2's decoy becomes a goal. 16 in 20 mm (55 deep) and 24 in 28 mm (75 deep); the tips stop 0.9 and 3.8 mm above the floors. The holes are 82.5 mm apart and the heads 27.7 and 41.6 mm across corners, so a seated head never blocks the other mouth (36 and 44 mm wide). The trap: the M16 also fits the 28 mm hole loosely; then the M24 has no hole (and would not count as the M16's placement). spawn_swap trades the regions on odd seeds. Clutter is washers only."
+}

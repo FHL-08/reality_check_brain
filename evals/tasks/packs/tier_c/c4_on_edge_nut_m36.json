@@ -1,0 +1,87 @@
+{
+  "task_id": "c4_on_edge_nut_m36",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "4",
+  "instructions": [
+    "Seat the larger nut in the hex pocket that matches its size.",
+    "Put the larger nut in its matching hex pocket.",
+    "Place the bigger nut in the hex pocket that fits it.",
+    "Seat the bigger of the two nuts in its hex pocket.",
+    {
+      "text": "Seat the nut farther from the robot in the hex pocket that matches its size.",
+      "when": [
+        "nearest:small_nut:robot"
+      ]
+    },
+    "Insert the larger nut into the largest hex pocket."
+  ],
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "description": "Predicted C4. An ISO 4032 M36 nut lies flat or (3 seeds in 10) stands on one of its side flats; an M24 nut lies flat. Seat the M36 in the 60 mm hex pocket. The M24 is a decoy.",
+  "parts": [
+    {
+      "id": "big_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.87,
+          -0.07
+        ],
+        "jitter": [
+          0.03,
+          0.04
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "on_edge": 3
+        }
+      }
+    },
+    {
+      "id": "small_nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.15
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "big_nut",
+      "seat": "hex_m36"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_nut",
+      "not_in": [
+        "hex_m24",
+        "hex_m30",
+        "hex_m36"
+      ]
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: P2's on-edge start with the largest kit nut. On edge the M36 stands 55 mm tall on a 31 mm wide side flat; it must be laid flat (the policy's 42 degree slide-off release) and seated with 2.5 mm play per flat (55 in 60 mm, 15 mm deep, 16 mm proud). The M24 decoy also fits the 60 mm pocket loosely, so the size word decides. Grasp: 31 mm across the faces on edge, 55 mm across flats lying (140 mm stroke). Clutter is washers only."
+}

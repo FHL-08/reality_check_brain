@@ -1,0 +1,129 @@
+{
+  "task_id": "gp_06_nut_pocket_3variants",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Gap task (report section 4, design 9): three variants by seed % 3, one nut each. 0: M24 nut into hex_m24 (41 mm). 1: M30 nut into hex_m30 (51 mm). 2: M36 nut into hex_m36 (60 mm). A smaller nut sits loosely in a larger pocket, which is a wrong seat.",
+  "variants": [
+    {
+      "instructions": [
+        "Seat the nut in the hex pocket that matches its size.",
+        "Put the nut flat in the smallest hex pocket.",
+        "Place the nut in its hex pocket.",
+        "Drop the nut into its matching hex pocket."
+      ],
+      "parts": [
+        {
+          "id": "nut",
+          "part": "nut_m24",
+          "spawn": {
+            "xy": [
+              0.72,
+              -0.22
+            ],
+            "jitter": [
+              0.06,
+              0.06
+            ],
+            "yaw_deg": 0,
+            "yaw_jitter_deg": 180,
+            "pose": {
+              "lying": 7,
+              "on_edge": 3
+            }
+          }
+        }
+      ],
+      "goals": [
+        {
+          "part": "nut",
+          "seat": "hex_m24"
+        }
+      ]
+    },
+    {
+      "instructions": [
+        "Seat the nut in the hex pocket that matches its size.",
+        "Put the nut flat in the mid-sized hex pocket.",
+        "Place the nut in its hex pocket.",
+        "Set the nut flat in its matching hex pocket."
+      ],
+      "parts": [
+        {
+          "id": "nut",
+          "part": "nut_m30",
+          "spawn": {
+            "xy": [
+              0.72,
+              -0.22
+            ],
+            "jitter": [
+              0.06,
+              0.06
+            ],
+            "yaw_deg": 0,
+            "yaw_jitter_deg": 180,
+            "pose": {
+              "lying": 7,
+              "on_edge": 3
+            }
+          }
+        }
+      ],
+      "goals": [
+        {
+          "part": "nut",
+          "seat": "hex_m30"
+        }
+      ]
+    },
+    {
+      "instructions": [
+        "Seat the nut in the hex pocket that matches its size.",
+        "Put the nut flat in the largest hex pocket.",
+        "Place the nut in its hex pocket.",
+        "Fit the nut into its matching hex pocket."
+      ],
+      "parts": [
+        {
+          "id": "nut",
+          "part": "nut_m36",
+          "spawn": {
+            "xy": [
+              0.72,
+              -0.22
+            ],
+            "jitter": [
+              0.06,
+              0.06
+            ],
+            "yaw_deg": 0,
+            "yaw_jitter_deg": 180,
+            "pose": {
+              "lying": 7,
+              "on_edge": 3
+            }
+          }
+        }
+      ],
+      "goals": [
+        {
+          "part": "nut",
+          "seat": "hex_m36"
+        }
+      ]
+    }
+  ],
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "2"
+}

@@ -1,0 +1,109 @@
+{
+ "task_id": "w_51_near_robot_washer_bore",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Tier W grid (nearest_robot): an M33 and an M20 washer, one clearly nearer the robot; the M33 flat over the 20 mm hole, named by its position on most seeds. The M20 washer (which also covers that hole) over it or in the tray zeroes the episode.",
+ "instructions": [
+  "Lay the larger washer flat over the smallest hole.",
+  {
+   "text": "Place the washer nearer the robot over the smallest hole.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Centre the washer farther from the robot over the smallest hole.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  },
+  {
+   "text": "Set the washer closest to the robot down flat over the smallest hole.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Put the washer farthest from the robot over the smallest hole.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  },
+  {
+   "text": "Move the washer nearest the robot onto the smallest hole.",
+   "when": [
+    "nearest:large_washer:robot"
+   ]
+  },
+  {
+   "text": "Lay the washer furthest from the robot flat over the smallest hole.",
+   "when": [
+    "nearest:small_washer:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "small_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_washer",
+   "seat": "bore_m16"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_washer",
+   "not_in": [
+    "bore_m16",
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

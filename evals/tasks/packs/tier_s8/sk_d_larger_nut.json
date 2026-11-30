@@ -1,0 +1,56 @@
+{
+  "task_id": "sk_d_larger_nut",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill D (select): a nut_m36 and a nut_m30 lie side by side (regions swap on odd seeds); only the larger one, the nut_m36, goes to the tray. No decoy rule: the other part is unconstrained.",
+  "instructions": [
+    "Pick up the larger nut and place it in the tray.",
+    "Put the larger nut in the tray.",
+    "Move the larger nut to the tray.",
+    "Place the larger of the two nuts in the tray.",
+    "Carry the larger nut over to the tray."
+  ],
+  "parts": [
+    {
+      "id": "large_nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.1
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.34
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_nut",
+      "seat": "tray"
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "wire_id": "3"
+}

@@ -1,0 +1,68 @@
+{
+  "task_id": "jm_03_small_washer_on_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "3",
+  "description": "Tier D (Jack): the M20 washer around the shank of the M16x50 bolt that stands on its head; the bolt has no goal of its own.",
+  "instructions": [
+    "Drop the washer over the standing bolt so it rests on the bolt head.",
+    "Put the washer around the standing bolt.",
+    "Slide the washer down over the standing bolt.",
+    "Place the washer on the standing bolt, around the shank."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.26
+        ],
+        "jitter": [
+          0.04,
+          0.03
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "standing"
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.87,
+          -0.07
+        ],
+        "jitter": [
+          0.03,
+          0.04
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "on": "bolt"
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "notes": "Stack fit: 16 < 21 < 24 mm. The washer's 21 mm hole leaves 2.5 mm a side around the 16 mm shank, against 13 mm a side for the M33 washer on the M30 bolt in a3: a much tighter drop for the same skill. The bolt is 50 mm tall, so the drop height is low."
+}

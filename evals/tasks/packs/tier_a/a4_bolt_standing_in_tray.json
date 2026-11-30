@@ -1,0 +1,60 @@
+{
+  "task_id": "a4_bolt_standing_in_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "4",
+  "instructions": [
+    "Stand the bolt upright on its head in the tray.",
+    "Put the bolt in the tray, standing on its head.",
+    "Place the bolt in the tray head down, shank up.",
+    "Set the bolt upright in the tray on its head.",
+    "Move the bolt to the tray and stand it on its head.",
+    "Stand the bolt on its head inside the tray."
+  ],
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "description": "Predicted A4. An ISO 4017 M24x70 bolt (about 30 g) lies on its side or (3 seeds in 10) leans on its head against the fixture's -y face. Leave it standing on its head in the tray, shank up, released and at rest.",
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "tray",
+      "pose": "standing"
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: the engine Goal has {seat: tray, pose: standing} for a bolt on its head. The M24x70 is 85 mm tall on a 36 mm head (41.6 mm across corners); its centre of mass is 33.6 mm up, so it tips only past about 28 degrees, and the pass limit is 10 degrees (UPRIGHT_TILT). The tray inside is 95 x 222 mm with 18 mm walls, so the head fits with 26 mm to spare on the short side. A lying bolt must be turned head down (a 90 degree pitch, as the policy does for the bore insert); a leaning one is already head down. Grasp: 24 mm shank or 41.6 mm head (140 mm stroke). Clutter is nuts only (bolts are never clutter); clutter in the tray is a decoy violation. Yaw jitter 180 as in P1."
+}

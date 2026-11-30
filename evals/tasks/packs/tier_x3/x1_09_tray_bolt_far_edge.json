@@ -1,0 +1,53 @@
+{
+ "task_id": "x1_09_tray_bolt_far_edge",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "1",
+ "description": "Stress (x1, edge placement): an M30x100 bolt lying at the far end of the spawn area, away from the robot, head in any direction. Put it in the tray.",
+ "instructions": [
+  "Pick up the bolt and place it in the tray.",
+  "Put the bolt in the tray.",
+  "Move the bolt to the tray.",
+  "Set the bolt down in the tray."
+ ],
+ "parts": [
+  {
+   "id": "bolt",
+   "part": "bolt_m30x100",
+   "spawn": {
+    "xy": [
+     0.85,
+     -0.15
+    ],
+    "jitter": [
+     0.02,
+     0.02
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 180
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "bolt",
+   "seat": "tray"
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m16"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m24"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema."
+}

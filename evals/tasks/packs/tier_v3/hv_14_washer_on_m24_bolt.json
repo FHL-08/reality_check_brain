@@ -1,0 +1,68 @@
+{
+  "task_id": "hv_14_washer_on_m24_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Hidden-like variant: thread the M33 washer onto the standing M24x70 bolt.",
+  "instructions": [
+    "Put the washer over the standing bolt.",
+    "Slide the washer onto the standing bolt.",
+    "Drop the washer over the shank of the bolt.",
+    "Place the washer on the standing bolt, around its shank.",
+    "Thread the washer down over the bolt."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "standing"
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "on": "bolt"
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "1"
+}

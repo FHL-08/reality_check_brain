@@ -1,0 +1,40 @@
+{
+  "task_id": "sk_a_nut_m36_on_edge",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill A (pick + carry): the nut_m36 starts on_edge on the public bolt_to_tray pad; leave it in the tray. Tray quality is always 1, so the score measures pick and carry speed.",
+  "instructions": [
+    "Pick up the nut and place it in the tray.",
+    "Put the nut in the tray.",
+    "Move the nut to the tray.",
+    "Place the nut in the tray.",
+    "Carry the nut over to the tray."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "on_edge"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "tray"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "3"
+}

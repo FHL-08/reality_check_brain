@@ -1,0 +1,38 @@
+{
+  "task_id": "sk_b_washer_bore_m16",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill B (seat): the washer_m33 starts lying on the public bolt_to_tray pad; seat it in bore_m16.",
+  "instructions": [
+    "Lay the washer flat over the smallest hole.",
+    "Place the washer over the smallest hole.",
+    "Centre the washer over the smallest hole.",
+    "Set the washer down flat over the smallest hole."
+  ],
+  "parts": [
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "seat": "bore_m16"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "3"
+}

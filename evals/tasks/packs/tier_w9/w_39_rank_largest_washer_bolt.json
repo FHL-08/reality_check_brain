@@ -1,0 +1,116 @@
+{
+ "task_id": "w_39_rank_largest_washer_bolt",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Tier W grid (size_rank): an M24x70 bolt standing on its head and three washers; the largest (M33, the only one that passes the 24 mm shank) onto the bolt. The others must stay out of the tray.",
+ "instructions": [
+  "Put the largest washer on the bolt.",
+  "Slide the largest of the three washers down over the standing bolt.",
+  "Drop the biggest washer over the standing bolt.",
+  "Place the largest washer onto the bolt so it rests on the head.",
+  "Put the largest of the three washers around the standing bolt.",
+  "Fit the biggest washer around the bolt."
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m16"
+  }
+ ],
+ "parts": [
+  {
+   "id": "largest_washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.14
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "mid_washer",
+   "part": "washer_m20",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.35
+    ],
+    "jitter": [
+     0.035,
+     0.022
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  },
+  {
+   "id": "small_washer",
+   "part": "washer_m16",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "largest_washer",
+   "on": "bolt"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "mid_washer",
+   "not_in": [
+    "tray"
+   ]
+  },
+  {
+   "part": "small_washer",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

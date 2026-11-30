@@ -1,0 +1,75 @@
+{
+  "task_id": "nc_a1_small_then_large_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage a (ordered): M16 and M30 bolts; the smaller goes into bore_m16 first, then the larger into bore_m30.",
+  "instructions": [
+    "First insert the smaller bolt into its matching hole, then insert the larger bolt into its matching hole.",
+    "Seat the short bolt in its own hole first. After that, seat the long bolt in its own hole.",
+    "Step 1: put the smaller bolt in the hole that matches its size. Step 2: put the larger bolt in the hole that matches its size.",
+    "Small bolt into its hole, then big bolt into its hole.",
+    "Please place the smaller screw in its socket before you place the larger screw in its socket."
+  ],
+  "parts": [
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_bolt",
+      "seat": "bore_m16"
+    },
+    {
+      "part": "large_bolt",
+      "seat": "bore_m30"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": true,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "1"
+}

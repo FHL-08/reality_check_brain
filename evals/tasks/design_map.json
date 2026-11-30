@@ -1,0 +1,616 @@
+{
+  "about": "Task families: groups of suite tasks that share a scene schema (part kinds, seats, goal count, decoys, variants), following the 12 schema combinations enumerated in the team task-space report, plus 'other'. Coverage estimate weights every covered family equally and every task equally within a family. No likelihood weights; nothing is fitted to official submission scores (RULES.md:66-67).",
+  "public_tasks": [
+    "bolt_to_tray",
+    "bolt_and_nut_to_fixture"
+  ],
+  "families": {
+    "1": {
+      "name": "M24 bolt -> bore_m24 among bolt decoys (size pick)"
+    },
+    "2": {
+      "name": "One nut -> its own pocket, other nuts as decoys"
+    },
+    "3": {
+      "name": "Ordered pair: bolt -> own hole, nut -> own pocket"
+    },
+    "4": {
+      "name": "M30x100 -> bore_m30 (single)"
+    },
+    "5": {
+      "name": "Two nuts -> two pockets"
+    },
+    "6": {
+      "name": "Two bolts -> two holes"
+    },
+    "7": {
+      "name": "Two parts -> tray"
+    },
+    "8": {
+      "name": "Washer over bore_m30, then M30 bolt through it"
+    },
+    "9": {
+      "name": "Variant task: several scenes under one wire id"
+    },
+    "10": {
+      "name": "Mixed: one part -> tray, one -> own seat"
+    },
+    "11": {
+      "name": "Washer on a standing bolt"
+    },
+    "12": {
+      "name": "Bolt standing in the tray"
+    },
+    "other": {
+      "name": "Single part -> tray (no other family fits)"
+    }
+  },
+  "tasks": {
+    "a1_washer_over_hole": {
+      "family": "8"
+    },
+    "a2_washer_then_bolt": {
+      "family": "8"
+    },
+    "a3_washer_on_standing_bolt": {
+      "family": "11"
+    },
+    "a4_bolt_standing_in_tray": {
+      "family": "12"
+    },
+    "b1_large_bolt_to_fixture": {
+      "family": "1"
+    },
+    "b2_nut_size_to_pocket": {
+      "family": "9"
+    },
+    "b3_two_nuts_to_pockets": {
+      "family": "5"
+    },
+    "b4_mixed_pocket_and_tray": {
+      "family": "10"
+    },
+    "c1_ordered_spatial": {
+      "family": "3"
+    },
+    "c2_two_bolts_to_holes": {
+      "family": "6"
+    },
+    "c3_hard_pose_m30_bolt": {
+      "family": "4"
+    },
+    "c4_on_edge_nut_m36": {
+      "family": "2"
+    },
+    "hv_01_bolt_m16_tray": {
+      "family": "other",
+      "note": "single part -> tray; family 7 is two parts -> tray (gp_01, gp_02)"
+    },
+    "hv_02_bolt_m24_hole": {
+      "family": "1"
+    },
+    "hv_04_nut_m24_tray": {
+      "family": "other",
+      "note": "single part -> tray; family 7 is two parts -> tray (gp_01, gp_02)"
+    },
+    "hv_05_nut_m36_pocket": {
+      "family": "2"
+    },
+    "hv_06_nut_m24_pocket": {
+      "family": "2"
+    },
+    "hv_07_washer_over_bore_m16": {
+      "family": "8"
+    },
+    "hv_09_bolt_m30_stand_tray": {
+      "family": "12"
+    },
+    "hv_11_bolt_m24_thru_washer": {
+      "family": "8"
+    },
+    "hv_14_washer_on_m24_bolt": {
+      "family": "11"
+    },
+    "hv_16_bolt_m30_hole_2decoys": {
+      "family": "1"
+    },
+    "hv_17_nut_m30_pocket_decoy": {
+      "family": "2"
+    },
+    "hv_18_nut_m24_pocket_2decoys": {
+      "family": "2"
+    },
+    "hv_19_washer_tray_with_decoys": {
+      "family": "other",
+      "note": "single part -> tray; family 7 is two parts -> tray (gp_01, gp_02)"
+    },
+    "hv_20_m24_bolt_nut_ordered": {
+      "family": "3"
+    },
+    "hv_21_nut_then_bolt_ordered": {
+      "family": "3"
+    },
+    "hv_24_washer_bore_and_nut_ord": {
+      "family": "8"
+    },
+    "hv_25_stand_bolt_and_nut_ord": {
+      "family": "10"
+    },
+    "hv_26_washer_on_bolt_and_nut": {
+      "family": "11"
+    },
+    "hv_27_tray_plus_pocket_variants": {
+      "family": "9"
+    },
+    "hv_28_hole_or_pocket_variants": {
+      "family": "9"
+    },
+    "h4_two_nuts_hex_sort": {
+      "family": "5"
+    },
+    "h5_m24_bolt_and_m36_nut": {
+      "family": "other",
+      "note": "unordered bolt and nut pair with a bolt decoy"
+    },
+    "gp_01_bolt_nut_tray": {
+      "family": "7"
+    },
+    "gp_02_washer_bolt_tray": {
+      "family": "7"
+    },
+    "gp_03_mid_bolt_hole_2decoys": {
+      "family": "1"
+    },
+    "gp_04_mid_nut_pocket_2decoys": {
+      "family": "2"
+    },
+    "gp_05_four_part_2goals_2decoys": {
+      "family": "3",
+      "note": "bolt -> own hole + nut -> own pocket, 2 decoys, unordered; no tray goal, so family 3 not 10"
+    },
+    "gp_06_nut_pocket_3variants": {
+      "family": "9"
+    },
+    "gp_07_m30_bolt_then_m36_nut_ord": {
+      "family": "3"
+    },
+    "gp_08_nuts_tray_bolt_decoy": {
+      "family": "7"
+    },
+    "gp_09_m24_bolt_leaning_swap": {
+      "family": "1"
+    },
+    "gp_10_nut_m24_tray_m36_pocket": {
+      "family": "10"
+    },
+    "jm_01_small_washer_small_hole": {
+      "family": "8"
+    },
+    "jm_02_small_washer_then_bolt": {
+      "family": "8"
+    },
+    "jm_03_small_washer_on_bolt": {
+      "family": "11"
+    },
+    "jm_04_smallest_nut_to_tray": {
+      "family": "other",
+      "note": "tier D (Jack): three small nuts (M12, M16, M20), the smallest to the tray; the other two are decoys for the tray"
+    },
+    "jm_05_two_washers_over_holes": {
+      "family": "other",
+      "note": "tier D (Jack): two washers over two holes in one task: the M20 washer over bore_m16 and the M33 washer over bore_m30, either order"
+    },
+    "jm_06_washer_hole_bolt_other": {
+      "family": "other",
+      "note": "tier D (Jack): the M33 washer over bore_m30 and the M16x50 bolt into bore_m16 (a different hole, not through the washer), either order"
+    },
+    "jm_07_short_bolt_stand_tray": {
+      "family": "12"
+    },
+    "jm_08_small_nut_washer_tray": {
+      "family": "7"
+    },
+    "sk_a_bolt_m16_leaning": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m16_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m16_standing": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m24_leaning": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m24_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m24_standing": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m30_leaning": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m30_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_bolt_m30_standing": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m24_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m24_on_edge": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m30_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m30_on_edge": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m36_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_nut_m36_on_edge": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_a_washer_lying": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_bolt_m16_hole": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_bolt_m24_hole": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_bolt_m30_hole": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_nut_m24_pocket": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_nut_m30_pocket": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_nut_m36_pocket": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_washer_bore_m16": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_washer_bore_m24": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_b_washer_bore_m30": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_c_bolt_m30_far": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_c_bolt_m30_left": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_c_bolt_m30_near": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_c_bolt_m30_right": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_d_larger_bolt": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_d_larger_nut": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_d_smaller_bolt": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_d_smaller_nut": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_e_bolt_then_nut": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "sk_e_nut_then_bolt": {
+      "family": "other",
+      "note": "single-skill micro task; read with evals/tools/skill_matrix.py, not as a task family"
+    },
+    "on_01_nut_then_bolt_fixture": {
+      "family": "3"
+    },
+    "on_02_far_nut_to_pocket": {
+      "family": "2"
+    },
+    "x1_01_tray_bolt_reworded": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_02_tray_washer_reworded": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_03_fixture_reworded": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_04_fixture_negated": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_05_tray_bolt_not_washer": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_06_tray_washer_not_bolt": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_07_fixture_washer_distractor": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_08_fixture_full_clutter": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_09_tray_bolt_far_edge": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_10_tray_washer_near_edge": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_11_fixture_hard_poses": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "x1_12_fixture_any_yaw": {
+      "family": "other",
+      "note": "x1 stress tier: a public-task scene with one stressed dimension; read per dimension, not as a task family"
+    },
+    "w_01_m16_standing_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_03_m30_standing_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_04_m24_leaning_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_05_m30_leaning_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_07_n36_on_edge_pocket": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_08_m16_lying_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_09_m16_standing_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_10_m16_leaning_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_11_m24_lying_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_12_m24_standing_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_13_m24_leaning_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_14_m30_lying_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_15_m30_standing_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_16_m30_leaning_stand_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_17_n20_lying_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_18_n20_on_edge_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_19_n16_on_edge_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_20_n12_lying_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_21_n12_on_edge_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_22_w12_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_23_w20_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_24_w16_on_m16_bolt": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_26_ord_two_nuts_pockets": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_28_ord_washer_on_bolt_nut": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_29_ord_bolt_then_washer": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_30_ord_stand_then_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_31_ord_small_nut_washer": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_32_rank_smallest_bolt_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_33_rank_largest_nut_pocket": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_34_rank_largest_bolt_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_35_rank_middle_nut_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_36_rank_middle_bolt_stand": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_37_rank_largest_washer_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_39_rank_largest_washer_bolt": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_40_rel_larger_washer_bolt": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_41_rel_larger_bolt_stand": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_43_rel_large_bolt_thru_wash": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_44_rel_bolt_tray_bolt_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_45_near_tray_bolt_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_46_near_tray_nut_pocket": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_47_near_tray_washer_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_48_near_tray_bolt_stand": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_49_near_robot_bolt_tray": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_50_near_robot_nut_pocket": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_51_near_robot_washer_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_52_near_robot_washer_bolt": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_57_m16_standing_thru_washer": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_58_m30_standing_thru_washer": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_59_near_tray_washer_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_60_near_robot_bolt_bore": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_61_near_tray_washer_bolt": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    },
+    "w_62_near_robot_bolt_stand": {
+      "family": "other",
+      "note": "tier W grid: read per factor level (evals/tasks/tier_w_design.json), not as a task family"
+    }
+  }
+}

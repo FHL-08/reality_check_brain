@@ -1,0 +1,39 @@
+{
+  "task_id": "sk_b_nut_m24_pocket",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill B (seat): the nut_m24 starts lying on the public bolt_to_tray pad; seat it in hex_m24.",
+  "instructions": [
+    "Seat the nut in the hex pocket that matches its size.",
+    "Put the nut in its matching hex pocket.",
+    "Place the nut flat in its own hex pocket.",
+    "Pick up the nut and seat it in its hex pocket.",
+    "Seat the nut in the smallest hex pocket."
+  ],
+  "parts": [
+    {
+      "id": "nut",
+      "part": "nut_m24",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "nut",
+      "seat": "hex_m24"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "4"
+}

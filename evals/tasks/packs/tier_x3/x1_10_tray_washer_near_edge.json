@@ -1,0 +1,53 @@
+{
+ "task_id": "x1_10_tray_washer_near_edge",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "2",
+ "description": "Stress (x1, edge placement): an M33 washer lying at the near end of the spawn area, close to the robot and far from the tray. Put it in the tray.",
+ "instructions": [
+  "Pick up the washer and place it in the tray.",
+  "Put the washer in the tray.",
+  "Move the washer to the tray.",
+  "Set the washer down in the tray."
+ ],
+ "parts": [
+  {
+   "id": "washer",
+   "part": "washer_m33",
+   "spawn": {
+    "xy": [
+     0.46,
+     -0.34
+    ],
+    "jitter": [
+     0.02,
+     0.02
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "washer",
+   "seat": "tray"
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "nut_m16"
+  },
+  {
+   "part": "nut_m20"
+  },
+  {
+   "part": "nut_m24"
+  }
+ ],
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema."
+}

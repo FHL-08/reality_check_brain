@@ -1,0 +1,116 @@
+{
+  "task_id": "nc_d3_big_washer_tray_clutter",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage d (clutter): the M33 washer goes into the tray; an M20 washer and an M24 bolt are decoys for the tray, an M36 nut always lies on the table, plus up to four clutter nuts.",
+  "instructions": [
+    "Put the larger washer in the tray.",
+    "Place the bigger of the two washers in the tray and leave everything else on the table.",
+    "Move only the larger washer to the tray.",
+    "Larger washer into the tray.",
+    "Please drop the bigger ring into the tray."
+  ],
+  "parts": [
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.49,
+          -0.25
+        ],
+        "jitter": [
+          0.02,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_washer",
+      "not_in": [
+        "tray"
+      ]
+    },
+    {
+      "part": "bolt",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "2"
+}

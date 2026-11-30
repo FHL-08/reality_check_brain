@@ -1,0 +1,80 @@
+{
+  "task_id": "nc_a3_bolt_tray_then_nut_pocket",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage a (ordered, mixed seats): the M24 bolt goes into the tray first, then the M30 nut into hex_m30.",
+  "instructions": [
+    "First put the bolt in the tray, then seat the nut in its matching hex pocket.",
+    "Drop the bolt into the tray. After that, place the nut flat in the hex pocket that matches its size.",
+    "Step 1: move the bolt to the tray. Step 2: fit the nut into its hex pocket.",
+    "Bolt in the tray first, then the nut in its hex pocket.",
+    "Please set the screw down in the tray before you seat the hex nut in its pocket."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "nut",
+      "part": "nut_m30",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "on_edge": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "tray"
+    },
+    {
+      "part": "nut",
+      "seat": "hex_m30"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": false,
+  "ordered": true,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "3"
+}

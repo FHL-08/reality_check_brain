@@ -1,0 +1,100 @@
+{
+  "task_id": "nc_b3_middle_washer_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage b (size rank): M20, M16 and M33 washers; only the middle size goes into the tray.",
+  "instructions": [
+    "Put the mid-sized washer in the tray.",
+    "Place the middle-sized of the three washers in the tray.",
+    "Move the washer that is neither the largest nor the smallest to the tray.",
+    "Medium washer into the tray; leave the largest and the smallest washer on the table.",
+    "Please drop the mid-sized ring into the tray."
+  ],
+  "parts": [
+    {
+      "id": "mid_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_washer",
+      "part": "washer_m16",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "mid_washer",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_washer",
+      "not_in": [
+        "tray"
+      ]
+    },
+    {
+      "part": "large_washer",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "nut_m24"
+    }
+  ],
+  "wire_id": "4"
+}

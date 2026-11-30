@@ -1,0 +1,85 @@
+{
+  "task_id": "gp_09_m24_bolt_leaning_swap",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Gap task, wave 2 (design 1): the M24x70 bolt always starts leaning on its head against the fixture's -y face and goes into bore_m24. The M30x100 bolt is a decoy in any hole; here the M24 is the smaller bolt.",
+  "instructions": [
+    "Insert the smaller bolt into the hole that matches its size.",
+    "Put the smaller bolt in its own hole.",
+    "Seat the shorter of the two bolts in its matching hole.",
+    "Pick up the smaller bolt and stand it head-up in the hole made for it.",
+    {
+      "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+      "when": [
+        "nearest:small_bolt:tray"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "small_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "large_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "1"
+}

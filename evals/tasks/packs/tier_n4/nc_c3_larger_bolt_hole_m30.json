@@ -1,0 +1,84 @@
+{
+  "task_id": "nc_c3_larger_bolt_hole_m30",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage c (relative size): M30 and M24 bolts; the larger goes into bore_m30. The M24 bolt, the large one in other tasks, is the decoy here.",
+  "instructions": [
+    "Insert the larger of the two bolts into the hole that matches its size.",
+    "Put the longer bolt in its matching hole.",
+    "Seat the bigger bolt in its own hole.",
+    "Larger bolt into its matching hole.",
+    "Please lower the longer screw into the socket made for it."
+  ],
+  "parts": [
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "other_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_bolt",
+      "seat": "bore_m30"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "other_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "2"
+}

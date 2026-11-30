@@ -1,0 +1,103 @@
+{
+  "task_id": "nc_g2_both_bolts_tray",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage g (tray, several parts): the M24 and M30 bolts go into the tray; the M36 nut is a decoy for the tray.",
+  "instructions": [
+    "Put both bolts in the tray.",
+    "Move the two bolts to the tray and leave the nut on the table.",
+    "Place every bolt in the tray.",
+    "Both bolts into the tray.",
+    "Please drop both screws into the tray.",
+    "Put all the bolts in the tray, but not the nut."
+  ],
+  "parts": [
+    {
+      "id": "mid_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1
+        }
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "mid_bolt",
+      "seat": "tray"
+    },
+    {
+      "part": "large_bolt",
+      "seat": "tray"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "nut",
+      "not_in": [
+        "tray"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    },
+    {
+      "part": "washer_m33"
+    }
+  ],
+  "wire_id": "1"
+}

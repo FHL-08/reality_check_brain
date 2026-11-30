@@ -1,0 +1,103 @@
+{
+ "task_id": "x1_11_fixture_hard_poses",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Stress (x1, start pose): the public fixture task's scene and goals with the rarer start poses on every seed: the M16 bolt always leans on its head against the fixture face and the M30 nut always stands on a side flat.",
+ "instructions": [
+  "Insert the smaller bolt into the hole that matches its size, then seat the nut in the hex pocket that matches its size.",
+  "Put the smaller bolt in the hole that matches its size and the nut in the hex pocket that matches its size.",
+  "Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.",
+  "Insert the shorter bolt into its hole and seat the nut in its hex pocket."
+ ],
+ "parts": [
+  {
+   "id": "small_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.15
+    ],
+    "jitter": [
+     0.045,
+     0.028
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": {
+     "leaning": 1
+    }
+   }
+  },
+  {
+   "id": "large_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.7,
+     -0.34
+    ],
+    "jitter": [
+     0.045,
+     0.028
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  },
+  {
+   "id": "nut",
+   "part": "nut_m30",
+   "spawn": {
+    "xy": [
+     0.87,
+     -0.07
+    ],
+    "jitter": [
+     0.03,
+     0.04
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": {
+     "on_edge": 1
+    }
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "small_bolt",
+   "seat": "bore_m16"
+  },
+  {
+   "part": "nut",
+   "seat": "hex_m30"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "large_bolt",
+   "not_in": [
+    "bore_m16",
+    "bore_m24",
+    "bore_m30"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "washer_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "washer_m20"
+  }
+ ],
+ "spawn_swap": true,
+ "ordered": false,
+ "notes": "Tier X (x1 stress): our own task, written from the public task files and the engine schema."
+}

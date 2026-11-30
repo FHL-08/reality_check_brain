@@ -1,0 +1,2134 @@
+[
+ {
+  "id": "ho_001",
+  "family": "tray_one",
+  "instruction": "Place the screw into the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_002",
+  "family": "tray_one",
+  "instruction": "The M24 bolt belongs in the tray; move it there.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_003",
+  "family": "tray_one",
+  "instruction": "Pick up the nearest nut and drop it in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_004",
+  "family": "tray_one",
+  "instruction": "Take the ring and set it down inside the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_005",
+  "family": "tray_one",
+  "instruction": "Tray: the largest bolt.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_006",
+  "family": "tray_one",
+  "instruction": "Could you move the hex nut that is farther from the robot into the tray?",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_007",
+  "family": "tray_one",
+  "instruction": "Put the smallest screw in the bin.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_008",
+  "family": "tray_one",
+  "instruction": "Get the M36 nut off the table and into the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_009",
+  "family": "tray_one",
+  "instruction": "Collect the washer and deposit it in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_010",
+  "family": "tray_one",
+  "instruction": "The bolt closest to the fixture should end up in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_011",
+  "family": "tray_one",
+  "instruction": "Stand the M30 bolt upright in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_012",
+  "family": "tray_one",
+  "instruction": "Lay the long bolt flat in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_013",
+  "family": "tray_one",
+  "instruction": "Tidy the M16 screw away into the parts tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_014",
+  "family": "tray_one",
+  "instruction": "Bring the nut on the left to the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_015",
+  "family": "tray_many",
+  "instruction": "Move the bolt and the washer to the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_016",
+  "family": "tray_many",
+  "instruction": "Put both nuts in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_017",
+  "family": "tray_many",
+  "instruction": "Tray the screw first, then the hex nut.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_018",
+  "family": "tray_many",
+  "instruction": "Clear the nut and the ring into the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_019",
+  "family": "tray_many",
+  "instruction": "Place the M24 nut in the tray, followed by the M16 bolt.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_020",
+  "family": "tray_many",
+  "instruction": "The washer goes in the tray and so does the bolt.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_021",
+  "family": "tray_many",
+  "instruction": "Drop the two bolts into the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_022",
+  "family": "tray_many",
+  "instruction": "Put the nearest bolt and the farthest nut in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_023",
+  "family": "tray_many",
+  "instruction": "After the washer is in the tray, add the nut to it.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_024",
+  "family": "tray_many",
+  "instruction": "Both the M30 screw and the M30 nut should be in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_025",
+  "family": "tray_many",
+  "instruction": "Put the bolt in the tray standing up and the nut beside it in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_026",
+  "family": "tray_many",
+  "instruction": "Tray the largest nut and the smallest nut.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_027",
+  "family": "tray_many",
+  "instruction": "Before the bolt, put the ring in the tray; then the bolt too.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_028",
+  "family": "tray_many",
+  "instruction": "Gather the hex nut and the screw into the bin.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_029",
+  "family": "bolt_hole",
+  "instruction": "Insert the M16 bolt into its hole.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_030",
+  "family": "bolt_hole",
+  "instruction": "Push the screw down into the smallest opening.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_031",
+  "family": "bolt_hole",
+  "instruction": "Seat the M24 bolt in the matching hole of the fixture.",
+  "seats": [
+   [
+    "bore_m24",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_032",
+  "family": "bolt_hole",
+  "instruction": "The largest bolt goes into the largest hole.",
+  "seats": [
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_033",
+  "family": "bolt_hole",
+  "instruction": "Slide the nearest bolt into the hole that fits it.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_034",
+  "family": "bolt_hole",
+  "instruction": "Drop the screw into the M30 bore.",
+  "seats": [
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_035",
+  "family": "bolt_hole",
+  "instruction": "Put the bolt in the middle hole.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_036",
+  "family": "bolt_hole",
+  "instruction": "Fit the M30 x 100 bolt through its opening.",
+  "seats": [
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_037",
+  "family": "bolt_hole",
+  "instruction": "Hole: the short bolt.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_038",
+  "family": "bolt_hole",
+  "instruction": "Stand the bolt in the round hole on the fixture.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_039",
+  "family": "bolt_hole",
+  "instruction": "Place the screw that is farther from the tray in the M24 hole.",
+  "seats": [
+   [
+    "bore_m24",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_040",
+  "family": "bolt_hole",
+  "instruction": "Insert the bolt vertically into the fixture.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_041",
+  "family": "bolt_hole",
+  "instruction": "The M16 screw should sit in the 16 mm hole.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_042",
+  "family": "bolt_hole",
+  "instruction": "Load the bolt into the opening on the fixture block.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_043",
+  "family": "nut_pocket",
+  "instruction": "Put the M24 nut in its hex pocket.",
+  "seats": [
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_044",
+  "family": "nut_pocket",
+  "instruction": "Seat the hex nut in the socket that matches its size.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_045",
+  "family": "nut_pocket",
+  "instruction": "The largest nut goes in the largest slot.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_046",
+  "family": "nut_pocket",
+  "instruction": "Press the M30 nut into the hexagonal recess.",
+  "seats": [
+   [
+    "hex_m30",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_047",
+  "family": "nut_pocket",
+  "instruction": "Place the nearest nut in its pocket.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_048",
+  "family": "nut_pocket",
+  "instruction": "Drop the nut into the M36 socket.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_049",
+  "family": "nut_pocket",
+  "instruction": "Fit the smallest nut into the smallest hex slot.",
+  "seats": [
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_050",
+  "family": "nut_pocket",
+  "instruction": "Pocket: the M30 hex nut.",
+  "seats": [
+   [
+    "hex_m30",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_051",
+  "family": "nut_pocket",
+  "instruction": "Set the nut in the six-sided pocket on the fixture.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_052",
+  "family": "nut_pocket",
+  "instruction": "Put both nuts in their pockets.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_053",
+  "family": "nut_pocket",
+  "instruction": "The nut farther from the robot belongs in the M24 pocket.",
+  "seats": [
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_054",
+  "family": "nut_pocket",
+  "instruction": "Nest the hex nut in the fixture.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_055",
+  "family": "nut_pocket",
+  "instruction": "Put the M24 nut and the M36 nut in their sockets.",
+  "seats": [
+   [
+    "hex_m24",
+    "hex_pocket"
+   ],
+   [
+    "hex_m36",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_056",
+  "family": "nut_pocket",
+  "instruction": "Seat the middle-sized nut in the middle pocket.",
+  "seats": [
+   [
+    "hex_m30",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_057",
+  "family": "bolt_nut_fixture",
+  "instruction": "Put the bolt in its hole and the nut in its pocket.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_058",
+  "family": "bolt_nut_fixture",
+  "instruction": "Nut in the socket first, then the screw in the opening.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_059",
+  "family": "bolt_nut_fixture",
+  "instruction": "First insert the M24 bolt in its hole, then seat the M24 nut in its pocket.",
+  "seats": [
+   [
+    "bore_m24",
+    "hole_vertical"
+   ],
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_060",
+  "family": "bolt_nut_fixture",
+  "instruction": "Seat the hex nut, and afterwards insert the bolt.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_061",
+  "family": "bolt_nut_fixture",
+  "instruction": "Before you seat the nut in its slot, put the bolt in the hole.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_062",
+  "family": "bolt_nut_fixture",
+  "instruction": "The nut goes into its pocket after the bolt is in its hole.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_063",
+  "family": "bolt_nut_fixture",
+  "instruction": "Load the fixture: M16 bolt in the M16 hole, M30 nut in the M30 pocket.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ],
+   [
+    "hex_m30",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_064",
+  "family": "bolt_nut_fixture",
+  "instruction": "Fixture both parts: the screw in the bore and the nut in the hex.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_065",
+  "family": "bolt_nut_fixture",
+  "instruction": "Start with the nut in the pocket; finish with the bolt in the hole.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_066",
+  "family": "bolt_nut_fixture",
+  "instruction": "Insert the bolt. Then seat the nut.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_067",
+  "family": "bolt_nut_fixture",
+  "instruction": "The nut belongs in the M36 socket and the bolt in the M30 opening.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ],
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_068",
+  "family": "bolt_nut_fixture",
+  "instruction": "Bolt to hole, nut to pocket, in that order.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_069",
+  "family": "bolt_nut_fixture",
+  "instruction": "Do the nut before the bolt: nut in its slot, bolt in its hole.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_070",
+  "family": "bolt_nut_fixture",
+  "instruction": "Place the largest bolt in its hole once the largest nut is in its pocket.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ],
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_071",
+  "family": "bolt_nut_fixture",
+  "instruction": "Put the nearest bolt and the nearest nut into the fixture.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_072",
+  "family": "bolt_nut_fixture",
+  "instruction": "Seat the nut in the hex pocket, then the bolt in the hole next to it.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_073",
+  "family": "washer_hole",
+  "instruction": "Lay the washer over the M30 hole.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_074",
+  "family": "washer_hole",
+  "instruction": "Centre the ring on the largest opening.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_075",
+  "family": "washer_hole",
+  "instruction": "Put the washer on top of the hole so the hole shows through it.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_076",
+  "family": "washer_hole",
+  "instruction": "Place the washer around the M24 bore.",
+  "seats": [
+   [
+    "bore_m24",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_077",
+  "family": "washer_hole",
+  "instruction": "Cover the smallest hole with the washer.",
+  "seats": [
+   [
+    "bore_m16",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_078",
+  "family": "washer_hole",
+  "instruction": "The ring should sit flat over the hole in the fixture.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_079",
+  "family": "washer_hole",
+  "instruction": "Set the M33 washer concentric with the M30 hole.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_080",
+  "family": "washer_hole",
+  "instruction": "Washer over the middle hole.",
+  "seats": [
+   [
+    "bore_m16",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_081",
+  "family": "washer_hole",
+  "instruction": "Align the washer with the opening on the fixture and leave it there.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_082",
+  "family": "washer_hole",
+  "instruction": "Rest the flat ring on the M16 hole.",
+  "seats": [
+   [
+    "bore_m16",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_083",
+  "family": "washer_hole",
+  "instruction": "Position the washer above the bore.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_084",
+  "family": "washer_hole",
+  "instruction": "Put the nearest washer over the biggest hole.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_085",
+  "family": "washer_hole",
+  "instruction": "The washer goes on the hole, not in the tray.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_086",
+  "family": "washer_bolt",
+  "instruction": "Slip the washer over the standing bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_087",
+  "family": "washer_bolt",
+  "instruction": "Put the ring on the bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_088",
+  "family": "washer_bolt",
+  "instruction": "Thread the washer onto the upright screw.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_089",
+  "family": "washer_bolt",
+  "instruction": "The washer goes around the shank of the bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_090",
+  "family": "washer_bolt",
+  "instruction": "Drop the washer onto the bolt that is standing on the table.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_091",
+  "family": "washer_bolt",
+  "instruction": "Place the M33 washer on the M30 bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_092",
+  "family": "washer_bolt",
+  "instruction": "Ring onto the screw.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_093",
+  "family": "washer_bolt",
+  "instruction": "Hang the washer on the vertical bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_094",
+  "family": "washer_bolt",
+  "instruction": "Fit the washer over the top of the bolt and let it slide down.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_095",
+  "family": "washer_bolt",
+  "instruction": "Stack the washer on the bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_096",
+  "family": "washer_bolt",
+  "instruction": "Put the nearest ring on the largest bolt.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_097",
+  "family": "washer_bolt",
+  "instruction": "Lower the washer over the bolt until it rests on the table.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_098",
+  "family": "washer_bolt",
+  "instruction": "The upright bolt needs the washer on it.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_099",
+  "family": "washer_and_bolt",
+  "instruction": "Put the washer over the M30 hole, then push the bolt through it.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ],
+   [
+    "bore_m30",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_100",
+  "family": "washer_and_bolt",
+  "instruction": "Washer on the opening first; the screw goes through after.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_101",
+  "family": "washer_and_bolt",
+  "instruction": "Insert the bolt in the hole after laying the ring over it.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_102",
+  "family": "washer_and_bolt",
+  "instruction": "Lay the washer on the M24 hole and insert the M24 bolt through the washer.",
+  "seats": [
+   [
+    "bore_m24",
+    "washer_on_hole"
+   ],
+   [
+    "bore_m24",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_103",
+  "family": "washer_and_bolt",
+  "instruction": "Insert the bolt in its hole, then drop the washer over the bolt.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_104",
+  "family": "washer_and_bolt",
+  "instruction": "Bolt in the M16 hole first, then the washer on the bolt.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ],
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_105",
+  "family": "washer_and_bolt",
+  "instruction": "Put the washer on the bolt and then the nut in the tray.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_106",
+  "family": "washer_and_bolt",
+  "instruction": "Cover the largest hole with the ring and seat the nut in its pocket.",
+  "seats": [
+   [
+    "bore_m30",
+    "washer_on_hole"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_107",
+  "family": "washer_and_bolt",
+  "instruction": "Seat the nut in its socket, then lay the washer over the hole.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_108",
+  "family": "washer_and_bolt",
+  "instruction": "Washer over the hole, bolt through the washer, in that order.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_109",
+  "family": "washer_and_bolt",
+  "instruction": "Place the washer on the standing bolt and the other bolt in the tray.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_110",
+  "family": "washer_and_bolt",
+  "instruction": "Once the screw is through the opening, put the ring on the screw.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_111",
+  "family": "mixed",
+  "instruction": "Bolt in its hole, nut in the tray.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_112",
+  "family": "mixed",
+  "instruction": "Put the nut in its pocket and the screw in the tray.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_113",
+  "family": "mixed",
+  "instruction": "The washer goes to the tray; the bolt goes in the M24 hole.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "bore_m24",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_114",
+  "family": "mixed",
+  "instruction": "Tray the washer, then seat the nut in the hex socket.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_115",
+  "family": "mixed",
+  "instruction": "Insert the M16 bolt in its hole and put the M30 bolt in the tray.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_116",
+  "family": "mixed",
+  "instruction": "First the nut to the tray, then the bolt to the hole.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_117",
+  "family": "mixed",
+  "instruction": "Seat the M36 nut in its slot; the M24 nut goes in the tray.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_118",
+  "family": "mixed",
+  "instruction": "Put the nearest bolt in the tray and the farther bolt in its hole.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_119",
+  "family": "mixed",
+  "instruction": "The screw belongs in the opening and the ring belongs in the bin.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_120",
+  "family": "mixed",
+  "instruction": "After the bolt is in the tray, put the nut in its pocket.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_121",
+  "family": "mixed",
+  "instruction": "Hex nut into the M30 pocket, washer into the tray.",
+  "seats": [
+   [
+    "hex_m30",
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_122",
+  "family": "mixed",
+  "instruction": "Put the washer over the hole and the nut in the tray.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_123",
+  "family": "mixed",
+  "instruction": "The larger nut goes in its pocket, the smaller one in the tray.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_124",
+  "family": "mixed",
+  "instruction": "Before seating the bolt in the hole, move the washer to the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_125",
+  "family": "negation",
+  "instruction": "Put the bolt in the tray, not in the hole.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_126",
+  "family": "negation",
+  "instruction": "Do not use the tray: the bolt goes in its hole.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_127",
+  "family": "negation",
+  "instruction": "Move the nut to the tray and leave the washer where it is.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_128",
+  "family": "negation",
+  "instruction": "Leave the bolt alone; just seat the nut in its pocket.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_129",
+  "family": "negation",
+  "instruction": "Seat the nut in the hex pocket rather than the tray.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_130",
+  "family": "negation",
+  "instruction": "The washer goes over the hole. Do not put it on the bolt.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_131",
+  "family": "negation",
+  "instruction": "Put the ring on the bolt instead of over the hole.",
+  "seats": [
+   [
+    "table_target",
+    "washer_on_bolt"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_132",
+  "family": "negation",
+  "instruction": "Only the screw goes in the tray; do not move the nut.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_133",
+  "family": "negation",
+  "instruction": "Insert the bolt in the M24 hole, not the M30 one.",
+  "seats": [
+   [
+    "bore_m24",
+    "hole_vertical"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_134",
+  "family": "negation",
+  "instruction": "Tray the bolt and the nut, but leave the washer on the table.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_135",
+  "family": "negation",
+  "instruction": "Keep the nut out of the tray; it belongs in the M24 socket.",
+  "seats": [
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_136",
+  "family": "negation",
+  "instruction": "Without touching the washer, put the bolt in its hole and the nut in its pocket.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_137",
+  "family": "negation",
+  "instruction": "Put the nut in the M36 pocket, not the M30 pocket.",
+  "seats": [
+   [
+    "hex_m36",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_138",
+  "family": "negation",
+  "instruction": "Ignore the small nuts and put the M30 nut in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_139",
+  "family": "three_part",
+  "instruction": "Bolt in its hole, nut in its pocket, washer in the tray.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_140",
+  "family": "three_part",
+  "instruction": "Put the bolt, the nut and the washer in the tray.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_141",
+  "family": "three_part",
+  "instruction": "First the nut in its socket, then the screw in its opening, then the ring in the bin.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_142",
+  "family": "three_part",
+  "instruction": "Lay the washer over the hole, push the bolt through, and seat the nut in its pocket.",
+  "seats": [
+   [
+    null,
+    "washer_on_hole"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_143",
+  "family": "three_part",
+  "instruction": "Tray the washer, insert the M24 bolt in its hole, and seat the M24 nut in its pocket.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "bore_m24",
+    "hole_vertical"
+   ],
+   [
+    "hex_m24",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_144",
+  "family": "three_part",
+  "instruction": "Insert the bolt in the hole, put the washer on the bolt, and put the nut in the tray.",
+  "seats": [
+   [
+    null,
+    "hole_vertical"
+   ],
+   [
+    "table_target",
+    "washer_on_bolt"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_145",
+  "family": "three_part",
+  "instruction": "All three parts go in the tray: screw, hex nut and ring.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_146",
+  "family": "three_part",
+  "instruction": "Seat both nuts in their pockets and put the bolt in the tray.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_147",
+  "family": "three_part",
+  "instruction": "Put the M16 bolt in its hole, the M30 bolt in its hole and the nut in the tray.",
+  "seats": [
+   [
+    "bore_m16",
+    "hole_vertical"
+   ],
+   [
+    "bore_m30",
+    "hole_vertical"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_148",
+  "family": "three_part",
+  "instruction": "Nut to the pocket, washer onto the standing bolt, and the other nut to the tray.",
+  "seats": [
+   [
+    null,
+    "hex_pocket"
+   ],
+   [
+    "table_target",
+    "washer_on_bolt"
+   ],
+   [
+    "tray",
+    "tray"
+   ]
+  ],
+  "ordered": false
+ },
+ {
+  "id": "ho_149",
+  "family": "three_part",
+  "instruction": "Start with the washer in the tray, next the nut in the tray, and last the bolt in its hole.",
+  "seats": [
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    "tray",
+    "tray"
+   ],
+   [
+    null,
+    "hole_vertical"
+   ]
+  ],
+  "ordered": true
+ },
+ {
+  "id": "ho_150",
+  "family": "three_part",
+  "instruction": "The bolt goes in the M30 hole, the nut in the M36 pocket and the washer stays put.",
+  "seats": [
+   [
+    "bore_m30",
+    "hole_vertical"
+   ],
+   [
+    "hex_m36",
+    "hex_pocket"
+   ]
+  ],
+  "ordered": false
+ }
+]

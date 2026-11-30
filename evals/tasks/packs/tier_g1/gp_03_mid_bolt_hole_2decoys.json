@@ -1,0 +1,110 @@
+{
+  "task_id": "gp_03_mid_bolt_hole_2decoys",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Gap task (report section 4, design 1): M16, M24 and M30 bolts on the table; only the middle size (M24) goes into bore_m24. The other two are decoys in any hole (the M24 also fits bore_m30, which is a wrong seat).",
+  "instructions": [
+    "Insert the mid-sized bolt into the hole that matches its size.",
+    "Put the mid-sized bolt in its matching hole.",
+    "Seat the bolt that is neither the largest nor the smallest in its matching hole.",
+    "Stand the medium bolt head-up in the hole made for it.",
+    {
+      "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+      "when": [
+        "nearest:mid_bolt:tray"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.385
+        ],
+        "jitter": [
+          0.02,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.56,
+          -0.385
+        ],
+        "jitter": [
+          0.015,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "mid_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.6,
+          -0.14
+        ],
+        "jitter": [
+          0.02,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "mid_bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    },
+    {
+      "part": "large_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "3"
+}

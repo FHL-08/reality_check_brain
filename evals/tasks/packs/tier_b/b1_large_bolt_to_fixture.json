@@ -1,0 +1,94 @@
+{
+  "task_id": "b1_large_bolt_to_fixture",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "1",
+  "instructions": [
+    "Insert the larger bolt into the hole that matches its size.",
+    "Put the larger bolt in its matching hole.",
+    "Seat the longer bolt in the hole that matches its size.",
+    "Insert the bigger of the two bolts into its matching hole.",
+    "Place the larger bolt in the hole that fits it.",
+    {
+      "text": "Insert the bolt nearer the tray into the hole that matches its size.",
+      "when": [
+        "nearest:large_bolt:tray"
+      ]
+    },
+    {
+      "text": "Insert the bolt farther from the tray into the hole that matches its size.",
+      "when": [
+        "nearest:small_bolt:tray"
+      ]
+    }
+  ],
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "description": "Predicted B1. An ISO 4017 M24x70 and an M16x50 bolt lie on the table (30 g and 9 g); the M24 lies on its side or (3 seeds in 10) leans on its head against the fixture's -y face. Insert the M24 into the 28 mm hole. The M16 is a decoy: in any hole it zeroes the episode.",
+  "parts": [
+    {
+      "id": "large_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.15
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 7,
+          "leaning": 3
+        }
+      }
+    },
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.34
+        ],
+        "jitter": [
+          0.045,
+          0.028
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "large_bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "notes": "Why it is real: the mirror of P2's bolt goal. Shank 24 mm in the 28 mm hole (2 mm radial play), 70 mm shank in the 75 mm deep hole. The 36 mm head (41.6 mm across corners) sits 1.2 mm down the 44 mm chamfer mouth, so the tip stops 3.8 mm above the 40 mm floor. The M16 fits every hole, so the decoy rule names all three. Both bolts are the same grey PLA; every phrasing names a size, or a position with a 'when' condition. spawn_swap: odd seeds trade the two regions, so 'the bolt nearer the tray' is not always 'the larger'. Clutter is washers (no bolt, no nut ambiguity)."
+}

@@ -1,0 +1,69 @@
+{
+  "task_id": "a3_washer_on_standing_bolt",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "3",
+  "instructions": [
+    "Put the washer on the bolt.",
+    "Slide the washer down over the bolt.",
+    "Drop the washer over the standing bolt.",
+    "Place the washer onto the bolt so it rests on the head.",
+    "Thread the washer over the bolt.",
+    "Fit the washer around the bolt."
+  ],
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "description": "Predicted A3. An ISO 4017 M30x100 bolt stands on its head on the table (shank up, 118.7 mm tall) and a DIN 125-A M33 washer lies flat. Leave the washer around the shank, resting on the head, released and at rest. The bolt has no goal of its own; it may move up to 30 mm.",
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.26
+        ],
+        "jitter": [
+          0.04,
+          0.03
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "standing"
+      }
+    },
+    {
+      "id": "washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.87,
+          -0.07
+        ],
+        "jitter": [
+          0.03,
+          0.04
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "washer",
+      "on": "bolt"
+    }
+  ],
+  "ordered": false,
+  "notes": "Why it is real: engine fit rule bolt.diameter 30 < washer.hole 34 < bolt.across_flats 46, so the washer passes the shank with 2 mm radial play and stops on the 46 mm head. The standing bolt is stable: centre of mass 47 mm up on a 46 mm head, tip-over angle about 26 degrees. The washer must be lifted above the 118.7 mm shank tip and lowered 100 mm down the shank; the jaws hold its 60 mm rim, 15 mm outside the 30 mm shank and 3.4 mm outside the head corners. Pass: the washer around the shank (bore play + 0.5 mm) and on the head, the bolt within 30 mm of its start (ON_BASE_DRIFT). The engine's _check_stacks needs the bolt to start standing only and have no goal. Clutter is nuts only: kind nut is neither the washer nor the bolt, so 'the washer' and 'the bolt' stay unique, and the clutter draw keeps clear of both parts (grasp zone of the goal part and of its 'on' base)."
+}

@@ -1,0 +1,56 @@
+{
+  "task_id": "nc_f4_bolt_m24_standing_hole",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage f (start pose): the M24 bolt always starts standing on its head and must be turned over into bore_m24.",
+  "instructions": [
+    "Insert the bolt into the hole that matches its size.",
+    "The bolt is standing on its head: turn it over and seat it in its matching hole.",
+    "Put the bolt head-up in its own hole.",
+    "Bolt into its matching hole, threads down.",
+    "Please lower the screw, shank first, into the socket made for it."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "standing"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "bore_m24"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": false,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m20"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "2"
+}

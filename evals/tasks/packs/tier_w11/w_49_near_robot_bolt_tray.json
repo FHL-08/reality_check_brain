@@ -1,0 +1,109 @@
+{
+ "task_id": "w_49_near_robot_bolt_tray",
+ "kind": "tabletop",
+ "visibility": "hidden",
+ "wire_id": "3",
+ "description": "Tier W grid (nearest_robot): an M24x70 bolt standing on its head and an M16x50, one clearly nearer the robot; the M24 to the tray, named by its position on most seeds.",
+ "instructions": [
+  "Put the larger bolt in the tray.",
+  {
+   "text": "Move the bolt nearer the robot to the tray.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Drop the bolt farther from the robot into the tray.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Place the bolt closest to the robot in the tray.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Pick up the bolt farthest from the robot and put it in the tray.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  },
+  {
+   "text": "Set the bolt nearest the robot down in the tray.",
+   "when": [
+    "nearest:large_bolt:robot"
+   ]
+  },
+  {
+   "text": "Put the bolt furthest from the robot in the tray.",
+   "when": [
+    "nearest:small_bolt:robot"
+   ]
+  }
+ ],
+ "clutter": [
+  {
+   "part": "nut_m12"
+  },
+  {
+   "part": "washer_m16"
+  },
+  {
+   "part": "nut_m20"
+  }
+ ],
+ "parts": [
+  {
+   "id": "large_bolt",
+   "part": "bolt_m24x70",
+   "spawn": {
+    "xy": [
+     0.53,
+     -0.14
+    ],
+    "jitter": [
+     0.03,
+     0.025
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30,
+    "pose": "standing"
+   }
+  },
+  {
+   "id": "small_bolt",
+   "part": "bolt_m16x50",
+   "spawn": {
+    "xy": [
+     0.895,
+     -0.08
+    ],
+    "jitter": [
+     0.025,
+     0.03
+    ],
+    "yaw_deg": 0,
+    "yaw_jitter_deg": 30
+   }
+  }
+ ],
+ "goals": [
+  {
+   "part": "large_bolt",
+   "seat": "tray"
+  }
+ ],
+ "decoys": [
+  {
+   "part": "small_bolt",
+   "not_in": [
+    "tray"
+   ]
+  }
+ ],
+ "ordered": false,
+ "spawn_swap": true,
+ "notes": "Tier W (grid): our own task, written from the public rules, the public task files and the engine schema only (RULES.md:66-67). "
+}

@@ -1,0 +1,74 @@
+{
+  "task_id": "nc_f5_stand_bolt_edge_nut_fix",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Coverage f (start pose): the M24 bolt always starts standing on its head and the M36 nut on its edge; bolt into bore_m24, nut into hex_m36.",
+  "instructions": [
+    "Insert the bolt into its matching hole and seat the nut in its matching hex pocket.",
+    "The bolt stands on its head and the nut stands on its edge: seat the bolt in its own hole and lay the nut flat in its own hex pocket.",
+    "Put the nut in the hex pocket of its size and the bolt in the hole of its size.",
+    "Bolt into its hole, nut into its hex pocket.",
+    "Please lower the screw into its socket and fit the hex nut into its recess."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.03,
+          0.02
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "standing"
+      }
+    },
+    {
+      "id": "nut",
+      "part": "nut_m36",
+      "spawn": {
+        "xy": [
+          0.885,
+          -0.085
+        ],
+        "jitter": [
+          0.02,
+          0.025
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": "on_edge"
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "bore_m24"
+    },
+    {
+      "part": "nut",
+      "seat": "hex_m36"
+    }
+  ],
+  "decoys": [],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "washer_m12"
+    },
+    {
+      "part": "washer_m16"
+    },
+    {
+      "part": "washer_m20"
+    }
+  ],
+  "wire_id": "3"
+}

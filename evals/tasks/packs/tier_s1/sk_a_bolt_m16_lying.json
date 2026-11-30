@@ -1,0 +1,39 @@
+{
+  "task_id": "sk_a_bolt_m16_lying",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Skill A (pick + carry): the bolt_m16x50 starts lying on the public bolt_to_tray pad; leave it in the tray. Tray quality is always 1, so the score measures pick and carry speed.",
+  "instructions": [
+    "Pick up the bolt and place it in the tray.",
+    "Put the bolt in the tray.",
+    "Move the bolt to the tray.",
+    "Place the bolt in the tray.",
+    "Carry the bolt over to the tray."
+  ],
+  "parts": [
+    {
+      "id": "bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.22
+        ],
+        "jitter": [
+          0.06,
+          0.06
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 180
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "bolt",
+      "seat": "tray"
+    }
+  ],
+  "ordered": false,
+  "wire_id": "2"
+}

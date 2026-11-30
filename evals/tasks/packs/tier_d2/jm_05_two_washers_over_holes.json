@@ -1,0 +1,71 @@
+{
+  "task_id": "jm_05_two_washers_over_holes",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "wire_id": "1",
+  "description": "Tier D (Jack): two washers over two holes in one task: the M20 washer over bore_m16 and the M33 washer over bore_m30, either order.",
+  "instructions": [
+    "Lay the smaller washer over the smallest hole and the larger washer over the largest hole.",
+    "Place the larger washer over the largest hole and the smaller washer over the smallest hole.",
+    "Put the smaller washer flat over the smallest hole, then the larger one over the largest hole.",
+    "Set the larger washer over the largest hole and the smaller washer over the smallest hole."
+  ],
+  "parts": [
+    {
+      "id": "small_washer",
+      "part": "washer_m20",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.14
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "large_washer",
+      "part": "washer_m33",
+      "spawn": {
+        "xy": [
+          0.7,
+          -0.35
+        ],
+        "jitter": [
+          0.035,
+          0.022
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "small_washer",
+      "seat": "bore_m16"
+    },
+    {
+      "part": "large_washer",
+      "seat": "bore_m30"
+    }
+  ],
+  "ordered": false,
+  "spawn_swap": true,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "notes": "Both fits by the engine rule (OD > hole + 16 mm): 37 > 36 and 60 > 51. The M33 washer also fits over bore_m16 and bore_m24, so a policy that matches only 'washer' to 'hole' can swap them. Instructions name every hole by size, never 'matching hole', because the large washer fits over all three."
+}

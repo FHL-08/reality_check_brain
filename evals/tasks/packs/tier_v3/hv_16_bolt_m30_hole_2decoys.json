@@ -1,0 +1,111 @@
+{
+  "task_id": "hv_16_bolt_m30_hole_2decoys",
+  "kind": "tabletop",
+  "visibility": "hidden",
+  "description": "Hidden-like variant: three bolts on the table; insert only the largest (M30) bolt into its hole.",
+  "instructions": [
+    "Insert the largest bolt into the hole that matches its size.",
+    "Put the longest bolt in its matching hole.",
+    "Seat the largest bolt in its own hole.",
+    "Drop the largest of the three bolts into its matching hole.",
+    {
+      "text": "Insert the bolt nearer the tray into its matching hole.",
+      "when": [
+        "nearest:largest_bolt:tray"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "mid_bolt",
+      "part": "bolt_m24x70",
+      "spawn": {
+        "xy": [
+          0.72,
+          -0.385
+        ],
+        "jitter": [
+          0.02,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "small_bolt",
+      "part": "bolt_m16x50",
+      "spawn": {
+        "xy": [
+          0.56,
+          -0.385
+        ],
+        "jitter": [
+          0.015,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30
+      }
+    },
+    {
+      "id": "largest_bolt",
+      "part": "bolt_m30x100",
+      "spawn": {
+        "xy": [
+          0.6,
+          -0.14
+        ],
+        "jitter": [
+          0.02,
+          0.015
+        ],
+        "yaw_deg": 0,
+        "yaw_jitter_deg": 30,
+        "pose": {
+          "lying": 2,
+          "leaning": 1,
+          "standing": 1
+        }
+      }
+    }
+  ],
+  "goals": [
+    {
+      "part": "largest_bolt",
+      "seat": "bore_m30"
+    }
+  ],
+  "decoys": [
+    {
+      "part": "small_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    },
+    {
+      "part": "mid_bolt",
+      "not_in": [
+        "bore_m16",
+        "bore_m24",
+        "bore_m30"
+      ]
+    }
+  ],
+  "spawn_swap": true,
+  "ordered": false,
+  "clutter": [
+    {
+      "part": "nut_m12"
+    },
+    {
+      "part": "nut_m16"
+    },
+    {
+      "part": "nut_m20"
+    }
+  ],
+  "wire_id": "2"
+}
