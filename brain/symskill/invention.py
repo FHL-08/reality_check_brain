@@ -40,12 +40,12 @@ from pathlib import Path
 
 import numpy as np
 from scipy.stats import chi2
-from sklearn.mixture import GaussianMixture
 
 from brain.symskill.kinematics import quat_xyzw_to_mat
 
 CHI2_GATE = 0.99  # predicate membership: squared Mahalanobis distance within the 99% chi-square quantile
 BIC_MAX_K = 16  # largest mixture size searched by BIC
+MIN_SUPPORT = 3  # a predicate needs at least this many supporting observations
 CONSENSUS = 0.5  # an atom enters an operator when it holds in more than half of its instances
 TABLE = "table"
 
@@ -212,6 +212,32 @@ def feature_jacobian_cov(cov6: np.ndarray, feat_dim: int) -> np.ndarray:
 
 # ---------------------------------------------------------------- predicates
 
+def _sub(p, meas_cov):
+    i = p.dims
+    S = p.cov[np.ix_(i, i)]
+    if meas_cov is not None:
+        S = S + np.asarray(meas_cov)[np.ix_(i, i)]
+    return i, S
+
+
+def _maha2(p, f, meas_cov) -> float:
+    i, S = _sub(p, meas_cov)
+    d = np.asarray(f)[i] - p.mean[i]
+    return float(d @ np.linalg.solve(S, d))
+
+
+def _logdet(p, meas_cov) -> float:
+    return float(np.linalg.slogdet(_sub(p, meas_cov)[1])[1])
+
+
+def active_dims(X: np.ndarray) -> np.ndarray:
+    """Feature entries that vary across the group (relative to the largest spread): entries that
+    are structurally constant, e.g. rotation about a continuous symmetry axis, carry no
+    information and are left out."""
+    sd = X.std(axis=0)
+    return np.flatnonzero(sd > 1e-9 * max(float(sd.max()), 1e-12))
+
+
 @dataclass
 class RelPredicate:
     name: str
@@ -223,14 +249,16 @@ class RelPredicate:
     R0: np.ndarray | None  # canonical frame of the orientation entries (object refs)
     n: int
     sources: dict  # provenance counts of supporting samples (e.g. {"sim": 120, "real": 4})
+    dims: np.ndarray = None  # feature entries that vary in the data (structurally constant ones dropped)
 
     def maha2(self, f: np.ndarray, meas_cov: np.ndarray | None = None) -> float:
-        S = self.cov + (meas_cov if meas_cov is not None else 0.0)
-        d = f - self.mean
-        return float(d @ np.linalg.solve(S, d))
+        return _maha2(self, f, meas_cov)
+
+    def logdet(self, meas_cov=None) -> float:
+        return _logdet(self, meas_cov)
 
     def gate(self) -> float:
-        return float(chi2.ppf(CHI2_GATE, len(self.mean)))
+        return float(chi2.ppf(CHI2_GATE, len(self.dims)))
 
 
 @dataclass
@@ -243,23 +271,27 @@ class GraspPredicate:
     R0: np.ndarray
     n: int
     sources: dict
+    dims: np.ndarray = None
 
     def maha2(self, f, meas_cov=None) -> float:
-        S = self.cov + (meas_cov if meas_cov is not None else 0.0)
-        d = f - self.mean
-        return float(d @ np.linalg.solve(S, d))
+        return _maha2(self, f, meas_cov)
+
+    def logdet(self, meas_cov=None) -> float:
+        return _logdet(self, meas_cov)
 
     def gate(self) -> float:
-        return float(chi2.ppf(CHI2_GATE, len(self.mean)))
+        return float(chi2.ppf(CHI2_GATE, len(self.dims)))
 
 
-def _bic_gmm(X: np.ndarray, seed: int = 0) -> GaussianMixture:
-    """Gaussian mixture with the number of components chosen by BIC (1..BIC_MAX_K, stopping once
-    BIC has risen for three consecutive sizes)."""
+def mixture_clusters(X: np.ndarray, seed: int = 0) -> np.ndarray:
+    """Predicate clusters: labels of a full-covariance Gaussian mixture whose size is chosen by
+    BIC (1..BIC_MAX_K, stopping after three consecutive BIC rises); components with fewer than
+    MIN_SUPPORT members are not predicates (label -1)."""
+    from sklearn.mixture import GaussianMixture  # noqa: PLC0415
+
     best, best_bic, rises, prev = None, np.inf, 0, np.inf
-    n = len(X)
-    for k in range(1, min(BIC_MAX_K, n) + 1):
-        g = GaussianMixture(k, covariance_type="full", reg_covar=1e-8, n_init=3, random_state=seed).fit(X)
+    for k in range(1, min(BIC_MAX_K, len(X)) + 1):
+        g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(X)
         b = g.bic(X)
         if b < best_bic:
             best, best_bic = g, b
@@ -267,21 +299,30 @@ def _bic_gmm(X: np.ndarray, seed: int = 0) -> GaussianMixture:
         prev = b
         if rises >= 3:
             break
-    return best
+    lab = best.predict(X)
+    for k in range(best.n_components):
+        if np.sum(lab == k) < MIN_SUPPORT:
+            lab[lab == k] = -1
+    return lab
 
 
-def _resolution_floor(X: np.ndarray) -> float:
-    """Per-feature variance floor: the squared median nearest-neighbour spacing of the data --
-    the resolution the samples themselves support (keeps exactly repeated sim poses from
-    producing singular clusters)."""
+def nn_spacings(X: np.ndarray) -> np.ndarray:
+    """Positive nearest-neighbour distances within one feature group."""
     from scipy.spatial import cKDTree  # noqa: PLC0415
 
-    if len(X) < 3:
-        return 1e-8
+    if len(X) < 2:
+        return np.zeros(0)
     d, _ = cKDTree(X).query(X, k=2)
     nn = d[:, 1]
-    nn = nn[nn > 0]
-    return float(np.median(nn) ** 2) if len(nn) else 1e-8
+    return nn[nn > 0]
+
+
+def resolution_floor(groups: list[np.ndarray]) -> float:
+    """Variance floor for every predicate: the squared median nearest-neighbour spacing pooled
+    over all feature groups -- the finest distinction the demonstrations resolve. Groups of
+    exactly repeated rests (a nut flat on the table) would otherwise give zero-width predicates."""
+    nn = np.concatenate([nn_spacings(X) for X in groups] + [np.zeros(0)])
+    return float(np.median(nn) ** 2) if len(nn) else 0.0
 
 
 @dataclass

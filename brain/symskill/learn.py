@@ -15,13 +15,13 @@ import numpy as np
 from brain.symskill.cell import table_top_z_base
 from brain.symskill.invention import (
     CONSENSUS,
+    active_dims,
     TABLE,
     GraspPredicate,
     Library,
     Operator,
     RelPredicate,
-    _bic_gmm,
-    _resolution_floor,
+    mixture_clusters,
     chordal_mean,
     class_model,
     feature_jacobian_cov,
@@ -32,6 +32,7 @@ from brain.symskill.invention import (
 from brain.symskill.segmentation import GripperModel, segment, support
 
 FIXTURE = "fixture"
+NUMERICAL_ZERO_VAR = 1e-20  # m^2 (std 0.1 nm): float round-off, not a physical spread
 
 
 @dataclass
@@ -136,27 +137,45 @@ def featurize(r: RelRecord, R0: dict, plane_z: float) -> tuple[np.ndarray, np.nd
     return f, feature_jacobian_cov(r.cov, len(f))
 
 
+def _clusters_to_predicates(groups_X: dict, make) -> list:
+    """Density clusters per group -> Gaussian summaries. The covariance floor is the median
+    positive within-cluster variance pooled over every cluster of every group: the typical
+    spread of a demonstrated relation (exactly repeated rests would otherwise give zero-width
+    predicates)."""
+    found = []
+    for key, X in sorted(groups_X.items()):
+        dims = active_dims(X)
+        if len(X) < len(dims) + 2:
+            continue  # too few observations for a covariance: no predicate
+        lab = mixture_clusters(X[:, dims])
+        for k in sorted(set(lab) - {-1}):
+            found.append((key, dims, np.flatnonzero(lab == k)))
+    var = [np.var(groups_X[key][np.ix_(idx, dims)], axis=0) for key, dims, idx in found]
+    pos = np.concatenate(var + [np.zeros(0)])
+    pos = pos[pos > NUMERICAL_ZERO_VAR]
+    floor = float(np.median(pos)) if len(pos) else NUMERICAL_ZERO_VAR
+    out = []
+    for key, dims, idx in found:
+        X = groups_X[key]
+        cov = np.zeros((X.shape[1], X.shape[1]))
+        cov[np.ix_(dims, dims)] = np.atleast_2d(np.cov(X[np.ix_(idx, dims)].T, bias=True)) + floor * np.eye(len(dims))
+        out.append(make(key, idx, X[idx].mean(axis=0), cov, dims))
+    return out
+
+
 def invent_relations(records, R0, plane_z) -> list[RelPredicate]:
-    preds: list[RelPredicate] = []
     groups: dict[tuple, list] = {}
     for r in records:
         groups.setdefault((r.family, r.ref_class), []).append(r)
-    for (family, ref_class), group in sorted(groups.items()):
-        X = np.array([featurize(r, R0, plane_z)[0] for r in group])
-        floor = _resolution_floor(X)
-        gmm = _bic_gmm(X)
-        lab = gmm.predict(X)
-        for k in range(gmm.n_components):
-            idx = np.flatnonzero(lab == k)
-            if len(idx) == 0:
-                continue
-            preds.append(RelPredicate(
-                name="", family=family, ref_class=ref_class,
-                classes=frozenset(group[i].mesh_id for i in idx),
-                mean=X[idx].mean(axis=0),
-                cov=(np.cov(X[idx].T) if len(idx) > X.shape[1] else gmm.covariances_[k]) + floor * np.eye(X.shape[1]),
-                R0=R0.get((family, ref_class)), n=len(idx),
-                sources=dict(Counter(group[i].source for i in idx))))
+    feats = {k: np.array([featurize(r, R0, plane_z)[0] for r in g]) for k, g in groups.items()}
+
+    def make(key, idx, mean, cov, dims):
+        g = groups[key]
+        return RelPredicate(name="", family=key[0], ref_class=key[1], classes=frozenset(g[i].mesh_id for i in idx),
+                            mean=mean, cov=cov, R0=R0.get(key), n=len(idx),
+                            sources=dict(Counter(g[i].source for i in idx)), dims=dims)
+
+    preds = _clusters_to_predicates(feats, make)
     preds.sort(key=lambda p: (p.family, p.ref_class, -p.n))
     for i, p in enumerate(preds):
         p.name = f"R{i}"
@@ -165,18 +184,16 @@ def invent_relations(records, R0, plane_z) -> list[RelPredicate]:
 
 def classify_relation(lib_rel: list[RelPredicate], family, ref_class, mesh_id, f, meas_cov) -> str | None:
     """Most likely invented relation for a feature (Gaussian likelihood x support), within the
-    chi-square gate; predicates observed for a single class apply to that class only."""
+    chi-square gate. A relation applies to every class of the symmetry family it was invented
+    for: the geometric gate, not the class label, decides membership."""
     best, best_ll = None, -np.inf
     for p in lib_rel:
         if p.family != family or p.ref_class != ref_class:
             continue
-        if mesh_id not in p.classes and len(p.classes) < 2:
-            continue
         m2 = p.maha2(f, meas_cov)
         if m2 > p.gate():
             continue
-        S = p.cov + meas_cov
-        ll = math.log(p.n) - 0.5 * (m2 + np.linalg.slogdet(S)[1])
+        ll = math.log(p.n) - 0.5 * (m2 + p.logdet(meas_cov))
         if ll > best_ll:
             best, best_ll = p.name, ll
     return best
@@ -190,23 +207,18 @@ def grasp_record(ep, ev: Event):
 
 
 def invent_grasps(grecs: list, R0g: dict) -> list[GraspPredicate]:
-    out = []
     groups: dict[str, list] = {}
     for g in grecs:
         groups.setdefault(class_model(g[1]).family, []).append(g)
-    for fam, group in sorted(groups.items()):
-        X = np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[fam]) for g in group])
-        floor = _resolution_floor(X)
-        gmm = _bic_gmm(X)
-        lab = gmm.predict(X)
-        for k in range(gmm.n_components):
-            idx = np.flatnonzero(lab == k)
-            if len(idx) == 0:
-                continue
-            out.append(GraspPredicate(
-                name="", family=fam, classes=frozenset(group[i][1] for i in idx), mean=X[idx].mean(axis=0),
-                cov=(np.cov(X[idx].T) if len(idx) > X.shape[1] else gmm.covariances_[k]) + floor * np.eye(6),
-                R0=R0g[fam], n=len(idx), sources=dict(Counter(group[i][0] for i in idx))))
+    feats = {f: np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp])
+             for f, grp in groups.items()}
+
+    def make(fam, idx, mean, cov, dims):
+        g = groups[fam]
+        return GraspPredicate(name="", family=fam, classes=frozenset(g[i][1] for i in idx), mean=mean, cov=cov,
+                              R0=R0g[fam], n=len(idx), sources=dict(Counter(g[i][0] for i in idx)), dims=dims)
+
+    out = _clusters_to_predicates(feats, make)
     out.sort(key=lambda p: (p.family, -p.n))
     for i, p in enumerate(out):
         p.name = f"H{i}"
@@ -217,14 +229,14 @@ def classify_grasp(grasps, mesh_id, T_tcp_obj, meas_cov=None) -> str | None:
     cm = class_model(mesh_id)
     best, best_ll = None, -np.inf
     for p in grasps:
-        if p.family != cm.family or (mesh_id not in p.classes and len(p.classes) < 2):
+        if p.family != cm.family:
             continue
         f = rel_feature(cm, np.eye(4), T_tcp_obj, p.R0)
         mc = np.zeros((6, 6)) if meas_cov is None else feature_jacobian_cov(meas_cov, 6)
         m2 = p.maha2(f, mc)
         if m2 > p.gate():
             continue
-        ll = math.log(p.n) - 0.5 * (m2 + np.linalg.slogdet(p.cov + mc)[1])
+        ll = math.log(p.n) - 0.5 * (m2 + p.logdet(mc))
         if ll > best_ll:
             best, best_ll = p.name, ll
     return best
@@ -232,11 +244,13 @@ def classify_grasp(grasps, mesh_id, T_tcp_obj, meas_cov=None) -> str | None:
 
 # ---------------------------------------------------------------- abstract states
 
-def abstract_state(ep, t, rels, R0, plane_z, held: str | None = None, held_grasp: str | None = None):
-    """Atoms at frame t: one support relation per resting part, the grasp mode of the held part,
-    F0 (hand free) when nothing is held. Returns (atoms, supports)."""
+def state_from_records(records, rels, R0, plane_z, held: str | None = None, held_grasp: str | None = None):
+    """Atoms from one frame's relation records: one support relation per resting part, the grasp
+    mode of the held part, F0 (hand free) when nothing is held. Returns (atoms, supports)."""
     atoms, sup = set(), {}
-    for r in relation_records(ep, t, skip={held} if held else set()):
+    for r in records:
+        if r.obj == held:
+            continue
         f, c = featurize(r, R0, plane_z)
         name = classify_relation(rels, r.family, r.ref_class, r.mesh_id, f, c)
         sup[r.obj] = r.ref
@@ -271,32 +285,39 @@ class Instance:
     ref_end: str | None
 
 
-def _binding(ep, o, ref, sup) -> tuple[dict, dict]:
+def _binding(classes: dict, o, ref, sup) -> tuple[dict, dict]:
+    """Operator variables: ?o the manipulated part, ?r its reference, ?s the reference's own
+    support when the reference is itself a part (classes: instance -> mesh class)."""
     b = {o: "?o"}
-    cls = {"?o": ep.objects[o].mesh_id}
+    cls = {"?o": classes[o]}
     if ref is not None:
         b[ref] = "?r"
-        cls["?r"] = TABLE if ref == TABLE else ep.objects[ref].mesh_id
+        cls["?r"] = classes.get(ref, TABLE)
         s = sup.get(ref)
-        if ref not in (TABLE,) and s is not None and s not in b:
+        if ref != TABLE and s is not None and s not in b:
             b[s] = "?s"
-            cls["?s"] = TABLE if s == TABLE else ep.objects[s].mesh_id
+            cls["?s"] = classes.get(s, TABLE)
     return b, cls
 
 
-def instances_of(ep, events, rels, grasps, R0, plane_z) -> list[Instance]:
+def instances_of(x: dict, rels, grasps, R0, plane_z) -> list[Instance]:
+    """Pick and place instances of one extracted episode (see scripts/symskill_learn.extract)."""
     out = []
-    for ev in events:
-        mesh, T_tcp_obj, cov = grasp_record(ep, ev)
+    for k, ev in enumerate(x["events"]):
+        mesh, T_tcp_obj, cov = x["grasps"][k]
         g = classify_grasp(grasps, mesh, T_tcp_obj, cov)
-        S_a, sup_a = abstract_state(ep, ev.t_a, rels, R0, plane_z)
-        S_m, sup_m = abstract_state(ep, ev.t_m, rels, R0, plane_z, held=ev.o_int, held_grasp=g)
-        S_e, sup_e = abstract_state(ep, ev.t_e, rels, R0, plane_z)
+        S_a, sup_a = state_from_records(x["records"][ev.t_a], rels, R0, plane_z)
+        S_m, sup_m = state_from_records(x["records"][ev.t_m], rels, R0, plane_z, held=ev.o_int, held_grasp=g)
+        S_e, sup_e = state_from_records(x["records"][ev.t_e], rels, R0, plane_z)
         r_start, r_end = sup_a.get(ev.o_int), sup_e.get(ev.o_int)
-        b, cls = _binding(ep, ev.o_int, r_start, sup_a)
-        out.append(Instance("pick", ep.episode_id, _source(ep), b, cls, lift(S_a, b), lift(S_m, b), ev, r_start))
-        b, cls = _binding(ep, ev.o_int, r_end, sup_e)
-        out.append(Instance("place", ep.episode_id, _source(ep), b, cls, lift(S_m, b), lift(S_e, b), ev, r_end))
+        if r_start is not None:  # no identified reference: the event cannot ground an operator
+            b, cls = _binding(x["classes"], ev.o_int, r_start, sup_a)
+            out.append(Instance("pick", x["episode_id"], x["source"], b, cls, lift(S_a, b), lift(S_m, b), ev,
+                                r_start))
+        if r_end is not None:
+            b, cls = _binding(x["classes"], ev.o_int, r_end, sup_e)
+            out.append(Instance("place", x["episode_id"], x["source"], b, cls, lift(S_m, b), lift(S_e, b), ev,
+                                r_end))
     return out
 
 

@@ -72,10 +72,13 @@ class GripperModel:
 
     def holding(self, gripper_open: np.ndarray, gripper_cmd: np.ndarray) -> np.ndarray:
         """Per-frame holding detection: MAP posterior of blocked components, debounced by
-        requiring persistence for at least the median settle time measured at fit time."""
+        requiring persistence for at least the median settle time measured at fit time. An
+        object can only stop the fingers from closing, so a residual at or below the free
+        component's mean (fingers lagging an opening command) is never blocked."""
         r = gripper_open - gripper_cmd
         p = self.posterior_blocked(r) / self._density(r)
-        raw = p > 0.5
+        free_mean = float(self.means[~self.blocked].max()) if (~self.blocked).any() else 0.0
+        raw = (p > 0.5) & (r > free_mean)
         return _debounce(raw, max(1, self.settle_frames))
 
     @staticmethod
@@ -84,20 +87,14 @@ class GripperModel:
         cmds = [np.asarray(e.gripper_cmd, dtype=np.float64) for e in episodes]
         fps = float(fps or episodes[0].fps)
 
-        # noise floor: robust scale of first difference, lower-half MAD (see module docstring)
-        d_all = np.concatenate([np.abs(np.diff(o)) for o in opens])
-        med = np.median(d_all)
-        lower = d_all[d_all <= med]
-        mad = np.median(np.abs(lower - np.median(lower)))
-        if mad == 0.0:
-            nz = d_all[d_all > 0]
-            noise_floor = float(nz.min()) if len(nz) else 1e-9
-        else:
-            noise_floor = float(STATIONARY_SIGMAS * GAUSSIAN_APPROX_MAD * mad)
+        # noise floor per recording (each episode is its own sensor stream): robust scale of the
+        # first difference, lower-half MAD (see module docstring)
+        floors = [_noise_floor(np.abs(np.diff(o))) for o in opens]
+        noise_floor = float(np.median(floors))
 
         # settle time: command edge -> opening stationary, median over all edges
         settle = []
-        for o, c in zip(opens, cmds):
+        for o, c, nf in zip(opens, cmds, floors):
             dc = np.abs(np.diff(c))
             if len(dc) == 0:
                 continue
@@ -109,7 +106,7 @@ class GripperModel:
             for t in edges:
                 s = 0
                 for u in range(t + 1, len(do)):
-                    if do[u] <= noise_floor:
+                    if do[u] <= nf:
                         s += 1
                         if s >= 2:  # two consecutive stationary frames: settled
                             settle.append(u - t - 1)
@@ -120,9 +117,9 @@ class GripperModel:
 
         # stationary-frame residuals
         res = []
-        for o, c in zip(opens, cmds):
+        for o, c, nf in zip(opens, cmds, floors):
             do = np.abs(np.diff(o, prepend=o[0]))
-            stat = do <= noise_floor
+            stat = do <= nf
             r = o - c
             res.append(r[stat])
         r_all = np.concatenate(res).reshape(-1, 1)
@@ -167,6 +164,20 @@ class GripperModel:
                 f"  [{tag}] mean={self.means[k]:+.4f} sd={math.sqrt(self.covs[k]):.4f} weight={self.weights[k]:.3f}"
             )
         return "\n".join(lines)
+
+
+def _noise_floor(d: np.ndarray) -> float:
+    """Robust noise scale of |first differences|: 3 x 1.4826 x MAD of the lower half; the
+    smallest nonzero difference (the measurement quantum) when that MAD is exactly zero."""
+    if len(d) == 0:
+        return 1e-9
+    med = np.median(d)
+    lower = d[d <= med]
+    mad = np.median(np.abs(lower - np.median(lower)))
+    if mad == 0.0:
+        nz = d[d > 0]
+        return float(nz.min()) if len(nz) else 1e-9
+    return float(STATIONARY_SIGMAS * GAUSSIAN_APPROX_MAD * mad)
 
 
 def _debounce(mask: np.ndarray, min_len: int) -> np.ndarray:
