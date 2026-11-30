@@ -42,15 +42,27 @@ def load_data(path, device, *, self_collision=False):
         if "scene" in data and not self_collision:
             scene = torch.as_tensor(data["scene"], device=device)
         contact = torch.as_tensor(data["self_collision" if self_collision else "collision"], device=device)
+        if "payload_collision" in data and scene is not None:
+            payload = data["payload_pose"]
+            pose = np.concatenate(
+                (payload[:, :3, 3], payload[:, :3, :2].transpose(0, 2, 1).reshape(len(payload), 6)), axis=1
+            )
+            features = np.concatenate((pose, data["payload_geometry"]), axis=1)
+            carried = torch.as_tensor(features, device=device, dtype=scene.dtype)
+            scene = torch.cat((scene, carried[:, None].expand(-1, scene.shape[1], -1)), dim=-1)
+            payload_hit = torch.as_tensor(data["payload_collision"], device=device)
+            contact = torch.cat((contact, payload_hit[..., None]), dim=-1)
         plant = torch.as_tensor(data["path"], device=device) if "path" in data else None
-        opening = torch.as_tensor(data["opening"], device=device) if plant is not None else None
+        aperture_key = "aperture_m" if "aperture_m" in data else "opening"
+        opening = torch.as_tensor(data[aperture_key], device=device) if plant is not None else None
     return Rollouts(q, v, scene, contact, plant, opening)
 
 
 def contexts(scene):
     if scene is None:
         return None
-    o, l = scene.shape[1], len(ARM_CONTACT_GROUPS)
+    o = scene.shape[1]
+    l = len(ARM_CONTACT_GROUPS) + int(scene.shape[-1] > 30)
     kinds = len(SCENE_TYPES)
     types = [0, 1] + list(range(2, kinds)) * ((o - 2) // (kinds - 2))
     if len(types) != o:
@@ -63,7 +75,7 @@ def contexts(scene):
         dim=-1,
     )
     return torch.cat(
-        (ident[None].expand(len(scene), o, l, o + l), scene[:, :, None, :].expand(-1, -1, l, -1)), dim=-1
+        (ident[None].expand(len(scene), o, l, kinds + l), scene[:, :, None, :].expand(-1, -1, l, -1)), dim=-1
     ).flatten(1, 2)
 
 
@@ -188,6 +200,17 @@ def main():
     cli.add_argument("--device", default="cuda")
     args = cli.parse_args()
     torch.manual_seed(args.seed)
+    inputs = [args.train, *args.augment, *args.evaluate]
+    if args.calibrate:
+        inputs.append(args.calibrate)
+    protocols = set()
+    for source in inputs:
+        with np.load(source) as records:
+            policy = str(records["brake_policy"]) if "brake_policy" in records else "slew"
+            protocols.add((policy, "metres" if "aperture_m" in records else "normalized"))
+    if len(protocols) != 1:
+        cli.error("training, calibration and evaluation must use the same brake policy and aperture units")
+    brake_policy, aperture_units = protocols.pop()
     train_data = load_data(args.train, args.device, self_collision=args.self_collision)
     dynamic = train_data.plant_path is not None
     for path in args.augment:
@@ -201,9 +224,7 @@ def main():
     val = [load_data(p, args.device, self_collision=args.self_collision) for p in args.evaluate]
     if any(dynamic != (population.plant_path is not None) for population in val):
         cli.error("training and evaluation must use the same trajectory label source")
-    scene_dim = (
-        0 if train_data.scene is None else len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + train_data.scene.shape[-1]
-    )
+    scene_dim = 0 if train_data.scene is None else contexts(train_data.scene[:1]).shape[-1]
     model = MarginNet(scene_dim + int(dynamic), args.hidden).to(args.device)
     limits = engine_limits()
     from rc_engine.embodiment import PHYSICS_DT
@@ -239,6 +260,8 @@ def main():
         "threshold": threshold,
         "holdout": summary,
         "label_source": "dynamic" if dynamic else "kinematic",
+        "brake_policy": brake_policy,
+        "aperture_units": aperture_units,
     }
     for path, (values, labels) in zip(args.evaluate[1:], evaluated[1:], strict=True):
         report.setdefault("additional_holdouts", {})[path.name] = event_summary(values, labels, threshold, 0.95)
@@ -268,6 +291,8 @@ def main():
             "dt": limits.dt,
             "acceleration": UR12E_Q_DDOT_MAX.tolist(),
             "training_support": support or None,
+            "brake_policy": brake_policy,
+            "aperture_units": aperture_units,
         },
         args.output,
     )

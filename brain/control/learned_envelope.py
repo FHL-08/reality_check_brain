@@ -90,6 +90,8 @@ class MarginEnvelope:
 
 def load_envelope(path: str) -> MarginEnvelope:
     weights = torch.load(path, weights_only=True, map_location="cpu")
+    if weights.get("brake_policy", "slew") != "slew":
+        raise ValueError("this envelope requires the hold-reference plant controller")
     first = weights["state"]["first.weight"]
     net = MarginNet(first.shape[1] - 12, first.shape[0])
     net.load_state_dict(weights["state"])

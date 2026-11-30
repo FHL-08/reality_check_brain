@@ -24,14 +24,53 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
 
 def label_scene_block(block):
-    index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies = block
+    index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     from rc_engine import cell
-    from rc_engine.embodiment import GRIPPER_ACTUATOR, GRIPPER_JOINT, HOME_Q, PHYSICS_DT, robot_spec
+    from rc_engine.embodiment import (
+        GRIPPER_ACTUATOR,
+        GRIPPER_JOINT,
+        GRIPPERFRAME,
+        GRIPPERFRAME_POS,
+        GRIPPERFRAME_QUAT,
+        HOME_Q,
+        PHYSICS_DT,
+        robot_spec,
+    )
     from rc_engine.tasks.fixture import FIXTURE_BODY, NOMINAL_POSE, add_fixture
-    from rc_engine.tasks.tabletop import KIT, Spawn, TaskPart, _add_part
+    from rc_engine.tasks.tabletop import KIT, PART_DENSITY, Spawn, TaskPart, _add_part
 
     limits = engine_limits()
     spec = robot_spec()
+    rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
+    if held:
+        catalogue = sorted(KIT.values(), key=lambda part: part.part_id)
+        carried = catalogue[index % len(catalogue)]
+        pilot = spec.compile()
+        data = mujoco.MjData(pilot)
+        mujoco.mj_forward(pilot, data)
+        palm = data.site(GRIPPERFRAME)
+        left = data.geom("gripper/left_pad1")
+        right = data.geom("gripper/right_pad1")
+        pad_centre = 0.5 * (left.xpos + right.xpos)
+        translation = palm.xmat.reshape(3, 3).T @ (pad_centre - palm.xpos)
+        translation[2] += rng.uniform(-1, 1) * min(
+            pilot.geom("gripper/left_pad1").size[1], carried.lying_radius
+        )
+        rotation = Rotation.from_euler("z", rng.uniform(-np.pi, np.pi))
+        transform = np.eye(4)
+        transform[:3, :3] = rotation.as_matrix()
+        transform[:3, 3] = translation
+        assembly = mujoco.MjSpec()
+        part_task = TaskPart("payload", carried, Spawn((0.0, 0.0)))
+        _add_part(assembly, part_task)
+        assembly.delete(assembly.joint(f"{part_task.body}_free"))
+        body = assembly.body(part_task.body)
+        body.pos, body.quat = translation, np.roll(rotation.as_quat(), 1)
+        frame = spec.body("gripper/base_mount").add_frame(
+            name="payload_mount", pos=GRIPPERFRAME_POS, quat=GRIPPERFRAME_QUAT,
+        )
+        spec.attach(assembly, prefix="payload/", frame=frame)
+        held_name = f"payload/{part_task.body}"
     spec.body("base_link").pos = [0.0, 0.0, cell.BASE_Z]
     table = cell.TABLE
     table_body = spec.worldbody.add_body(name="table", mocap=True)
@@ -64,7 +103,6 @@ def label_scene_block(block):
     grip_open, grip_closed = model.actuator_ctrlrange[grip_act]
     data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
     replay = ServoBrakeReplay(model, limits)
-    rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
     for _ in range(replay.settle_ticks * replay.substeps if dynamic else 40):
         mujoco.mj_step(model, data)
     body_id = [model.body(name).id for name in ("table", FIXTURE_BODY, *(part.body for part in parts))]
@@ -83,6 +121,7 @@ def label_scene_block(block):
     robot_root = model.body("base_link").id
     robot = model.body_rootid[model.geom_bodyid] == robot_root
     tool = np.array([model.body(b).name.startswith("gripper/") for b in model.geom_bodyid])
+    payload_geom = model.geom_bodyid == model.body(held_name).id if held else np.zeros(model.ngeom, dtype=bool)
     group = np.array(
         [
             ARM_CONTACT_GROUPS.index(arm_contact_group(model.body(b).name)) if rob else -1
@@ -192,6 +231,7 @@ def label_scene_block(block):
         closest = np.abs((score[..., 0].min(axis=-1) + layers["last.bias"][0]) - state["threshold"])
         q = proposal[np.arange(count), closest.argmin(axis=-1)]
     contact = np.zeros((count, objects, groups), dtype=bool)
+    payload_contact = np.zeros((count, objects), dtype=bool)
     self_collision = np.zeros(count, dtype=bool)
 
     def touch(i, angles, elapsed):
@@ -210,8 +250,12 @@ def label_scene_block(block):
                 if robot[b]:
                     a, b = b, a
                 if robot[a] and object_ids[b] >= 0:
-                    contact[i, object_ids[b], group[a]] = True
-                if robot[a] and robot[b] and not (tool[a] and tool[b]):
+                    if payload_geom[a]:
+                        payload_contact[i, object_ids[b]] = True
+                    else:
+                        contact[i, object_ids[b], group[a]] = True
+                internal = (tool[a] or payload_geom[a]) and (tool[b] or payload_geom[b])
+                if robot[a] and robot[b] and not internal:
                     self_collision[i] = True
 
     slew = limits.dt * UR12E_Q_DDOT_MAX
@@ -222,6 +266,10 @@ def label_scene_block(block):
         paths = np.empty((count, horizon, 6), dtype=np.float32)
         openings = np.empty((count, horizon), dtype=np.float32)
         table_quats = np.roll(table_rot.as_quat(), 1, axis=1)
+    if held:
+        aperture_m = np.empty_like(openings)
+        pad_l, pad_r = (model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
+        pad_thickness = model.geom_size[[pad_l, pad_r], 2].sum()
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
         if dynamic:
             mujoco.mj_resetData(model, data)
@@ -245,12 +293,18 @@ def label_scene_block(block):
                 nonlocal sample
                 paths[i, sample] = qpos[:6]
                 openings[i, sample] = np.clip((qpos[grip_joint.qposadr[0]] - closed_q) / (open_q - closed_q), 0, 1)
+                if held:
+                    normal = -data.geom_xmat[pad_l].reshape(3, 3)[:, 2]
+                    separation = normal @ (data.geom_xpos[pad_r] - data.geom_xpos[pad_l])
+                    aperture_m[i, sample] = max(0.0, separation - pad_thickness)
                 sample += 1
                 label_contacts(i)
 
             replay.replay(data, angles, angles, np.zeros_like(rate) if hold_reference else rate, slew, observe)
             paths[i, sample:] = paths[i, sample - 1]
             openings[i, sample:] = openings[i, sample - 1]
+            if held:
+                aperture_m[i, sample:] = aperture_m[i, sample - 1]
             continue
         elapsed = 0.0
         touch(i, angles, elapsed)
@@ -265,6 +319,18 @@ def label_scene_block(block):
     result = {"q": q.astype("f"), "qdot": v.astype("f"), "scene": scene, "collision": contact}
     if dynamic:
         result.update(path=paths, opening=openings, self_collision=self_collision)
+    if held:
+        mass, _, _ = carried.mass_properties(PART_DENSITY)
+        result.update(
+            aperture_m=aperture_m,
+            payload_collision=payload_contact,
+            payload_pose=np.repeat(transform[None], count, axis=0),
+            payload_geometry=np.tile(
+                [mass, carried.footprint, carried.across_flats, carried.outer_diameter, carried.length,
+                 carried.thickness, carried.head_height, carried.diameter, carried.hole], (count, 1)
+            ),
+            payload_type=np.repeat(carried.part_id, count),
+        )
     return result
 
 
@@ -281,22 +347,23 @@ def main() -> None:
     parser.add_argument("--closure", type=float, default=0, help="Initial settled closure fraction in dynamic labels")
     parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
     parser.add_argument("--copies-per-type", type=int, default=1)
+    parser.add_argument("--held-part", action="store_true", help="Rigidly attach a catalogue part at the hand")
     args = parser.parse_args()
-    if args.hold_reference and not args.dynamic:
-        parser.error("--hold-reference requires --dynamic")
+    if (args.hold_reference or args.held_part) and not args.dynamic:
+        parser.error("--hold-reference and --held-part require --dynamic")
     if not 0 <= args.closure <= 1 or args.kit_rank < 0 or args.copies_per_type < 1:
         parser.error("closure must be in [0, 1], kit rank nonnegative and copies positive")
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
     engine_limits()
     from rc_engine.tasks.tabletop import KIT
 
-    if any(args.kit_rank >= sum(p.shape == kind for p in KIT.values()) for kind in SCENE_TYPES[2:]):
-        parser.error("kit rank exceeds the sizes available for at least one part type")
+    if args.kit_rank >= max(sum(p.shape == kind for p in KIT.values()) for kind in SCENE_TYPES[2:]):
+        parser.error("kit rank exceeds the largest catalogue family")
     block_size = 256 if args.dynamic else 1024
     specs = [
         (
             i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic,
-            args.closure, args.kit_rank, args.hold_reference, args.copies_per_type,
+            args.closure, args.kit_rank, args.hold_reference, args.copies_per_type, args.held_part,
         )
         for i, j in enumerate(range(0, args.samples, block_size))
     ]

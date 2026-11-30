@@ -45,7 +45,7 @@ volume = modal.Volume.from_name("track-b-dynamic-labels", create_if_missing=True
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
-def label_shard(run: str, population: str, index: int, count: int, seed: int, pack_sha: str, copies: int):
+def label_shard(run: str, population: str, index: int, count: int, seed: int, pack_sha: str, copies: int, held: bool):
     import mujoco
     import numpy as np
     from eval_control_env_labels import label_scene_block
@@ -59,7 +59,7 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
 
     ranks = max(sum(part.shape == shape for part in KIT.values()) for shape in {p.shape for p in KIT.values()})
     rank = index % ranks
-    result = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, copies))
+    result = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held))
     target = DATA / run / population / f"{index:06d}.npz"
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -72,25 +72,35 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
         closure=POPULATIONS[population],
         kit_rank=rank,
         copies_per_type=copies,
+        held_part=held,
         brake_policy="hold-reference",
         label_source="dynamic",
     )
+    environment = result["collision"].any(axis=(1, 2))
+    if held:
+        environment |= result["payload_collision"].any(axis=1)
     return (
         population, index, len(result["q"]),
-        int(np.count_nonzero(result["collision"].any(axis=(1, 2)))),
+        int(np.count_nonzero(environment)),
         int(np.count_nonzero(result["self_collision"])),
     )
 
 
 @app.local_entrypoint()
-def main(run: str, samples_per_population: int = 300_000, seed: int = 419751, shard_size: int = 256, copies: int = 1):
+def main(
+    run: str, samples_per_population: int = 300_000, seed: int = 419751,
+    shard_size: int = 256, copies: int = 1, held_part: bool = False,
+):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
     totals = {name: [0, 0, 0] for name in POPULATIONS}
     pack_sha = (PACK / "PUBLISHED_FROM").read_text().strip()
     shards = (samples_per_population + shard_size - 1) // shard_size
     work = [
-        (run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop, pack_sha, copies)
+        (
+            run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop,
+            pack_sha, copies, held_part,
+        )
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)
     ]
@@ -112,6 +122,8 @@ def score_shard(run: str, population: str, index: int, thresholds: dict | None):
 
     path = DATA / run / population / f"{index:06d}.npz"
     with np.load(path) as records:
+        if "payload_collision" in records:
+            raise ValueError("this scoring program requires the unladen environment schema")
         q = torch.tensor(records["path"], dtype=torch.double)
         aperture = torch.tensor(records["opening"], dtype=torch.double)
         scene = torch.tensor(records["scene"], dtype=torch.double)

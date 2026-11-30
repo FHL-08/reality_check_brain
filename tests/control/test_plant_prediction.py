@@ -6,7 +6,7 @@ import torch
 
 from brain.control.dq_kinematics import CELL_HOME_Q, UR12eDQKinematics
 from brain.control.engine_limits import engine_limits
-from brain.control.learned_envelope import MarginJets, interval_margin
+from brain.control.learned_envelope import MarginJets, interval_margin, load_envelope
 from brain.control.payload_bounds import rigid_payload_bounds
 from brain.control.plant_barrier import plant_rows, upper_rows
 from brain.control.plant_prediction import PlantPredictor
@@ -167,3 +167,10 @@ def test_training_support_margin_includes_closed_faces_and_rejects_outliers():
     upper = torch.tensor([1.0, 0.0, 2.0])
     features = torch.tensor([[0.5, 0.0, 0.0], [0.1, 0.2, 0.0], [0.1, 0.0, 3.0]])
     torch.testing.assert_close(interval_margin(features, lower, upper), torch.tensor([0.0, -0.2, -0.25]))
+
+
+def test_hold_reference_artifact_cannot_enter_slew_controller(tmp_path):
+    archive = tmp_path / "plant.pt"
+    torch.save({"brake_policy": "hold-reference"}, archive)
+    with pytest.raises(ValueError, match="requires the hold-reference plant controller"):
+        load_envelope(str(archive))
