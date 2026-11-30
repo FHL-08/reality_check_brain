@@ -384,6 +384,7 @@ class Operator:
     skill: object = None  # lpv_ds.SE3LPVDS
     retreat: object = None  # lpv_ds.SE3LPVDS (place operators)
     gripper: dict = field(default_factory=dict)  # learned gripper commands (preshape/close/release)
+    approach: np.ndarray | None = None  # demonstrated world-frame TCP approach axis at the skill's end (unit)
     key: tuple = ()  # (pred changed...) identity used to group instances
 
 

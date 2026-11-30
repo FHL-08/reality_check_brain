@@ -29,6 +29,7 @@ EPS = 1e-3  # strict negative-definiteness margin of the Lyapunov inequalities
 CONVERGED_POS = 0.002  # m: servo tracking resolution, lower bound of a skill's convergence radius
 CONVERGED_ANG = 0.02  # rad
 ROLLOUT_DEMOS = 10  # demonstrations rolled out to learn the time scale
+CHI2_3 = 11.344866730144373  # 99% quantile of chi-square with 3 dof
 MAX_FIT_POINTS = 1500
 BIC_MAX_K = 6
 
@@ -107,6 +108,7 @@ class SE3LPVDS:
     n_demos: int
     fit_rmse: dict
     time_scale: float = 1.0  # learned: demonstrated duration / DS duration from the same starts
+    end_cov: tuple = ()  # (3x3 position, 3x3 rotation-vector) covariance of the demonstrated end poses
 
     def __post_init__(self):
         self._cinv = np.array([np.linalg.inv(c) for c in self.cov])
@@ -128,14 +130,19 @@ class SE3LPVDS:
         om = np.einsum("k,kij,j->i", g, self.B, e)
         return v, om
 
-    def tolerances(self) -> tuple[float, float]:
-        """Convergence radius: twice the demonstrated end spread, at least the servo resolution."""
-        return (max(2 * self.end_spread["pos"], CONVERGED_POS), max(2 * self.end_spread["ang"], CONVERGED_ANG))
-
     def converged(self, x, R) -> bool:
-        tp, ta = self.tolerances()
-        return (float(np.linalg.norm(np.asarray(x) - self.x_att)) < tp
-                and float(np.linalg.norm(log_so3(R @ self.R_att.T))) < ta)
+        """Inside the demonstrated end-pose distribution: squared Mahalanobis distance of position
+        and rotation error within the 99% chi-square quantile, under the end-pose covariance plus
+        the servo resolution (anisotropic: grasps spread along a shank but not across it)."""
+        Sp = self.end_cov[0] + CONVERGED_POS ** 2 * np.eye(3)
+        Sr = self.end_cov[1] + CONVERGED_ANG ** 2 * np.eye(3)
+        dp = np.asarray(x) - self.x_att
+        dr = log_so3(R @ self.R_att.T)
+        return float(dp @ np.linalg.solve(Sp, dp)) < CHI2_3 and float(dr @ np.linalg.solve(Sr, dr)) < CHI2_3
+
+    def lyapunov(self, x) -> float:
+        d = np.asarray(x) - self.x_att
+        return float(d @ self.P @ d)
 
     def scaled_velocity(self, x, R):
         v, w = self.velocity(x, R)
@@ -217,6 +224,8 @@ class SE3LPVDS:
             fit_rmse={"lin": float(np.sqrt(np.mean(np.sum((Vh - V) ** 2, axis=1)))),
                       "ang": float(np.sqrt(np.mean(np.sum((Wh - W) ** 2, axis=1))))},
         )
+        ev = np.array([log_so3(t[-1][:3, :3] @ R_att.T) for t in trajs])
+        ds.end_cov = (np.cov((ends - x_att).T, bias=True), np.cov(ev.T, bias=True))
         ds.time_scale = ds._learn_time_scale(trajs, dt)
         return ds
 

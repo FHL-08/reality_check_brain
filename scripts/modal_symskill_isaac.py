@@ -105,7 +105,7 @@ def run_batch(scenarios: list[dict]) -> list[dict]:
 def main(scenarios: str = "out/symskill_stats/isaac_scenarios.json", out: str = "out/symskill_stats/isaac_eval.jsonl",
          per_container: int = 6):
     sc = json.loads((REPO / scenarios).read_text())
-    batches = [sc[i:i + per_container] for i in range(0, len(sc), per_container)]
+    batches = [sc[i:i + per_container] for i in range(0, len(sc), per_container)] or [[]]
     print(f"{len(sc)} scenarios in {len(batches)} Isaac containers", flush=True)
     t0 = time.time()
     with open(REPO / out, "w") as f:

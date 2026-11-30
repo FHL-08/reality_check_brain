@@ -16,7 +16,7 @@ import pickle
 import sys
 import time
 from collections import Counter
-from multiprocessing import Pool
+from multiprocessing import Pool, get_context
 from pathlib import Path
 
 import warnings
@@ -100,7 +100,7 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
     the identical runtime frames)."""
     from brain.symskill import skills  # noqa: PLC0415
 
-    main, aux, cmds = [], [], []
+    main, aux, cmds, axes = [], [], [], []
     for ins in insts:
         x = xs_by_id[ins.episode_id]
         k = x["events"].index(ins.ev)
@@ -117,6 +117,7 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
             main.append(np.array([inv(F) @ T for T in tj["tcp"][: o(ev.t_g) + 1]]))
             Fl = skills.displacement_frame(T_g)
             aux.append(np.array([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g): o(ev.t_m) + 1]]))
+            axes.append(T_g[:3, 2])
             n_app = o(ev.t_g)
             cmds.append({"preshape": float(np.median(tj["cmd"][max(0, n_app - max(2, n_app // 4)): n_app])),
                          "close": float(np.median(tj["cmd"][o(ev.t_g): o(ev.t_m) + 1]))})
@@ -132,10 +133,11 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z):
                 S = _canonical_S(cm, (inv(F) @ T_obj_end)[:3, :3], lib_R0[key]) if key in lib_R0 else np.eye(3)
             TS = _sym_T(cm, S)
             main.append(np.array([inv(F) @ T @ TS for T in tj["obj"][o(ev.t_m): o(ev.t_r) + 1]]))
+            axes.append(tj["tcp"][o(ev.t_r)][:3, 2])
             Fr = skills.displacement_frame(tj["tcp"][o(ev.t_r)])
             aux.append(np.array([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r): o(ev.t_e) + 1]]))
             cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1: o(ev.t_e) + 1]))})
-    return main, aux, cmds
+    return main, aux, cmds, axes
 
 
 def _fit_skills(job):
@@ -218,11 +220,14 @@ def main():
         group = by_key[op.key]
         if len(group) > MAX_SKILL_DEMOS:
             group = [group[i] for i in np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)]
-        main_t, aux_t, cmds = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z)
+        main_t, aux_t, cmds, axes = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z)
         op.gripper = {k: float(np.median([c[k] for c in cmds])) for k in cmds[0]}
+        a = np.mean(axes, axis=0)
+        op.approach = a / np.linalg.norm(a)
         jobs.append((op.name, main_t, aux_t))
-    with Pool(args.workers) as pool:
-        fitted = dict(pool.map(_fit_skills, jobs))
+    # spawn, not fork: the parent has BLAS/OpenMP threads by now and forked children can deadlock
+    with get_context("spawn").Pool(args.workers) as pool:
+        fitted = dict(pool.map(_fit_skills, jobs, chunksize=1))
     for op in ops:
         op.skill, op.retreat, err = fitted[op.name]
         if err:

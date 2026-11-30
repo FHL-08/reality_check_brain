@@ -34,6 +34,7 @@ FLANGE_SPEED = 0.4  # m/s, under the 0.6 m/s protective stop
 DLS_DAMPING = 0.01
 DT = 0.05
 SO2_CANDIDATES = 24
+PLANE_MARGIN = 0.01  # m inside the safety planes (robot limit, rc_engine/arm_limits.py)
 
 
 @dataclass
@@ -113,7 +114,9 @@ class Executor:
             self.step(np.zeros(6), g)
 
     # ---- control
-    def twist_step(self, v, w, g):
+    def twist_step(self, v, w, g) -> bool:
+        """One resolved-rate step toward twist (v, w); returns False when the robot's limits
+        (safety box, J1/J3 ranges) leave no admissible fraction of the step."""
         J = ur_ik.jacobian_tcp(self.q)
         tw = np.concatenate([v, w])
         dq = J.T @ np.linalg.solve(J @ J.T + DLS_DAMPING ** 2 * np.eye(6), tw) * DT
@@ -126,14 +129,20 @@ class Executor:
         sp = float(np.linalg.norm(f1 - f0)) / DT
         if sp > FLANGE_SPEED:
             s *= FLANGE_SPEED / sp
+        # largest admissible fraction of the step under the robot's safety box and joint ranges
+        for frac in (1.0, 0.5, 0.25, 0.0):
+            if frac == 0.0 or robot_limits_ok(self.q + dq * s * frac):
+                break
         # command relative to the servo target, so the target tracks the measured state
-        target_next = self.q + dq * s
+        target_next = self.q + dq * s * frac
         self.step(target_next - self.cell.target(), g)
+        return frac > 0.0
 
     def run_skill(self, ds, frame, kind, g, obj=None, T_S=None) -> bool:
         """Follow a skill until its attractor is reached (within its own demonstrated end spread,
         at least the servo resolution). kind: 'rigid' (TCP in frame), 'disp' (TCP displacement
         from anchor frame), 'object' (held object in frame)."""
+        hist = deque(maxlen=2 * self.gm.settle_frames)
         while not self.out_of_time():
             T_tcp = ur_ik.fk_tcp(self.q)
             if kind == "object":
@@ -145,6 +154,13 @@ class Executor:
                 X = inv(frame) @ T_tcp
             if ds.converged(X[:3, 3], X[:3, :3]):
                 return True
+            # the certified Lyapunov value must fall along the flow; if it has not fallen over a
+            # gripper-settle window the robot is not following the skill (blocked): give the
+            # decision back to planning
+            V = ds.lyapunov(X[:3, 3])
+            if len(hist) == hist.maxlen and V >= hist[0]:
+                return False
+            hist.append(V)
             v, w = ds.scaled_velocity(X[:3, 3], X[:3, :3])
             if kind == "disp":
                 v_b, w_b = v, frame[:3, :3] @ w
@@ -164,14 +180,17 @@ class Executor:
         ds = op.skill
         T_att = np.eye(4)
         T_att[:3, :3], T_att[:3, 3] = ds.R_att, ds.x_att
+        # symmetric equivalents of the grasp: the one whose TCP approach axis agrees best with the
+        # operator's demonstrated world approach axis (then the shortest joint motion)
         best = None
         for S in _symmetry_candidates(cm):
             F = approach_frame(T_obj, cm, S)
-            sols = [q for q in ur_ik.nearest_branch(ur_ik.ik_tcp_all(F @ T_att), self.q) if _limits_ok(q)]
+            T_goal = F @ T_att
+            sols = [q for q in ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_goal), self.q) if _limits_ok(q)]
             if sols:
-                d = float(np.abs(sols[0] - self.q).sum())
-                if best is None or d < best[0]:
-                    best = (d, F)
+                key = (-round(float(T_goal[:3, 2] @ op.approach), 2), float(np.abs(sols[0] - self.q).sum()))
+                if best is None or key < best[0]:
+                    best = (key, F)
         if best is None:
             return "grasp pose unreachable"
         g_pre = op.gripper.get("preshape", 1.0)
@@ -255,6 +274,26 @@ def _limits_ok(q) -> bool:
     from rc_engine.arm_limits import J1_RANGE, J3_RANGE  # noqa: PLC0415
 
     return J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]
+
+
+_KIN = None
+
+
+def robot_limits_ok(q) -> bool:
+    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 ranges and every UR
+    joint origin inside the safety planes (PLANE_MARGIN inside), from the URDF link chain."""
+    global _KIN
+    from rc_engine.arm_limits import BOX_BODIES, SAFETY_PLANES  # noqa: PLC0415
+
+    if not _limits_ok(q):
+        return False
+    if _KIN is None:
+        from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: PLC0415
+
+        _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
+    frames, _, _ = _KIN.fk_chain(np.asarray(q, dtype=np.float64))
+    pts = np.array([frames[b][0] for b in BOX_BODIES])
+    return all(np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values())
 
 
 def goal_atoms(task, seed: int, lib) -> frozenset:
