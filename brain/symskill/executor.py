@@ -129,7 +129,9 @@ class Executor:
                 v, w = ds.velocity(X[:3, 3], X[:3, :3])
                 self.trace.append((round(t, 3), kind, ds.lyapunov(X[:3, 3]), float(np.linalg.norm(v)),
                                    float(np.linalg.norm(w))))
-            self.sim.advance(SkillTick(X, ds, to_tcp, g))
+            moved = self.sim.advance(SkillTick(X, ds, to_tcp, g))
+            if self.trace is not None and not moved:
+                self.trace.append((round(t, 3), "limits", 0.0, 0.0, 0.0))
             self._record_gripper(g)
         return False
 
@@ -172,10 +174,24 @@ class Executor:
         cm = class_model(mid)
         F = plane_frame(T_obj, plane_height(scene)) if r == TABLE else poses[r][1]
         ds = op.skill
-        R_rel = (inv(F) @ T_obj)[:3, :3]
-        Rc = cm.canonical_R(R_rel, ds.R_att)
-        TS = sym_T(cm, R_rel.T @ Rc)
-        if not self.run_skill(ds, F, "object", g_hold, obj=o, T_S=TS):
+        T_att = np.eye(4)
+        T_att[:3, :3], T_att[:3, 3] = ds.R_att, ds.x_att
+        T_tcp_obj = inv(ur_ik.fk_tcp(self.q())) @ T_obj
+        # symmetric equivalents of the target: the one whose final TCP pose is reachable inside the
+        # robot's limits with the least joint motion (as for grasps)
+        q = self.q()
+        best = None
+        for S in _symmetry_candidates(cm):
+            TS_k = sym_T(cm, S)
+            T_fin = F @ T_att @ inv(TS_k) @ inv(T_tcp_obj)
+            sols = [s_ for s_ in ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_fin), q) if robot_limits_ok(s_)]
+            if sols:
+                d = float(np.abs(sols[0] - q).sum())
+                if best is None or d < best[0]:
+                    best = (d, TS_k)
+        if best is None:
+            return "release pose unreachable"
+        if not self.run_skill(ds, F, "object", g_hold, obj=o, T_S=best[1]):
             return "transport did not converge"
         g_rel = op.gripper.get("release", 1.0)
         self.hold(g_rel, self.settle_s)

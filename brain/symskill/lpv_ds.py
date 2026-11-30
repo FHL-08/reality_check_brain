@@ -1,9 +1,11 @@
 """Lyapunov-certified SE(3) LPV-DS (Figueroa & Billard 2018; SymSkill Sec. V-D), learned from data.
 
-Position:     v(x) = sum_k g_k(x) A_k (x - x*)
-Orientation:  w(x, R) = sum_k g_k(x) B_k e,   e = log(R R*^T)   (spatial frame)
+Position:     v(x, R) = sum_k g_k(x, e) A_k (x - x*)
+Orientation:  w(x, R) = sum_k g_k(x, e) B_k e,   e = log(R R*^T)   (spatial frame)
 
-g_k: posterior of a Gaussian mixture on demonstrated positions (size chosen by BIC).
+g_k: posterior of a Gaussian mixture on the demonstrated states [x, e] (size chosen by BIC); the
+scheduling may depend on any state without affecting the certificate, since every A_k shares the
+Lyapunov matrix P (and every B_k the identity).
 x*, R*: mean of the demonstrated end poses.
 P: Lyapunov matrix of V(x) = (x - x*)^T P (x - x*), estimated from the demonstrations by the
    P-QLF program (minimise the squared violations of dV/dt < 0 along the data, P > 0, tr P = 3).
@@ -131,12 +133,17 @@ class SE3LPVDS:
         self.__dict__.update(state)
         self.__post_init__()
 
-    def gating(self, x) -> np.ndarray:
-        return _posterior(np.asarray(x, dtype=np.float64), self.w, self.mu, self._cinv, self._logdet)[0]
+    def gating(self, x, R=None) -> np.ndarray:
+        """Scheduling weights on the full state: position and (for SE(3) skills) orientation error,
+        so the field can, e.g., descend only once aligned. Any convex weights keep V decreasing."""
+        z = np.asarray(x, dtype=np.float64)
+        if self.mu.shape[1] == 6:
+            z = np.concatenate([z, log_so3(R @ self.R_att.T)])
+        return _posterior(z, self.w, self.mu, self._cinv, self._logdet)[0]
 
     def velocity(self, x: np.ndarray, R: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(linear velocity, spatial angular velocity) in the skill's reference frame."""
-        g = self.gating(x)
+        g = self.gating(x, R)
         dx = np.asarray(x) - self.x_att
         v = np.einsum("k,kij,j->i", g, self.A, dx)
         if not self.orientation:
@@ -227,11 +234,12 @@ class SE3LPVDS:
         if len(X) > MAX_FIT_POINTS:
             idx = np.linspace(0, len(X) - 1, MAX_FIT_POINTS).astype(int)
             X, V, E, W = X[idx], V[idx], E[idx], W[idx]
-        gmm = _bic_gmm(X)
+        Z = np.hstack([X, E]) if orientation else X  # scheduling state
+        gmm = _bic_gmm(Z)
         w, mu, cov = gmm.weights_, gmm.means_, gmm.covariances_
         cinv = np.array([np.linalg.inv(c) for c in cov])
         logdet = np.array([np.linalg.slogdet(c)[1] for c in cov])
-        G = _posterior(X, w, mu, cinv, logdet)
+        G = _posterior(Z, w, mu, cinv, logdet)
         dX = X - x_att
         P = estimate_P(dX, V)
         K = len(w)
