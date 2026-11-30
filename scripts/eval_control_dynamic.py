@@ -183,7 +183,7 @@ class DynamicBrakeAudit:
         )
 
 
-def save_brake_records(output, records, pack_sha):
+def save_brake_records(output, records, pack_sha, brake_policy):
     """Save variable-length current and future plant states without object arrays."""
     if not records:
         raise ValueError("no dynamic brake records were collected")
@@ -205,6 +205,7 @@ def save_brake_records(output, records, pack_sha):
     np.savez_compressed(
         output,
         pack=pack_sha,
+        brake_policy=brake_policy,
         episode=[episode for episode, _, _, _, _ in records],
         tick=[tick for _, tick, _, _, _ in records],
         sample_count=sample_count,

@@ -5,7 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import cholesky, solve_discrete_lyapunov
+
+
+def matrix_powers(matrix: np.ndarray, count: int) -> np.ndarray:
+    powers = np.empty((count + 1, *matrix.shape))
+    powers[0] = np.eye(len(matrix))
+    stride = 1
+    block = matrix
+    while stride <= count:
+        length = min(stride, count + 1 - stride)
+        powers[stride:stride + length] = powers[:length] @ block
+        block = block @ block
+        stride *= 2
+    return powers
 
 
 @dataclass(frozen=True)
@@ -102,34 +114,35 @@ class AffineServo:
         self, state: np.ndarray, state_radius: np.ndarray, action_width: np.ndarray, prefix_steps: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Bound the homogeneous response and the infinite absolute force gain."""
-        metric = solve_discrete_lyapunov(self.transition.T, np.eye(self.transition.shape[0]))
-        transform = cholesky(metric)
-        inverse = np.linalg.solve(transform, np.eye(len(transform)))
-        contraction = np.linalg.norm(transform @ self.transition @ inverse, ord=2)
-        if not contraction < 1.0:
-            raise ValueError("held-reference servo is not contractive in the Lyapunov metric")
-        axis = np.linalg.norm(inverse, axis=1)
-        powers = np.empty((prefix_steps + 1, *self.transition.shape))
-        powers[0] = np.eye(len(metric))
-        stride = 1
-        block = self.transition
-        while stride <= prefix_steps:
-            count = min(stride, prefix_steps + 1 - stride)
-            powers[stride:stride + count] = powers[:count] @ block
-            block = block @ block
-            stride *= 2
-        samples = powers[:-1]
-        moved = samples @ state
-        initial = (
-            np.abs(moved[..., 0]) + np.abs(moved[..., 1:]) @ action_width + np.abs(samples) @ state_radius
-        ).max(axis=0, initial=0)
-        force_gain = np.abs(samples @ self.force_input).sum(axis=0)
-        weighted = transform @ powers[-1]
-        tail_state = weighted @ state
-        initial_tail = (
-            np.linalg.norm(tail_state[:, 0])
-            + np.linalg.norm(tail_state[:, 1:], axis=0) @ action_width
-            + np.linalg.norm(weighted, axis=0) @ state_radius
+        return held_tail_bounds(
+            matrix_powers(self.transition, prefix_steps), self.force_input, state, state_radius, action_width,
         )
-        force_tail = np.linalg.norm(weighted @ self.force_input, axis=0) / (1 - contraction)
-        return np.maximum(initial, axis * initial_tail), force_gain + np.outer(axis, force_tail)
+
+
+def held_tail_bounds(
+    powers: np.ndarray, force_input: np.ndarray, state: np.ndarray, state_radius: np.ndarray,
+    action_width: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Componentwise infinite-horizon bounds from the powers A^0 .. A^N.
+
+    With R = |A^N| (elementwise), |A^(mN + j)| <= R^m |A^j| for every m >= 0,
+    so the componentwise supremum of the homogeneous response and the l1
+    force gain over the infinite horizon are at most (I - R)^-1 times their
+    values over the first N steps. The Neumann series is nonnegative exactly
+    when the spectral radius of R is below one. Unlike a Lyapunov ball, the
+    bound is componentwise and does not mix the slow position mode into the
+    velocity coordinates.
+    """
+    remainder = np.abs(powers[-1])
+    if not np.max(np.abs(np.linalg.eigvals(remainder))) < 1.0:
+        raise ValueError("held-reference servo prefix does not contract componentwise")
+    neumann = np.linalg.solve(np.eye(len(remainder)) - remainder, np.eye(len(remainder)))
+    if np.any(neumann < 0):
+        raise ValueError("held-reference servo tail has no nonnegative Neumann majorant")
+    samples = powers[:-1]
+    moved = samples @ state
+    initial = (
+        np.abs(moved[..., 0]) + np.abs(moved[..., 1:]) @ action_width + np.abs(samples) @ state_radius
+    ).max(axis=0, initial=0)
+    force_gain = np.abs(samples @ force_input).sum(axis=0)
+    return neumann @ initial, neumann @ force_gain

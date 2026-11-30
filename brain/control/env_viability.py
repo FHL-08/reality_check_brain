@@ -66,11 +66,7 @@ def _covariance_features(covariance: np.ndarray, size: int) -> np.ndarray:
     return np.sign(upper) * np.sqrt(np.abs(upper))
 
 
-def scene_contexts(
-    scene: ViabilityScene,
-    allowed_contact_pairs: AbstractSet[ContactPair],
-) -> tuple[list[ContactPair], np.ndarray]:
-    """Feature tensor for nonexempt link/scene pairs, in scene list order."""
+def _check_free_tool_scene(scene: ViabilityScene) -> None:
     if scene.world_frame != "survey_world_z_up_nominal_table":
         raise SceneSupportError("environment viability requires the survey world frame")
     # Calibration covers the open tool plus listed object marginals. A
@@ -79,6 +75,14 @@ def scene_contexts(
         raise SceneSupportError("environment model lacks a calibrated held-part domain")
     if np.shape(scene.table.normal) != (3,) or not np.isclose(np.linalg.norm(scene.table.normal), 1.0):
         raise ValueError("table plane requires a unit normal")
+
+
+def scene_contexts(
+    scene: ViabilityScene,
+    allowed_contact_pairs: AbstractSet[ContactPair],
+) -> tuple[list[ContactPair], np.ndarray]:
+    """Feature tensor for nonexempt link/scene pairs, in scene list order."""
+    _check_free_tool_scene(scene)
     table_pose = np.r_[scene.table.normal, -scene.table.offset, np.zeros(5)]
     table_uncertainty = np.r_[_covariance_features(_table_input_covariance(scene.table), 4), np.zeros(11)]
     objects = [("table", "table", table_pose, table_uncertainty)]
@@ -151,36 +155,56 @@ class _SceneSupport:
     context: np.ndarray
     radii: np.ndarray
     drifts: dict[str, float]
-    model: MarginEnvelope
+    object_types: dict[str, str]
+    covariance: tuple[np.ndarray, ...]
+    pose_weights: np.ndarray
 
     @classmethod
     def from_estimate(cls, model: MarginEnvelope, scene: ViabilityScene):
         pairs, features = scene_contexts(scene, frozenset())
         context_weights = model.net.first.weight.detach().numpy()[:, 12:]
         pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
-        radii = _pose_radius(context_weights[:, pose_start : pose_start + 9], scene)
+        pose_weights = context_weights[:, pose_start : pose_start + 9]
+        radii = _pose_radius(pose_weights, scene)
         drifts = {obj.id: getattr(obj, "translation_drift_m", 0.0) for obj in scene.objects}
-        return cls(tuple(pairs), features, np.repeat(radii, len(ARM_CONTACT_GROUPS), axis=0), drifts, model)
+        object_types = {obj.id: obj.type_id for obj in scene.objects}
+        covariance = (
+            np.array(scene.table.covariance, copy=True),
+            *(np.array(obj.pose_covariance, copy=True) for obj in scene.objects),
+        )
+        return cls(
+            tuple(pairs), features, np.repeat(radii, len(ARM_CONTACT_GROUPS), axis=0),
+            drifts, object_types, covariance, pose_weights,
+        )
 
     def checked_context(self, scene: ViabilityScene, exemptions: AbstractSet[ContactPair]):
-        keys, context = scene_contexts(scene, frozenset())
-        # Match identities independently of estimator list order.
-        by_key = dict(zip(keys, context, strict=True))
-        if by_key.keys() != set(self.keys):
+        _check_free_tool_scene(scene)
+        objects = {obj.id: obj for obj in scene.objects}
+        if len(objects) != len(scene.objects) or objects.keys() != self.object_types.keys():
             raise SceneSupportError("scene identifiers changed outside the admitted scene support")
         if any(getattr(obj, "translation_drift_m", 0.0) != self.drifts[obj.id] for obj in scene.objects):
             raise SceneSupportError("object drift bounds changed outside the admitted scene support")
-        current = np.stack([by_key[key] for key in self.keys])
         chosen = np.array([pair not in exemptions for pair in self.keys])
-        # Object types and covariances are conditioning inputs of the learned
-        # model. Pose features alone are allowed to move inside this support.
+        active = chosen.reshape(-1, len(ARM_CONTACT_GROUPS)).any(axis=1)
         pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
-        non_pose = np.r_[0:pose_start, pose_start + 9 : current.shape[1]]
-        if not np.array_equal(current[chosen][:, non_pose], self.context[chosen][:, non_pose]):
-            raise SceneSupportError("object type or covariance changed outside the admitted scene support")
-        weights = self.model.net.first.weight.detach().numpy()[:, 12:]
-        difference = np.abs((current[chosen] - self.context[chosen]) @ weights.T)
-        if np.any(difference > self.radii[chosen] + 32 * np.finfo(float).eps):
+        groups = len(ARM_CONTACT_GROUPS)
+        current = np.empty((len(self.covariance), 9))
+        if active[0]:
+            if not np.array_equal(scene.table.covariance, self.covariance[0]):
+                raise SceneSupportError("table covariance changed outside the admitted scene support")
+            current[0] = np.r_[scene.table.normal, -scene.table.offset, np.zeros(5)]
+        for i, (name, kind) in enumerate(self.object_types.items(), 1):
+            if active[i]:
+                obj = objects[name]
+                # Equality to the validated covariance preserves its PSD check.
+                if kind != obj.type_id or not np.array_equal(obj.pose_covariance, self.covariance[i]):
+                    raise SceneSupportError("object type or covariance changed outside the admitted scene support")
+                current[i] = np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()]
+        baseline = self.context[::groups, pose_start : pose_start + 9]
+        difference = np.abs((current[active] - baseline[active]) @ self.pose_weights.T)
+        if not np.isfinite(difference).all() or np.any(
+            difference > self.radii[::groups][active] + 32 * np.finfo(float).eps
+        ):
             raise SceneSupportError("pose estimate left the admitted posterior feature support")
         return self.context[chosen], self.radii[chosen]
 

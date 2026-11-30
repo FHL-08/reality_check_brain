@@ -155,8 +155,10 @@ def measure(model, data, dt, substeps, batch_size):
     return scores.min(axis=1), hit.any(axis=(1, 2))
 
 
-def measure_closed_loop(model, path, device, batch, threshold, self_collision, dynamic):
+def measure_closed_loop(model, path, device, batch, threshold, self_collision, dynamic, brake_policy):
     with np.load(path) as data, torch.inference_mode():
+        if str(data.get("brake_policy", "slew")) != brake_policy:
+            raise ValueError("closed-loop traces use a different brake policy")
         q = torch.as_tensor(data["path"], device=device)
         opening = torch.as_tensor(data["opening"], device=device) if dynamic else None
         if self_collision:
@@ -282,7 +284,7 @@ def main():
         report.setdefault("additional_holdouts", {})[path.name] = event_summary(values, labels, threshold, 0.95)
     if args.closed_loop:
         report["closed_loop"] = measure_closed_loop(
-            model, args.closed_loop, args.device, args.batch, threshold, train_data.scene is None, dynamic
+            model, args.closed_loop, args.device, args.batch, threshold, train_data.scene is None, dynamic, brake_policy
         )
     support = {}
     if dynamic:

@@ -47,6 +47,35 @@ app = modal.App("track-b-dynamic-holdout")
 volume = modal.Volume.from_name("track-b-dynamic-labels", create_if_missing=True, version=2)
 
 
+
+def _stored_shard(target, expected, count, held):
+    """Counts of a complete stored shard, or None when it must be labelled.
+
+    A relaunched run keeps a stored shard only when its full protocol
+    matches; a mismatch is an error, never a silent relabel. Shards cut off
+    by preemption before the atomic rename was introduced lack trailing
+    archive members and are labelled again.
+    """
+    import zipfile
+
+    import numpy as np
+
+    if not target.exists():
+        return None
+    try:
+        with np.load(target) as stored:
+            if not set(expected) | {"q", "collision", "self_collision"} <= set(stored.files):
+                return None
+            if any(stored[key].item() != value for key, value in expected.items()) or len(stored["q"]) != count:
+                raise ValueError(f"{target} was labelled under a different protocol")
+            environment = stored["collision"].any(axis=(1, 2))
+            if held:
+                environment |= stored["payload_collision"].any(axis=1)
+            return len(stored["q"]), int(np.count_nonzero(environment)), int(np.count_nonzero(stored["self_collision"]))
+    except (zipfile.BadZipFile, EOFError, OSError):
+        return None
+
+
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
 def label_shard(
     run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
@@ -66,14 +95,25 @@ def label_shard(
 
     ranks = max(sum(part.shape == shape for part in KIT.values()) for shape in {p.shape for p in KIT.values()})
     rank = index % ranks
+    target = DATA / run / population / f"{index:06d}.npz"
+    expected = {
+        "pack": pack_sha, "seed": seed, "shard": index, "closure": POPULATIONS[population], "kit_rank": rank,
+        "copies_per_type": copies, "held_part": held,
+        "sampling": "contact-boundary" if hard_boundaries else "random",
+        "brake_policy": SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
+    }
+    stored_counts = _stored_shard(target, expected, count, held)
+    if stored_counts is not None:
+        return (population, index, *stored_counts)
     result = label_scene_block(
         (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
         hard_boundaries=hard_boundaries, servoj=servoj,
     )
-    target = DATA / run / population / f"{index:06d}.npz"
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Write then rename, so a preempted container never leaves a partial shard.
+    partial = target.with_name(target.stem + ".partial.npz")
     np.savez_compressed(
-        target,
+        partial,
         **result,
         pack=pack_sha,
         mujoco=mujoco.__version__,
@@ -87,6 +127,7 @@ def label_shard(
         brake_policy=SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
         label_source="dynamic",
     )
+    partial.replace(target)
     environment = result["collision"].any(axis=(1, 2))
     if held:
         environment |= result["payload_collision"].any(axis=1)

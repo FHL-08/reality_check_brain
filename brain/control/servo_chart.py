@@ -9,7 +9,7 @@ from scipy.linalg import cholesky, solve_discrete_lyapunov
 
 from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D, UR12E_Q_DOT_MAX
 from brain.control.hard_barrier import box_geometry
-from brain.control.plant_servo import AffineServo
+from brain.control.plant_servo import AffineServo, held_tail_bounds, matrix_powers
 from brain.control.ur_servo import UR_SERVO_DT
 
 
@@ -46,11 +46,13 @@ class ServoJChart:
         self.force_input = self.lti.force_input[:12]
         self.position_input = self.force_input * self.kp
         prefix = int(np.ceil(-servo.lookahead_s * np.log(np.sqrt(np.finfo(float).eps)) / UR_SERVO_DT))
-        # The split controls computation. The Lyapunov inequality supplies
-        # the infinite tail independently of this split.
-        self.horizon = refresh_ticks + int(np.ceil(servo.lookahead_s / UR_SERVO_DT))
-        base, gain = self.lti.tail_gains(
-            np.r_[self.x, np.zeros(6)][:, None], np.zeros(18), np.empty(0), prefix,
+        # The prefix is the time for the slowest held-servo mode, with time
+        # constant equal to the lookahead, to decay to sqrt(eps). The
+        # componentwise Neumann bound covers every later step exactly.
+        self.horizon = refresh_ticks + prefix
+        self.powers = matrix_powers(self.transition, self.horizon)
+        base, gain = held_tail_bounds(
+            self.powers[:prefix + 1], self.force_input, self.x[:, None], np.zeros(12), np.empty(0),
         )
         force = np.asarray(external_torque, dtype=float).copy()
         inverse = np.abs(self.lti.gain) / UR_SERVO_DT**2
@@ -72,16 +74,13 @@ class ServoJChart:
             raise ValueError("servoJ refresh interval has no certified inertia tube")
         self.state_width = reachable[:12]
         self.joint_width = equilibrium_offset + self.state_width[:6]
-        self.infinite_error = gain[:12] @ force
+        self.force = force
+        self.infinite_error = gain @ force
         p = solve_discrete_lyapunov(self.transition.T, np.eye(12))
         self.metric = cholesky(p)
         self.metric_inverse = np.linalg.solve(self.metric, np.eye(12))
         if np.linalg.norm(self.metric @ self.transition @ self.metric_inverse, ord=2) >= 1:
             raise ValueError("servoJ refresh interval has no contractive tail metric")
-        powers = [np.eye(12)]
-        for _ in range(self.horizon):
-            powers.append(self.transition @ powers[-1])
-        self.powers = np.asarray(powers)
         impulse = self.powers[:-1] @ self.force_input
         self.error = np.vstack((np.zeros(12), (np.abs(impulse) @ force).cumsum(axis=0)))
 
@@ -90,27 +89,42 @@ class ServoJChart:
         plant, direct, limit = rows.plant, rows.reference, rows.limits
         keep = np.abs(plant) @ self.state_width + np.abs(direct) @ self.reference_width > limit
         c, d, limit = plant[keep], direct[keep], limit[keep]
-        self.state_rows = c @ self.powers
+        state_rows = c @ self.powers[:-1]
         self.steady_rows = c[:, :6] + d
-        self.target_rows = self.steady_rows - self.state_rows[..., :6]
+        deviation = self.state_width + np.r_[self.reference_width, np.zeros(6)]
+        steady = np.abs(self.steady_rows) @ self.reference_width + np.abs(c) @ self.infinite_error
+        possible = np.abs(state_rows) @ deviation + steady
+        self.sample_index, self.sample_channel = np.nonzero(possible > limit)
+        self.state_rows = state_rows[self.sample_index, self.sample_channel]
+        self.target_rows = self.steady_rows[self.sample_channel] - self.state_rows[:, :6]
         self.sample_bounds = limit - self.error @ np.abs(c).T
         self.tail_bounds = limit - np.abs(c) @ self.infinite_error
         self.tail_rows = np.linalg.norm(c @ self.metric_inverse, axis=1)
         self.epigraph_scale = max(1.0, float(self.tail_rows.max(initial=0)))
 
-    def matrices(self, rate_cap: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return the hard inequalities over [rate, tail norm epigraph]."""
+    def matrices(self, rate_cap: np.ndarray, boxes=()) -> tuple[np.ndarray, np.ndarray]:
+        """Return the hard inequalities over [rate, tail norm epigraph].
+
+        ``boxes`` holds further (anchor, half-width) reference domains that
+        the next reference must also satisfy, such as the domain of a chart
+        whose computation started at an earlier tick.
+        """
         if self.elapsed >= self.refresh_ticks:
             raise ValueError("servoJ plant chart exceeded its refresh interval")
         remaining = self.horizon - self.elapsed
         ref = self.applied_reference - self.reference
         lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT)
         upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT)
+        for anchor, half_width in boxes:
+            lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT)
+            upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)
         centre = (lower + upper) / 2
         width = np.maximum(0, (upper - lower) / 2)
-        samples = UR_SERVO_DT * self.target_rows[:remaining]
-        rhs = self.sample_bounds[self.elapsed:-1] - self.state_rows[:remaining] @ self.x
-        rhs -= self.target_rows[:remaining] @ ref
+        end = np.searchsorted(self.sample_index, remaining)
+        targets = self.target_rows[:end]
+        samples = UR_SERVO_DT * targets
+        rhs = self.sample_bounds[self.elapsed + self.sample_index[:end], self.sample_channel[:end]]
+        rhs -= self.state_rows[:end] @ self.x + targets @ ref
         keep = samples @ centre + np.abs(samples) @ width > rhs
         a = np.pad(samples[keep], ((0, 0), (0, 12)))
         b = rhs[keep]

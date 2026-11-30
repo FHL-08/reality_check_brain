@@ -165,9 +165,9 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         try:
             chart = ServoJChart(
                 self.predictor.tool.local(state.q), self.predictor.servoj, state.q, state.q_dot, reference,
-                # The maximum uniform joint-rate box inside the Cartesian
-                # speed rows determines the reference support of one chart.
-                self.refresh_ticks * self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate),
+                # Each refresh admits one 2 ms displacement at the
+                # largest uniform rate allowed by the Cartesian speed rows.
+                self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate),
                 self.test_torque, self.refresh_ticks,
             )
         except (ValueError, np.linalg.LinAlgError) as exc:

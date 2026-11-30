@@ -29,6 +29,7 @@ from brain.control.env_viability import (
     posterior_radius,
     scene_contexts,
 )
+from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 from brain.control.frame_audit import errors, frame_audit
 from brain.control.vpp_controller import CommandKernelError, VPPController
 from brain.types import PoseSE3, RobotState, TwistCommand
@@ -140,6 +141,7 @@ def main():
     )
     ap.add_argument("--brake-records", type=Path, help="Store aligned plant paths and pair labels in an NPZ")
     ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
+    ap.add_argument("--audit-stride", type=int, default=1, help="Sample a hold replay every N control ticks")
     ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
     ap.add_argument("--servoj", action="store_true", help="Exercise the plant program with the 2 ms servoJ model")
     ap.add_argument("--refresh-ticks", type=int, help="Use a cached servoJ plant chart for this many ticks")
@@ -152,6 +154,8 @@ def main():
         ap.error("--servoj requires --plant-program")
     if args.refresh_ticks is not None and not (args.servoj and args.refresh_ticks > 0):
         ap.error("--refresh-ticks requires --servoj and a positive interval")
+    if args.audit_stride < 1:
+        ap.error("--audit-stride must be positive")
     audit_braking = args.audit_braking or args.audit_plant or args.brake_records is not None
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
@@ -339,7 +343,7 @@ def main():
                             break
                         wall_ms.append((time.perf_counter() - start) * 1000)
                         sequential_ms.append((time.perf_counter() - refresh_start) * 1000)
-                        if audit is not None:
+                        if audit is not None and step % args.audit_stride == 0:
                             previous_rate = (
                                 np.zeros(6) if args.plant_program else cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
                             )
@@ -479,11 +483,13 @@ def main():
 
         report["rollouts"] = {}
         if args.brake_records is not None:
-            save_brake_records(args.brake_records, records, pack_sha)
+            brake_policy = SERVOJ_BRAKE_POLICY if args.servoj else ("hold-reference" if args.plant_program else "slew")
+            save_brake_records(args.brake_records, records, pack_sha, brake_policy)
         if audit_braking:
             report["dynamic_audit"] = {
                 "near_threshold_logit_band": NEAR_THRESHOLD_LOGIT,
                 "target_gripper_closure": args.gripper_closure,
+                "audit_stride": args.audit_stride,
             }
         for group, data in metrics.items():
             rows = data["runs"]

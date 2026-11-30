@@ -660,9 +660,9 @@ nominal continuation and absolute error bounds are the previous
 solution's suffix. This preserves the hold witness within the
 current chart.
 
-The replay evaluates an eight-tick refresh interval. Its reference
-width is eight ticks of the largest uniform joint-rate box contained
-in the Cartesian speed rows. Its external torque box is the same
+The replay evaluates an eight-tick refresh interval. Each chart
+admits one tick of reference displacement at the largest uniform
+joint rate contained in the Cartesian speed rows. Its external torque box is the same
 explicit catalogue gravity premise used for the earlier plant
 experiment. Results are conditional on that bound and on the
 simulated servo. Fresh charts are admitted before use. The replay
