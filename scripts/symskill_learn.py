@@ -61,7 +61,7 @@ def extract(path) -> dict | None:
          "records": {}, "grasps": [],
          "classes": {n: t.mesh_id for n, t in ep.objects.items()}, "traj": [], "seg_eval": None}
     held_at = {ev.t_m: ev.o_int for ev in events}
-    for t in sorted({t for ev in events for t in (ev.t_a, ev.t_m, ev.t_e)}):
+    for t in sorted({t for ev in events for t in (ev.t_a, ev.t_m, ev.t_s)}):
         x["records"][t] = L.relation_records(ep, t, skip={held_at[t]} if t in held_at else set())
     tcp_p, tcp_q = ep.tcp
     for ev in events:

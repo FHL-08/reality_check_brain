@@ -41,14 +41,42 @@ class Event:
     o_int: str
     t_a: int  # approach start (retreat apex of the previous event, or 0)
     t_g: int  # grasp (holding starts)
-    t_m: int  # transport apex (object carried, off every support)
+    t_m: int  # lift-off: the part has left its start support (pick done, transport starts)
     t_r: int  # release
-    t_e: int  # retreat apex (part released and at rest, gripper away)
+    t_e: int  # retreat apex (gripper away from the released part)
+    t_s: int = -1  # settled: the place's after-state (>= t_e and >= two gripper-settle times after release)
 
 
 def _apex(z: np.ndarray, a: int, b: int) -> int:
     b = max(a, min(b, len(z) - 1))
     return int(a + np.argmax(z[a:b + 1]))
+
+
+def _gap(ep, o_int: str, ref: str, t: int) -> float:
+    """Surface gap (m) between o_int and its support `ref` (an object or the table plane) at t."""
+    from scipy.spatial import cKDTree  # noqa: PLC0415
+
+    from brain.symskill.segmentation import _posed_samples  # noqa: PLC0415
+
+    tr = ep.objects[o_int]
+    own = _posed_samples(tr.mesh_id, tr.pos[t], tr.quat_xyzw[t])
+    if ref == TABLE:
+        return float(own[:, 2].min() - table_top_z_base())
+    o = ep.objects[ref]
+    return float(cKDTree(_posed_samples(o.mesh_id, o.pos[t], o.quat_xyzw[t])).query(own)[0].min())
+
+
+def _lift_off(ep, o_int: str, t_g: int, t_r: int) -> int:
+    """First frame after the grasp at which the part has left its start support by more than the
+    servo resolution (the pick's effect has happened); the transport apex if it never does."""
+    from brain.symskill.lpv_ds import CONVERGED_POS  # noqa: PLC0415
+
+    ref = support(ep, o_int, max(t_g - 1, 0))
+    g0 = _gap(ep, o_int, ref, max(t_g - 1, 0))
+    for t in range(t_g, t_r + 1):
+        if _gap(ep, o_int, ref, t) - g0 > CONVERGED_POS:
+            return t
+    return _apex(ep.tcp[0][:, 2], t_g, t_r)
 
 
 def episode_events(ep, gm: GripperModel) -> list[Event]:
@@ -59,7 +87,9 @@ def episode_events(ep, gm: GripperModel) -> list[Event]:
     for k, s in enumerate(motions):
         nxt = motions[k + 1].t0 if k + 1 < len(motions) else ep.T - 1
         t_a = 0 if prev_r is None else _apex(z, prev_r, s.t0)
-        out.append(Event(ep.episode_id, s.o_int, t_a, s.t0, _apex(z, s.t0, s.t1), s.t1, _apex(z, s.t1, nxt)))
+        t_e = _apex(z, s.t1, nxt)
+        t_s = max(t_e, min(s.t1 + 2 * gm.settle_frames, nxt))
+        out.append(Event(ep.episode_id, s.o_int, t_a, s.t0, _lift_off(ep, s.o_int, s.t0, s.t1), s.t1, t_e, t_s))
         prev_r = s.t1
     return out
 
@@ -182,21 +212,29 @@ def invent_relations(records, R0, plane_z) -> list[RelPredicate]:
     return preds
 
 
+def _nearest_unambiguous(cands: list, f: np.ndarray, meas_cov) -> str | None:
+    """The maximum-likelihood predicate among `cands` (same family and reference), accepted when
+    the feature is inside its chi-square gate or, failing that, inside its Voronoi cell with margin:
+    closer to its mean than half the distance from that mean to the nearest other predicate mean
+    of the group (on its active entries). Tight sim-demonstrated clusters must still recognise the
+    robot's own, slightly different outcomes; distinct seats stay distinct."""
+    if not cands:
+        return None
+    lls = [math.log(p.n) - 0.5 * (p.maha2(f, meas_cov) + p.logdet(meas_cov)) for p in cands]
+    best = cands[int(np.argmax(lls))]
+    if best.maha2(f, meas_cov) <= best.gate():
+        return best.name
+    d = float(np.linalg.norm((f - best.mean)[best.dims]))
+    others = [float(np.linalg.norm((q.mean - best.mean)[best.dims])) for q in cands if q is not best]
+    if others and d < 0.5 * min(others):
+        return best.name
+    return None
+
+
 def classify_relation(lib_rel: list[RelPredicate], family, ref_class, mesh_id, f, meas_cov) -> str | None:
-    """Most likely invented relation for a feature (Gaussian likelihood x support), within the
-    chi-square gate. A relation applies to every class of the symmetry family it was invented
-    for: the geometric gate, not the class label, decides membership."""
-    best, best_ll = None, -np.inf
-    for p in lib_rel:
-        if p.family != family or p.ref_class != ref_class:
-            continue
-        m2 = p.maha2(f, meas_cov)
-        if m2 > p.gate():
-            continue
-        ll = math.log(p.n) - 0.5 * (m2 + p.logdet(meas_cov))
-        if ll > best_ll:
-            best, best_ll = p.name, ll
-    return best
+    """The invented relation of a feature (see _nearest_unambiguous). A relation applies to every
+    class of the symmetry family it was invented for: geometry, not the class label, decides."""
+    return _nearest_unambiguous([p for p in lib_rel if p.family == family and p.ref_class == ref_class], f, meas_cov)
 
 
 # ---------------------------------------------------------------- grasps
@@ -227,19 +265,12 @@ def invent_grasps(grecs: list, R0g: dict) -> list[GraspPredicate]:
 
 def classify_grasp(grasps, mesh_id, T_tcp_obj, meas_cov=None) -> str | None:
     cm = class_model(mesh_id)
-    best, best_ll = None, -np.inf
-    for p in grasps:
-        if p.family != cm.family:
-            continue
-        f = rel_feature(cm, np.eye(4), T_tcp_obj, p.R0)
-        mc = np.zeros((6, 6)) if meas_cov is None else feature_jacobian_cov(meas_cov, 6)
-        m2 = p.maha2(f, mc)
-        if m2 > p.gate():
-            continue
-        ll = math.log(p.n) - 0.5 * (m2 + p.logdet(mc))
-        if ll > best_ll:
-            best, best_ll = p.name, ll
-    return best
+    cands = [p for p in grasps if p.family == cm.family]
+    if not cands:
+        return None
+    f = rel_feature(cm, np.eye(4), T_tcp_obj, cands[0].R0)
+    mc = np.zeros((6, 6)) if meas_cov is None else feature_jacobian_cov(meas_cov, 6)
+    return _nearest_unambiguous(cands, f, mc)
 
 
 # ---------------------------------------------------------------- abstract states
@@ -313,7 +344,7 @@ def instances_of(x: dict, rels, grasps, R0, plane_z) -> list[Instance]:
             continue  # the held part fits no grasp mode: the transition has no symbolic explanation
         S_a, sup_a = state_from_records(x["records"][ev.t_a], rels, R0, plane_z)
         S_m, sup_m = state_from_records(x["records"][ev.t_m], rels, R0, plane_z, held=ev.o_int, held_grasp=g)
-        S_e, sup_e = state_from_records(x["records"][ev.t_e], rels, R0, plane_z)
+        S_e, sup_e = state_from_records(x["records"][ev.t_s], rels, R0, plane_z)
         r_start, r_end = sup_a.get(ev.o_int), sup_e.get(ev.o_int)
         if r_start is not None:  # no identified reference: the event cannot ground an operator
             b, cls = _binding(x["classes"], ev.o_int, r_start, sup_a)

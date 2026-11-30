@@ -55,12 +55,22 @@ class Trajectory:
 _KIN = None
 
 
+def _limits():
+    """The robot's published limits (rc_engine/arm_limits.py) -- data, read from the engine pack."""
+    from brain.symskill.cell import import_engine  # noqa: PLC0415
+
+    import_engine()
+    from rc_engine import arm_limits  # noqa: PLC0415
+
+    return arm_limits
+
+
 def robot_limits_ok(q) -> bool:
     """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges and
     every UR joint origin inside the safety planes (PLANE_MARGIN inside), URDF link chain."""
     global _KIN
-    from rc_engine.arm_limits import BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES  # noqa: PLC0415
-
+    L = _limits()
+    BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES = L.BOX_BODIES, L.J1_RANGE, L.J3_RANGE, L.SAFETY_PLANES
     if not (J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]):
         return False
     if _KIN is None:
@@ -107,8 +117,7 @@ class ServoAdapter:
     def _admissible_step(self, dq: np.ndarray) -> np.ndarray:
         """dq scaled into the per-period clamp and the flange-speed limit, then shortened until the
         resulting configuration is inside the robot's limits (zero if no fraction is)."""
-        from rc_engine.arm_limits import STOP_SPEED  # noqa: PLC0415
-
+        STOP_SPEED = _limits().STOP_SPEED
         s = 1.0
         m = float(np.abs(dq).max())
         if m > self.CLAMP:
