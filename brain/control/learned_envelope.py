@@ -9,6 +9,13 @@ import torch
 from torch import nn
 
 
+def interval_margin(features: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Signed distance to the closest face of a fitted feature box, scaled by width."""
+    low, high = lower.to(features), upper.to(features)
+    span = high - low
+    return (torch.minimum(features - low, high - features) / torch.where(span > 0, span, 1)).amin(dim=-1)
+
+
 class MarginNet(nn.Module):
     """A tanh classifier over periodic joint features and fixed scene features."""
 

@@ -26,6 +26,7 @@ from brain.control.env_viability import (
     SceneSupportError,
     TablePlane,
     ViabilityScene,
+    posterior_radius,
     scene_contexts,
 )
 from brain.control.frame_audit import errors, frame_audit
@@ -69,15 +70,30 @@ def percentiles(values):
 class SceneObservation:
     """Evaluation-only surrogate for pose posteriors. Never passed to the controller as simulator state."""
 
-    def __init__(self, rng, env, translation_drift):
+    def __init__(self, rng, env):
         self.names = [("fixture", "fixture"), *[(x.name, x.part.shape) for x in env.task.parts]]
         self.names.extend((name, env._parts[name].part.shape) for name in env.active_clutter)
         self.sigma = rng.uniform(0.002, 0.006, len(self.names))
         self.angle_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3), len(self.names))
         self.rng = rng
-        self.translation_drift = translation_drift
+        self.translation_drift = {}
         table_sd = rng.uniform(0.0005, 0.006)
         self.table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, table_sd**2]))
+
+    def admit_sliding_part(self, env, name, observation_interval):
+        """Build a passive-slide envelope from a synthetic velocity posterior."""
+        index = next(i for i, (object_name, _) in enumerate(self.names) if name == object_name)
+        sigma = np.sqrt(2) * self.sigma[index] / observation_interval
+        dof = env.part_dof[name]
+        # The synthetic sensor has the noise of the difference of two
+        # independent position measurements across observation_interval.
+        velocity_mean = env.data.qvel[dof:dof + 2] + self.rng.normal(0, sigma, 2)
+        velocity_support = np.linalg.norm(velocity_mean) + posterior_radius(2) * sigma
+        body_id = env.part_body[name]
+        part_colliders = (env.model.geom_bodyid == body_id) & (env.model.geom_contype != 0)
+        friction = min(env.model.geom("table").friction[0], env.model.geom_friction[part_colliders, 0].min())
+        deceleration = friction * np.linalg.norm(env.model.opt.gravity)
+        self.translation_drift[name] = float(velocity_support**2 / (2 * deceleration))
 
     def estimate(self, env):
         fixture = env.fixture_pose
@@ -123,12 +139,13 @@ def main():
         "--audit-braking", action="store_true", help="Label each visited state with a dynamic brake replay"
     )
     ap.add_argument("--brake-records", type=Path, help="Store aligned plant paths and pair labels in an NPZ")
+    ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
     ap.add_argument(
         "--gripper-closure", type=float, default=0.0, help="Stress aperture, from 0 open to 1 closed"
     )
     ap.add_argument("--moving-kick-mps", type=float, help="Override the friction-based moving-part stress kick")
     args = ap.parse_args()
-    audit_braking = args.audit_braking or args.brake_records is not None
+    audit_braking = args.audit_braking or args.audit_plant or args.brake_records is not None
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
     if not 0 <= args.gripper_closure <= 1:
@@ -195,6 +212,11 @@ def main():
             return
         env.render = False
         controller = VPPController(kinematics=kin)
+        if args.audit_plant:
+            from brain.control.plant_prediction import PlantPredictor
+            from brain.control.rigid_dynamics import RigidToolInertia
+
+            plant = PlantPredictor(limits, RigidToolInertia())
         metrics = {}
         records = []
         for profile in profiles:
@@ -219,7 +241,6 @@ def main():
                         obs = env._obs()
                     moving_name = None
                     moving_displacement = 0.0
-                    translation_drift = {}
                     kick = 0.0
                     if group == "moving-part":
                         part = env.task.parts[0]
@@ -230,10 +251,11 @@ def main():
                         # Choose an initial slide with one footprint of travel
                         # under ideal Coulomb friction. Measure the true travel.
                         kick = args.moving_kick_mps or np.sqrt(2 * deceleration * part.part.footprint)
-                        translation_drift[moving_name] = kick**2 / (2 * deceleration)
                         env.data.qvel[env.part_dof[moving_name] + 1] = kick
                     controller.reset(initial)
-                    estimator = SceneObservation(rng, env, translation_drift)
+                    estimator = SceneObservation(rng, env)
+                    if moving_name is not None:
+                        estimator.admit_sliding_part(env, moving_name, limits.dt)
                     if profile != "nominal" and group == "fixture":
                         pose = env.fixture_pose
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
@@ -243,6 +265,7 @@ def main():
                     counts = Counter()
                     audits = Counter()
                     audit_peak = reference_stop_peak = 0.0
+                    audit_peak_excess = 0.0
                     brake_joint_excess = np.zeros(6)
                     reference_stop_labels = Counter()
                     audit = DynamicBrakeAudit(env, limits) if audit_braking else None
@@ -290,6 +313,22 @@ def main():
                             reference_stop_peak = max(reference_stop_peak, direct_stop.flange_peak)
                             if direct_stop.stop_reason is not None:
                                 reference_stop_labels[direct_stop.stop_reason] += 1
+                            if args.audit_plant:
+                                prediction = plant.predict(
+                                    state.q, state.q_dot, cmd.servo.filtered_target, env.target,
+                                    np.zeros(6), np.zeros(6),
+                                )
+                                output = prediction.position
+                                samples = np.minimum(np.arange(len(direct_stop.plant_path) - 1), plant.horizon)
+                                bound = output.witness_error[samples]
+                                center = output.affine[samples, :, 0]
+                                excess = np.abs(direct_stop.plant_path[1:] - center) - bound
+                                maximum = float(excess.max())
+                                audits["rigid_tube_position_misses"] += int(maximum > np.sqrt(np.finfo(float).eps))
+                                audit_peak_excess = max(audit_peak_excess, maximum)
+                                if direct_stop.stop_reason == "joint:J3":
+                                    predicted_j3 = np.max(center[:, 2] + bound[:, 2])
+                                    audits["rigid_tube_recognized_J3"] += int(predicted_j3 > controller.q_max[2])
                         solver_ms.append(cmd.safety.qp_ms)
                         env.contacts = set()
                         sample_count = env.box_samples
@@ -355,10 +394,12 @@ def main():
                         "dynamic_labels": dict(audits),
                         "dynamic_flange_peak_mps": audit_peak,
                         "dynamic_joint_excess_rad": brake_joint_excess.tolist(),
+                        "max_rigid_tube_position_excess_rad": audit_peak_excess if args.audit_plant else None,
                         "reference_stop_violations": dict(reference_stop_labels),
                         "reference_stop_flange_peak_mps": reference_stop_peak,
                         "moving_displacement_m": moving_displacement,
                         "moving_kick_mps": kick,
+                        "moving_posterior_bound_m": estimator.translation_drift.get(moving_name, 0.0),
                         "stop": stop,
                         "inadmissible": admission,
                     }
@@ -404,11 +445,15 @@ def main():
                 if audit_braking else None,
                 "max_moving_displacement_m": max(r["moving_displacement_m"] for r in rows),
                 "max_moving_kick_mps": max(r["moving_kick_mps"] for r in rows),
+                "max_moving_posterior_bound_m": max(r["moving_posterior_bound_m"] for r in rows),
                 "dynamic_flange_peak_mps": max(r["dynamic_flange_peak_mps"] for r in rows)
                 if audit_braking
                 else None,
                 "dynamic_joint_excess_rad": np.max([r["dynamic_joint_excess_rad"] for r in rows], axis=0).tolist()
                 if audit_braking
+                else None,
+                "max_rigid_tube_position_excess_rad": max(r["max_rigid_tube_position_excess_rad"] for r in rows)
+                if args.audit_plant
                 else None,
                 "qp_ms_p50_p95_p99_max": percentiles(data["qp"]) if data["qp"] else None,
                 "controller_ms_p50_p95_p99_max": percentiles(data["wall"]) if data["wall"] else None,

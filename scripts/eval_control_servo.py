@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX, UR12eDQKinematics
+from brain.control.plant_servo import AffineServo
 
 
 def frozen_pd_step(mass, kp, kv, dt, alpha, q, v, filtered, reference, u, substeps):
@@ -34,27 +35,8 @@ def frozen_pd_step(mass, kp, kv, dt, alpha, q, v, filtered, reference, u, subste
 
 def frozen_affine_trajectory(mass, bias, kp, kv, dt, alpha, q, v, filtered, reference, substeps, ticks):
     """Columns [constant, d/du_1, ...] under one action and a held reference."""
-    size = len(q)
-    eye = np.eye(size)
-    zero = np.zeros_like(eye)
-    q = np.column_stack((q, zero))
-    v = np.column_stack((v, zero))
-    f = np.column_stack((filtered, zero))
-    final_reference = np.column_stack((reference, substeps * dt * eye))
-    command = np.column_stack((np.zeros(size), eye))
-    b = np.column_stack((bias, zero))
-    mat = mass + dt * np.diag(kv)
-    positions, velocities, efforts, filters = [], [], [], []
-    for sample in range(substeps * ticks):
-        rate = command if sample < substeps else np.zeros_like(command)
-        f += alpha * (final_reference - f)
-        efforts.append(kp[:, None] * (f - q) + kv[:, None] * (rate - v))
-        v = np.linalg.solve(mat, mass @ v + dt * (kp[:, None] * (f - q) + kv[:, None] * rate - b))
-        q = q + dt * v
-        positions.append(q)
-        velocities.append(v)
-        filters.append(f.copy())
-    return tuple(np.asarray(x) for x in (positions, velocities, efforts, filters))
+    path = AffineServo(mass, kp, kv, dt, alpha).predict(q, v, filtered, reference, bias, substeps, ticks * substeps)
+    return path.position, path.velocity, path.torque, path.target
 
 
 def audit_affine(env, seed, profile, dt, substeps, physics_dt, lookahead, kp, kv, labels, JointDelta):

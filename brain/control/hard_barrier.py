@@ -63,9 +63,24 @@ def box_rows(
     anchor: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Hard kernel rows over [u, t] with t >= |u - anchor|, in <= form."""
-    points, index = np.unique(chart.q, axis=0, return_inverse=True)
+    g, grad, joint_count = box_geometry(kin, limits, chart.q)
+    scale = chart.q_slope[:, None, None, :]
+    radius = chart.q_radius[:, None, None, :]
+    length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
+    active_axes = np.arange(len(anchor)) < joint_count[:, None]
+    max_slope = (scale + radius) * active_axes[None, :, None, :]
+    curvature = 0.5 * length * (max_slope @ chart.width)[..., None] * max_slope
+    slope = grad * scale
+    error = np.abs(grad) * radius + curvature
+    keep = g < (np.abs(slope) + error) @ chart.width
+    return np.column_stack((-slope[keep], error[keep])), (g - slope @ anchor)[keep], float(g.min())
+
+
+def box_geometry(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarray):
+    """Engine SafetyBox signed margins and point Jacobians for each arm pose."""
+    points, index = np.unique(angles, axis=0, return_inverse=True)
     margins, gradients = [], []
-    joint_count = np.minimum(np.arange(1, len(limits.box_bodies) + 1), len(anchor))
+    joint_count = np.minimum(np.arange(1, len(limits.box_bodies) + 1), angles.shape[1])
     for q in points:
         frames, origins, axes = kin.fk_chain(q)
         pos = np.stack([frames[name][0] for name in limits.box_bodies])
@@ -77,20 +92,7 @@ def box_rows(
         )
         margins.append(limits.box_signs * ((pos - kin.base_pos)[:, limits.box_axes] - limits.box_bounds))
         gradients.append(limits.box_signs[None, :, None] * J[:, limits.box_axes])
-    g = np.asarray(margins)[index]
-    grad = np.asarray(gradients)[index]
-    scale = chart.q_slope[:, None, None, :]
-    radius = chart.q_radius[:, None, None, :]
-    # Every coordinate's DH translations are multiplied by products of rotations
-    # whose first and second joint derivatives have operator norm at most one.
-    length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
-    active_axes = np.arange(len(anchor)) < joint_count[:, None]
-    max_slope = (scale + radius) * active_axes[None, :, None, :]
-    curvature = 0.5 * length * (max_slope @ chart.width)[..., None] * max_slope
-    slope = grad * scale
-    error = np.abs(grad) * radius + curvature
-    keep = g < (np.abs(slope) + error) @ chart.width
-    return np.column_stack((-slope[keep], error[keep])), (g - slope @ anchor)[keep], float(g.min())
+    return np.asarray(margins)[index], np.asarray(gradients)[index], joint_count
 
 
 def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

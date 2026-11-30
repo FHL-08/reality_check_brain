@@ -10,6 +10,7 @@ from pathlib import Path
 import modal
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 PACK = Path(os.environ["RC_PACK_DIR"])
 REMOTE_PACK = "/opt/rc-pack"
 DATA = Path("/track-b")
@@ -36,12 +37,15 @@ if modal.is_local():
         .add_local_file(ROOT / "scripts" / "eval_control_dynamic.py", "/opt/track-b/scripts/eval_control_dynamic.py")
         .add_local_file(ROOT / "scripts" / "eval_control_env_labels.py", "/opt/track-b/scripts/eval_control_env_labels.py")
     )
+    for kind in ("env", "sca"):
+        if model := os.environ.get(f"TRACK_B_{kind.upper()}_MODEL"):
+            image = image.add_local_file(model, f"/opt/track-b/{kind}.pt")
 app = modal.App("track-b-dynamic-holdout")
 volume = modal.Volume.from_name("track-b-dynamic-labels", create_if_missing=True, version=2)
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
-def label_shard(run: str, population: str, index: int, count: int, seed: int, pack_sha: str):
+def label_shard(run: str, population: str, index: int, count: int, seed: int, pack_sha: str, copies: int):
     import mujoco
     import numpy as np
     from eval_control_env_labels import label_scene_block
@@ -55,7 +59,7 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
 
     ranks = max(sum(part.shape == shape for part in KIT.values()) for shape in {p.shape for p in KIT.values()})
     rank = index % ranks
-    result = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True))
+    result = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, copies))
     target = DATA / run / population / f"{index:06d}.npz"
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -67,6 +71,7 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
         shard=index,
         closure=POPULATIONS[population],
         kit_rank=rank,
+        copies_per_type=copies,
         brake_policy="hold-reference",
         label_source="dynamic",
     )
@@ -78,14 +83,14 @@ def label_shard(run: str, population: str, index: int, count: int, seed: int, pa
 
 
 @app.local_entrypoint()
-def main(run: str, samples_per_population: int = 300_000, seed: int = 419751, shard_size: int = 256):
-    if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed) <= 0:
+def main(run: str, samples_per_population: int = 300_000, seed: int = 419751, shard_size: int = 256, copies: int = 1):
+    if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
     totals = {name: [0, 0, 0] for name in POPULATIONS}
     pack_sha = (PACK / "PUBLISHED_FROM").read_text().strip()
     shards = (samples_per_population + shard_size - 1) // shard_size
     work = [
-        (run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop, pack_sha)
+        (run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop, pack_sha, copies)
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)
     ]
@@ -95,3 +100,198 @@ def main(run: str, samples_per_population: int = 300_000, seed: int = 419751, sh
         if done % 48 == 0:
             print(f"{done}/{len(work)} shards", file=sys.stderr, flush=True)
     print(json.dumps({"run": run, "pack": pack_sha, "counts": totals}, indent=2))
+
+
+@app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
+def score_shard(run: str, population: str, index: int, thresholds: dict | None):
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
+
+    path = DATA / run / population / f"{index:06d}.npz"
+    with np.load(path) as records:
+        q = torch.tensor(records["path"], dtype=torch.double)
+        aperture = torch.tensor(records["opening"], dtype=torch.double)
+        scene = torch.tensor(records["scene"], dtype=torch.double)
+        env_hit = records["collision"].reshape(len(q), -1)
+        sca_hit = records["self_collision"]
+    n, o, groups = len(q), scene.shape[1], len(ARM_CONTACT_GROUPS)
+    kinds = len(SCENE_TYPES)
+    type_index = [0, 1] + list(range(2, kinds)) * ((o - 2) // (kinds - 2))
+    if len(type_index) != o:
+        raise ValueError("invalid labelled scene layout")
+    role_index = np.repeat(type_index, groups) * groups + np.tile(np.arange(groups), o)
+    types = torch.eye(kinds, dtype=q.dtype)[None, type_index, None].expand(n, o, groups, kinds)
+    links = torch.eye(groups, dtype=q.dtype)[None, None].expand(n, o, groups, groups)
+    features = torch.cat((links, types, scene[:, :, None].expand(-1, -1, groups, -1)), dim=-1).flatten(1, 2)
+
+    def model_scores(kind):
+        weights = torch.load(f"/opt/track-b/{kind}.pt", map_location="cpu", weights_only=True)
+        state = {key: value.double() for key, value in weights["state"].items()}
+        first = state["first.weight"]
+        context_enabled = kind == "env"
+        expected = 12 + (features.shape[-1] if context_enabled else 0) + 1
+        if first.shape[1] != expected:
+            raise ValueError(f"{kind} artifact requires an aperture-conditioned model with {expected} inputs")
+        out = []
+        with torch.inference_mode():
+            for selected in torch.arange(n).split(12):
+                qr = q[selected]
+                x = torch.cat((qr.sin(), qr.cos()), dim=-1)
+                z = F.linear(x, first[:, :12], state["first.bias"])
+                z += aperture[selected, :, None] * first[:, -1]
+                if context_enabled:
+                    offset = F.linear(features[selected], first[:, 12:-1])
+                    z = z[:, :, None] + offset[:, None]
+                out.append(F.linear(z.tanh(), state["last.weight"], state["last.bias"]).squeeze(-1).amin(dim=1))
+        return torch.cat(out).numpy(), float(weights["threshold"]), weights.get("training_support")
+
+    env, env_baseline, scene_support = model_scores("env")
+    sca, sca_baseline, tool_support = model_scores("sca")
+    if scene_support is not None:
+        from brain.control.learned_envelope import interval_margin
+
+        aperture_margin = interval_margin(aperture[..., None], *scene_support["aperture"]).amin(dim=1)
+        pose_margin = interval_margin(scene, scene_support["scene"][0][type_index], scene_support["scene"][1][type_index])
+        pair_support = np.repeat((pose_margin >= 0).numpy(), groups, axis=1)
+        env = np.where(pair_support & (aperture_margin[:, None].numpy() >= 0), env, -np.inf)
+    if tool_support is not None:
+        from brain.control.learned_envelope import interval_margin
+
+        aperture_margin = interval_margin(aperture[..., None], *tool_support["aperture"]).amin(dim=1)
+        sca = np.where(aperture_margin.numpy() >= 0, sca, -np.inf)
+    if thresholds is None:
+        maximum = np.where(env_hit, env, -np.inf).max(axis=0)
+        role = np.full(kinds * groups, env_baseline)
+        np.maximum.at(role, role_index, maximum)
+        sca_max = sca[sca_hit].max(initial=-np.inf)
+        return population, n, {
+            "role": role.tolist(), "sca": max(sca_baseline, float(sca_max)),
+        }
+    pairs = env > np.asarray(thresholds["role"])[role_index]
+    sca_accept = sca > thresholds["sca"]
+    env_accept = pairs.all(axis=1)
+    roles = np.column_stack([pairs[:, role_index == i].all(axis=1) for i in range(kinds * groups)])
+    collided = np.column_stack([env_hit[:, role_index == i].any(axis=1) for i in range(kinds * groups)])
+    return population, n, {
+        "role_accepted": roles.sum(axis=0).tolist(),
+        "role_false_viable": (roles & collided).sum(axis=0).tolist(),
+        "environment": [int(env_accept.sum()), int((env_accept & env_hit.any(axis=1)).sum())],
+        "sca": [int(sca_accept.sum()), int((sca_accept & sca_hit).sum())],
+    }
+
+
+@app.local_entrypoint()
+def score(
+    calibration_run: str,
+    holdout_run: str,
+    output: str,
+    calibration_per_population: int = 50_000,
+    holdout_per_population: int = 300_000,
+    shard_size: int = 256,
+    repeated_holdout_run: str = "",
+    repeated_per_population: int = 3000,
+):
+    import numpy as np
+    from scipy.optimize import brentq
+    from scipy.special import rel_entr
+
+    from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
+
+    if calibration_run in (holdout_run, repeated_holdout_run):
+        raise ValueError("calibration and holdout runs must be independent")
+    if not all(os.environ.get(f"TRACK_B_{kind.upper()}_MODEL") for kind in ("env", "sca")):
+        raise ValueError("set TRACK_B_ENV_MODEL and TRACK_B_SCA_MODEL to the frozen aperture-conditioned weights")
+
+    def observations(run, per_population, thresholds):
+        shards = (per_population + shard_size - 1) // shard_size
+        work = [
+            (run, pop, index, thresholds)
+            for index in range(shards)
+            for pop in POPULATIONS
+        ]
+        for done, item in enumerate(score_shard.starmap(work, order_outputs=False), 1):
+            if done % 48 == 0:
+                print(f"{run} scores {done}/{len(work)} shards", file=sys.stderr, flush=True)
+            yield item
+
+    def require_shards(run, per_population):
+        n = (per_population + shard_size - 1) // shard_size
+        expected = {f"{i:06d}.npz" for i in range(n)}
+        for pop in POPULATIONS:
+            present = {Path(entry.path).name for entry in volume.listdir(f"/{run}/{pop}")}
+            if missing := expected - present:
+                raise ValueError(f"{run}/{pop} is missing {len(missing)} shards")
+
+    require_shards(calibration_run, calibration_per_population)
+    require_shards(holdout_run, holdout_per_population)
+    if repeated_holdout_run:
+        require_shards(repeated_holdout_run, repeated_per_population)
+
+    names = [f"{kind}/{link}" for kind in SCENE_TYPES for link in ARM_CONTACT_GROUPS]
+    calib = dict.fromkeys(POPULATIONS, 0)
+    role_cut = np.full(len(names), -np.inf)
+    sca_cut = -np.inf
+    for pop, count, fitted in observations(calibration_run, calibration_per_population, None):
+        calib[pop] += count
+        role_cut = np.maximum(role_cut, fitted["role"])
+        sca_cut = max(sca_cut, fitted["sca"])
+    if any(count != calibration_per_population for count in calib.values()):
+        raise ValueError("wrong calibration population sizes")
+    cuts = {"role": role_cut.tolist(), "sca": sca_cut}
+    def upper(events, n, confidence):
+        # Fixed size strata are independent, with potentially different
+        # rates. Invert the Bernoulli KL lower-tail bound for their mean.
+        if n == 0:
+            return None
+        if events == n:
+            return 1.0
+        if events == 0:
+            return float(-np.expm1(np.log1p(-confidence) / n))
+        p = events / n
+        target = -np.log1p(-confidence) / n
+        return float(brentq(lambda z: rel_entr(p, z) + rel_entr(1 - p, 1 - z) - target, p, 1.0))
+
+    def summary(accepted, false_viable, n, confidence=0.95):
+        return {
+            "accepted": int(accepted), "false_viable": int(false_viable),
+            "upper_per_trial": upper(false_viable, n, confidence),
+            "upper_given_acceptance": upper(false_viable, accepted, confidence),
+        }
+
+    role_confidence = 1 - 0.05 / (len(names) * len(POPULATIONS))
+    def measure(run, per_population):
+        observed = dict.fromkeys(POPULATIONS, 0)
+        results = {
+            pop: {"role_accepted": np.zeros(len(names)), "role_false_viable": np.zeros(len(names)),
+                  "environment": np.zeros(2), "sca": np.zeros(2)}
+            for pop in POPULATIONS
+        }
+        for pop, count, measured in observations(run, per_population, cuts):
+            observed[pop] += count
+            for key, value in measured.items():
+                results[pop][key] += value
+        if any(count != per_population for count in observed.values()):
+            raise ValueError("wrong holdout population sizes")
+        populations = {}
+        for pop, items in results.items():
+            n = observed[pop]
+            populations[pop] = {
+                "environment": summary(*items["environment"], n),
+                "sca": summary(*items["sca"], n),
+                "roles": {
+                    key: summary(accepted, false, n, role_confidence)
+                    for key, accepted, false in zip(
+                        names, items["role_accepted"], items["role_false_viable"], strict=True
+                    )
+                },
+            }
+        return {"holdout": observed, "populations": populations}
+
+    report = {"calibration": calib, "thresholds": cuts, **measure(holdout_run, holdout_per_population)}
+    if repeated_holdout_run:
+        report["repeated_parts"] = measure(repeated_holdout_run, repeated_per_population)
+    Path(output).write_text(json.dumps(report, indent=2) + "\n")
+    print(output)

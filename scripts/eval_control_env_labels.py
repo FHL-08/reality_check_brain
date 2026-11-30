@@ -24,7 +24,7 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
 
 def label_scene_block(block):
-    index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference = block
+    index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies = block
     from rc_engine import cell
     from rc_engine.embodiment import GRIPPER_ACTUATOR, GRIPPER_JOINT, HOME_Q, PHYSICS_DT, robot_spec
     from rc_engine.tasks.fixture import FIXTURE_BODY, NOMINAL_POSE, add_fixture
@@ -48,8 +48,12 @@ def label_scene_block(block):
         sorted((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)
         for shape in SCENE_TYPES[2:]
     ]
-    selected = [parts[kit_rank % len(parts)] for parts in kits]
-    parts = [TaskPart(part.shape, part, Spawn((0.6, 0.0))) for part in selected]
+    parts = []
+    for copy in range(copies):
+        for kit in kits:
+            part = kit[(kit_rank + copy) % len(kit)]
+            name = part.shape if copies == 1 else f"{part.shape}_{copy}"
+            parts.append(TaskPart(name, part, Spawn((0.6, 0.0))))
     for part in parts:
         _add_part(spec, part)
     model = spec.compile()
@@ -88,7 +92,8 @@ def label_scene_block(block):
     object_ids = np.full(model.ngeom, -1, dtype=int)
     for j, body in enumerate(body_id):
         object_ids[model.geom_bodyid == body] = j
-    objects = len(SCENE_TYPES)
+    objects = len(parts) + 2
+    object_types = np.r_[0, 1, np.tile(np.arange(2, len(SCENE_TYPES)), copies)]
     groups = len(ARM_CONTACT_GROUPS)
 
     q = np.clip(
@@ -170,7 +175,10 @@ def label_scene_block(block):
         context = np.concatenate(
             (
                 np.broadcast_to(np.eye(groups)[None, None], (count, objects, groups, groups)),
-                np.broadcast_to(np.eye(objects)[None, :, None], (count, objects, groups, objects)),
+                np.broadcast_to(
+                    np.eye(len(SCENE_TYPES))[object_types][None, :, None],
+                    (count, objects, groups, len(SCENE_TYPES)),
+                ),
                 np.broadcast_to(scene[:, :, None], (count, objects, groups, 30)),
             ),
             axis=-1,
@@ -272,11 +280,12 @@ def main() -> None:
     parser.add_argument("--hold-reference", action="store_true", help="Label braking with a constant reference")
     parser.add_argument("--closure", type=float, default=0, help="Initial settled closure fraction in dynamic labels")
     parser.add_argument("--kit-rank", type=int, default=0, help="Part size rank from largest to smallest")
+    parser.add_argument("--copies-per-type", type=int, default=1)
     args = parser.parse_args()
     if args.hold_reference and not args.dynamic:
         parser.error("--hold-reference requires --dynamic")
-    if not 0 <= args.closure <= 1 or args.kit_rank < 0:
-        parser.error("closure must be in [0, 1] and kit rank nonnegative")
+    if not 0 <= args.closure <= 1 or args.kit_rank < 0 or args.copies_per_type < 1:
+        parser.error("closure must be in [0, 1], kit rank nonnegative and copies positive")
     os.environ["RC_PACK_DIR"] = str(args.pack_dir.resolve())
     engine_limits()
     from rc_engine.tasks.tabletop import KIT
@@ -287,7 +296,7 @@ def main() -> None:
     specs = [
         (
             i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic,
-            args.closure, args.kit_rank, args.hold_reference,
+            args.closure, args.kit_rank, args.hold_reference, args.copies_per_type,
         )
         for i, j in enumerate(range(0, args.samples, block_size))
     ]
@@ -307,6 +316,7 @@ def main() -> None:
         brake_policy="hold-reference" if args.hold_reference else "slew",
         closure=args.closure,
         kit_rank=args.kit_rank,
+        copies_per_type=args.copies_per_type,
     )
     print(f"{len(combined['q'])} scenes, {combined['collision'].any(axis=(1, 2)).sum()} collision scenes")
 

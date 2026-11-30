@@ -381,3 +381,64 @@ Run the same training command with `--self-collision` and a separate
 output to fit SCA. Use `eval_control_pair_calibration.py` to fit and
 audit per-role thresholds against the same dynamic calibration and
 three held-out populations.
+
+## Hold-reference plant model
+
+The candidate plant program applies one rate (u) for one control tick
+and then holds (r+h u). The nominal model reconstructs the cabinet filter
+exactly and freezes the arm inertia at the measured joint position. It
+uses the implicit update with (M+delta K_v) and evaluates the local
+Coriolis tensor on the zero-action path. The resulting joint positions,
+velocities, requested actuator torques and actuator targets are affine
+in (u).
+
+For a rigid tool, each entry of the arm mass matrix is a trigonometric
+polynomial of degree at most two per joint. The base joint is a common
+rigid rotation and drops out of the inertia. The model derives its
+Hessian bound from the absolute Fourier coefficients of the official
+MuJoCo mass matrix. Local first derivatives and that Hessian bound give
+the inertia and Christoffel coefficient intervals around the measured
+state. For a rigid held-part hypothesis, the catalogue mass, inertia and
+posterior hand-frame COM bound contribute additional inertia, Coriolis
+and gravity ranges.
+
+The force residual includes the product of the inertia error and the
+actual implicit acceleration. A nonnegative inverse of its comparison
+matrix bounds that residual. The absolute discrete impulse response
+propagates the residual to a position and velocity interval. A verified
+post-fixed interval covers the infinite hold tail. Signed affine rows
+cover both sides of joint and actuator bounds, the workspace planes, and
+the Cartesian speed limits. The learned rows also subtract their
+Taylor remainder over the plant interval. The rows tighten as the
+control action approaches the edge of the certified interval.
+
+This is a conditional certificate for a rigid tool and an explicit
+external torque box. The final cell has articulated gripper motion,
+contact forces and unobserved finger states. The rigid tube recognized
+both original J3 violations in the 120 stretched-arm replays. With no
+external torque allowance, the actual plant left that tube in 118
+snapshots, with a maximum position excess of 1.21 µrad. This falsifies
+the zero-disturbance premise. A replay-derived maximum alone would not
+prove a torque envelope. The deployed controller still uses the
+command-reference program.
+
+The moving-part evaluator now estimates slide support from a synthetic
+noisy velocity observation with covariance (2Sigma_p/h^2), the
+covariance of two independent pose observations separated by one tick.
+The observed mean and its Gaussian support give a speed radius. The
+smaller of the part and table friction coefficients gives the assumed
+Coulomb deceleration for passive horizontal sliding. The support radius
+is independent of the configured kick. Across four moving-part episodes
+the maximum radius was 109.3 mm, the part moved 27.6 mm, and all 240
+ticks completed with zero kernel errors and protective stops. This test
+uses a synthetic velocity sensor. Track A's current contract supplies
+pose estimates and covariances.
+
+```sh
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --seeds 631,937 --profiles public --groups stretched-coherent --steps 60 --audit-plant
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --seeds 23,29 --profiles nominal,public --groups moving-part --steps 60
+uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
+  --run hold-reference-v1 --samples-per-population 300000 --seed 419751
+```

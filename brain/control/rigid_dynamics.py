@@ -1,0 +1,208 @@
+"""Trigonometric inertia bounds for the cell with a rigid tool configuration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+
+from brain.control.engine_limits import engine_limits
+from brain.control.payload_bounds import PayloadBounds
+
+
+def christoffel(gradient: np.ndarray) -> np.ndarray:
+    """Convert [mass row, mass column, derivative axis] to Coriolis coefficients."""
+    return 0.5 * (gradient + gradient.swapaxes(1, 2) - gradient.transpose(2, 0, 1))
+
+
+@dataclass(frozen=True)
+class LocalInertia:
+    mass: np.ndarray
+    gradient: np.ndarray
+    hessian_bound: np.ndarray
+
+    def mass_variation(self, width: np.ndarray) -> np.ndarray:
+        return np.abs(self.gradient) @ width + (
+            0.5 * np.einsum("ijkl,k,l->ij", self.hessian_bound, width, width)
+        )
+
+    def coriolis(self, velocity: np.ndarray) -> np.ndarray:
+        return np.einsum("ijk,j,k->i", christoffel(self.gradient), velocity, velocity)
+
+    def coriolis_variation(
+        self, angle_width: np.ndarray, velocity: np.ndarray, velocity_width: np.ndarray
+    ) -> np.ndarray:
+        gradient_width = self.hessian_bound @ angle_width
+        connection_width = 0.5 * (
+            gradient_width + gradient_width.swapaxes(1, 2) + gradient_width.transpose(2, 0, 1)
+        )
+        v0 = np.abs(velocity)
+        v_max = v0 + velocity_width
+        vv_width = np.outer(velocity_width, v_max) + np.outer(v0, velocity_width)
+        return (
+            np.einsum("ijk,jk->i", np.abs(christoffel(self.gradient)), vv_width)
+            + np.einsum("ijk,j,k->i", connection_width, v_max, v_max)
+        )
+
+    def torque_error(
+        self,
+        servo,
+        angle_width: np.ndarray,
+        initial_velocity: np.ndarray,
+        velocity_width: np.ndarray,
+        acceleration: np.ndarray,
+        state_error: np.ndarray,
+        external_torque: np.ndarray,
+        payload: PayloadBounds | None,
+    ) -> np.ndarray:
+        """Enclose the force residual driving the frozen servo's error system."""
+        mass_error = self.mass_variation(angle_width)
+        other = external_torque
+        if payload is not None:
+            mass_error = mass_error + payload.mass_matrix
+            v_max = np.abs(initial_velocity) + velocity_width
+            other = external_torque + payload.gravity + np.einsum("ijk,j,k->i", payload.connection, v_max, v_max)
+        inverse = np.abs(servo.gain) / servo.dt**2
+        velocity_error = state_error[6:12] / servo.dt
+        feedback_error = servo.kp * state_error[:6] + servo.kv * velocity_error
+        forcing = (
+            mass_error @ (acceleration + inverse @ feedback_error)
+            + self.coriolis_variation(angle_width, initial_velocity, velocity_width)
+            + other
+        )
+        # d = (M0 - M) a + C0 - C + external. The actual implicit
+        # acceleration changes by (M0 + dt Kv)^-1 d. A nonnegative
+        # inverse certifies the componentwise Neumann majorant.
+        relative = mass_error @ inverse
+        majorant = np.linalg.solve(np.eye(6) - relative, np.eye(6))
+        if not np.isfinite(majorant).all() or np.any(majorant < 0):
+            raise ValueError("local inertia variation cannot certify the implicit update")
+        return majorant @ forcing
+
+    def servo_tube(
+        self,
+        servo,
+        path,
+        q: np.ndarray,
+        v: np.ndarray,
+        action_width: np.ndarray,
+        external_torque: np.ndarray,
+        payload: PayloadBounds | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Propagate the torque residual and its accumulated ISS tube."""
+        horizon = len(path.position)
+        response = servo.force_response(horizon)
+        forces = np.empty((horizon, 6))
+        errors = np.zeros((horizon + 1, 18))
+        q_base = np.column_stack((q, np.zeros((6, 6))))
+        v_base = np.column_stack((v, np.zeros((6, 6))))
+        for s in range(horizon):
+            acceleration = (path.velocity[s] - v_base) / servo.dt
+            errors_s = errors[s]
+            angle_width = np.abs(q_base[:, 0] - q) + np.abs(q_base[:, 1:]) @ action_width + errors_s[:6]
+            velocity_width = (
+                np.abs(v_base[:, 1:]) @ action_width + errors_s[6:12] / servo.dt
+            )
+            forces[s] = self.torque_error(
+                servo, angle_width, v_base[:, 0], velocity_width,
+                np.abs(acceleration[:, 0]) + np.abs(acceleration[:, 1:]) @ action_width,
+                errors_s, external_torque, payload,
+            )
+            errors[s + 1] = np.einsum("sij,sj->i", response[:s + 1], forces[s::-1])
+            q_base = path.position[s]
+            v_base = path.velocity[s]
+        return errors, forces
+
+    def terminal_tube(
+        self,
+        servo,
+        path,
+        q: np.ndarray,
+        action_width: np.ndarray,
+        error_at_last_step: np.ndarray,
+        external_torque: np.ndarray,
+        prefix_steps: int,
+        minimum_radius: np.ndarray,
+        payload: PayloadBounds | None,
+    ) -> np.ndarray:
+        """Verify a forward-invariant error box around the held equilibrium."""
+        final_state = np.vstack((
+            path.position[-1] - path.equilibrium,
+            servo.dt * path.velocity[-1],
+            path.target[-1] - path.reference,
+        ))
+        initial, gain = servo.tail_gains(final_state, error_at_last_step, action_width, prefix_steps)
+        equilibrium_radius = np.abs(path.equilibrium[:, 0] - q) + np.abs(path.equilibrium[:, 1:]) @ action_width
+        radius = np.maximum(minimum_radius, initial + gain @ external_torque)
+        inverse = np.abs(servo.gain) / servo.dt**2
+        zero_state = np.zeros(18)
+        zero_velocity = np.zeros(6)
+        # The final inequality verifies this candidate independently of
+        # the iteration used to find it. A failure admits no tail proof.
+        for _ in range(np.finfo(float).nmant):
+            pos, velocity, filtered = np.split(radius, 3)
+            velocity = velocity / servo.dt
+            nominal_acceleration = inverse @ (servo.kp * (pos + filtered) + servo.kv * velocity)
+            residual = self.torque_error(
+                servo, equilibrium_radius + pos, zero_velocity, velocity,
+                nominal_acceleration, zero_state, external_torque, payload,
+            )
+            needed = np.maximum(minimum_radius, initial + gain @ residual)
+            if np.all(needed <= radius):
+                return radius
+            radius += 2 * np.maximum(needed - radius, 0)
+        raise ValueError("local rigid dynamics do not admit a bounded terminal tube")
+
+
+class RigidToolInertia:
+    """Mass matrix for the official links at one fixed gripper configuration."""
+
+    def __init__(self, gripper_q: np.ndarray | None = None) -> None:
+        engine_limits()
+        from rc_engine.embodiment import robot_spec
+
+        self.model = robot_spec().compile()
+        self.data = mujoco.MjData(self.model)
+        self.matrix = np.empty((self.model.nv, self.model.nv))
+        if gripper_q is not None:
+            self.data.qpos[6:] = gripper_q
+        self.force_low, self.force_high = self.model.actuator_forcerange[:6].T.copy()
+        self.control_low, self.control_high = self.model.actuator_ctrlrange[:6].T.copy()
+        self.hessian_bound = self._inertia_hessian_bound()
+
+    def mass_at(self, q: np.ndarray) -> np.ndarray:
+        self.data.qpos[:6] = q
+        mujoco.mj_kinematics(self.model, self.data)
+        mujoco.mj_comPos(self.model, self.data)
+        mujoco.mj_makeM(self.model, self.data)
+        mujoco.mj_fullM(self.model, self.data, self.matrix)
+        return self.matrix[:6, :6].copy()
+
+    def _inertia_hessian_bound(self) -> np.ndarray:
+        # M combines products of rigid-body Jacobian entries. To avoid
+        # redundant rotations, form each body's Jacobian in its own frame.
+        # Every angle then has Fourier degree <= 2. J1 is a common rigid
+        # rotation of the whole chain, so kinetic energy is invariant to it.
+        samples = 2 * np.pi * np.arange(5) / 5
+        lattice = np.stack(np.meshgrid(*([samples] * 5), indexing="ij"), axis=-1)
+        values = np.array([self.mass_at(np.r_[0.0, angles]) for angles in lattice.reshape(-1, 5)])
+        values = values.reshape(5, 5, 5, 5, 5, 6, 6)
+        amplitude = np.abs(np.fft.fftn(values, axes=tuple(range(5)), norm="forward")).reshape(-1, 6, 6)
+        harmonics = np.abs(5 * np.fft.fftfreq(5))
+        frequencies = np.stack(np.meshgrid(*([harmonics] * 5), indexing="ij"), axis=-1).reshape(-1, 5)
+        hessian = np.zeros((6, 6, 6, 6))
+        hessian[..., 1:, 1:] = np.einsum("nij,nk,nl->ijkl", amplitude, frequencies, frequencies)
+        # Bound the numerical transform rounding as well as the coefficients.
+        return hessian + np.finfo(float).eps * values.size * np.max(np.abs(values))
+
+    def local(self, q: np.ndarray) -> LocalInertia:
+        # Interpolate the odd part in each angle. For degree two, the
+        # differences at pi/2 and pi/4 recover both sine coefficients.
+        gradient = np.zeros((6, 6, 6))
+        for i in range(1, 6):
+            axis = np.eye(6)[i]
+            half = (self.mass_at(q + np.pi / 2 * axis) - self.mass_at(q - np.pi / 2 * axis)) / 2
+            quarter = (self.mass_at(q + np.pi / 4 * axis) - self.mass_at(q - np.pi / 4 * axis)) / 2
+            gradient[..., i] = half + 2 * (quarter - half / np.sqrt(2))
+        return LocalInertia(self.mass_at(q), gradient, self.hessian_bound)

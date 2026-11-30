@@ -50,11 +50,15 @@ def load_data(path, device, *, self_collision=False):
 def contexts(scene):
     if scene is None:
         return None
-    o, l = len(SCENE_TYPES), len(ARM_CONTACT_GROUPS)
+    o, l = scene.shape[1], len(ARM_CONTACT_GROUPS)
+    kinds = len(SCENE_TYPES)
+    types = [0, 1] + list(range(2, kinds)) * ((o - 2) // (kinds - 2))
+    if len(types) != o:
+        raise ValueError("each sampled scene must contain a table, a fixture and whole sets of parts")
     ident = torch.cat(
         (
             torch.eye(l, device=scene.device)[None, :, :].expand(o, l, l),
-            torch.eye(o, device=scene.device)[:, None, :].expand(o, l, o),
+            torch.eye(kinds, device=scene.device)[types, None, :].expand(o, l, kinds),
         ),
         dim=-1,
     )
@@ -242,6 +246,20 @@ def main():
         report["closed_loop"] = measure_closed_loop(
             model, args.closed_loop, args.device, args.batch, threshold, train_data.scene is None, dynamic
         )
+    support = {}
+    if dynamic:
+        opening = train_data.opening
+        support["aperture"] = torch.stack((opening.amin(), opening.amax())).reshape(2, 1).cpu()
+        if train_data.scene is not None:
+            scene = train_data.scene
+            kinds = len(SCENE_TYPES)
+            type_index = [0, 1] + list(range(2, kinds)) * ((scene.shape[1] - 2) // (kinds - 2))
+            lower, upper = [], []
+            for kind in range(kinds):
+                values = scene[:, np.asarray(type_index) == kind]
+                lower.append(values.amin(dim=(0, 1)))
+                upper.append(values.amax(dim=(0, 1)))
+            support["scene"] = torch.stack((torch.stack(lower), torch.stack(upper))).cpu()
     torch.save(
         {
             "state": model.cpu().state_dict(),
@@ -249,6 +267,7 @@ def main():
             "report": report,
             "dt": limits.dt,
             "acceleration": UR12E_Q_DDOT_MAX.tolist(),
+            "training_support": support or None,
         },
         args.output,
     )
