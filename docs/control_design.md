@@ -1216,6 +1216,33 @@ and GPU usage to hours using the resource allocation of each function.
 The old 300,000-trial plan is superseded. Its remaining labels stay
 uncomputed.
 
+### Geometry refit and paced checkpoint
+
+The refit retains nine catalogue mass and dimension features through
+archive assembly and checks that the fitted artifact declares the new
+schema. The unladen fit reused 72,000 dynamic trajectories, including
+36,000 targeted nut/forearm samples. With the development cut frozen
+on 3,072 saved trials per aperture, the reproduced M12 nut/forearm
+hold scored −2.206 logits after posterior inflation. Its measured
+penetration was 1.047 mm. The five nut-only counterfactuals produced
+zero contact and the same fit never saw this previously audited
+trajectory. The M12 replay is a regression check.
+[Size-aware fit](https://modal.com/apps/fhl-08/main/ap-1oxdJCrvei75fO8dkfKCIZ)
+
+Repeating the 10,080-tick local pacing command above on cores 8 and
+10 gave zero command or cycle misses, protective stops, constraint
+violations and rejected handoffs. The maximum completed cycle took
+1.397 ms. The QP p50/p95/p99/max was 0.033/0.040/0.044/0.274 ms.
+The controller took 0.204/0.500/0.560/0.713 ms at those percentiles.
+The coherent stretched-arm case peaked at 0.04550 m/s at the flange.
+The moving part traveled 27.47 mm under a 0.805 m/s kick. Its
+synthetic velocity posterior and the Coulomb deceleration yielded
+travel bounds of 100.67 and 185.10 mm in the two seeds. The pacing
+command uses the original live weights. The learned candidates are
+exercised at their frozen cuts in the development audit. Across the
+four local runs on these cores, two cycle misses and zero command
+misses occurred in 40,320 ticks.
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
