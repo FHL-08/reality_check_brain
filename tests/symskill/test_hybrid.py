@@ -17,6 +17,7 @@ from brain.symskill.hybrid import (
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
     rz,
+    seat_tool_yaw_for_measured_nut,
     HybridExecutor,
     HybridSymbolicExecutor,
     MoveResult,
@@ -181,3 +182,51 @@ def test_bolt_high_approach_failure_never_descends(monkeypatch):
     r = h.pick_flat_bolt_head("short_bolt")
     assert r["ok"] is False
     assert len(calls) == 1  # high waypoint failed: the low approach was never started
+
+
+def test_topple_high_approach_failure_never_descends_or_pushes():
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    T = np.eye(4)
+    T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # nut axis horizontal
+    T[:3, 3] = [0.65, -0.30, 0.027]
+    Tf = np.eye(4)
+    Tf[:3, 3] = [-10.0, 0.0, 0.0]
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, None), "fixture": ("fixture", Tf, None)}
+    h.yaw_total_cost = lambda center, yaw, fx, fyaw: (0.0, 0.0, 1.0)
+    calls = []
+
+    def fake_move(p_world, *args, **kwargs):
+        calls.append(float(np.asarray(p_world)[2]))
+        return MoveResult(False, 0.231, 0.0, "timeout")
+
+    h.move_pinch_checked = fake_move
+    assert h.topple_edge_nut("nut") is False
+    assert len(calls) == 1  # no descent, push or retreat continuation after the high approach failed
+
+
+def test_seat_yaw_uses_measured_held_nut_alignment():
+    desired = 0.4 + math.pi / 2.0
+    base = desired
+    error = 0.23
+    T = np.eye(4)
+    T[:3, :3] = rz(desired + error)
+    yaw = seat_tool_yaw_for_measured_nut(T, 0.4, base)
+    assert abs((yaw - (base - error) + math.pi) % (2 * math.pi) - math.pi) < 1e-9
+    opposite = np.eye(4)
+    opposite[:3, :3] = rz(desired + error + math.pi / 3.0)
+    assert abs((seat_tool_yaw_for_measured_nut(opposite, 0.4, base) - yaw + math.pi) % (2 * math.pi) - math.pi) < 1e-9
+
+
+def test_swept_held_part_uses_world_up_grasp_yaw_offset():
+    # Pocket desired flat-normal yaw is pi/2 at zero fixture yaw. A held nut measured +0.4 rad
+    # around world-up relative to the tool must remain aligned when the tool is rotated -0.4 rad.
+    desired = math.pi / 2.0
+    offset = 0.4
+    yaw = desired - offset
+    R = R_down_with_yaw(yaw)
+    p = np.array([0.07735, -0.0050, 0.133])
+    clearance, witness = swept_fixture_clearance(
+        p, R, p, R, np.array([0.0, 0.0]), 0.0, 0.048,
+        part_class="nut_m36", part_yaw_offset=offset)
+    assert clearance > 0.0, (clearance, witness)

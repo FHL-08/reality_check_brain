@@ -85,6 +85,25 @@ def seat_world_pos(fixture_xy: np.ndarray, fixture_yaw: float, seat_id: str) -> 
                      fixture_xy[1] + sn * lx + c * ly, float(s["top_z"])], dtype=np.float64)
 
 
+def signed_hex_yaw_delta(current_yaw: float, desired_yaw: float) -> float:
+    """Signed nearest 60-degree-equivalent rotation from a nut yaw to its seat yaw."""
+    return (desired_yaw - current_yaw + math.pi / 6.0) % (math.pi / 3.0) - math.pi / 6.0
+
+
+def seat_tool_yaw_for_measured_nut(T_part_world: np.ndarray, fixture_yaw: float, base_tool_yaw: float) -> float:
+    """Tool yaw that rotates the measured held nut onto the pocket's nearest equivalent flat alignment.
+
+    Grasping does not guarantee that the nut's body x flat normal starts aligned with the gripper's
+    opening axis. The wrist rotation is therefore corrected by the measured held-nut yaw error rather
+    than assuming a fixed nominal grasp alignment.
+    """
+    R = np.asarray(T_part_world, dtype=np.float64)[:3, :3]
+    nut_yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    desired = fixture_yaw + math.pi / 2.0
+    yaw = base_tool_yaw + signed_hex_yaw_delta(nut_yaw, desired)
+    return (yaw + math.pi) % (2.0 * math.pi) - math.pi
+
+
 def fixture_yaw(T_fixture: np.ndarray) -> float:
     return float(math.atan2(T_fixture[1, 0], T_fixture[0, 0]))
 
@@ -233,7 +252,8 @@ def tool_collision_spheres(center: np.ndarray, R: np.ndarray, gap_m: float) -> l
 
 def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: np.ndarray,
                             fixture_xy: np.ndarray, fyaw: float, gap_m: float,
-                            part_class: str | None = None, step_m: float = SWEEP_STEP_M) -> tuple[float, dict]:
+                            part_class: str | None = None, step_m: float = SWEEP_STEP_M,
+                            part_yaw_offset: float = 0.0) -> tuple[float, dict]:
     """Minimum fixture/table clearance along the swept pose path of tool and optional held nut.
 
     Linear translation and SLERP rotation sample the continuous path at <=10 mm translation. The
@@ -264,7 +284,7 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
         if part_pts is not None:
             centre = p + R @ np.array([0.0, 0.0, 0.005])
             # Nut body x/y span the grasp; its upward body z is opposite downward tool z.
-            world = centre[None, :] + (part_pts @ np.diag([1.0, 1.0, -1.0]) @ R.T)
+            world = centre[None, :] + (part_pts @ np.diag([1.0, 1.0, -1.0]) @ rz(part_yaw_offset) @ R.T)
             for j, q in enumerate(world):
                 cl = min(fixture_sdf(q, fixture_xy, fyaw), float(q[2]))
                 if cl < best[0]:
@@ -383,7 +403,27 @@ class HybridExecutor:
                    max_lin: float = 0.22, max_ang: float = 2.0) -> MoveResult:
         """Servo the pinch point with a contractive pose-error field, rate-limited per control period."""
         Ttgt = self.tcp_target_for_pinch(p_world, R_tool)
-        end = self.sim.time() + timeout_s
+        Tstart = ur_ik.fk_tcp(self.sim.q())
+        e0 = ur_ik._pose_err(Tstart, Ttgt)
+        # Budget from the actual first admissible control step, not the Cartesian command cap:
+        # the joint-step clamp often makes the real Cartesian rate lower than max_lin/max_ang.
+        q0 = self.sim.q()
+        e_step = self._scaled_pose_error(Tstart, Ttgt, max_lin, max_ang)
+        J0 = ur_ik.jacobian_tcp(q0)
+        dq0 = J0.T @ np.linalg.solve(J0 @ J0.T + 0.01 ** 2 * np.eye(6), e_step)
+        step0 = self.sim._admissible_step(dq0)
+        if np.any(step0):
+            Tstep = ur_ik.fk_tcp(q0 + step0)
+            lin_rate = float(np.linalg.norm(Tstep[:3, 3] - Tstart[:3, 3])) / self.sim.PERIOD
+            ang_rate = float(np.linalg.norm(ur_ik._pose_err(Tstart, Tstep)[3:])) / self.sim.PERIOD
+        else:
+            lin_rate = ang_rate = 0.0
+        lin_rate = max(0.8 * lin_rate, 0.03)
+        ang_rate = max(0.8 * ang_rate, 0.25)
+        travel_s = (float(np.linalg.norm(e0[:3])) / lin_rate
+                    + float(np.linalg.norm(e0[3:])) / ang_rate)
+        # Nominal measured-rate travel time plus 50% convergence slack and one second to settle.
+        end = self.sim.time() + max(timeout_s, 1.0 + 1.5 * travel_s)
         last = MoveResult(False, 1e9, 1e9, "timeout")
         while not self.out_of_time() and self.sim.time() < end:
             Tcur = ur_ik.fk_tcp(self.sim.q())
@@ -410,15 +450,23 @@ class HybridExecutor:
     def move_pinch_checked(self, p_world, R_tool, gripper: float, timeout_s: float = 5.0,
                            pos_tol: float = 0.0015, ori_tol: float = 0.04,
                            max_lin: float = 0.22, max_ang: float = 2.0,
-                           part_class: str | None = None, sweep_margin: float = -0.0002) -> MoveResult:
+                           part_class: str | None = None, sweep_margin: float = -0.0002,
+                           part_name: str | None = None) -> MoveResult:
         """move_pinch gated by swept collision geometry; no descent or push starts after a failed sweep."""
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
         p0 = self.pinch_pos_world()
         R0 = self.current_tool_rotation()
         gap = gap_for_g2f_cmd(float(gripper))
+        part_yaw_offset = 0.0
+        if part_name is not None and part_name in poses:
+            Rpart = poses[part_name][1][:3, :3]
+            part_yaw = math.atan2(float(Rpart[1, 0]), float(Rpart[0, 0]))
+            tool_yaw = math.atan2(float(R0[1, 0]), float(R0[0, 0]))
+            part_yaw_offset = (part_yaw - tool_yaw + math.pi) % (2.0 * math.pi) - math.pi
         clearance, witness = swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
-                                                     fx, fyaw, gap, part_class)
+                                                     fx, fyaw, gap, part_class,
+                                                     part_yaw_offset=part_yaw_offset)
         if clearance < sweep_margin:
             self.events.append({"primitive": "swept_clearance", "failure": "swept path intersects fixture or table",
                                 "clearance": clearance, "witness": witness, "target": np.asarray(p_world).tolist()})
@@ -505,18 +553,18 @@ class HybridExecutor:
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
         seat_p = seat_world_pos(fx, fyaw, seat)
-        # Proven submission geometry: the nut seating grasp is a quarter-turn from fixture yaw.
-        # Hexagonal symmetry makes every 60-degree rotation the same physical seat orientation;
-        # choose the equivalent nearest the grasp already in the hand instead of blindly rewinding.
+        # Correct the wrist rotation by the measured held-nut hex yaw. Hexagonal symmetry makes every
+        # 60-degree rotation equivalent, but it does not make an arbitrary grasp alignment correct.
         preferred = fyaw + math.pi / 2.0
         base = self.grasp_yaw if self.grasp_yaw is not None else preferred
-        ks = range(-3, 4)
-        yaw = min((preferred + k * math.pi / 3.0 for k in ks), key=lambda y: abs((y - base + math.pi) % (2 * math.pi) - math.pi))
+        base = min((preferred + k * math.pi / 3.0 for k in range(-3, 4)),
+                   key=lambda y: abs((y - base + math.pi) % (2 * math.pi) - math.pi))
+        yaw = seat_tool_yaw_for_measured_nut(poses[part][1], fyaw, base)
         R = R_down_with_yaw(yaw)
         close = self.sim.gripper()
-        if not self.move_pinch_checked(seat_p + [0.0, 0.0, 0.15], R, close, 5.0, 0.004, 0.08, 0.24, part_class=poses[part][0]).ok:
+        if not self.move_pinch_checked(seat_p + [0.0, 0.0, 0.15], R, close, 5.0, 0.004, 0.08, 0.24, part_class=poses[part][0], part_name=part).ok:
             return False
-        r = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.018], R, close, 4.0, 0.0018, 0.05, 0.10, part_class=poses[part][0])
+        r = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.018], R, close, 4.0, 0.0018, 0.05, 0.10, part_class=poses[part][0], part_name=part)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "yaw": yaw})
         if not r.ok:
