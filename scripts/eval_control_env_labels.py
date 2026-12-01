@@ -523,9 +523,14 @@ def label_scene_block(
             reference = angles
             if visit is not None:
                 episode_ticks = getattr(visit, "episode_ticks", (1, visit.refresh_ticks))
+                def live_status(i=i):
+                    label_contacts(i)
+                    environment = bool(contact[i].any() or (held and payload_contact[i].any()))
+                    return environment, bool(self_collision[i])
+
                 reference = visit.run(
                     data, scene[i], rng.integers(episode_ticks[0], episode_ticks[1] + 1), closure, kit_rank,
-                    copies, rate, boundary_target, lambda i=i: label_contacts(i),
+                    copies, rate, boundary_target, live_status,
                     int(rng.integers(40, 81)), int(rng.integers(0, 2**31 - 1)),
                 )
                 if reference is None:

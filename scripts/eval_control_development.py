@@ -158,6 +158,7 @@ class ProductionVisits:
         self.maxima = Counter()
         self.attempts = 0
         self.solver_failure_ticks = frozenset()
+        self.probe_rejected_hold = False
 
     def start(self, model, data, part_bodies, carried):
         from brain.control.dq_kinematics import UR12eDQKinematics
@@ -224,6 +225,29 @@ class ProductionVisits:
             record["torque_peak_ratio"], float(np.max(np.abs(state.tau) / self.driver.model.actuator_forcerange[:6, 1]))
         )
 
+
+    def _probe_rejected_hold(self, record, state, closure, label_live, ticks):
+        """Replay the true plant under the constant acknowledged target."""
+        start_q = state.q.copy()
+        initial_speed = float(np.max(np.abs(state.q_dot)))
+        hits = np.zeros(2, dtype=bool)
+        for _ in range(ticks):
+            state = self.driver.servoj(self.driver.reference, gripper_closure=closure)
+            labelled = label_live()
+            if labelled is not None:
+                hits |= np.asarray(labelled, dtype=bool)
+            if self.driver.stop:
+                break
+        record["rejection_probe"] = {
+            "ticks": int(_ + 1),
+            "entry_speed_radps": initial_speed,
+            "travel_rad": float(np.max(np.abs(state.q - start_q))),
+            "final_speed_radps": float(np.max(np.abs(state.q_dot))),
+            "environment_contact": bool(hits[0]),
+            "self_contact": bool(hits[1]),
+            "protective_stop": "" if self.driver.stop is None else self.driver.stop.limit,
+        }
+
     def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target, label_live, lead_ticks, episode_seed):
         import mujoco
 
@@ -238,6 +262,7 @@ class ProductionVisits:
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
             "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed), "solver_failures": 0,
+            "lead_failure_tick": None,
             "solver_statuses": [], "command_alpha": [],
             "refresh_ms": [], "compute_ms": [], "qp_ms": [], "cycle_ms": [],
         }
@@ -258,6 +283,7 @@ class ProductionVisits:
         dt = self.control.limits.dt
         initial_q = state.q.copy()
         cmd = self._intent(state.q, rate, boundary_target, closure)
+        lead_failure_tick = -1
         try:
             self.control.refresh(state, audit_scene, twist_cmd=cmd)
             lead_alpha = []
@@ -273,6 +299,7 @@ class ProductionVisits:
                 while time.perf_counter() < target_time:
                     pass
                 cmd = self._intent(state.q, rate, lead_goal, closure)
+                lead_failure_tick = lead_tick
                 lead_command = self.control.step(state, cmd, scene=audit_scene)
                 lead_alpha.append(lead_command.safety.slack)
                 lead_rate.append(float(np.max(np.abs(lead_command.q_dot_cmd))))
@@ -282,8 +309,11 @@ class ProductionVisits:
                 if self.driver.stop:
                     break
         except (CommandKernelError, SceneSupportError) as exc:
+            record["lead_failure_tick"] = lead_failure_tick
             reason = "lead-in " + str(exc).split("\n", 1)[0]
             self.admission[reason] += 1
+            if self.probe_rejected_hold and isinstance(exc, CommandKernelError):
+                self._probe_rejected_hold(record, state, closure, label_live, ticks)
             self.control.reset()
             return None
         self.control.reset()
