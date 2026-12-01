@@ -331,20 +331,22 @@ def score_shard(
     measured["posterior_role_false_viable"] = lower_misses.tolist()
     measured["posterior_environment_false_viable"] = lower_global_misses
     if thresholds.get("diagnostics"):
+        false_trials, false_pairs = np.nonzero(false_pairs)
         measured["diagnostics"] = {
             "global_environment": [
                 [int(i), float(env_margin[i].min())] for i in np.flatnonzero(env_accept & env_hit.any(axis=1))
             ],
             "roles": [
                 [int(i), int(role_index[j]), float(env_margin[i, j])]
-                for i, j in zip(*np.nonzero(pairs & env_hit), strict=True)
+                for i, j in zip(false_trials, false_pairs, strict=True)
             ],
+            "role_pair_indices": false_pairs.tolist(),
             "sca": [
                 [int(i), float(sca[i] - thresholds["sca"])] for i in np.flatnonzero(sca_accept & sca_hit)
             ],
             "posterior_role_margins": [
                 [int(i), int(role_index[j]), float(diagnostic_lower[i][j])]
-                for i, j in zip(*np.nonzero(pairs & env_hit), strict=True)
+                for i, j in zip(false_trials, false_pairs, strict=True)
             ],
             "posterior_global_margins": [
                 [int(i), float(diagnostic_lower[i].min())]
@@ -435,13 +437,9 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict, prot
     depth = records["contact_depth_m"]
     if held:
         depth = np.concatenate((depth, records["payload_depth_m"][..., None]), axis=-1)
-    group_count = depth.shape[-1]
-    kinds = (depth.shape[1] - 2) // copies + 2
-    type_index = [0, 1] + list(range(2, kinds)) * copies
-    role_index = np.repeat(type_index, group_count) * group_count + np.tile(np.arange(group_count), len(type_index))
-    for item in details["roles"]:
-        trial, role, _ = item
-        item.append(float(depth[trial].ravel()[role_index == role].max()))
+    for item, pair in zip(details["roles"], details["role_pair_indices"], strict=True):
+        trial, _, _ = item
+        item.append(float(depth[trial].ravel()[pair]))
     for item in details["sca"]:
         item.append(float(records["self_depth_m"][item[0]]))
     for item in details["global_environment"]:
