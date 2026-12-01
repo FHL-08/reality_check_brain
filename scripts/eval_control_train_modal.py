@@ -21,7 +21,7 @@ if modal.is_local():
 app = modal.App("track-b-servoj-fit")
 
 
-@app.function(image=image, gpu="L4", cpu=4, memory=12288, max_containers=FIT_CONTAINER_LIMIT, timeout=3600,
+@app.function(image=image, gpu=["L4", "T4"], cpu=4, memory=12288, max_containers=FIT_CONTAINER_LIMIT, timeout=3600,
               volumes={str(DATA): volume})
 def fit(
     kind: str, train: str, pilot_calibration: str, validation: str, pack: str, epochs: int, hidden: int, seed: int,
