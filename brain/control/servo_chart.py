@@ -12,6 +12,8 @@ from brain.control.hard_barrier import box_geometry
 from brain.control.plant_servo import AffineServo, held_tail_bounds, matrix_powers
 from brain.control.ur_servo import UR_SERVO_DT
 
+_RATE_SIGNS = np.vstack((np.eye(6), -np.eye(6)))
+
 
 @dataclass(frozen=True)
 class ServoChartRows:
@@ -124,11 +126,14 @@ class ServoJChart:
             raise ValueError("servoJ plant chart exhausted its certified prefix")
         remaining = self.horizon - self.elapsed
         ref = self.applied_reference - self.reference
-        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT) + rate_tolerance
-        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT) - rate_tolerance
+        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT)
+        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT)
         for anchor, half_width in boxes:
-            lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT + rate_tolerance)
-            upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT - rate_tolerance)
+            lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT)
+            upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)
+        rate_bounds = np.r_[upper, -lower] - rate_tolerance
+        if not self.tail_rows.size:
+            return _RATE_SIGNS, rate_bounds
         centre = (lower + upper) / 2
         width = np.maximum(0, (upper - lower) / 2)
         end = np.searchsorted(self.sample_index, remaining)
@@ -137,8 +142,7 @@ class ServoJChart:
         rhs = self.sample_bounds[self.elapsed + self.sample_index[:end], self.sample_channel[:end]]
         rhs -= self.state_rows[:end] @ self.x + targets @ ref
         keep = samples @ centre + np.abs(samples) @ width > rhs
-        a = np.pad(samples[keep], ((0, 0), (0, 12)))
-        b = rhs[keep]
+        a, b = samples[keep], rhs[keep]
         tail_gradient = self._tail_gradient()
         tail_center = tail_gradient @ np.r_[self.x[:6] - ref, self.x[6:]]
         tail_epigraph = np.column_stack((-UR_SERVO_DT * tail_gradient[:, :6], -np.eye(12)))
@@ -151,19 +155,24 @@ class ServoJChart:
             tail_upper[:, :6] @ centre + np.abs(tail_upper[:, :6]) @ width
             + tail_upper[:, 6:] @ eta_upper > tail_rhs
         )
-        rate_box = np.pad(np.vstack((np.eye(6), -np.eye(6))), ((0, 0), (0, 12)))
+        if not tail_keep.any():
+            return np.vstack((a, _RATE_SIGNS)), np.r_[b, rate_bounds]
+        a = np.pad(a, ((0, 0), (0, 12)))
+        rate_box = np.pad(_RATE_SIGNS, ((0, 0), (0, 12)))
         constraints = np.vstack((a, tail_epigraph, np.c_[-tail_epigraph[:, :6], tail_epigraph[:, 6:]],
                                  tail_upper[tail_keep], rate_box))
-        bounds = np.r_[b, -tail_center, tail_center, tail_rhs[tail_keep], upper, -lower]
+        bounds = np.r_[b, -tail_center, tail_center, tail_rhs[tail_keep], rate_bounds]
         return constraints, bounds
 
-    def decision(self, rate: np.ndarray) -> np.ndarray:
+    def decision(self, rate: np.ndarray, variables: int) -> np.ndarray:
+        if variables == 6:
+            return rate
         ref = self.applied_reference - self.reference + UR_SERVO_DT * rate
         tail = self._tail_gradient() @ np.r_[self.x[:6] - ref, self.x[6:]]
         return np.r_[rate, np.abs(tail)]
 
-    def witness(self) -> np.ndarray:
-        return self.decision(np.zeros(6))
+    def witness(self, variables: int) -> np.ndarray:
+        return self.decision(np.zeros(6), variables)
 
     def handoff_radius(self, q: np.ndarray, velocity: np.ndarray, width: np.ndarray, ticks: int) -> np.ndarray:
         """Bound changes from this encoder sample during chart preparation."""

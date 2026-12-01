@@ -730,6 +730,7 @@ and completes before the first timed release.
 |---|---:|---:|---:|---:|---:|---:|
 | 8 ticks | 165 | 2 | 0.074 / 0.164 / 0.286 | 0.708 / 0.981 / 2.036 | 16 / 1,440 | 238 / 1,440 |
 | 16 ticks | 83 | 0 | 0.083 / 0.189 / 0.311 | 0.820 / 1.705 / 2.074 | 18 / 1,440 | 657 / 1,440 |
+| 16 ticks, redundant tail rows removed | 84 | 0 | 0.029 / 0.072 / 0.185 | 0.508 / 0.873 / 1.343 | 1 / 1,440 | 187 / 1,440 |
 
 The longer refresh window met the worker deadline in this run. The
 full loop still exceeded the 2 ms command deadline. The scheduled

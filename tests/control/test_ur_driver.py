@@ -92,13 +92,13 @@ def test_servoj_refresh_rows_preserve_a_hard_hold_witness():
     blocked = 0
     for tick in range(refresh):
         a, b = chart.matrices(rate_cap)
-        witness = chart.witness()
+        witness = chart.witness(a.shape[1])
         assert (a @ witness <= b + 1e-13).all()
         u = rng.uniform(-rate_cap, rate_cap)
         u[2] = rate_cap[2]
         if tick % 2 == 0:
             u *= 0.05
-        variables = chart.decision(u)
+        variables = chart.decision(u, a.shape[1])
         if np.any(a @ variables > b + 1e-13):
             blocked += 1
             u = witness[:6]
@@ -133,7 +133,7 @@ def test_prepared_servoj_chart_admits_a_later_encoder_sample():
     for _ in range(refresh):
         rate = width / (2 * refresh * UR_SERVO_DT)
         a, b = active.matrices(np.ones(6), ((entry, width),))
-        assert (a @ active.decision(rate) <= b + 1e-13).all()
+        assert (a @ active.decision(rate, a.shape[1]) <= b + 1e-13).all()
         reference = active.advance(rate)
         local = tool.local(q)
         tau = servo.stiffness * (reference - q - servo.lookahead_s * v)
@@ -142,8 +142,8 @@ def test_prepared_servoj_chart_admits_a_later_encoder_sample():
         q += UR_SERVO_DT * v
     # The active program still certifies its held reference at the planned refresh tick.
     a, b = active.matrices(np.ones(6))
-    assert (a @ active.witness() <= b + 1e-13).all()
+    assert (a @ active.witness(a.shape[1]) <= b + 1e-13).all()
     assert not prepared.enter(q, v + (2 * radius[6:] + width) / UR_SERVO_DT, reference, 1e-13)
     assert prepared.enter(q, v, reference, 1e-13)
     a, b = prepared.matrices(np.ones(6))
-    assert (a @ prepared.witness() <= b + 1e-13).all()
+    assert (a @ prepared.witness(a.shape[1]) <= b + 1e-13).all()

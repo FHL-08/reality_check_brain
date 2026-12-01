@@ -231,7 +231,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         if not chart.enter(state.q, state.q_dot, reference, _NUMERIC_TOL * self.limits.dt):
             return False
         a, b = chart.matrices(self.rate_cap, rate_tolerance=_NUMERIC_TOL)
-        if np.max(a @ chart.witness() - b) > _NUMERIC_TOL:
+        if np.max(a @ chart.witness(a.shape[1]) - b) > _NUMERIC_TOL:
             return False
         self.chart = chart
         self.sca_margin, self.environment_margin, self.safety_box_margin = sca_margin, environment_margin, box_margin
@@ -273,7 +273,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         if chart.elapsed >= chart.horizon:
             raise CommandKernelError("servoJ exhausted its certified prefix before a chart handoff")
         a, b = chart.matrices(self.rate_cap, boxes, rate_tolerance=_NUMERIC_TOL)
-        witness_excess = float((a @ chart.witness() - b).max())
+        witness_excess = float((a @ chart.witness(a.shape[1]) - b).max())
         if witness_excess > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ chart lost its held-reference continuation, residual={witness_excess:g}")
         jacobian = self.kin.jacobian(state.q)
@@ -291,7 +291,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         result = solver.solve()
         solve_ms = (time.perf_counter() - started) * 1000
         decision = np.asarray(result.x)
-        residual = max(0.0, float(np.max(a @ chart.decision(decision[:6]) - b)))
+        residual = max(0.0, float(np.max(a @ chart.decision(decision[:6], variables) - b)))
         if (
             result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
             or residual > _NUMERIC_TOL
