@@ -203,35 +203,48 @@ class Executor:
     def run(self, goal: frozenset) -> RunLog:
         pending = None
         g_now = 1.0
+        # Part of the belief: grounded actions found unable to start (no reachable target) from the
+        # abstract state they were tried in. Without it an unchanged belief re-yields the same plan
+        # while no time passes. It is cleared whenever the abstract state changes.
+        cannot_start: set[str] = set()
+        cannot_start_in = None
         while not self.out_of_time():
             scene = self.sim.scene()
             atoms, _sup, _held = abstract_state(scene, self.lib, self.holding(), ur_ik.fk_tcp(self.q()))
             if pending is not None:  # did the last operator produce its add effects?
                 pending["effects_ok"] = bool(pending.pop("_add") <= atoms)
                 pending = None
+            if atoms != cannot_start_in:
+                cannot_start, cannot_start_in = set(), atoms
             self.log.goal_reached = bool(goal <= atoms)
             if goal <= atoms:
                 self.hold(g_now, self.settle_s)
                 continue
             objects = {o.id: o.type_id for o in scene.objects}
             objects[TABLE] = TABLE
-            p = plan(atoms, goal, ground(self.lib.operators, objects))
+            p = plan(atoms, goal, [a for a in ground(self.lib.operators, objects) if str(a) not in cannot_start])
             if not p:
                 self.log.failure = "no plan from the current belief"
-                self.log.events.append({"t": round(self.now(), 2), "state": sorted(map(str, atoms))})
+                self.log.events.append({"t": round(self.now(), 2), "state": sorted(map(str, atoms)),
+                                        "cannot_start": sorted(cannot_start)})
                 self.hold(g_now, self.settle_s)  # the belief may change (parts settling); plan again
                 continue
             act = p[0]
             pending = {"t": round(self.now(), 2), "action": str(act), "op": act.op.name, "kind": act.op.kind,
                        "plan_len": len(p), "_add": act.add}
             self.log.actions.append(pending)
+            t_start = self.sim.time()
             if act.op.kind == "pick":
                 res = self.do_pick(act, scene)
-                g_now = act.op.gripper.get("close", 0.0)
+                g_next = act.op.gripper.get("close", 0.0)
             else:
                 res = self.do_place(act, scene, g_now)
-                g_now = act.op.gripper.get("release", 1.0)
+                g_next = act.op.gripper.get("release", 1.0)
             pending["result"] = res
+            if self.sim.time() == t_start:  # the action could not start; the robot did not move
+                cannot_start.add(str(act))
+            else:
+                g_now = g_next
         if pending is not None:
             pending.pop("_add", None)
         return self.log
