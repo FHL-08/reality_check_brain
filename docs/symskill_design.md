@@ -83,7 +83,130 @@ were produced through these adapters.
 
 ## 5. Results
 
-RESULTS_PLACEHOLDER
+All numbers below are measured on library `out/symskill_library/library.pkl` (relearned 2026-11-30
+22:30 from the cached extraction; its invention report is identical to the 22:13 build) and the
+executor at commit 9620443 or later. MuJoCo = a4979fc engine with protective stops enforced
+(`RC_SAFETY_STOP=enforce`); a protective stop is a failure. Object poses at runtime come from the
+**sim perception stand-in** (`scene.sim_scene`: true poses, zero covariance, scene-contract fields),
+not from real perception.
+
+### 5.1 C1 demonstrations
+
+| | |
+|---|---|
+| teacher jobs (primitive × part × posture × fixture pose × seed) | 1918 |
+| engine-verified, stop-free, kept | **1668** (87 %) |
+| protective stops (discarded) | 20 |
+| real teleop episodes imported (same `Episode` format) | 90 (22,410 frames, 20 Hz) |
+
+Per primitive (ok / n): bolt lying→tray 449/450, bolt standing→tray 126/126, bolt leaning→tray
+124/124, bolt lying→bore 136/165, bolt standing→bore 7/11, bolt leaning→bore 24/24, bolt
+lying→bore over washer 18/38, bolt lying→tray standing 14/27, nut lying→pocket 176/177, nut
+on-edge→pocket 9/23, nut lying→tray 280/307, nut on-edge→tray 132/133, washer lying→bore 198/278,
+washer lying→onto standing bolt 33/80, washer lying→tray 60/60. Per part the generator is weakest on
+washer_m20 (1/120) and nut_m12 (12/40): the dominant teacher failure is "part not in hand after
+lift" (pad friction on thin parts), then "released but not seated". Full table:
+`out/symskill_stats/sim_demos_summary.json`.
+
+### 5.2 C2 invented vocabulary
+
+1668 sim + 90 real episodes → 2048 gripper events (segmentation vs the teacher's own phase labels:
+grasp median error 0 frames / p95 0, release median −1 / p95 1; 2 missed, 44 extra events) →
+3975 operator instances →
+
+| | total | sim-only | real-only | real + sim |
+|---|---|---|---|---|
+| relation predicates `R<k>(?o, ?r)` | 68 | 54 | 9 | 5 |
+| grasp-mode predicates `H<k>(?o)` | 23 | | | |
+| operators (96 pick, 140 place), each with a certified LPV-DS | 236 (+4 unfit: < 3 trajectories) | 194 | 35 | 7 |
+
+Every fitted skill passes the recomputed certificate (max eig of A_kᵀP+PA_k and B_k+B_kᵀ < 0,
+P ≻ 0). Examples (all names automatic; means are the symmetry-canonical relative position in m):
+
+| predicate | symmetry | reference | classes | n | sources |
+|---|---|---|---|---|---|
+| R15 | C6+flip | table | nut_m30 | 440 | sim |
+| R47 | SO2 | table | bolt_m16x50 | 351 | sim |
+| R30 | SO2 | fixture | bolt_m16x50, m24x70, m30x100 | 170 | sim |
+| R58 | SO2+flip | fixture | washer_m33 | 161 | sim |
+| R0 | C6+flip | fixture | nut_m24, m30, m36 | 153 | sim 151, real 2 |
+
+| operator | pre | add | del | n | sources |
+|---|---|---|---|---|---|
+| pick0(?o:bolt_m30x100, ?r:table) | F0(), R46(?o,?r) | H12(?o) | F0(), R46(?o,?r) | 172 | sim |
+| pick1(?o:bolt_m16x50/m30x100, ?r:table) | F0(), R46(?o,?r) | H14(?o) | F0(), R46(?o,?r) | 162 | sim 155, real 7 |
+| place96(?o:bolt_*, ?r:fixture) | H15(?o) | F0(), R30(?o,?r) | H15(?o) | 97 | sim |
+| pick5(?o:washer_m33, ?r:table) | F0(), R62(?o,?r) | H17(?o) | F0(), R62(?o,?r) | 81 | sim 78, real 3 |
+
+Real data supports 42 operators: 7 shared with sim (pick1, pick4, pick5, pick7, pick40, pick45,
+place123: picks of bolts, nuts and the M33 washer from the table and a bolt place) and 35 real-only
+(mostly nut_m30/nut_m24/bolt_m16x50 picks and places with 1–21 instances). The fixture-seat
+relations (bolt in bore R30, washer over bore R58, nut in pocket except R0's 2 real instances)
+are sim-only. Real object tracks are **proprioceptive estimates with covariance**
+(`real_tracks.py`: class from the holding opening, pose = TCP ∘ most frequent grasp mode, fixture
+at the survey pose), because Track A's multi-camera perception does not yet run on the real
+recordings. Their covariance is carried into the relation records; its effect is visible: real
+instances mostly form their own clusters (real-only predicates/operators) instead of joining the
+sim clusters.
+
+Observation: table relations are per size (R15 nut_m30, R16 nut_m24, …) — the canonical relative
+pose includes the part's height, so "lying on the table" does not generalise across sizes; fixture
+relations do merge sizes (R30, R0).
+
+### 5.3 C3 task execution in MuJoCo (planner + learned skills through `EngineAdapter`)
+
+Splits: `task_split.py` over the allowed specs (engine tasks + cleaned suite; train = 48 specs —
+engine bolt_to_tray, tier_s1–s9, a1–a4, jm_01–04, b1, b2, c3, c4 — on which the teacher generated
+demos with seeds ≥ 0; held-out = the other 127, never used for demos). Evaluation seeds 1000–1002. Rate-independent skills executed through the 20 Hz
+`EngineAdapter`.
+
+| split | runs | **task success** | protective stops | goal not expressible in the vocabulary | crashes |
+|---|---|---|---|---|---|
+| held-out | 381 | **34 (8.9 %)**; 21/127 tasks ≥ 1 seed | 31 | 38 | 0 |
+| train | 144 | **24 (16.7 %)**; 15/48 tasks ≥ 1 seed | 5 | 12 | 0 |
+
+Failure modes (held-out): "no plan from the current belief" 160, budget 156, protective stop 31.
+Skill outcomes (held-out, all attempts incl. replans): pick approach converged 284 / did not
+converge 1986 / grasp pose unreachable 70; place transport converged 69 / did not 173 / release pose
+unreachable 20. Add effects observed after a converged skill: pick 133/284, place 44/69.
+By operator support (held-out attempts / skill converged / effects observed): real+sim 418/72/37,
+sim-only 1940/248/147, **real-only 244/33/0** — real-only skills never produce their effect in sim.
+
+Comparison with the previous measurements of the same library (runs interrupted at 22:15):
+held-out 34/344 then vs 34/381 now (identical on the 344 paired runs; the 37 runs that never
+finished before all fail), train 10/44 then vs 24/144 now (identical on the 44 paired runs). The
+coordinator's earlier "15/350 held-out, 3/25 train" were from an older library. The 37 + 6 runs
+that never finished hung in an executor spin (§5.5, fixed).
+
+### 5.4 Isaac PhysX cross-validation
+
+ISAAC_PLACEHOLDER
+
+### 5.5 Diagnosed problems (open)
+
+1. **Executor spin (fixed, 9620443).** An action that fails before moving the robot ("grasp/release
+   pose unreachable") left the belief unchanged, so the planner returned it again at the same sim
+   instant forever (Modal jobs ran to the 3600 s timeout). The outcome is now part of the belief: a
+   grounded action that could not start is excluded from planning until the abstract state changes.
+   Test + injected defect: `tests/symskill/test_executor_loop.py`.
+2. **Pick approaches stall against the table** (the dominant failure). Traced on
+   jm_07_short_bolt_stand_tray seed 1001 (pick10, bolt_m16x50 lying): V falls 0.38 → 0.004 in 12 s,
+   then the finger rests on the table (MuJoCo contact `world | left_follower`) 7.3 cm / 0.21 rad from
+   the attractor while the field still commands 4 cm/s; no limit rejection. The learned field
+   converges along a path that descends before it is over the grasp; demonstrations come down from
+   above. With the hand-coded clearance envelope removed (owner rule), nothing in the field or the
+   servo encodes "stay above the table until over the part". pick10's demonstrated end-pose spread
+   is 10 cm / 1.87 rad: one attractor averages grasps along the shaft, so the attractor is not a
+   tight grasp pose. Fix directions: clearance as a learned constraint (from the demonstrated
+   height-vs-progress envelope) in Track B's controller constraint set; split operators by grasp
+   position along SO2 axes (or make the attractor conditional on the start), rather than one mean.
+3. **Real-only operators are planned in sim and never succeed** (0 effects in 244 attempts). The
+   planner treats all operators as equal-cost; operator support (n, sources, end-pose spread)
+   should enter the cost or the belief.
+4. 38 held-out / 12 train runs have goals that the invented vocabulary cannot express (e.g. bolt
+   standing on the table, small washer on bolt): no demonstrations of those end relations.
+5. Real perception: proprioceptive tracks only; Track A perception on the real videos is needed
+   before real data can join the sim clusters.
 
 ## 6. Reproduce
 
@@ -97,11 +220,13 @@ python3 scripts/symskill_demo_stats.py
 PYTHONPATH=. uv run python scripts/symskill_import_real.py
 PYTHONPATH=. uv run python scripts/symskill_real_tracks.py
 # C2 co-invention (sim + real)
-PYTHONPATH=. uv run python scripts/symskill_learn.py --workers 2
+PYTHONPATH=. uv run python scripts/symskill_learn.py --workers 4   # --reuse-extract skips extraction
 # C3 MuJoCo evaluation (Modal), Isaac scenarios and cross-validation (Modal GPU)
-uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000-1002
+bash scripts/symskill_eval_until_done.sh heldout 1000-1002 381   # re-runs with --resume after preemption
+bash scripts/symskill_eval_until_done.sh train 1000-1002 144
 uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000 --scenarios
 uv run --with modal python -m modal run scripts/modal_symskill_isaac.py
+python3 scripts/symskill_eval_summary.py out/symskill_stats/eval_heldout.jsonl --isaac out/symskill_stats/isaac_eval.jsonl
 # tests
 PYTHONPATH=. uv run python -m pytest -q tests/symskill
 ```
