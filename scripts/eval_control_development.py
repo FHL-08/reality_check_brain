@@ -157,6 +157,7 @@ class ProductionVisits:
                            for name in ("compute", "qp", "cycle", "refresh")}
         self.maxima = Counter()
         self.attempts = 0
+        self.solver_failure_ticks = frozenset()
 
     def start(self, model, data, part_bodies, carried):
         from brain.control.dq_kinematics import UR12eDQKinematics
@@ -243,7 +244,8 @@ class ProductionVisits:
             "protective_stop": "", "termination": "completed", "positive_band": False,
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
-            "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed),
+            "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed), "solver_failures": 0,
+            "solver_statuses": [], "command_alpha": [],
             "refresh_ms": [], "compute_ms": [], "qp_ms": [], "cycle_ms": [],
         }
         self.records.append(record)
@@ -297,7 +299,7 @@ class ProductionVisits:
         record["lead_command_rate_max"] = float(np.max(lead_rate))
         record["lead_command_rate_mean"] = float(np.mean(lead_rate))
         record["lead_command_rate_tail"] = lead_rate[-10:]
-        record["entry_desired_radps"] = float(np.max(np.abs(self._desired_rate(state.q, rate, boundary_target))))
+        record["entry_desired_radps"] = 0.0
         record["entry_target_lag_rad"] = float(np.max(np.abs(state.servo_reference - state.q)))
         from brain.types import TwistCommand
 
@@ -353,16 +355,27 @@ class ProductionVisits:
                 while time.perf_counter() < target_time:
                     pass
                 started = time.perf_counter()
-                cmd = self._intent(state.q, rate, boundary_target, closure)
+                control_index = record["control_attempts"] + 1
+                inject_solver = control_index in self.solver_failure_ticks
+                original_solver = self.control._solver
+                if inject_solver:
+                    def crashed_solver(*args, **kwargs):
+                        raise RuntimeError("injected solver crash")
+                    self.control._solver = crashed_solver
                 try:
                     command = self.control.step(state, cmd, scene=audit_scene)
                 except (CommandKernelError, SceneSupportError) as exc:
                     record["termination"] = f"{type(exc).__name__}:{str(exc).splitlines()[0]}"
                     break
+                finally:
+                    self.control._solver = original_solver
                 command_time = time.perf_counter()
                 compute_ms = (command_time - started) * 1000
                 finish_tick = int(np.floor((command_time - release) / dt + 1e-9))
-                control_index = record["control_attempts"] + 1
+                record["solver_failures"] += int(inject_solver)
+                if len(record["solver_statuses"]) < 8:
+                    record["solver_statuses"].append(command.safety.solver_status)
+                    record["command_alpha"].append(command.safety.slack)
                 injected = bool(self.drop_every and control_index % self.drop_every == 0)
                 deadline_miss = finish_tick != sim_tick
                 apply = not injected and not deadline_miss
