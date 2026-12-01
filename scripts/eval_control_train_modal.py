@@ -106,7 +106,7 @@ def main(train: str, pilot_calibration: str, validation: str, output: str, epoch
     models = [("env", 96)] if environment_only else [("env", 96), ("sca", 80)]
     jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed, geometry, held_part)
             for kind, hidden in models]
-    for kind, model, report in fit.starmap(jobs):
+    for kind, model, report in fit.starmap(jobs, order_outputs=False):
         (root / f"{kind}.pt").write_bytes(model)
         (root / f"{kind}.json").write_text(json.dumps(report, indent=2) + "\n")
         print(kind, report)
