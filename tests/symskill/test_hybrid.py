@@ -14,6 +14,12 @@ from brain.symskill.hybrid import (
     fixture_sdf,
     swept_fixture_clearance,
     tool_clearance,
+    nut_seat_geometry_ok,
+    part_occupies_seat_geometry,
+    rz,
+    HybridExecutor,
+    HybridSymbolicExecutor,
+    MoveResult,
 )
 from brain.symskill.planner import ground, plan
 
@@ -107,3 +113,68 @@ def test_cad_fixture_sdf_has_real_hex_pocket_void():
     assert fixture_sdf(np.array([seat_xy[0], seat_xy[1], 0.110]), fixture, 0.0) > 0.0
     wall = np.array([seat_xy[0] + 0.040, seat_xy[1], 0.110])
     assert fixture_sdf(wall, fixture, 0.0) < 0.0
+
+
+def _local_seated_T(xy_offset=0.0, z_offset=0.0, yaw_offset=0.0, tilt_y=0.0):
+    T = np.eye(4)
+    Ry = np.array([[math.cos(tilt_y), 0.0, math.sin(tilt_y)], [0.0, 1.0, 0.0],
+                   [-math.sin(tilt_y), 0.0, math.cos(tilt_y)]])
+    T[:3, :3] = rz(math.pi / 2.0 + yaw_offset) @ Ry
+    T[:3, 3] = [0.07735 + xy_offset, -0.0050, 0.100 + 0.5 * 0.0310 + z_offset]
+    return T
+
+
+def test_inseat_uses_cad_engine_tolerances_not_loose_band():
+    assert nut_seat_geometry_ok("nut_m36", _local_seated_T(), "hex_m36")
+    # Lip cases: the old 9 mm xy / 22 mm height band accepted these; the engine does not.
+    assert not nut_seat_geometry_ok("nut_m36", _local_seated_T(xy_offset=0.009), "hex_m36")
+    assert not nut_seat_geometry_ok("nut_m36", _local_seated_T(z_offset=0.010), "hex_m36")
+
+
+def test_inseat_includes_tilt_and_hex_alignment():
+    assert not nut_seat_geometry_ok("nut_m36", _local_seated_T(tilt_y=math.radians(12.0)), "hex_m36")
+    # M36-in-60mm-pocket yaw tolerance is hex_fit_yaw 10.87 deg plus the engine's 1 deg slack.
+    assert not nut_seat_geometry_ok("nut_m36", _local_seated_T(yaw_offset=math.radians(15.0)), "hex_m36")
+    assert nut_seat_geometry_ok("nut_m36", _local_seated_T(yaw_offset=math.radians(8.0)), "hex_m36")
+
+
+def test_seat_occupancy_includes_wrong_size_or_decoy_parts():
+    # Occupancy is intentionally looser than success and independent of the intended part class:
+    # a wrong-size nut/decoy physically inside the pocket makes SeatEmpty false.
+    T = _local_seated_T(z_offset=-0.00475)  # M24 centre resting on the M36 pocket floor
+    assert part_occupies_seat_geometry("nut_m24", T, "hex_m36")
+    T36 = _local_seated_T()  # correctly seated M36 stands proud but still occupies the pocket
+    assert part_occupies_seat_geometry("nut_m36", T36, "hex_m36")
+    T_far = _local_seated_T(xy_offset=0.040)
+    assert not part_occupies_seat_geometry("nut_m36", T_far, "hex_m36")
+
+
+def test_ordered_action_gate_blocks_later_goal_until_prior_is_seated():
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_seats = {"big_nut": "hex_m36", "small_nut": "hex_m24"}
+    ex.ordered = True
+    ex._seat_state = lambda part, seat: False
+    class A:
+        args = {"?o": "small_nut"}
+    assert not ex.action_order_allowed(A())
+    ex._seat_state = lambda part, seat: part == "big_nut"
+    assert ex.action_order_allowed(A())
+
+
+def test_bolt_high_approach_failure_never_descends(monkeypatch):
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h.motion_observer = None
+    T = np.eye(4)
+    T[:3, 3] = [0.6, 0.0, 0.025]
+    h.scene_parts = lambda: {"short_bolt": ("bolt_m16x50", T, None)}
+    calls = []
+
+    def fake_move(p_world, *args, **kwargs):
+        calls.append(float(np.asarray(p_world)[2]))
+        return MoveResult(False, 0.231, 0.0, "timeout")
+
+    h.move_pinch_checked = fake_move
+    r = h.pick_flat_bolt_head("short_bolt")
+    assert r["ok"] is False
+    assert len(calls) == 1  # high waypoint failed: the low approach was never started

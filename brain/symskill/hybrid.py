@@ -34,6 +34,10 @@ PARTS = {
     "nut_m24": dict(kind="nut", across_flats=0.036, thickness=0.0215),
     "nut_m30": dict(kind="nut", across_flats=0.046, thickness=0.0256),
     "nut_m36": dict(kind="nut", across_flats=0.055, thickness=0.0310),
+    "washer_m12": dict(kind="washer", outer_diameter=0.024, thickness=0.0025),
+    "washer_m16": dict(kind="washer", outer_diameter=0.030, thickness=0.0030),
+    "washer_m20": dict(kind="washer", outer_diameter=0.037, thickness=0.0030),
+    "washer_m33": dict(kind="washer", outer_diameter=0.060, thickness=0.0050),
 }
 
 FIXTURE_BLOCK_MIN = np.array([-0.026, -0.115])
@@ -620,6 +624,62 @@ class HybridExecutor:
             return False
         return self.pick_flat_nut(part, preferred) and self.seat_nut_pocket(part, seat)
 
+
+# Engine/CAD success tolerances for hex pockets (rc_engine/tasks/tabletop.py): nut centre within
+# radial pocket clearance + 1 mm slack, face height within 2 mm, tilt within 10 deg, and flat yaw
+# within the geometric hex-fit angle + 1 deg. These are data of the seat test, not planner tuning.
+FACE_HEIGHT_TOL_M = 0.002
+NUT_CENTRE_SLACK_M = 0.001
+NUT_YAW_SLACK_RAD = math.radians(1.0)
+UPRIGHT_TILT_RAD = math.radians(10.0)
+GRASP_PRELOAD_M = 0.011
+GRASP_MEASUREMENT_SLACK_M = 0.002
+
+
+def hex_fit_yaw(part_across_flats: float, pocket_across_flats: float) -> float:
+    """Largest centred yaw error clearing a hex pocket, identical to the engine CAD formula."""
+    corner = part_across_flats / math.sqrt(3.0)
+    apothem = 0.5 * pocket_across_flats
+    return max(0.0, math.radians(30.0) - math.acos(min(1.0, apothem / corner)))
+
+
+def nut_seat_geometry_ok(part_class: str, T_world: np.ndarray, seat_id: str) -> bool:
+    """Exact geometric hex-pocket seat test using CAD dimensions and the engine's tolerances."""
+    part = PARTS[part_class]
+    seat = FIXTURE_SEATS_LOCAL[seat_id]
+    if part["kind"] != "nut" or seat["kind"] != "hex_pocket" or not fitting_seat(part_class, seat_id):
+        return False
+    pos = np.asarray(T_world, dtype=np.float64)[:3, 3]
+    R = np.asarray(T_world, dtype=np.float64)[:3, :3]
+    tilt = math.acos(min(1.0, max(-1.0, abs(float(R[2, 2])))))
+    if tilt > UPRIGHT_TILT_RAD:
+        return False
+    centre = np.asarray(seat["xy"], dtype=np.float64)
+    clearance = 0.5 * (float(seat["flats_m"]) - float(part["across_flats"]))
+    if float(np.linalg.norm(pos[:2] - centre)) > clearance + NUT_CENTRE_SLACK_M:
+        return False
+    z_rest = float(seat["floor_z"]) + 0.5 * float(part["thickness"])
+    if abs(float(pos[2]) - z_rest) > FACE_HEIGHT_TOL_M:
+        return False
+    yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    err = (yaw - (math.pi / 2.0)) % (math.pi / 3.0)  # pocket flat normal is fixture-local +y
+    err = min(err, math.pi / 3.0 - err)
+    return err <= hex_fit_yaw(float(part["across_flats"]), float(seat["flats_m"])) + NUT_YAW_SLACK_RAD
+
+
+def part_occupies_seat_geometry(part_class: str, T_world: np.ndarray, seat_id: str) -> bool:
+    """Engine's loose occupancy test for a hex pocket: any part in or stuck in the pocket."""
+    seat = FIXTURE_SEATS_LOCAL[seat_id]
+    pos = np.asarray(T_world, dtype=np.float64)[:3, 3]
+    part = PARTS[part_class]
+    half_thick = 0.5 * float(part.get("thickness", part.get("head_height", 0.003)))
+    # A nut stands proud of a shallow pocket: occupancy is vertical overlap with the pocket void,
+    # not whether the body origin is below the top face. Horizontal centre reuse is the engine test.
+    vertical_overlap = (float(pos[2]) - half_thick < float(seat["top_z"]) - 0.002
+                        and float(pos[2]) + half_thick > float(seat["floor_z"]))
+    return bool(np.linalg.norm(pos[:2] - np.asarray(seat["xy"], dtype=np.float64)) <= 0.5 * float(seat["flats_m"])
+                and vertical_overlap)
+
 # ---------------------------------------------------------------------------
 # Hand-owned symbolic interface over the existing FF/A* planner
 # ---------------------------------------------------------------------------
@@ -658,13 +718,25 @@ class HybridSymbolicExecutor:
     execute geometry-checked primitives, then perceive again. Continuous parameters remain in
     HybridExecutor; symbolic schemas remain owned and auditable."""
 
-    def __init__(self, sim, goals: dict[str, str], budget_s: float | None = None):
+    def __init__(self, sim, goals: dict[str, str], budget_s: float | None = None, ordered: bool = False):
         self.driver = HybridExecutor(sim, budget_s)
         self.sim = sim
         self.goal_seats = dict(goals)
+        self.ordered = bool(ordered)
         self.operators = make_operators()
         self.actions: list[dict] = []
         self.events: list[dict] = []
+
+    def _part_fixture_frame(self, T: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> np.ndarray:
+        """Part pose in fixture-local/tabletop coordinates, the frame of the CAD seat dimensions."""
+        p = self.driver._world_pos(T)
+        c, sn = math.cos(fyaw), math.sin(fyaw)
+        Rfix = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+        out = np.eye(4)
+        out[:3, :3] = Rfix.T @ T[:3, :3]
+        d = p - np.array([fixture_xy[0], fixture_xy[1], 0.0])
+        out[:3, 3] = Rfix.T @ d
+        return out
 
     def _seat_state(self, part: str, seat: str) -> bool:
         poses = self.driver.scene_parts()
@@ -674,9 +746,38 @@ class HybridSymbolicExecutor:
         if not fitting_seat(mid, seat):
             return False
         fx, fyaw = self.driver.fixture_state(poses)
-        sp = seat_world_pos(fx, fyaw, seat)
-        p = self.driver._world_pos(T)
-        return bool(np.linalg.norm(p[:2] - sp[:2]) < 0.009 and abs(p[2] - sp[2]) < 0.022)
+        return nut_seat_geometry_ok(mid, self._part_fixture_frame(T, fx, fyaw), seat)
+
+    def _holding_state(self, part: str) -> bool:
+        """Measured grasp belief: calibrated aperture at the part width plus contact or pad-relative pose."""
+        poses = self.driver.scene_parts()
+        if part not in poses:
+            return False
+        mid, T, _cov = poses[part]
+        width = float(PARTS[mid]["across_flats"])
+        gap = gap_for_g2f_cmd(float(self.sim.gripper()))
+        aperture_ok = width - GRASP_PRELOAD_M <= gap <= width + GRASP_MEASUREMENT_SLACK_M
+        if not aperture_ok:
+            return False
+        env = getattr(self.sim, "env", None)
+        if env is not None and hasattr(env, "_contact_parts"):
+            try:
+                if part in env._contact_parts():
+                    return True
+            except Exception:
+                pass
+        centre = self.driver._world_pos(T)
+        pinch = self.driver.pinch_pos_world()
+        xy_close = float(np.linalg.norm(centre[:2] - pinch[:2])) <= 0.006
+        z_close = abs(float(centre[2] - pinch[2])) <= 0.5 * float(PARTS[mid]["thickness"]) + 0.006
+        return bool(xy_close and z_close)
+
+    def _order_ready(self, part: str) -> bool:
+        if not self.ordered:
+            return True
+        order = list(self.goal_seats)
+        idx = order.index(part)
+        return all(self._seat_state(prior, self.goal_seats[prior]) for prior in order[:idx])
 
     def perceive(self) -> frozenset:
         poses = self.driver.scene_parts()
@@ -692,7 +793,7 @@ class HybridSymbolicExecutor:
             seat = self.goal_seats[p]
             atoms.add(("FitsSeat", (p, seat)))
             z = float(self.driver._world_pos(T)[2])
-            holding = z > 0.055 and not grip_open
+            holding = self._holding_state(p)
             if holding:
                 atoms.add(("Holding", (p, "flat_nut")))
             else:
@@ -703,13 +804,24 @@ class HybridSymbolicExecutor:
             if seated[p]:
                 atoms.add(("InSeat", (p, seat)))
         for seat in seats:
-            occupied = any(self._seat_state(p, seat) for p in parts)
+            fx, fyaw = self.driver.fixture_state(poses)
+            occupied = False
+            for pname, (pmid, pT, _pcov) in poses.items():
+                if pname == "fixture" or pmid not in PARTS:
+                    continue
+                if part_occupies_seat_geometry(pmid, self._part_fixture_frame(pT, fx, fyaw), seat):
+                    occupied = True
+                    break
             if not occupied:
                 atoms.add(("SeatEmpty", (seat,)))
         return frozenset(atoms)
 
     def goal_atoms(self) -> frozenset:
         return frozenset({("GripperOpen", ())} | {("InSeat", (p, s)) for p, s in self.goal_seats.items()})
+
+    def action_order_allowed(self, act) -> bool:
+        part = act.args.get("?o")
+        return part is None or self._order_ready(part)
 
     def execute_action(self, act) -> bool:
         args = act.args
@@ -743,6 +855,8 @@ class HybridSymbolicExecutor:
             for seat in set(self.goal_seats.values()):
                 objects[seat] = seat
             acts = [a for a in ground(self.operators, objects) if str(a) not in cannot_start]
+            if self.ordered:
+                acts = [a for a in acts if self.action_order_allowed(a)]
             p = plan(atoms, goal, acts)
             if not p:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
