@@ -293,11 +293,11 @@ class ProductionVisits:
                 lead_goal = state.q.copy()
                 sign = np.sign(state.q[0]) or 1.0
                 lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
-            lead_release = time.perf_counter()
+            # The lead-in generates a representative actuator trajectory. It is
+            # not deadline evidence: control latency is injected and measured in
+            # the powered hold below. Each command therefore advances exactly one
+            # actuator tick here.
             for lead_tick in range(lead_ticks):
-                target_time = lead_release + lead_tick * dt
-                while time.perf_counter() < target_time:
-                    pass
                 cmd = self._intent(state.q, rate, lead_goal, closure)
                 lead_failure_tick = lead_tick
                 lead_command = self.control.step(state, cmd, scene=audit_scene)
@@ -308,6 +308,8 @@ class ProductionVisits:
                 )
                 if self.driver.stop:
                     break
+            if self.driver.stop:
+                raise CommandKernelError(f"lead-in protective stop: {self.driver.stop.limit}")
         except (CommandKernelError, SceneSupportError) as exc:
             record["lead_failure_tick"] = lead_failure_tick
             reason = "lead-in " + str(exc).split("\n", 1)[0]

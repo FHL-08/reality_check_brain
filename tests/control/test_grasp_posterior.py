@@ -43,3 +43,15 @@ def test_audit_grasp_posterior_reports_matching_covariance_family():
     assert np.all(sigma[3:] <= np.deg2rad(3.0))
     noise = _noise(true, estimate)
     assert np.all(np.isfinite(noise))
+
+
+def test_posterior_tail_is_episode_wide_budget():
+    from brain.control.env_viability import (
+        POSTERIOR_COMPARISON_SLOTS,
+        POSTERIOR_EPISODE_TAIL,
+        POSTERIOR_TRANSITION_TAIL,
+    )
+
+    assert POSTERIOR_EPISODE_TAIL == 1e-4
+    assert POSTERIOR_COMPARISON_SLOTS == 9
+    assert POSTERIOR_TRANSITION_TAIL * POSTERIOR_COMPARISON_SLOTS == POSTERIOR_EPISODE_TAIL

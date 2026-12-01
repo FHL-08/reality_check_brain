@@ -14,7 +14,12 @@ from scipy.stats import beta
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from brain.control.env_viability import POSTERIOR_TRANSITION_TAIL, posterior_radius
+from brain.control.env_viability import (
+    POSTERIOR_COMPARISON_SLOTS,
+    POSTERIOR_EPISODE_TAIL,
+    POSTERIOR_TRANSITION_TAIL,
+    posterior_radius,
+)
 from brain.control.learned_envelope import load_envelope
 from scripts.eval_control_legacy import DEFAULT_ENV_ENVELOPE_PATH
 
@@ -71,6 +76,8 @@ def main() -> None:
         json.dumps(
             {
                 "posterior_k": posterior_radius(6),
+                "analytic_episode_upper": POSTERIOR_EPISODE_TAIL,
+                "comparison_slots": POSTERIOR_COMPARISON_SLOTS,
                 "analytic_per_comparison_upper": POSTERIOR_TRANSITION_TAIL,
                 "diagonal": measure(args.samples, args.seed, False),
                 "full_covariance": measure(args.samples, args.seed + 1, True),

@@ -107,9 +107,15 @@ def scene_contexts(
     return pairs, np.asarray(rows, dtype=float).reshape(-1, len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES) + 30)
 
 
-# Tail probability for one comparison of two Gaussian posterior draws.
-# Whitened sum and difference each use half of the union-bound budget.
-POSTERIOR_TRANSITION_TAIL = 1e-4
+# Episode-wide posterior support budget. One episode can contain a table
+# comparison, seven loose-object comparisons (fixture plus two copies of three
+# part families), and one rigid-grasp comparison. Each slot receives an equal
+# share, so independent posterior support failures union-bound an episode at
+# POSTERIOR_EPISODE_TAIL rather than accumulating one unallocated 1e-4 tail per
+# object.
+POSTERIOR_EPISODE_TAIL = 1e-4
+POSTERIOR_COMPARISON_SLOTS = 9
+POSTERIOR_TRANSITION_TAIL = POSTERIOR_EPISODE_TAIL / POSTERIOR_COMPARISON_SLOTS
 
 
 def posterior_radius(dimension: int) -> float:
