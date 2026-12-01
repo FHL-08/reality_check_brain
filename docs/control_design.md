@@ -796,3 +796,62 @@ The resumed full-scale calibration and holdout each target
 and 925177. The app jobs reuse complete, compatible shards.
 [Calibration labels](https://modal.com/apps/fhl-08/main/ap-GXMIKjCWk5sSABUawmA3Cn)
 [Holdout labels](https://modal.com/apps/fhl-08/main/ap-c6bTJtbbE92uT1QZQq1iVQ)
+
+### Reference width and paced loop
+
+Chart half-width is the number of reference ticks multiplied by the 2 ms
+period and the uniform joint rate that fits the cell's Cartesian speed
+limits. Changing this width changes the handoff reachable set and the
+plant and collision certificates with it. The width sweep used seeds 631
+and 937, 120 ticks, four reach targets per seed, and the same five rollout
+groups and 16-tick chart refresh as above.
+
+| Reference width, ticks | Reach median terminal error, mm | Rejected chart handoffs |
+|---|---:|---:|
+| 1 | 105.22 | 0 |
+| 2 | 103.10 | 0 |
+| 4 | 99.58 | 2 |
+| 8 | 95.57 | 42 |
+
+The two-tick width completed all 18 episodes in the offline dynamic audit.
+Over 2,160 live ticks and 216 independent hold replays, the largest flange
+speeds were 0.04162 and 0.04013 m/s respectively. Both J3 cases stayed within
+their limits. There were zero protective stops, QP residual violations,
+admission errors, tube misses, or false-viable labels at the live replay
+thresholds. This test leaves the one-tick default in place while evaluating
+the two-tick chart as a candidate. Four and eight ticks increased handoff
+rejections even though the active certificate admitted every live tick.
+[Two-tick replay](https://modal.com/apps/fhl-08/main/ap-ZbwdeFLTmsmt6mXll6ZjJu)
+
+Paced timing uses the same scenarios without independent hold replays.
+The estimator batches synthetic observations and telemetry batches contact
+inspection. Each plant step still runs the official SafetyBox. The fast QP
+reuses a Clarabel workspace when the chart proves all rows beyond the rate
+box redundant. A test checks the updated workspace on a changing objective
+and bounds against a fresh solve. QPs with additional hard rows retain every
+row. The scheduler keeps absolute 2 ms releases during both runs.
+
+| Release wait | QP p99, ms | Controller p99 / max, ms | Controller over 2 ms | Command deadline misses | Cycle completion misses |
+|---|---:|---:|---:|---:|---:|
+| Sleep | 0.327 | 1.129 / 1.540 | 0 / 2,160 | 164 / 2,160 | 279 / 2,160 |
+| Spin | 0.254 | 0.909 / 1.643 | 0 / 2,160 | 58 / 2,160 | 106 / 2,160 |
+
+Both runs had zero late refreshes and zero rejected handoffs. Spinning
+occupies the control CPU while waiting. It reduced median timer wake
+lateness from about 58 µs to 0.09 µs. Batched telemetry took about 0.04 ms
+at the median, compared with 0.32 ms before batching. In the spin run,
+per-group p99 was 0.32–0.61 ms for observation, 0.50–0.83 ms for plant step
+and read, and 0.074–0.106 ms for chart handoff. Plant and observation
+delays accumulate into late cycle starts even with a precise timer wake.
+The command deadline measures when the controller returns. Cycle completion
+also includes the current MuJoCo step, encoder read, and telemetry. These
+runs measure software on this host. The 2 ms end-to-end target remains open.
+
+```sh
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --servoj --plant-program --refresh-ticks 16 --reference-ticks 2 --pace-control --spin-release \
+  --groups reach,fixture,J3,stretched-coherent,moving-part --seeds 631,937 --profiles public --steps 120
+uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_modal \
+  --servoj --refresh-ticks 16 --reference-ticks 2 --steps 120 --audit-stride 10 \
+  --output /tmp/servoj-width-2-replay.json --record-run servoj-2ms-closed-loop-width-2-v1
+```

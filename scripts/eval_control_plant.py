@@ -182,7 +182,7 @@ def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, 
 class CachedPlantRateExperiment(PlantRateExperiment):
     """Measure the fast QP with an explicitly refreshed plant chart."""
 
-    def __init__(self, kinematics, *, servoj, refresh_ticks: int) -> None:
+    def __init__(self, kinematics, *, servoj, refresh_ticks: int, reference_ticks: int = 1) -> None:
         self._worker = ProcessPoolExecutor(
             max_workers=1, mp_context=get_context("spawn"),
             initializer=_init_refresh_model, initargs=(kinematics, servoj),
@@ -191,8 +191,15 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         super().__init__(kinematics, servoj=servoj)
         self.refresh_ticks = refresh_ticks
         self.uniform_rate = float(np.min(self.speed_bounds / np.abs(self.speed_rows).sum(axis=1)))
-        self.reference_width = self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate)
+        self.reference_width = reference_ticks * self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate)
         self.settings.tol_feas = np.finfo(float).eps ** (2 / 3)
+        self.settings.presolve_enable = False
+        self.settings.input_sparse_dropzeros = False
+        self._scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
+        self._ridge = np.diag((self.limits.dt * self.rate_cap.sum() / self.rate_cap) ** 2)
+        columns, rows = np.tril_indices(6)
+        self._box_hessian_entries = (rows, columns)  # Upper triangle in CSC order.
+        self._box_solver = None
 
     def reset(self, q_reference=None) -> None:
         if self._pending is not None:
@@ -258,6 +265,25 @@ class CachedPlantRateExperiment(PlantRateExperiment):
             if self._pending is not None and self._tick < self._refresh_deadline else ()
         )
 
+    def _solver(self, hessian, linear, a, b):
+        if a.shape == (12, 6):
+            # When all certificate rows are proven redundant, matrices() returns the fixed ±I rate box.
+            values = hessian[self._box_hessian_entries]
+            if self._box_solver is None:
+                p = sparse.csc_matrix((values, self._box_hessian_entries), shape=(6, 6))
+                self._box_solver = clarabel.DefaultSolver(
+                    p, linear, sparse.csc_matrix(a), b, [clarabel.NonnegativeConeT(12)], self.settings,
+                )
+            else:
+                self._box_solver.update(P=values, q=linear, b=b)
+            return self._box_solver
+        variables = a.shape[1]
+        p = np.pad(np.triu(hessian), ((0, variables - 6), (0, variables - 6)))
+        return clarabel.DefaultSolver(
+            sparse.csc_matrix(p), np.pad(linear, (0, variables - 6)), sparse.csc_matrix(a), b,
+            [clarabel.NonnegativeConeT(len(b))], self.settings,
+        )
+
     def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset()):
         chart = self.chart
         if chart is None or allowed_contact_pairs != self._exemptions:
@@ -267,7 +293,9 @@ class CachedPlantRateExperiment(PlantRateExperiment):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
         dt = self.limits.dt
         reference = chart.applied_reference.copy()
+        handoff_start = time.perf_counter()
         boxes = self._poll_refresh(state, allowed_contact_pairs, reference, context, scene_radius)
+        self.handoff_ms = (time.perf_counter() - handoff_start) * 1000
         chart = self.chart
         servo = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         if chart.elapsed >= chart.horizon:
@@ -277,16 +305,11 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         if witness_excess > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ chart lost its held-reference continuation, residual={witness_excess:g}")
         jacobian = self.kin.jacobian(state.q)
-        scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
-        normalized = jacobian / scale[:, None]
-        ridge = (dt * self.rate_cap.sum() / self.rate_cap) ** 2
+        normalized = jacobian / self._scale[:, None]
         variables = a.shape[1]
-        p = np.pad(np.triu(normalized.T @ normalized + np.diag(ridge)), ((0, variables - 6), (0, variables - 6)))
         twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
-        linear = np.r_[-normalized.T @ (twist / scale), np.zeros(variables - 6)]
-        solver = clarabel.DefaultSolver(
-            sparse.csc_matrix(p), linear, sparse.csc_matrix(a), b, [clarabel.NonnegativeConeT(len(b))], self.settings
-        )
+        linear = -normalized.T @ (twist / self._scale)
+        solver = self._solver(normalized.T @ normalized + self._ridge, linear, a, b)
         started = time.perf_counter()
         result = solver.solve()
         solve_ms = (time.perf_counter() - started) * 1000

@@ -77,6 +77,7 @@ class MujocoURDriver:
         self.reference = data.qpos[self.qadr].copy()
         self.speed_reference: np.ndarray | None = None
         self.stop: ProtectiveStop | None = None
+        self.box_checks = 0
 
     def close(self) -> None:
         """Restore the cell's original motor settings before its scenario reset."""
@@ -143,6 +144,7 @@ class MujocoURDriver:
         mujoco.mj_comPos(m, d)
         mujoco.mj_comVel(m, d)
         if self.stop is None:
+            self.box_checks += 1
             violation = self.box.check(d) or over_limit(dict(zip(SAFETY_LIMITS, safety, strict=True)))
             speed = np.abs(d.qvel[self.dofs])
             exceeded = np.flatnonzero(speed > UR12E_Q_DOT_MAX)

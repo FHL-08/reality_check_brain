@@ -74,6 +74,10 @@ class SceneObservation:
     def __init__(self, rng, env):
         self.names = [("fixture", "fixture"), *[(x.name, x.part.shape) for x in env.task.parts]]
         self.names.extend((name, env._parts[name].part.shape) for name in env.active_clutter)
+        self.part_bodies = [env.part_body[name] for name, _ in self.names[1:]]
+        fixture = env.fixture_pose
+        self.fixture_position = np.array([[fixture.x, fixture.y, 0.0]])
+        self.fixture_rotation = Rotation.from_quat(np.roll(fixture.quat(), -1)).as_quat()[None]
         self.sigma = rng.uniform(0.002, 0.006, len(self.names))
         self.angle_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3), len(self.names))
         self.covariance = tuple(
@@ -101,29 +105,25 @@ class SceneObservation:
         self.translation_drift[name] = float(velocity_support**2 / (2 * deceleration))
 
     def estimate(self, env):
-        fixture = env.fixture_pose
-        poses = [
-            (
-                np.array([fixture.x, fixture.y, 0.0]),
-                Rotation.from_quat(np.roll(fixture.quat(), -1)).as_matrix(),
-            )
-        ]
-        poses.extend(env.part_pose(name) for name, _ in self.names[1:])
-        poses_count = len(poses)
+        positions = np.concatenate((self.fixture_position, env.data.xpos[self.part_bodies]))
+        part_rotations = Rotation.from_matrix(env.data.xmat[self.part_bodies].reshape(-1, 3, 3)).as_quat()
+        truth = Rotation.from_quat(np.concatenate((self.fixture_rotation, part_rotations)))
+        poses_count = len(self.names)
         bias = self.rng.normal(size=(poses_count, 3)) * self.sigma[:, None]
         rotation_bias = Rotation.from_rotvec(
             self.rng.normal(size=(poses_count, 3)) * self.angle_sigma[:, None]
         )
-        rotations = (rotation_bias * Rotation.from_matrix(np.stack([rotation for _, rotation in poses]))).as_quat()
-        objects = []
-        for i, ((name, shape), (pos, _)) in enumerate(zip(self.names, poses, strict=True)):
-            objects.append(
-                SceneObject(
-                    name, shape, PoseSE3(pos + bias[i], rotations[i]), self.covariance[i],
-                    translation_drift_m=self.translation_drift.get(name, 0.0),
-                )
+        rotations = (rotation_bias * truth).as_quat()
+        objects = tuple(
+            SceneObject(
+                name, shape, PoseSE3(pos, quat), cov,
+                translation_drift_m=self.translation_drift.get(name, 0.0),
             )
-        return ViabilityScene(tuple(objects), self.table)
+            for (name, shape), pos, quat, cov in zip(
+                self.names, positions + bias, rotations, self.covariance, strict=True,
+            )
+        )
+        return ViabilityScene(objects, self.table)
 
 
 def main():
@@ -144,6 +144,8 @@ def main():
     ap.add_argument("--audit-plant", action="store_true", help="Compare the rigid-tool prediction with hold replays")
     ap.add_argument("--audit-stride", type=int, default=1, help="Sample a hold replay every N control ticks")
     ap.add_argument("--pace-control", action="store_true", help="Release servoJ control ticks on a 2 ms wall clock")
+    ap.add_argument("--spin-release", action="store_true", help="Reserve a CPU for precise paced releases")
+    ap.add_argument("--reference-ticks", type=int, default=1, help="Uniform-rate ticks of reference displacement per chart")
     ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
     ap.add_argument("--servoj", action="store_true", help="Exercise the plant program with the 2 ms servoJ model")
     ap.add_argument("--refresh-ticks", type=int, help="Use a cached servoJ plant chart for this many ticks")
@@ -161,6 +163,10 @@ def main():
     audit_braking = args.audit_braking or args.audit_plant or args.brake_records is not None
     if args.pace_control and (args.refresh_ticks is None or audit_braking):
         ap.error("--pace-control requires cached servoJ and a separate run from the offline brake audit")
+    if args.spin_release and not args.pace_control:
+        ap.error("--spin-release requires --pace-control")
+    if args.reference_ticks < 1 or (args.reference_ticks != 1 and args.refresh_ticks is None):
+        ap.error("--reference-ticks requires a positive displacement budget and cached servoJ")
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
         ap.error("moving-part kick must be positive and finite")
     if not 0 <= args.gripper_closure <= 1:
@@ -192,18 +198,19 @@ def main():
     class MeasuredCell(TabletopEnv):
         def _check_box(self, data):
             super()._check_box(data)
+            self.record_box_sample(data)
+
+        def record_box_sample(self, data):
             self.box_samples += 1
             self.flange_speed = max(self.flange_speed, self._box.speed(data))
-            torque_min, torque_max = self.model.actuator_forcerange[:6].T
             torque = data.qfrc_actuator[:6]
-            ratio = np.maximum(torque / torque_max, torque / torque_min).max()
+            ratio = np.maximum(torque * self.inv_torque_max, torque * self.inv_torque_min).max()
             self.torque_peak_ratio = max(self.torque_peak_ratio, float(ratio))
             self.torque_saturations += int(ratio >= 1 - np.finfo(float).eps)
-            for contact in data.contact:
-                if contact.dist >= 0:
-                    continue
-                a, b = contact.geom
-                arm_a, arm_b = self._robot_geom[[a, b]]
+            geoms = data.contact.geom[:data.ncon]
+            robots = self._robot_geom[geoms]
+            relevant = (data.contact.dist[:data.ncon] < 0) & robots.any(axis=1)
+            for (a, b), (arm_a, arm_b) in zip(geoms[relevant], robots[relevant], strict=True):
                 if arm_a and arm_b:
                     if self.tool_geom[a] and self.tool_geom[b]:
                         self.contacts.add("tool_internal")
@@ -211,9 +218,9 @@ def main():
                         self.contacts.add("self")
                 elif arm_a != arm_b:
                     other = b if arm_a else a
-                    if other == self.model.geom("table").id:
+                    if other == self.table_geom_id:
                         self.contacts.add("table")
-                    elif self.model.geom_bodyid[other] == self.model.body("fixture").id:
+                    elif self.model.geom_bodyid[other] == self.fixture_body_id:
                         self.contacts.add("fixture")
                     else:
                         self.contacts.add("part")
@@ -240,7 +247,9 @@ def main():
 
             servoj = ServoJ.cell_model() if args.servoj else None
             controller = (
-                CachedPlantRateExperiment(kin, servoj=servoj, refresh_ticks=args.refresh_ticks)
+                CachedPlantRateExperiment(
+                    kin, servoj=servoj, refresh_ticks=args.refresh_ticks, reference_ticks=args.reference_ticks,
+                )
                 if args.refresh_ticks is not None else PlantRateExperiment(kin, servoj=servoj)
             )
             limits = controller.limits
@@ -255,6 +264,9 @@ def main():
         report["control_period_s"] = limits.dt
         report["servo"] = "servoj-2ms" if args.servoj else "a4979fc"
         report["refresh_ticks"] = args.refresh_ticks
+        report["reference_ticks"] = args.reference_ticks
+        if args.pace_control:
+            report["release_wait"] = "spin" if args.spin_release else "sleep"
         metrics = {}
         records = []
         for profile in profiles:
@@ -304,6 +316,10 @@ def main():
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
 
                     solver_ms, wall_ms, refresh_ms, response_ms = [], [], [], []
+                    timing = {name: [] for name in (
+                        "observation", "wake_lateness", "arrival_lateness", "handoff", "plant_and_read", "metrics",
+                        "cycle_completion",
+                    )}
                     filter_error = servo_position_error = servo_velocity_error = 0.0
                     counts = Counter()
                     audits = Counter()
@@ -316,11 +332,15 @@ def main():
                     env.torque_peak_ratio = 0.0
                     env.torque_saturations = 0
                     env.box_samples = 0
+                    env.inv_torque_min, env.inv_torque_max = 1 / env.model.actuator_forcerange[:6].T
+                    env.table_geom_id = env.model.geom("table").id
+                    env.fixture_body_id = env.model.body("fixture").id
                     stop = admission = None
                     startup_ms = None
                     first_release = None
                     plant_state = None if driver is None else driver.read()
                     for step in range(args.steps):
+                        observation_start = time.perf_counter()
                         state = plant_state if driver is not None else RobotState(
                             obs.joint_pos,
                             obs.joint_vel,
@@ -338,6 +358,7 @@ def main():
                             group,
                         )
                         scene = estimator.estimate(env)
+                        observation_end = time.perf_counter()
                         try:
                             if args.refresh_ticks is not None and step == 0:
                                 startup_start = time.perf_counter()
@@ -347,9 +368,13 @@ def main():
                                 if first_release is None:
                                     first_release = time.perf_counter()
                                 release = first_release + step * limits.dt
-                                pause = release - time.perf_counter()
-                                if pause > 0:
-                                    time.sleep(pause)
+                                if args.spin_release:
+                                    while time.perf_counter() < release:
+                                        pass
+                                else:
+                                    pause = release - time.perf_counter()
+                                    if pause > 0:
+                                        time.sleep(pause)
                             start = time.perf_counter()
                             cmd = controller.step(state, twist, scene=scene)
                         except (CommandKernelError, SceneSupportError) as exc:
@@ -359,6 +384,10 @@ def main():
                         wall_ms.append((finished - start) * 1000)
                         if args.pace_control:
                             response_ms.append((finished - release) * 1000)
+                            timing["observation"].append((observation_end - observation_start) * 1000)
+                            timing["arrival_lateness"].append(max(0, observation_end - release) * 1000 if step else 0.0)
+                            timing["wake_lateness"].append(max(0, start - max(release, observation_end)) * 1000)
+                            timing["handoff"].append(controller.handoff_ms)
                         if audit is not None and step % args.audit_stride == 0:
                             previous_rate = (
                                 np.zeros(6) if args.plant_program else cmd.q_dot_cmd - limits.dt * cmd.q_ddot_cmd
@@ -403,7 +432,8 @@ def main():
                                     audits["rigid_tube_recognized_J3"] += int(predicted_j3 > controller.q_max[2])
                         solver_ms.append(cmd.safety.qp_ms)
                         env.contacts = set()
-                        sample_count = env.box_samples
+                        sample_count = env.box_samples if driver is None else driver.box_checks
+                        plant_start = time.perf_counter()
                         if driver is None:
                             outcome = env.step(JointDelta(tuple(limits.dt * cmd.q_dot_cmd), 1 - cmd.gripper_norm))
                             obs = outcome.obs
@@ -413,14 +443,15 @@ def main():
                             measured_q = obs.joint_pos
                         else:
                             plant_state = driver.servoj(cmd.q_cmd, gripper_closure=cmd.gripper_norm)
+                            plant_end = time.perf_counter()
                             measured_q = plant_state.q
                             env.target = env.q_cmd = driver.reference.copy() if driver.stop is None else cmd.q_cmd.copy()
-                            env._check_box(env.data)
+                            env.record_box_sample(env.data)
                             stop = None if driver.stop is None else {
                                 "limit": driver.stop.limit, "value": driver.stop.value, "time_s": driver.stop.time_s,
                             }
                             expected_samples = 1
-                        samples = env.box_samples - sample_count
+                        samples = (env.box_samples if driver is None else driver.box_checks) - sample_count
                         if samples < expected_samples:
                             raise RuntimeError(
                                 f"SafetyBox called {samples} times in a {expected_samples}-substep tick"
@@ -456,6 +487,11 @@ def main():
                         counts["qp_residual"] += int(
                             cmd.max_constraint_residual > np.sqrt(np.finfo(float).eps)
                         )
+                        if args.pace_control:
+                            cycle_end = time.perf_counter()
+                            timing["plant_and_read"].append((plant_end - plant_start) * 1000)
+                            timing["metrics"].append((cycle_end - plant_end) * 1000)
+                            timing["cycle_completion"].append((cycle_end - release) * 1000)
                         if stop:
                             break
 
@@ -504,6 +540,9 @@ def main():
                     agg["wall"].extend(wall_ms)
                     agg["refresh"].extend(refresh_ms)
                     agg["response"].extend(response_ms)
+                    if args.pace_control:
+                        for phase, values in timing.items():
+                            agg.setdefault(phase, []).extend(values)
 
         report["rollouts"] = {}
         if selected is not None and selected - metrics.keys():
@@ -568,6 +607,14 @@ def main():
                 "paced_response_ms_p50_p95_p99_max": percentiles(data["response"]) if data["response"] else None,
                 "paced_deadline_misses": sum(ms > limits.dt * 1000 for ms in data["response"])
                 if data["response"] else None,
+                "paced_cycle_deadline_misses": sum(ms > limits.dt * 1000 for ms in data["cycle_completion"])
+                if data.get("cycle_completion") else None,
+                "paced_phase_ms_p50_p95_p99_max": {
+                    phase: percentiles(data[phase]) for phase in (
+                        "observation", "wake_lateness", "arrival_lateness", "handoff", "plant_and_read", "metrics",
+                        "cycle_completion",
+                    ) if phase in data and data[phase]
+                },
             }
         for label, key in (("qp", "qp_ms_p50_p95_p99_max"), ("wall", "controller_ms_p50_p95_p99_max")):
             values = [ms for data in metrics.values() for ms in data[label]]

@@ -10,6 +10,7 @@ from brain.control.plant_prediction import PlantPredictor
 from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_chart import ServoChartRows, ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
+from scripts.eval_control_plant import CachedPlantRateExperiment
 
 
 def test_servoj_speedj_and_latched_cell_stop():
@@ -49,6 +50,28 @@ def test_servoj_speedj_and_latched_cell_stop():
     np.testing.assert_array_equal(driver.reference, held)
     assert driver.stop == stop
     assert np.all(np.abs(actual.tau) <= UR12E_TAU_MAX)
+
+
+def test_cached_rate_box_updates_all_qp_coefficients():
+    experiment = CachedPlantRateExperiment(None, servoj=ServoJ.cell_model(), refresh_ticks=8)
+    a = np.vstack((np.eye(6), -np.eye(6)))
+    try:
+        original = experiment._solver(np.eye(6), np.ones(6), a, np.ones(12))
+        original.solve()
+        rng = np.random.default_rng(32)
+        jacobian = rng.normal(size=(6, 6))
+        hessian = jacobian.T @ jacobian + np.eye(6)
+        linear = rng.normal(size=6)
+        bounds = rng.uniform(0.1, 0.4, size=12)
+        reused = experiment._solver(hessian, linear, a, bounds)
+        assert reused is original
+        result = reused.solve()
+        fresh = experiment._solver(hessian, linear, np.vstack((a, np.zeros(6))), np.r_[bounds, 1.0]).solve()
+        assert result.status == fresh.status
+        np.testing.assert_allclose(result.x, fresh.x, atol=2e-8)
+        assert np.all(a @ result.x <= bounds + 2e-8)
+    finally:
+        experiment.close()
 
 
 def test_servoj_plant_prediction_has_direct_target_and_covers_hold_tail():
