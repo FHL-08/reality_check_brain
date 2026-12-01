@@ -1131,10 +1131,19 @@ The host uses its normal Linux scheduler and has a zero real-time
 priority budget for this account.
 
 A separate local regression replay of the final cache covered 2,160
-live ticks and 72 holds. It recorded zero tool or environment
+live ticks and 72 holds. It recorded zero self-collision or environment
 false-viable hold labels, protective stops, admission failures and
 position or velocity tube misses. Its maximum flange speeds were
 0.03888 m/s live and 0.03590 m/s on hold.
+
+The Modal regression covered 2,160 live ticks and 216 independent
+holds with the same zero counts. Live and hold flange peaks were
+0.04100 and 0.04016 m/s. In a separate paced run, the two-vCPU Modal
+containers missed 2,220 command deadlines and 3,519 cycle deadlines
+in 10,080 ticks, with a 63.648 ms maximum cycle. That run completed
+without admission failures, rejected handoffs or protective stops.
+[Modal hold regression](https://modal.com/apps/fhl-08/main/ap-nvAqCfHeIyOJSR3KOAqKia)
+[Modal paced run](https://modal.com/apps/fhl-08/main/ap-YONC7UCUXS888sOaeVQqmD)
 
 ```sh
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
