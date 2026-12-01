@@ -71,9 +71,11 @@ def test_hand_schema_planner_sequences_topple_pick_seat():
     acts = ground(ops, objects)
     atoms = frozenset({
         ("GripperOpen", ()), ("AtTable", ("big_nut",)), ("AtTable", ("small_nut",)),
+        ("GraspableFlat", ("big_nut",)), ("GraspableFlat", ("small_nut",)),
         ("Posture", ("big_nut", "flat")), ("Posture", ("small_nut", "on_edge")),
         ("FitsSeat", ("big_nut", "hex_m36")), ("FitsSeat", ("small_nut", "hex_m24")),
         ("SeatEmpty", ("hex_m36",)), ("SeatEmpty", ("hex_m24",)),
+        ("SeatAvailableFor", ("big_nut", "hex_m36")), ("SeatAvailableFor", ("small_nut", "hex_m24")),
     })
     goal = frozenset({("GripperOpen", ()), ("InSeat", ("big_nut", "hex_m36")), ("InSeat", ("small_nut", "hex_m24"))})
     p = plan(atoms, goal, acts)
@@ -148,7 +150,7 @@ def test_seat_occupancy_includes_wrong_size_or_decoy_parts():
     assert part_occupies_seat_geometry("nut_m24", T, "hex_m36")
     T36 = _local_seated_T()  # correctly seated M36 stands proud but still occupies the pocket
     assert part_occupies_seat_geometry("nut_m36", T36, "hex_m36")
-    T_far = _local_seated_T(xy_offset=0.070)
+    T_far = _local_seated_T(xy_offset=0.100)
     assert not part_occupies_seat_geometry("nut_m36", T_far, "hex_m36")
 
 
@@ -276,7 +278,7 @@ def test_tray_wall_is_fixture_collision_geometry():
     assert clearance < 0.0
 
 
-def test_holding_requires_observable_stall_not_private_contact():
+def test_holding_requires_verified_attachment_not_private_contact():
     from types import SimpleNamespace
 
     ex = object.__new__(HybridSymbolicExecutor)
@@ -285,7 +287,8 @@ def test_holding_requires_observable_stall_not_private_contact():
     ex.driver = SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", T, None)},
                                 _world_pos=lambda x: x[:3, 3],
                                 pinch_pos_world=lambda: np.array([0.6, 0.0, 0.035]),
-                                current_tool_rotation=lambda: np.eye(3))
+                                current_tool_rotation=lambda: np.eye(3),
+                                validate_grasp_attachment=lambda _part: False)
     from brain.symskill.hybrid import g2f_cmd_for_gap
     close = g2f_cmd_for_gap(0.048)
     ex.sim = SimpleNamespace(gripper=lambda: close, g_cmd=close,
@@ -303,8 +306,10 @@ def test_ordered_planner_large_nut_first_and_order_fact_required():
     atoms = frozenset({
         ("GripperOpen", ()),
         ("AtTable", ("large_nut",)), ("AtTable", ("small_nut",)),
+        ("GraspableFlat", ("large_nut",)), ("GraspableFlat", ("small_nut",)),
         ("Posture", ("large_nut", "on_edge")), ("Posture", ("small_nut", "flat")),
         ("SeatEmpty", ("hex_m36",)), ("SeatEmpty", ("hex_m24",)),
+        ("SeatAvailableFor", ("large_nut", "hex_m36")), ("SeatAvailableFor", ("small_nut", "hex_m24")),
         ("FitsSeat", ("large_nut", "hex_m36")), ("FitsSeat", ("small_nut", "hex_m24")),
         ("OrderReady", ("large_nut",)),
     })
@@ -352,7 +357,10 @@ def test_evaluator_restores_safety_env_even_when_close_fails(monkeypatch):
 def test_bolt_pick_not_successful_when_lift_fails():
     h = object.__new__(HybridExecutor)
     h.flat_bolt_head_target = lambda _part: (np.array([0.5, 0.0, 0.03]), 0.0, 0.024)
-    h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None)}
+    Tb = np.eye(4)
+    Tb[:3, 3] = [0.5, 0.0, 0.03]
+    h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None), "bolt": ("bolt_m16x50", Tb, None)}
+    h._world_pos = lambda T: T[:3, 3]
     h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
     h.rotation_error_to = lambda *_args: 0.0
     h.motion_observer = None
@@ -415,7 +423,249 @@ def test_motion_fails_on_measured_progress_stall_not_clock_deadline():
 
 def test_convex_polygon_overlap_catches_crossing_without_vertex_inside():
     pocket = np.array([[1.0, 0.0], [0.5, 0.866], [-0.5, 0.866], [-1.0, 0.0], [-0.5, -0.866], [0.5, -0.866]])
-    thin_crosser = np.array([[-2.0, -0.05], [2.0, -0.05], [2.0, 0.05], [-2.0, 0.05]])
+    thin_crosser = np.array([[-2.0, 0.25], [2.0, 0.25], [2.0, 0.35], [-2.0, 0.35]])
     assert convex_polygons_overlap(thin_crosser, pocket)
     disjoint = thin_crosser + np.array([0.0, 2.0])
     assert not convex_polygons_overlap(disjoint, pocket)
+
+
+def test_rotation_sweep_samples_exactly_180_degree_turn():
+    p = np.array([0.172, 0.0, 0.05])
+    R0 = R_down_with_yaw(0.0)
+    R180 = np.diag([-1.0, 1.0, -1.0])
+    clearance, _witness = swept_fixture_clearance(
+        p, R0, p, R180, np.zeros(2), 0.0, 0.08)
+    assert clearance < 0.0
+
+
+
+def test_carried_hull_catches_tray_wall_between_vertices():
+    # Reviewer counterexample: the tray wall crosses the carried hull interior at
+    # (-.123,.025,.020), between hull vertices. Vertex-only clearance reported positive.
+    part_pos = np.array([-0.130, 0.0, 0.030])
+    tool_pos = np.array([-0.123, 0.0, 0.4])
+    R = np.eye(3)
+    clearance, _witness = swept_fixture_clearance(
+        tool_pos, R, tool_pos, R, np.zeros(2), 0.0, 0.05,
+        part_class="nut_m36", part_rel=(R, part_pos - tool_pos))
+    assert clearance < 0.0
+
+
+def test_seat_occupancy_uses_chamfered_pocket_volume():
+    T = np.eye(4)
+    T[:3, :3] = rz(math.pi / 2) @ np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T[:3, 3] = [0.07735, -0.005, 0.1415]
+    world = part_occupies_seat_geometry("nut_m36", T, "hex_m36")
+    assert world  # edge-on hull bottom is 1 mm into the mouth chamfer, not merely inside the xy hex
+
+
+def test_lip_resting_state_is_expressible_and_replannable():
+    ops = make_operators()
+    objects = {"large_nut": "nut_m36", "hex_m36": "hex_m36"}
+    acts = ground(ops, objects)
+    atoms = frozenset({
+        ("GripperOpen", ()), ("Posture", ("large_nut", "flat")),
+        ("GraspableFlat", ("large_nut",)), ("OnSeatMouth", ("large_nut", "hex_m36")),
+        ("FitsSeat", ("large_nut", "hex_m36")), ("SeatAvailableFor", ("large_nut", "hex_m36")),
+    })
+    goal = frozenset({("GripperOpen", ()), ("InSeat", ("large_nut", "hex_m36"))})
+    p = plan(atoms, goal, acts)
+    assert [str(a) for a in p] == [
+        "pick_flat_nut(?o=large_nut)",
+        "seat_nut_pocket(?o=large_nut, ?s=hex_m36)",
+    ]
+
+
+def test_seated_supported_nut_under_closed_jaws_is_not_holding():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    T = np.eye(4)
+    T[:3, :3] = rz(math.pi / 2)
+    T[:3, 3] = [0.07735, -0.005, 0.1155]
+    pinch = np.array([0.07735, -0.005, 0.1365])
+    ex.driver = SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", T, None)},
+                                _world_pos=lambda x: x[:3, 3],
+                                pinch_pos_world=lambda: pinch,
+                                current_tool_rotation=lambda: np.eye(3),
+                                validate_grasp_attachment=lambda _part: False)
+    closed = 0.0
+    ex.sim = SimpleNamespace(gripper=lambda: closed, g_cmd=closed)
+    assert not ex._holding_state("nut")
+
+
+def test_post_release_seat_verification_rejects_lip_rest():
+    from types import SimpleNamespace
+
+    for z_offset, expected in ((0.0, True), (0.00936, False)):
+        h = object.__new__(HybridExecutor)
+        T = _local_seated_T(z_offset=z_offset)
+        T[2, 3] -= 0.187  # scene poses are robot-base relative; _world_pos adds BASE_Z
+        Tf = np.eye(4)
+        h.scene_parts = lambda T=T, Tf=Tf: {"nut": ("nut_m36", T, None), "fixture": ("fixture", Tf, None)}
+        h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
+        h._world_pos = lambda x: x[:3, 3] + np.array([0.0, 0.0, 0.187])
+        h.grasp_yaw = math.pi / 2
+        h.events = []
+        h.sim = SimpleNamespace(gripper=lambda: 0.5, done=lambda: False)
+        h.hold_gripper = lambda *_args: None
+        h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
+        h.current_tool_rotation = lambda: R_down_with_yaw(math.pi / 2)
+        assert h.seat_nut_pocket("nut", "hex_m36") is expected
+
+
+def test_polygon_edge_crossing_test_is_mutation_sensitive(monkeypatch):
+    pocket = np.array([[1.0, 0.0], [0.5, 0.866], [-0.5, 0.866], [-1.0, 0.0], [-0.5, -0.866], [0.5, -0.866]])
+    crosser = np.array([[-2.0, 0.25], [2.0, 0.25], [2.0, 0.35], [-2.0, 0.35]])
+    assert convex_polygons_overlap(crosser, pocket)
+    import brain.symskill.hybrid as hybrid
+    monkeypatch.setattr(hybrid, "_segments_intersect", lambda *args: False)
+    assert not convex_polygons_overlap(crosser, pocket)
+
+
+def test_progress_stall_trips_with_30ms_ticks():
+    class Sim:
+        PERIOD = 0.03
+
+        def __init__(self):
+            self.t = 0.0
+
+        def q(self):
+            return np.zeros(6)
+
+        def target(self):
+            return np.zeros(6)
+
+        def time(self):
+            return self.t
+
+        def done(self):
+            return False
+
+        def gripper(self):
+            return 1.0
+
+        def _admissible_step(self, dq):
+            return dq
+
+        def _send(self, _delta, _g):
+            self.t += self.PERIOD
+
+    h = object.__new__(HybridExecutor)
+    h.sim = Sim()
+    h.budget_s = 10.0
+    h.t0 = 0.0
+    h.events = []
+    h.motion_observer = None
+    out = h.move_pinch(np.array([0.5, 0.0, 0.2]), R_down_with_yaw(0.0), 1.0)
+    assert not out.ok
+    assert out.reason == "progress stall"
+    assert h.sim.time() < 0.5
+
+
+def test_candidate_collision_is_rejected_before_send(monkeypatch):
+    class Sim:
+        PERIOD = 0.05
+
+        def __init__(self):
+            self.t = 0.0
+            self.sends = 0
+
+        def q(self):
+            return np.zeros(6)
+
+        def target(self):
+            return np.zeros(6)
+
+        def time(self):
+            return self.t
+
+        def done(self):
+            return False
+
+        def gripper(self):
+            return 1.0
+
+        def _admissible_step(self, dq):
+            return dq
+
+        def _send(self, _delta, _g):
+            self.sends += 1
+            self.t += self.PERIOD
+
+    h = object.__new__(HybridExecutor)
+    h.sim = Sim()
+    h.budget_s = 10.0
+    h.t0 = 0.0
+    h.events = []
+    h.motion_observer = None
+    h.pinch_pos_world = lambda: np.zeros(3)
+    h.current_tool_rotation = lambda: np.eye(3)
+    h.pinch_pos_for_q = lambda _q: np.zeros(3)
+    h.tool_rotation_for_q = lambda _q: np.eye(3)
+    import brain.symskill.hybrid as hybrid
+    monkeypatch.setattr(hybrid, "swept_fixture_clearance", lambda *args, **kwargs: (-0.002, {"kind": "test"}))
+    ctx = {"fixture_xy": np.zeros(2), "fixture_yaw": 0.0, "part_class": None,
+           "part_rel": None, "margin": -0.0002}
+    out = h.move_pinch(np.array([0.5, 0.0, 0.2]), R_down_with_yaw(0.0), 1.0,
+                       collision_context=ctx)
+    assert not out.ok
+    assert out.reason == "candidate path collision"
+    assert h.sim.sends == 0
+
+
+def test_grasp_attachment_validation_clears_when_tracking_lost():
+    h = object.__new__(HybridExecutor)
+    rel = np.eye(4)
+    h.grasp_evidence = {"nut": {"verified": True, "rel": rel}}
+    T = np.eye(4)
+    T[:3, 3] = [0.1, 0.0, 0.0]
+    cov = np.zeros((6, 6))
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, cov)}
+    h.part_pose_world = lambda x: x
+    h.tool_pose_world = lambda: np.eye(4)
+    assert not h.validate_grasp_attachment("nut")
+    assert not h.grasp_evidence["nut"]["verified"]
+
+    T0 = np.eye(4)
+    h.scene_parts = lambda: {"nut": ("nut_m36", T0, cov)}
+    h.grasp_evidence["nut"]["verified"] = True
+    assert h.validate_grasp_attachment("nut")
+
+
+def test_bolt_pick_requires_observed_displacement_even_when_lift_motion_converges():
+    h = object.__new__(HybridExecutor)
+    h.flat_bolt_head_target = lambda _part: (np.array([0.5, 0.0, 0.03]), 0.0, 0.024)
+    Tb = np.eye(4)
+    Tb[:3, 3] = [0.5, 0.0, 0.03]
+    h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None), "bolt": ("bolt_m16x50", Tb, None)}
+    h._world_pos = lambda T: T[:3, 3]
+    h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
+    h.rotation_error_to = lambda *_args: 0.0
+    h.motion_observer = None
+    h.events = []
+    h.hold_gripper = lambda *_args: None
+    h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
+    out = h.pick_flat_bolt_head("bolt")
+    assert not out["ok"]
+    assert not out["lift_ok"]
+    assert out["bolt_displacement"] < 0.025
+
+
+def test_holding_accepts_aperture_obstruction_with_verified_attachment():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    T = np.eye(4)
+    T[:3, 3] = [0.6, 0.0, 0.035]
+    ex.driver = SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", T, None)},
+                                _world_pos=lambda x: x[:3, 3],
+                                pinch_pos_world=lambda: np.array([0.6, 0.0, 0.035]),
+                                current_tool_rotation=lambda: np.eye(3),
+                                validate_grasp_attachment=lambda _part: True)
+    from brain.symskill.hybrid import PARTS, g2f_cmd_for_gap
+    width = float(PARTS["nut_m36"]["across_flats"])
+    close_cmd = g2f_cmd_for_gap(width - 0.0075)
+    measured_cmd = g2f_cmd_for_gap(width)
+    ex.sim = SimpleNamespace(gripper=lambda: measured_cmd, g_cmd=close_cmd)
+    assert ex._holding_state("nut")

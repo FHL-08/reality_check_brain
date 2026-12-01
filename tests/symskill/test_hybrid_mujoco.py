@@ -39,7 +39,8 @@ def test_jm07_pick10_style_bolt_approach_never_descends_into_table():
     try:
         r = HybridExecutor(sim).pick_flat_bolt_head("short_bolt")
         assert r["ok"] is True
-        assert r["min_pinch_z"] > 0.018  # pinch point stays above the tabletop through the approach
+        assert r["bolt_displacement"] > 0.025
+        assert r["min_pinch_z"] > 0.010  # low enough to grasp the 24 mm head, still above the tabletop
         assert r["low_xy_travel"] < 0.012  # high corridor first: no long lateral drag near the table
         assert sim.stop is None
     finally:

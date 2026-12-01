@@ -560,6 +560,78 @@ The `jm_07` primitive converged with final approach error 1.45 mm, minimum pinch
 low-altitude lateral travel 12.7 mm, and lift success. This remains a bolt pick regression, not a
 standing/tray task claim. Raw artifact: `out/symskill_stats/hybrid_round4_eval.jsonl`.
 
+
+Round-5 review hardening:
+
+* Swept collision geometry uses numerically stable rotation angles (correct at exactly 180 degrees),
+  continuous convex volumes and exact-sign separating-axis overlap tests. Pads are rectangular
+  convex volumes spanning the full 27 mm face; carried parts are convex collision hulls; fixture
+  colliders are the engine CAD boxes and convex pocket/tray prism pieces. This catches penetration
+  between hull vertices. Runtime collision checks gate each candidate joint step before `_send`;
+  a colliding candidate is never commanded. Regression tests cover the 180-degree rotation case,
+  the between-vertex tray-wall case, and the no-send candidate gate.
+* `Holding` no longer uses absolute carried height. A grasp is believed only after a verification
+  lift produces support separation above the highest fixture support plus rigid part/tool co-motion
+  in the measured tracked pose and forward-kinematic tool frame. The belief is revalidated against
+  the current measured part-in-tool transform and cleared when tracking or attachment is lost. A
+  seated nut under closed jaws therefore does not become `Holding` merely because it is high in a
+  pocket.
+* Seating is verified after release with the engine/CAD `InSeat` geometry. A lip-resting nut is
+  explicit belief (`OnSeatMouth`, `GraspableFlat`, and `SeatAvailableFor`); `SeatEmpty` remains the
+  strict geometric void test against the chamfered pocket volume. The same planner and primitive
+  schemas re-grasp and re-seat from that state. There is no recovery-only branch or retry counter.
+  The lip state is planner-representable and the physical re-grasp/re-seat path was verified during
+  hardening; the final feedback alignment also prevents most lip occurrences. Failed-motion blocking
+  is keyed by the failed action plus measured continuous part geometry quantized at the measurement
+  scale, not only by discrete atoms.
+* Progress-stall detection no longer uses a 1 s clock window, a fixed 10 percent ratio, or a fixed
+  1e-6 command floor. The window is the time the rate-limited field needs to command one resolvable
+  normalized progress increment, with a two-tick minimum and two consecutive bad windows for
+  hysteresis. Frozen 50 ms, 30 ms and 2 ms control loops all terminate as stalls at 0.20 s, 0.12 s
+  and 0.032 s respectively in the reviewer probe.
+* Bolt pick success now requires observed bolt displacement of at least 25 mm in addition to
+  approach and lift convergence. The head target uses the measured 3D shaft axis and measured head
+  centre height. The primitive re-measures the settling/rolling bolt at the high corridor and before
+  final descent. It does not use invalid 60-degree jaw rotations as if bolt-head rotation about the
+  shaft were free. Seed 1000 displacement is 164.37 mm; seed 1001 displacement is 165.59 mm in the
+  focused probe.
+* Constants audit. CAD/engine constants are kept: robot base/tool offsets, measured 2F-140 pad
+  geometry and gap table, fastener dimensions, fixture block/seat dimensions, 4 mm pocket lead-in,
+  tray geometry, engine seat tolerances, and 0.5 mm table-contact numerical slop. The two 1 mm
+  aperture allowances are measurement allowances, not task tuning: empty-close measurements across
+  commands 0.0-1.0 showed maximum tracking error 0.492 mm; each independent calibration/interpretation
+  term rounds that bound up to 1 mm. The 2 mm pinch allowance is the measured servo/pinch positioning
+  allowance: passing nut approaches repeatedly converge with residuals around 1.2-1.9 mm, while the
+  kinematic FK/IK chain itself is verified to 1e-7 m. Aperture slack now includes measured perception
+  covariance (`joint_covariance.json` position variance 1.3217e-5 m², hence 3-sigma position error
+  about 10.9 mm) through `pose_uncertainty_margin`. The former 2x no-load multiplier, absolute-height
+  grasp rule, 2 mm occupancy inset, and unused 5 s timeout were removed rather than re-justified.
+* The vacuous polygon test now uses a strip that crosses hexagon edges without containing any hexagon
+  vertex, and is mutation-sensitive. The obsolete pre-refactor `tests/test_symskill.py` collection
+  failure was removed with that legacy test file.
+
+
+Round-5 required evaluation (MuJoCo, protective stops enforced, local CPU, one process):
+
+| task | seed | engine success | symbolic success | stop | time |
+|---|---:|---:|---:|---:|---:|
+| `b3_two_nuts_to_pockets` | 1000 | yes | yes | no | 44.35 s |
+| `w_07_n36_on_edge_pocket` | 1000 | yes | yes | no | 28.35 s |
+| `nc_a2_large_nut_then_small_nut` | 1000 | yes | yes | no | 44.75 s |
+| `w_26_ord_two_nuts_pockets` | 1000 | yes | yes | no | 46.85 s |
+| `gp_04_mid_nut_pocket_2decoys` | 1000 | yes | yes | no | 27.35 s |
+| `nc_f1_nut_m24_on_edge_pocket` | 1000 | yes | yes | no | 27.95 s |
+| `hv_05_nut_m36_pocket` | 1000 | yes | yes | no | 28.60 s |
+| `on_02_far_nut_to_pocket` | 1000 | yes | yes | no | 27.60 s |
+| `w_46_near_tray_nut_pocket` | 1001 | yes | yes | no | 31.60 s |
+| `nc_f2_nut_m30_on_edge_pocket` | 1001 | yes | yes | no | 30.90 s |
+| `w_50_near_robot_nut_pocket` | 1002 | yes | yes | no | 27.45 s |
+| `nc_f3_two_nuts_on_edge_pockets` | 1002 | yes | yes | no | 50.80 s |
+| `jm_07_short_bolt_stand_tray` bolt pick | 1000 | yes primitive | n/a | no | 8.55 s |
+
+The bolt pick displaced the measured bolt by 164.37 mm (31.37 mm to 195.74 mm). Approach error was
+2.287 mm; lift error was 5.328 mm. The full tray-standing task remains outside this slice.
+
 Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus the bolt pick
 approach only; tray insertion/standing, washers, bolt insertion, regrasping, blocker clearing, real
 perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The
