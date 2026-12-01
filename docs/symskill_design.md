@@ -192,14 +192,27 @@ The previous measurement of the same library on Modal (planner with process-depe
 
 ISAAC_PLACEHOLDER
 
-### 5.5 Diagnosed problems (open)
+### 5.5 Diagnosed problems
+
+Fixed in this round (each with a test that fails when the defect is re-injected):
 
 1. **Executor spin (fixed, 9620443).** An action that fails before moving the robot ("grasp/release
    pose unreachable") left the belief unchanged, so the planner returned it again at the same sim
    instant forever (Modal jobs ran to the 3600 s timeout). The outcome is now part of the belief: a
    grounded action that could not start is excluded from planning until the abstract state changes.
    Test + injected defect: `tests/symskill/test_executor_loop.py`.
-2. **Pick approaches stall against the table** (the dominant failure). Traced on
+2. **Planner results depended on the process (fixed, 063e439).** The FF heuristic iterated the goal
+   and each precondition as Python sets, whose order follows string hashing (`PYTHONHASHSEED`
+   differs per process), so equal-cost plans were broken differently run to run (nc_b5 seed 1000:
+   pick25→place130 in 3 of 4 hash seeds, pick65→place97 in the fourth). Relaxed-plan extraction now
+   runs in sorted order. Test + injected defect: `tests/symskill/test_planner.py::
+   test_plan_is_independent_of_string_hashing` (8 hash seeds, 1 plan; unsorted: 2 plans).
+3. **Teacher rate couplings (fixed, 78d551b)**: §4.
+4. **Isaac twin without the robot's gravity compensation (fixed)**: §5.4.
+
+Open:
+
+5. **Pick approaches stall against the table** (the dominant failure in both simulators). Traced on
    jm_07_short_bolt_stand_tray seed 1001 (pick10, bolt_m16x50 lying): V falls 0.38 → 0.004 in 12 s,
    then the finger rests on the table (MuJoCo contact `world | left_follower`) 7.3 cm / 0.21 rad from
    the attractor while the field still commands 4 cm/s; no limit rejection. The learned field
@@ -210,13 +223,26 @@ ISAAC_PLACEHOLDER
    tight grasp pose. Fix directions: clearance as a learned constraint (from the demonstrated
    height-vs-progress envelope) in Track B's controller constraint set; split operators by grasp
    position along SO2 axes (or make the attractor conditional on the start), rather than one mean.
-3. **Real-only operators are planned in sim and never succeed** (0 effects in 244 attempts). The
-   planner treats all operators as equal-cost; operator support (n, sources, end-pose spread)
-   should enter the cost or the belief.
-4. 38 held-out / 12 train runs have goals that the invented vocabulary cannot express (e.g. bolt
-   standing on the table, small washer on bolt): no demonstrations of those end relations.
-5. Real perception: proprioceptive tracks only; Track A perception on the real videos is needed
+6. **Operators with almost no support are planned like any other.** Real-only operators never
+   produce their effect in sim (0 effects in 271 held-out attempts), and sim operators invented
+   from 1–2 instances (pick87, pick73) are planned dozens of times and never converge. The planner
+   treats all operators as equal-cost; operator support (n, sources, end-pose spread) should enter
+   the cost or the belief.
+7. **Goals the vocabulary cannot express, or expresses too coarsely.** 38 held-out / 12 train runs
+   have goals no invented relation describes (e.g. bolt standing on the table, small washer on
+   bolt): no demonstrations of those end relations. Conversely, in 4 of the 101 cross-validation
+   scenarios (hv_14_washer_on_m24_bolt, nc_b6_middle_bolt_tray, w_24_w16_on_m16_bolt,
+   w_49_near_robot_bolt_tray) the goal atoms already hold in the start state in both simulators
+   while the engine's checker says the task is not done: the invented relation is wider than the
+   task's goal region.
+8. **Execution depends on the servo's actuation.** The skills are kinematic fields; the adapter
+   re-anchors the servo target at the measured joint position every period, so any steady tracking
+   error (sag, an unmodelled payload) becomes drift. §5.4 shows this with gravity; Track B's 500 Hz
+   driver must hold the commanded pose (gravity and payload compensation) for the skills to apply.
+9. Real perception: proprioceptive tracks only; Track A perception on the real videos is needed
    before real data can join the sim clusters.
+10. The vocabulary contains one spurious grasp mode, H0 on the fixture (3 instances, used by no
+    operator): a grasp event where the nearest tracked object was the fixture.
 
 ## 6. Reproduce
 
@@ -231,12 +257,25 @@ PYTHONPATH=. uv run python scripts/symskill_import_real.py
 PYTHONPATH=. uv run python scripts/symskill_real_tracks.py
 # C2 co-invention (sim + real)
 PYTHONPATH=. uv run python scripts/symskill_learn.py --workers 4   # --reuse-extract skips extraction
-# C3 MuJoCo evaluation (Modal), Isaac scenarios and cross-validation (Modal GPU)
-bash scripts/symskill_eval_until_done.sh heldout 1000-1002 381   # re-runs with --resume after preemption
-bash scripts/symskill_eval_until_done.sh train 1000-1002 144
+# C3 MuJoCo evaluation: Modal (resumable), or locally in 2 shards
+bash scripts/symskill_eval_until_done.sh heldout 1000-1002 381
+PYTHONPATH=. uv run python scripts/symskill_eval_scenarios.py --split heldout --out out/symskill_stats/rerun/heldout_0.jsonl --shard 0/2
+# Isaac cross-validation scenarios (engine resets of the held-out specs, seed 1000)
 uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000 --scenarios
+# MuJoCo side of the same scenarios, and the actuation counterfactuals
+PYTHONPATH=. uv run python scripts/symskill_eval_scenarios.py --out out/symskill_stats/mujoco_paired.jsonl
+PYTHONPATH=. uv run python scripts/symskill_eval_scenarios.py --isaac-actuation --out out/symskill_stats/mujoco_isaac_actuation.jsonl
+PYTHONPATH=. uv run python scripts/symskill_eval_scenarios.py --isaac-actuation --keep-gravcomp --out out/symskill_stats/mujoco_isaac_gains_gravcomp.jsonl
+# Isaac: Modal GPU, or locally with Isaac Sim 6.2 pip in its own venv (one headless instance)
 uv run --with modal python -m modal run scripts/modal_symskill_isaac.py::main
-python3 scripts/symskill_eval_summary.py out/symskill_stats/eval_heldout.jsonl --isaac out/symskill_stats/isaac_eval.jsonl
+uv venv --python 3.12 ~/isaacsim62/venv && uv pip install --python ~/isaacsim62/venv/bin/python \
+    'isaacsim[all,extscache]==6.2.0.0' --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match
+uv run --with modal python -m modal volume get rcb-assets robot/ur_description assets/robot/
+uv run --with modal python -m modal volume get rcb-assets robot/ros2_robotiq_gripper assets/robot/
+uv run --with modal python scripts/modal_symskill_isaac.py --python ~/isaacsim62/venv/bin/python --out out/symskill_stats/isaac_eval_local.jsonl
+uv run --with modal python scripts/modal_symskill_isaac.py --python ~/isaacsim62/venv/bin/python --diag gp_10_nut_m24_tray_m36_pocket,nc_b5_smallest_bolt_tray
+# pairing and tables
+python3 scripts/symskill_eval_summary.py out/symskill_stats/mujoco_paired.jsonl --isaac out/symskill_stats/isaac_eval_local.jsonl --markdown
 # tests
 PYTHONPATH=. uv run python -m pytest -q tests/symskill
 ```

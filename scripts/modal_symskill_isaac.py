@@ -180,11 +180,15 @@ for sc in scenarios:
         robot_gravity(on)
         hold_at(ienv.q_target.copy(), ticks=40)
         sim = IsaacAdapter(ienv, name_map, budget_s=float(sys.argv[3]), plane_z=table_top_z_base())
-        err = []
+        err, ticks = [], []
         send = sim._send
-        def logged(delta, g, send=send, sim=sim, err=err):
+        def logged(delta, g, send=send, sim=sim, err=err, ticks=ticks):
             send(delta, g)
             err.append(float(np.abs(sim.q_meas - sim.target()).max()))
+            if len(err) % 5 == 1:  # every 5th period: TCP height over the table, gripper opening, part heights (m)
+                zt = table_top_z_base()
+                ticks.append([round(sim.time(), 2), round(float(ur_ik.fk_tcp(sim.q_meas)[2, 3]) - zt, 4), round(sim.gripper(), 3)]
+                             + [round(float(o.pose.to_matrix()[2, 3]) - zt, 4) for o in sim.scene().objects if o.id in sim.name_map])
         sim._send = logged
         ex = Executor(sim, lib)
         ex.trace = []
@@ -193,7 +197,7 @@ for sc in scenarios:
         out[f"{sc['task_id']}_{'gravity' if on else 'compensated'}"] = {
             "goal_reached": log.goal_reached, "failure": log.failure, "actions": log.actions,
             "track_err_rad": {"median": float(np.median(e)), "p95": float(np.percentile(e, 95)), "max": float(e.max())},
-            "trace": ex.trace[::10]}
+            "trace": ex.trace[::10], "parts": list(sim.name_map), "ticks": ticks}
 json.dump(out, open(sys.argv[2], "w"), default=str)
 sim_app.close()
 '''
