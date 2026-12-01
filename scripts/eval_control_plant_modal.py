@@ -22,7 +22,7 @@ if modal.is_local():
 app = modal.App("track-b-plant-replay")
 
 
-@app.function(image=image, cpu=1, memory=4096, timeout=900, volumes={str(DATA): volume})
+@app.function(image=image, cpu=2, memory=4096, timeout=900, volumes={str(DATA): volume})
 def replay(
     seed: int, profile: str, groups: str, steps: int, closure: float, servoj: bool, refresh_ticks: int,
     audit_stride: int, record_run: str,
@@ -48,11 +48,13 @@ def replay(
 
 
 @app.local_entrypoint()
-def main(output: str, seeds: str = "631,937", profile: str = "public", groups: str = "stretched-coherent",
+def main(output: str, seeds: str = "631,937", profile: str = "public", groups: str = "",
          steps: int = 60, closure: float = 0, servoj: bool = False, refresh_ticks: int = 0, audit_stride: int = 1,
          record_run: str = ""):
     if record_run and not record_run.replace("-", "").isalnum():
         raise ValueError("use only letters, numbers, and hyphens in the record run name")
+    if not groups:
+        groups = "reach,fixture,J3,stretched-coherent,moving-part" if servoj else "stretched-coherent"
     runs = replay.starmap([
         (int(seed), profile, groups, steps, closure, servoj, refresh_ticks, audit_stride, record_run)
         for seed in seeds.split(",")

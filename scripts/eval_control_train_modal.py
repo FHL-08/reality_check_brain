@@ -15,7 +15,8 @@ from scripts.eval_control_modal import DATA, PACK, POPULATIONS, ROOT, control_im
 TRAIN_SCRIPT = "scripts/eval_control_train_envelope.py"
 image = control_image("cu126")
 if modal.is_local():
-    image = image.add_local_file(ROOT / TRAIN_SCRIPT, f"/opt/track-b/{TRAIN_SCRIPT}")
+    for name in (TRAIN_SCRIPT, "scripts/eval_control_sca_calibration.py"):
+        image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
 app = modal.App("track-b-servoj-fit")
 
 

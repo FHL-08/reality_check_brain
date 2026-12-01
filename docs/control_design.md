@@ -665,7 +665,31 @@ admits one tick of reference displacement at the largest uniform
 joint rate contained in the Cartesian speed rows. Its external torque box is the same
 explicit catalogue gravity premise used for the earlier plant
 experiment. Results are conditional on that bound and on the
-simulated servo. Fresh charts are admitted before use. The replay
-schedules them synchronously and reports both the fast path and the
-serial deadline misses. A real-time refresh worker still needs a
-proof that its chart remains admissible at handoff.
+simulated servo.
+
+The fast loop continues to use the active certification while a separate
+process prepares the next one. At dispatch, let \(y\) be the measured state
+relative to the current reference. The old program constrains subsequent
+references to a box of half-width \(w\) about that dispatch reference.
+The new certificate uses the componentwise maximum, over the preparation
+interval, of
+
+\[
+\left|(A^j-I)y\right|+
+\sum_{\ell=0}^{j-1}|A^\ell G|(K w+\bar w).
+\]
+
+Here the old chart supplies \(A\), \(G\), and its verified force error
+\(\bar w\). The new chart includes this entry radius in its own inertia
+and learned curvature bounds. At transfer the encoder sample and the
+current reference must be in the prepared chart's entry set, and the
+held reference must satisfy its rows. The active chart continues to
+certify commands through its original prefix while preparation or
+admission is pending. A rejected candidate leaves that certificate in
+force. The QP admits one action per tick with hard rows throughout.
+
+The evaluator measures worker refresh and fast QP time separately.
+The paced timing run releases at 2 ms intervals and measures
+scheduled release to command completion, including any serial
+simulation and observation delay from the previous tick. The
+independent hold replay runs outside the paced timing test.

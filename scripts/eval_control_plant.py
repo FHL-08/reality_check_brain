@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from types import SimpleNamespace
 
 import clarabel
@@ -144,63 +146,133 @@ class PlantRateExperiment(VPPController):
         )
 
 
+_refresh_model = None
+
+
+def _init_refresh_model(kinematics, servoj):
+    global _refresh_model
+    _refresh_model = PlantRateExperiment(kinematics, servoj=servoj)
+
+
+def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, context, scene_radius):
+    started = time.perf_counter()
+    model = _refresh_model
+    tool = model.predictor.tool
+    try:
+        chart = ServoJChart(
+            tool.local(q), model.predictor.servoj, q, velocity, reference,
+            width, model.test_torque, refresh_ticks, entry_radius=radius,
+        )
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return CommandKernelError(str(exc)), (time.perf_counter() - started) * 1000
+    q, q_width = chart.q[None], chart.joint_width[None]
+    sca = model.sca.jets(q, np.empty((1, 0)), q_width)
+    env = model.environment.envelope.jets(
+        np.repeat(q, len(context), axis=0), context, np.repeat(q_width, len(context), axis=0), scene_radius,
+    )
+    chart.attach(
+        servo_chart_rows(chart, model.kin, model.limits, tool.force_low, tool.force_high,
+                         model.speed_rows, model.speed_bounds, sca, env)
+    )
+    prepared = (chart, float(sca.values.min()), float(env.values.min(initial=np.inf)),
+                float(box_geometry(model.kin, model.limits, q)[0].min()))
+    return prepared, (time.perf_counter() - started) * 1000
+
+
 class CachedPlantRateExperiment(PlantRateExperiment):
     """Measure the fast QP with an explicitly refreshed plant chart."""
 
     def __init__(self, kinematics, *, servoj, refresh_ticks: int) -> None:
+        self._worker = ProcessPoolExecutor(
+            max_workers=1, mp_context=get_context("spawn"),
+            initializer=_init_refresh_model, initargs=(kinematics, servoj),
+        )
+        self._pending = None
         super().__init__(kinematics, servoj=servoj)
         self.refresh_ticks = refresh_ticks
         self.uniform_rate = float(np.min(self.speed_bounds / np.abs(self.speed_rows).sum(axis=1)))
+        self.reference_width = self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate)
         self.settings.tol_feas = np.finfo(float).eps ** (2 / 3)
 
     def reset(self, q_reference=None) -> None:
+        if self._pending is not None:
+            self._pending.result()
+        self._pending = None
+        self._tick = 0
+        self._next_refresh = 0
+        self.refresh_times = []
+        self.late_refreshes = 0
+        self.rejected_refreshes = 0
         super().reset(q_reference)
         self.chart = None
 
-    def refresh_due(self) -> bool:
-        return self.chart is None or self.chart.elapsed == self.chart.refresh_ticks
+    def close(self) -> None:
+        self._worker.shutdown(wait=True)
 
     def refresh(self, state, scene, allowed_contact_pairs=frozenset()) -> None:
         reference = state.q if self._q_ref is None else self._q_ref
-        try:
-            chart = ServoJChart(
-                self.predictor.tool.local(state.q), self.predictor.servoj, state.q, state.q_dot, reference,
-                # Each refresh admits one 2 ms displacement at the
-                # largest uniform rate allowed by the Cartesian speed rows.
-                self.limits.dt * np.minimum(self.rate_cap, self.uniform_rate),
-                self.test_torque, self.refresh_ticks,
-            )
-        except (ValueError, np.linalg.LinAlgError) as exc:
-            raise CommandKernelError(str(exc)) from exc
-        q, width = chart.q[None], chart.joint_width[None]
-        sca = self.sca.jets(q, np.empty((1, 0)), width)
-        env = self.environment.jets(q, width, scene, allowed_contact_pairs)
-        tool = self.predictor.tool
-        chart.attach(
-            servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high,
-                             self.speed_rows, self.speed_bounds, sca, env)
+        context, scene_radius = self.environment.checked_context(scene, allowed_contact_pairs)
+        prepared, elapsed_ms = self._submit(state, reference, None, context, scene_radius).result()
+        if isinstance(prepared, CommandKernelError):
+            raise prepared
+        if not self._admit(prepared, state, reference, allowed_contact_pairs):
+            raise CommandKernelError("initial servoJ chart cannot certify the held reference")
+        self.refresh_times.append(elapsed_ms)
+        self._next_refresh = self.refresh_ticks
+
+    def _submit(self, state, reference, radius, context, scene_radius):
+        return self._worker.submit(
+            _prepare_servoj_chart, state.q, state.q_dot, reference, self.reference_width,
+            radius, self.refresh_ticks, context, scene_radius,
         )
-        a, b = chart.matrices(self.rate_cap)
-        excess = float(np.max(a @ chart.witness() - b))
-        if excess > _NUMERIC_TOL:
-            raise CommandKernelError(f"new servoJ chart does not admit the held reference, residual={excess:g}")
+
+    def _admit(self, prepared, state, reference, pairs) -> bool:
+        chart, sca_margin, environment_margin, box_margin = prepared
+        if not chart.enter(state.q, state.q_dot, reference, _NUMERIC_TOL * self.limits.dt):
+            return False
+        a, b = chart.matrices(self.rate_cap, rate_tolerance=_NUMERIC_TOL)
+        if np.max(a @ chart.witness() - b) > _NUMERIC_TOL:
+            return False
         self.chart = chart
-        self.sca_margin = float(sca.values.min())
-        self.environment_margin = float(env.values.min(initial=np.inf))
-        self.safety_box_margin = float(box_geometry(self.kin, self.limits, q)[0].min())
-        self._exemptions = frozenset(allowed_contact_pairs)
+        self.sca_margin, self.environment_margin, self.safety_box_margin = sca_margin, environment_margin, box_margin
+        self._exemptions = frozenset(pairs)
+        return True
+
+    def _poll_refresh(self, state, pairs, reference, context, scene_radius):
+        if self._pending is not None and self._pending.done():
+            prepared, elapsed_ms = self._pending.result()
+            self._pending = None
+            self.refresh_times.append(elapsed_ms)
+            late = self._tick > self._refresh_deadline or elapsed_ms > self.refresh_ticks * self.limits.dt * 1000
+            self.late_refreshes += int(late)
+            if late or isinstance(prepared, CommandKernelError) or not self._admit(prepared, state, reference, pairs):
+                self.rejected_refreshes += 1
+        if self._pending is None and self._tick >= self._next_refresh:
+            self._refresh_anchor = reference
+            self._refresh_deadline = self._tick + self.refresh_ticks
+            self._next_refresh = self._refresh_deadline
+            radius = self.chart.handoff_radius(state.q, state.q_dot, self.reference_width, self.refresh_ticks)
+            self._pending = self._submit(state, reference, radius, context, scene_radius)
+        return (
+            ((self._refresh_anchor, self.reference_width),)
+            if self._pending is not None and self._tick < self._refresh_deadline else ()
+        )
 
     def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset()):
         chart = self.chart
         if chart is None or allowed_contact_pairs != self._exemptions:
             raise CommandKernelError("servoJ plant chart requires the current scene and planner contact pairs")
-        self.environment.checked_context(scene, allowed_contact_pairs)
+        context, scene_radius = self.environment.checked_context(scene, allowed_contact_pairs)
         if not chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * self.limits.dt):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
         dt = self.limits.dt
         reference = chart.applied_reference.copy()
+        boxes = self._poll_refresh(state, allowed_contact_pairs, reference, context, scene_radius)
+        chart = self.chart
         servo = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
-        a, b = chart.matrices(self.rate_cap)
+        if chart.elapsed >= chart.horizon:
+            raise CommandKernelError("servoJ exhausted its certified prefix before a chart handoff")
+        a, b = chart.matrices(self.rate_cap, boxes, rate_tolerance=_NUMERIC_TOL)
         witness_excess = float((a @ chart.witness() - b).max())
         if witness_excess > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ chart lost its held-reference continuation, residual={witness_excess:g}")
@@ -229,6 +301,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         q_cmd = chart.advance(u)
         acceleration = (u - self._previous_rate) / dt
         self._q_ref, self._previous_rate = q_cmd.copy(), u.copy()
+        self._tick += 1
         speed = (np.abs(chart.x[6:]) + chart.error[chart.elapsed, 6:]) / dt
         return VPPCommand(
             q_cmd, u, acceleration, twist_cmd.gripper_norm,

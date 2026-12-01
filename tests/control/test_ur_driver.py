@@ -111,3 +111,39 @@ def test_servoj_refresh_rows_preserve_a_hard_hold_witness():
         assert chart.contains_measurement(q, v, 1e-13)
         assert (directions @ np.r_[q - chart.reference, UR_SERVO_DT * v] <= limits).all()
     assert 0 < blocked < refresh
+
+
+def test_prepared_servoj_chart_admits_a_later_encoder_sample():
+    servo = ServoJ.cell_model()
+    tool = RigidToolInertia()
+    q = CELL_HOME_Q.copy()
+    v = np.zeros(6)
+    entry = q.copy()
+    width = np.full(6, UR_SERVO_DT * 0.4)
+    force = np.full(6, 0.02)
+    refresh = 8
+    inertia = tool.local(q)
+    active = ServoJChart(inertia, servo, q, v, q, width, force, refresh)
+    upper = np.vstack((np.eye(12), -np.eye(12)))
+    rows = ServoChartRows(upper, np.zeros((24, 6)), np.full(24, 0.01))
+    active.attach(rows)
+    radius = active.handoff_radius(q, v, width, refresh)
+    prepared = ServoJChart(inertia, servo, q, v, q, width, force, refresh, entry_radius=radius)
+    prepared.attach(rows)
+    for _ in range(refresh):
+        rate = width / (2 * refresh * UR_SERVO_DT)
+        a, b = active.matrices(np.ones(6), ((entry, width),))
+        assert (a @ active.decision(rate) <= b + 1e-13).all()
+        reference = active.advance(rate)
+        local = tool.local(q)
+        tau = servo.stiffness * (reference - q - servo.lookahead_s * v)
+        mass = local.mass + UR_SERVO_DT * np.diag(servo.damping)
+        v += UR_SERVO_DT * np.linalg.solve(mass, tau - local.coriolis(v) + force)
+        q += UR_SERVO_DT * v
+    # The active program still certifies its held reference at the planned refresh tick.
+    a, b = active.matrices(np.ones(6))
+    assert (a @ active.witness() <= b + 1e-13).all()
+    assert not prepared.enter(q, v + (2 * radius[6:] + width) / UR_SERVO_DT, reference, 1e-13)
+    assert prepared.enter(q, v, reference, 1e-13)
+    a, b = prepared.matrices(np.ones(6))
+    assert (a @ prepared.witness() <= b + 1e-13).all()

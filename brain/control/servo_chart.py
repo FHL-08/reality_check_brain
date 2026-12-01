@@ -29,7 +29,7 @@ class ServoJChart:
 
     def __init__(
         self, inertia, servo, q, velocity, reference, reference_width,
-        external_torque, refresh_ticks, payload=None,
+        external_torque, refresh_ticks, payload=None, *, entry_radius=None,
     ) -> None:
         if refresh_ticks < 1:
             raise ValueError("servoJ chart requires a positive refresh interval")
@@ -40,19 +40,20 @@ class ServoJChart:
         self.refresh_ticks = refresh_ticks
         self.elapsed = 0
         self.x = np.r_[self.q - self.reference, UR_SERVO_DT * velocity]
+        self.entry = self.x.copy()
+        self.entry_radius = np.zeros(12) if entry_radius is None else np.asarray(entry_radius).copy()
         self.applied_reference = self.reference.copy()
         self.lti = AffineServo(inertia.mass, self.kp, self.kv, UR_SERVO_DT, 1.0, velocity_feedforward=False)
         self.transition = self.lti.transition[:12, :12]
         self.force_input = self.lti.force_input[:12]
         self.position_input = self.force_input * self.kp
         prefix = int(np.ceil(-servo.lookahead_s * np.log(np.sqrt(np.finfo(float).eps)) / UR_SERVO_DT))
-        # The prefix is the time for the slowest held-servo mode, with time
-        # constant equal to the lookahead, to decay to sqrt(eps). The
-        # componentwise Neumann bound covers every later step exactly.
+        # Use a lookahead-scaled prefix. The Neumann check independently
+        # verifies contraction across the chosen block of steps.
         self.horizon = refresh_ticks + prefix
         self.powers = matrix_powers(self.transition, self.horizon)
         base, gain = held_tail_bounds(
-            self.powers[:prefix + 1], self.force_input, self.x[:, None], np.zeros(12), np.empty(0),
+            self.powers[:prefix + 1], self.force_input, self.x[:, None], self.entry_radius, np.empty(0),
         )
         force = np.asarray(external_torque, dtype=float).copy()
         inverse = np.abs(self.lti.gain) / UR_SERVO_DT**2
@@ -101,23 +102,33 @@ class ServoJChart:
         self.tail_bounds = limit - np.abs(c) @ self.infinite_error
         self.tail_rows = np.linalg.norm(c @ self.metric_inverse, axis=1)
         self.epigraph_scale = max(1.0, float(self.tail_rows.max(initial=0)))
+        self._handoff_powers = self.powers[:self.refresh_ticks + 1].copy()
+        del self.powers
+        self._tail_elapsed = None
 
-    def matrices(self, rate_cap: np.ndarray, boxes=()) -> tuple[np.ndarray, np.ndarray]:
+    def _tail_gradient(self) -> np.ndarray:
+        if self._tail_elapsed != self.elapsed:
+            self._tail_elapsed = self.elapsed
+            remaining = self.horizon - self.elapsed
+            self._gradient = self.epigraph_scale * self.metric @ np.linalg.matrix_power(self.transition, remaining)
+        return self._gradient
+
+    def matrices(self, rate_cap: np.ndarray, boxes=(), *, rate_tolerance: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
         """Return the hard inequalities over [rate, tail norm epigraph].
 
         ``boxes`` holds further (anchor, half-width) reference domains that
         the next reference must also satisfy, such as the domain of a chart
         whose computation started at an earlier tick.
         """
-        if self.elapsed >= self.refresh_ticks:
-            raise ValueError("servoJ plant chart exceeded its refresh interval")
+        if self.elapsed >= self.horizon:
+            raise ValueError("servoJ plant chart exhausted its certified prefix")
         remaining = self.horizon - self.elapsed
         ref = self.applied_reference - self.reference
-        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT)
-        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT)
+        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT) + rate_tolerance
+        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT) - rate_tolerance
         for anchor, half_width in boxes:
-            lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT)
-            upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)
+            lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT + rate_tolerance)
+            upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT - rate_tolerance)
         centre = (lower + upper) / 2
         width = np.maximum(0, (upper - lower) / 2)
         end = np.searchsorted(self.sample_index, remaining)
@@ -128,7 +139,7 @@ class ServoJChart:
         keep = samples @ centre + np.abs(samples) @ width > rhs
         a = np.pad(samples[keep], ((0, 0), (0, 12)))
         b = rhs[keep]
-        tail_gradient = self.epigraph_scale * self.metric @ self.powers[remaining]
+        tail_gradient = self._tail_gradient()
         tail_center = tail_gradient @ np.r_[self.x[:6] - ref, self.x[6:]]
         tail_epigraph = np.column_stack((-UR_SERVO_DT * tail_gradient[:, :6], -np.eye(12)))
         tail_upper = np.column_stack((
@@ -147,13 +158,33 @@ class ServoJChart:
         return constraints, bounds
 
     def decision(self, rate: np.ndarray) -> np.ndarray:
-        rem = self.horizon - self.elapsed
         ref = self.applied_reference - self.reference + UR_SERVO_DT * rate
-        tail = self.metric @ self.powers[rem] @ np.r_[self.x[:6] - ref, self.x[6:]]
-        return np.r_[rate, self.epigraph_scale * np.abs(tail)]
+        tail = self._tail_gradient() @ np.r_[self.x[:6] - ref, self.x[6:]]
+        return np.r_[rate, np.abs(tail)]
 
     def witness(self) -> np.ndarray:
         return self.decision(np.zeros(6))
+
+    def handoff_radius(self, q: np.ndarray, velocity: np.ndarray, width: np.ndarray, ticks: int) -> np.ndarray:
+        """Bound changes from this encoder sample during chart preparation."""
+        initial = np.r_[q - self.applied_reference, UR_SERVO_DT * velocity]
+        powers = self._handoff_powers[:ticks + 1]
+        drift = np.abs(powers @ initial - initial)
+        impulse = powers[:-1] @ self.force_input
+        forcing = self.force + self.kp * width
+        reach = np.vstack((np.zeros_like(initial), (np.abs(impulse) @ forcing).cumsum(axis=0)))
+        return (drift + reach).max(axis=0)
+
+    def enter(self, q: np.ndarray, velocity: np.ndarray, reference: np.ndarray, tolerance: float) -> bool:
+        """Start a prepared chart from an encoder state in its proven entry set."""
+        state = np.r_[q - self.reference, UR_SERVO_DT * velocity]
+        if np.any(np.abs(state - self.entry) > self.entry_radius + tolerance):
+            return False
+        if np.any(np.abs(reference - self.reference) > self.reference_width):
+            return False
+        self.x = state
+        self.applied_reference = reference.copy()
+        return True
 
     def contains_measurement(self, q: np.ndarray, velocity: np.ndarray, tolerance: float) -> bool:
         measurement = np.r_[q - self.reference, UR_SERVO_DT * velocity]

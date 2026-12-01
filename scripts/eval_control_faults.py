@@ -73,6 +73,11 @@ inject(
         """import brain.control.ur_servo as ur_servo
 inject(ur_servo, "ServoJ", "return self.lookahead_s * self.stiffness", "return np.zeros(6)")""",
     ),
+    "servoJ handoff entry radius discarded": (
+        f"{SERVO_TESTS}::test_prepared_servoj_chart_admits_a_later_encoder_sample",
+        """import brain.control.servo_chart as chart
+inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarray(entry_radius).copy()", "np.zeros(12)")""",
+    ),
 }
 
 
