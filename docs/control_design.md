@@ -1035,6 +1035,10 @@ rest height yielded the following forearm penetrations.
 | M16 | 24 | 0 |
 | M12 | 18 | 1.047 |
 
+The M12 contact occupied four consecutive 2 ms samples, with maximum
+depth at the 262 ms physics timestamp. The original label reproduced at
+full precision.
+
 The deterministic positive label and the size-dependent result point
 to a coverage problem. The old model shared its nut input across all
 six sizes. The revised training inputs include nine mass and dimension
@@ -1125,6 +1129,12 @@ reach trace included a 4.37 ms active compute tail. The first pinned
 run on cores 5 and 1 experienced roughly 3 ms off CPU during one tick.
 The host uses its normal Linux scheduler and has a zero real-time
 priority budget for this account.
+
+A separate local regression replay of the final cache covered 2,160
+live ticks and 72 holds. It recorded zero tool or environment
+false-viable hold labels, protective stops, admission failures and
+position or velocity tube misses. Its maximum flange speeds were
+0.03888 m/s live and 0.03590 m/s on hold.
 
 ```sh
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
