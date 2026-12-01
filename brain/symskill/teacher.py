@@ -55,6 +55,7 @@ TCP_SPEED_SLOW = 0.03  # m/s on the final centimetres of approach, descent and r
 ACCEL_TIME = 0.4  # s to ramp speed up/down (keeps power and momentum peaks low)
 SETTLE_TIME = 2.0  # s at most waiting for the arm or the gripper to come to rest
 GRIP_DWELL = 0.15  # s holding the gripper command after its opening stopped changing
+GRIP_STILL_RATE = 0.01  # 1/s: opening (0..1) changing slower than this has stopped
 EPISODE_SETTLE = 0.5  # s after a goal before judging its seat
 SUCCESS_WAIT = 2.0  # s at most waiting for the engine's success hold at the end
 PLANE_MARGIN = 0.01  # m inside the safety planes
@@ -852,10 +853,10 @@ class Teacher:
         rec.phase_now = phase
         last = [None]
 
-        def still():
-            cur, prev = rec.gopen[-1], last[0]
-            last[0] = cur
-            return prev is not None and abs(cur - prev) < 5e-4
+        def still():  # opening rate below GRIP_STILL_RATE between two samples of the interface clock
+            cur = (self.sim.time(), rec.gopen[-1])
+            prev, last[0] = last[0], cur
+            return prev is not None and cur[0] > prev[0] and abs(cur[1] - prev[1]) < GRIP_STILL_RATE * (cur[0] - prev[0])
 
         self.sim.hold(cmd, SETTLE_TIME, until=still)
         self.sim.hold(cmd, GRIP_DWELL)
@@ -1157,6 +1158,7 @@ def generate_episode(spec_path, seed: int, profile: str = "public"):
     verified = bool(rec.success and rec.stopped is None and not failures)
     meta = {
         "spec_path": str(spec_path), "seed": int(seed), "engine_build": cell.engine_build(),
+        "sample_period_s": float(sim.PERIOD),  # one recorded frame per sim-interface period
         "variation_profile": profile, "safety_stop_mode": os.environ.get("RC_SAFETY_STOP", ""),
         "fixture_pose": {"x": env.fixture_pose.x, "y": env.fixture_pose.y, "yaw": env.fixture_pose.yaw},
         "start_poses": start_pose,
@@ -1216,7 +1218,7 @@ def save_generated(spec_path, seed, out_root, profile="public") -> dict:
     contacts = (np.array(rec.contacts, dtype=[("t", "<i4"), ("a", "<U32"), ("b", "<U32")])
                 if rec.contacts else None)
     episode = Episode(
-        episode_id=ep_id, source="sim:mujoco-teacher", task_id=env.task.task_id, fps=20.0,
+        episode_id=ep_id, source="sim:mujoco-teacher", task_id=env.task.task_id, fps=1.0 / meta["sample_period_s"],
         q=np.asarray(rec.q), qdot=np.asarray(rec.qdot), gripper_cmd=np.asarray(rec.gcmd),
         gripper_open=np.asarray(rec.gopen), objects=tracks_from_recorder(env, rec), contacts=contacts, meta=meta)
     save_episode(episode, root)

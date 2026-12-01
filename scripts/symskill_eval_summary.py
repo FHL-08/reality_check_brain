@@ -13,13 +13,35 @@ from pathlib import Path
 
 
 def per_operator(rows) -> dict:
-    ops = defaultdict(lambda: [0, 0])
+    """Per operator: attempts, skill converged (result 'done'), add effects observed afterwards
+    (out of the attempts whose effects were checked, i.e. followed by another perception)."""
+    ops = defaultdict(lambda: [0, 0, 0, 0])
     for r in rows:
         for a in r.get("actions") or []:
-            if "effects_ok" in a:
-                ops[a["op"]][1] += 1
-                ops[a["op"]][0] += bool(a["effects_ok"])
-    return {k: {"ok": v[0], "n": v[1]} for k, v in sorted(ops.items())}
+            o = ops[a["op"]]
+            o[0] += 1
+            o[1] += a.get("result") == "done"
+            if a.get("effects_ok") is not None:
+                o[3] += 1
+                o[2] += bool(a["effects_ok"])
+    return {k: {"n": v[0], "converged": v[1], "ok": v[2], "checked": v[3]} for k, v in sorted(ops.items())}
+
+
+def first_action_pairs(both) -> dict:
+    """Paired runs whose first action is the same grounded operator in both simulators (same
+    start state, same skill, same target): skill converged / effects observed in each."""
+    out = defaultdict(lambda: {"n": 0, "mujoco_converged": 0, "isaac_converged": 0, "mujoco_ok": 0, "isaac_ok": 0})
+    for m, i in both:
+        am, ai = (m.get("actions") or [None])[0], (i.get("actions") or [None])[0]
+        if not am or not ai or am["action"] != ai["action"]:
+            continue
+        o = out[am["op"]]
+        o["n"] += 1
+        o["mujoco_converged"] += am.get("result") == "done"
+        o["isaac_converged"] += ai.get("result") == "done"
+        o["mujoco_ok"] += bool(am.get("effects_ok"))
+        o["isaac_ok"] += bool(ai.get("effects_ok"))
+    return dict(sorted(out.items()))
 
 
 def main():
@@ -50,12 +72,25 @@ def main():
                         "failures": Counter((r.get("failure") or "ok")[:70] for r in irows).most_common()}
         mj = {(Path(r["spec"]).name, r["seed"]): r for r in rows}
         both = [(mj[(Path(r["spec"]).name, r["seed"])], r) for r in irows if (Path(r["spec"]).name, r["seed"]) in mj]
+        start = lambda r: bool(r.get("goal_reached")) and not r.get("actions")  # noqa: E731  goal atoms true before any action
         out["paired"] = {"n": len(both), "mujoco_success": sum(bool(m.get("success")) for m, _ in both),
                          "mujoco_goal_reached": sum(bool(m.get("goal_reached")) for m, _ in both),
-                         "isaac_goal_reached": sum(bool(i.get("goal_reached")) for _, i in both)}
+                         "isaac_goal_reached": sum(bool(i.get("goal_reached")) for _, i in both),
+                         "goal_true_at_start": {"mujoco": sum(start(m) for m, _ in both), "isaac": sum(start(i) for _, i in both)},
+                         "first_action_same": sum(1 for m, i in both if m.get("actions") and i.get("actions")
+                                                  and m["actions"][0]["action"] == i["actions"][0]["action"])}
+        out["per_task_paired"] = {Path(m["spec"]).stem: {"mujoco_success": bool(m.get("success")),
+                                                         "mujoco_goal_reached": bool(m.get("goal_reached")),
+                                                         "isaac_goal_reached": bool(i.get("goal_reached")),
+                                                         "mujoco_failure": m.get("failure"), "isaac_failure": i.get("failure")}
+                                  for m, i in sorted(both, key=lambda x: x[0]["spec"])}
         po_m, po_i = per_operator([m for m, _ in both]), per_operator([i for _, i in both])
         out["per_operator_paired"] = {k: {"mujoco": po_m.get(k), "isaac": po_i.get(k)} for k in sorted(set(po_m) | set(po_i))}
-    print(json.dumps({k: v for k, v in out.items() if not k.startswith("per_operator")}, indent=1))
+        out["first_action_paired"] = first_action_pairs(both)
+        sk = lambda rows: Counter((x["kind"], x.get("result")) for r in rows for x in r.get("actions") or [])  # noqa: E731
+        out["skill_results_paired"] = {"mujoco": [[k[0], k[1], n] for k, n in sk([m for m, _ in both]).most_common()],
+                                       "isaac": [[k[0], k[1], n] for k, n in sk([i for _, i in both]).most_common()]}
+    print(json.dumps({k: v for k, v in out.items() if not k.startswith(("per_", "first_"))}, indent=1))
     if a.out:
         Path(a.out).write_text(json.dumps(out, indent=1))
 

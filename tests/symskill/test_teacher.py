@@ -51,3 +51,41 @@ def test_one_job_engine_verified_stop_free():
     pos, _ = env.part_pose(name)
     np.testing.assert_allclose(tracks[name].pos[-1], np.asarray(pos) - T.W2B, atol=1e-9)
     env.close()
+
+
+def _actuate_end_time(period: float) -> float:
+    """Time at which Teacher.actuate stops waiting on a first-order gripper (tau 0.3 s) sampled
+    at `period` by a sim interface."""
+    from types import SimpleNamespace
+
+    from brain.symskill.sim_interface import ServoAdapter
+
+    class Sim(ServoAdapter):
+        PERIOD, CLAMP = period, 0.05
+
+        def __init__(self, rec):
+            super().__init__()
+            self.t, self.o, self.rec = 0.0, 1.0, rec
+
+        def _send(self, delta, g):
+            self.t += self.PERIOD
+            self.o += (g - self.o) * (1.0 - np.exp(-self.PERIOD / 0.3))
+            self.rec.gopen.append(self.o)
+
+        def time(self):
+            return self.t
+
+    rec = SimpleNamespace(gopen=[1.0], phase_now="")
+    te = T.Teacher.__new__(T.Teacher)
+    te.sim = Sim(rec)
+    te.actuate(rec, 0.0, "close")
+    return te.sim.t - T.GRIP_DWELL
+
+
+def test_gripper_settle_wait_is_rate_independent():
+    # the same physical gripper is judged still at the same time whether the interface runs at the
+    # engine's 20 Hz or the UR's 500 Hz (a per-sample threshold would stop ~1 s early at 500 Hz)
+    t20, t500 = _actuate_end_time(0.05), _actuate_end_time(0.002)
+    # a finite difference over one 20 Hz period lags by half a period, plus one period of sampling
+    assert abs(t20 - t500) <= 1.5 * 0.05, (t20, t500)
+    assert 1.5 < t500 < T.SETTLE_TIME  # tau * ln(1 / (tau * GRIP_STILL_RATE)) = 1.74 s
