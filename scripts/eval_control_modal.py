@@ -228,7 +228,8 @@ def score_shard(
             raise ValueError(f"{kind} weights were fitted for a different brake protocol")
         if artifact.get("posterior_orientations", False) != posterior_orientations:
             raise ValueError(f"{kind} weights were fitted for a different orientation-estimate protocol")
-        if artifact.get("held_part", False) != held or artifact.get("aperture_units") != ("metres" if held else "normalized"):
+        if (artifact.get("held_part", False) != held
+                or artifact.get("aperture_units", "normalized") != ("metres" if held else "normalized")):
             raise ValueError(f"{kind} weights were fitted for a different payload or aperture schema")
         if seed in artifact.get("fit_seeds", ()):
             raise ValueError(f"{path} reuses a seed from {kind} training")

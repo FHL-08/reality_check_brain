@@ -1022,9 +1022,9 @@ uv run --locked --extra policy python scripts/eval_control_closed_loop.py \
 
 The remaining half-closure miss is trial 17 of shard 119 with seed
 925178. Replaying that original trial reproduced the saved arm path
-bit for bit. Keeping the same random draws and replacing the nut
-catalogue size and its corresponding rest height yielded the following
-forearm penetrations.
+bit for bit. Keeping the same random draws, the M16×50 bolt and the
+M20 washer fixed while replacing only the nut size and its corresponding
+rest height yielded the following forearm penetrations.
 
 | Nut | Across flats, mm | Peak penetration, mm |
 |---|---:|---:|
@@ -1109,17 +1109,26 @@ draw to the current simulated pose at each tick.
 | Cached objective | 0.321 / 0.592 / 1.720 | 0 | 18 | 2.754 |
 | Cached objective, batched noise, cores 5 and 1 | 0.329 / 0.762 / 3.403 | 31 | 33 | 12.701 |
 | Cached objective and scene selection, batched noise | 0.177 / 0.647 / 2.350 | 12 | 87 | 5.182 |
+| Final cache, cores 8 and 10 | 0.196 / 0.537 / 0.788 | 0 | 0 | 1.379 |
+| Final cache, cores 1 and 5 | 0.157 / 0.430 / 1.369 | 14 | 25 | 4.905 |
+| Final cache, cores 8 and 10, repeat | 0.196 / 0.524 / 1.142 | 0 | 1 | 2.635 |
+| Final cache, cores 8 and 10, phase timing repeat | 0.195 / 0.542 / 1.776 | 0 | 1 | 2.244 |
 
-All three completed with zero plant stops, rejected handoffs and
-admission errors. These measurements leave the end-to-end target open.
-The latest local reach trace included a 4.37 ms active compute tail.
-The pinned run also experienced roughly 3 ms off CPU while executing
-one tick. The host uses its normal Linux scheduler and has a zero
-real-time priority budget for this account.
+The cores 8 and 10 configuration met the zero-miss target in its first
+run. Across three runs it missed two cycle deadlines and zero command
+deadlines in 30,240 ticks. The phase timing repeat spent 1.436 ms off
+CPU during its sole late cycle. The first run
+had a QP p50 / p95 / p99 / max of 0.033 / 0.041 / 0.050 / 0.267 ms
+and a live flange peak of 0.04547 m/s, with zero stops, rejected
+handoffs, admission errors or QP residual violations. The unpinned
+reach trace included a 4.37 ms active compute tail. The first pinned
+run on cores 5 and 1 experienced roughly 3 ms off CPU during one tick.
+The host uses its normal Linux scheduler and has a zero real-time
+priority budget for this account.
 
 ```sh
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
-  --servoj --plant-program --refresh-ticks 16 --reference-ticks 2 --pace-control --spin-release \
+  --servoj --plant-program --refresh-ticks 16 --reference-ticks 2 --pace-control --spin-release --cpu-pair 8 10 \
   --groups reach,fixture,J3,stretched-coherent,moving-part --seeds 631,937 --profiles public --steps 560
 uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
   --servoj --posterior-orientations --held-part --copies 2 --run servoj-2ms-v3-held-hold \

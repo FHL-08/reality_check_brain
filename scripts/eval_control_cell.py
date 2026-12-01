@@ -640,12 +640,13 @@ def main():
                 },
                 "missed_cycle_ms_p50_p95_p99_max": {
                     phase: percentiles(samples)
-                    for phase in ("active_cpu", "active_off_cpu", "arrival_lateness")
+                    for phase in ("active_cpu", "active_off_cpu", "arrival_lateness", "wake_lateness",
+                                  "observation", "wall", "handoff", "plant_and_read", "metrics")
                     if (samples := [
                         ms for ms, cycle in zip(data.get(phase, ()), data.get("cycle_completion", ()), strict=True)
                         if cycle > limits.dt * 1000
                     ])
-                },
+                } if data.get("cycle_completion") else {},
             }
         for label, key in (("qp", "qp_ms_p50_p95_p99_max"), ("wall", "controller_ms_p50_p95_p99_max")):
             values = [ms for data in metrics.values() for ms in data[label]]
