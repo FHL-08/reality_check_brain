@@ -1540,7 +1540,7 @@ of 22.70%. Rejection is part of the result. Most rejections, 58829, failed the h
 Another 3861 were outside frozen scene-support features. The evidence below is conditional on
 admission. It does not cover rejected initial states. All six ordinary populations now have more
 than 3000 admitted and more than 3000 completed episodes. There were zero environment contacts,
-zero self-collisions, zero protective stops and zero nonpositive certified margins.
+zero self-collisions, zero protective stops and zero nonpositive learned environment/SCA margins.
 
 | population | attempts | admitted | completed | QP exits | admission | contact upper, admitted | contact upper, completed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
