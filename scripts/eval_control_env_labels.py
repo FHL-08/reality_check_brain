@@ -429,6 +429,7 @@ def label_scene_block(
     if visit is not None:
         visit.start(model, data, {p.name: int(b) for p, b in zip(parts, body_id[2:], strict=True)},
                     None if not held else (carried, transform))
+        live_contact = np.zeros((count, 2), dtype=bool)
     visited = np.ones(count, dtype=bool)
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
         if replay_trial is not None and i != replay_trial:
@@ -463,11 +464,14 @@ def label_scene_block(
             if visit is not None:
                 reference = visit.run(
                     data, scene[i], rng.integers(1, visit.refresh_ticks + 1), closure, kit_rank, copies, rate,
-                    boundary_target,
+                    boundary_target, lambda: label_contacts(i),
                 )
                 if reference is None:
                     visited[i] = False
                     continue
+                live_contact[i] = contact[i].any() or payload_contact[i].any(), self_collision[i]
+                contact[i] = payload_contact[i] = self_collision[i] = False
+                contact_depth[i] = payload_depth[i] = self_depth[i] = 0.
                 q[i], v[i] = data.qpos[:6], data.qvel[:6]
             sample = 0
 
@@ -523,6 +527,7 @@ def label_scene_block(
             payload_type=np.repeat(carried.part_id, count),
         )
     if visit is not None:
+        result["live_contact"] = live_contact
         return {name: values[visited] for name, values in result.items()}
     return result if replay_trial is None else {name: data[replay_trial:replay_trial + 1] for name, data in result.items()}
 

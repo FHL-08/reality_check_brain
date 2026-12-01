@@ -45,6 +45,8 @@ class ClosedLoopVisits:
             artifact = torch.load(weights_dir / f"{kind}.pt", weights_only=True, map_location="cpu")
             if artifact.get("brake_policy") != SERVOJ_BRAKE_POLICY or artifact.get("held_part", False) != held:
                 raise ValueError("closed-loop audit uses a different brake or payload schema from the weights")
+            if kind == "env" and not artifact["scene_geometry"]:
+                raise ValueError("closed-loop audit requires catalogue-conditioned environment weights")
             state = artifact["state"]
             hidden, width = state["first.weight"].shape
             model = MarginNet(width - 12, hidden)
@@ -78,7 +80,7 @@ class ClosedLoopVisits:
             self.pads = tuple(model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
             self.pad_thickness = model.geom_size[list(self.pads), 2].sum()
 
-    def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target):
+    def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target, label_live):
         import mujoco
         from eval_control_env_labels import SLIDE_MPS, catalogue_geometry
         from eval_control_plant import _NUMERIC_TOL, prepare_servoj_chart
@@ -171,6 +173,7 @@ class ClosedLoopVisits:
             rate = offset / max(ctl.limits.dt, np.max(np.abs(offset) / ctl.rate_cap))
         twist = ctl.kin.jacobian(encoder.q) @ rate
         intent = TwistCommand(twist[:3], twist[3:], closure, "closed-loop audit")
+        label_live()
         for _ in range(ticks):
             command = ctl._solve_chart(encoder, intent)
             encoder = self.driver.servoj(command.q_cmd, gripper_closure=closure)
@@ -179,6 +182,7 @@ class ClosedLoopVisits:
             if not self.aperture_min <= self._aperture(data, encoder) <= self.aperture_max:
                 raise RuntimeError("admitted closed-loop aperture left its calibrated interval")
             self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
+            label_live()
         return self.driver.reference
 
     def _aperture(self, data, encoder):
@@ -255,11 +259,16 @@ def episode_shard(population: str, index: int, count: int, base_seed: int, cuts:
         for i, kind in enumerate(SCENE_TYPES) for j, role in enumerate(roles)
     }
     environment = contacts.any(axis=(1, 2))
+    live_environment, live_sca = data["live_contact"].sum(axis=0)
+    catalogue = Counter({f"loose-rank-{rank}": len(contacts)})
+    if held:
+        catalogue.update(data["payload_type"].tolist())
     return population, {"attempts": count, "visits": len(contacts), "environment": int(environment.sum()),
                         "sca": int(data["self_collision"].sum()), "roles": role_counts,
                         "any_contact": int((environment | data["self_collision"]).sum()),
+                        "live_environment": int(live_environment), "live_sca": int(live_sca),
                         "flange_peak_mps": visits.flange_peak,
-                        "band": dict(visits.band), "admission": dict(visits.admission)}
+                        "band": dict(visits.band), "admission": dict(visits.admission), "catalogue": dict(catalogue)}
 
 
 @app.local_entrypoint()
@@ -325,13 +334,13 @@ def run(calibration: str, output: str, seed: int, held_part: bool = False, attem
         raise ValueError("closed-loop run reuses calibration or training seeds")
     if not 0 < attempts <= 30_000 or not 0 < shard_size <= attempts:
         raise ValueError("set a bounded development sample size")
-    stats = {pop: dict(counts=Counter(), roles=Counter(), band=Counter(), admission=Counter(),
+    stats = {pop: dict(counts=Counter(), roles=Counter(), band=Counter(), admission=Counter(), catalogue=Counter(),
                        flange_peak_mps=0.) for pop in POPULATIONS}
     work = [(pop, index, min(shard_size, attempts - offset), seed, calibration["cuts"], held_part, boundary)
             for index, offset in enumerate(range(0, attempts, shard_size)) for pop in POPULATIONS]
     for done, (pop, shard) in enumerate(episode_shard.starmap(work, order_outputs=False), 1):
         table = stats[pop]
-        for key in ("roles", "band", "admission"):
+        for key in ("roles", "band", "admission", "catalogue"):
             table[key].update(shard.pop(key))
         table["flange_peak_mps"] = max(table["flange_peak_mps"], shard.pop("flange_peak_mps"))
         table["counts"].update(shard)
