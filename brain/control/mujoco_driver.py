@@ -65,6 +65,8 @@ class MujocoURDriver:
         self.gripper = model.actuator(GRIPPER_ACTUATOR).id
         self.gripper_pos = int(model.joint(GRIPPER_JOINT).qposadr[0])
         self.gripper_range = model.joint(GRIPPER_JOINT).range.copy()
+        self.pads = np.array([model.geom(f"gripper/{side}_pad1").id for side in ("left", "right")])
+        self.pad_thickness = model.geom_size[self.pads, 2].sum()
         self.kinematics = UR12eDQKinematics.official_cell() if kinematics is None else kinematics
         self.box = SafetyBox(model)
         self.meter = SafetyMeter(model, part_bodies)
@@ -100,17 +102,20 @@ class MujocoURDriver:
         data, q = self.data, self.data.qpos[self.qadr]
         closed, opened = self.gripper_range
         closure = (opened - data.qpos[self.gripper_pos]) / (opened - closed)
+        left, right = self.pads
+        normal = -data.geom_xmat[left].reshape(3, 3)[:, 2]
+        aperture = max(0., normal @ (data.geom_xpos[right] - data.geom_xpos[left]) - self.pad_thickness)
         return RobotState(
             q, data.qvel[self.dofs], self.kinematics.fk_ee(q), closure, data.time,
-            tau=data.actuator_force[self.actuators],
+            tau=data.actuator_force[self.actuators], servo_reference=self.reference, gripper_aperture_m=aperture,
         )
 
-    def servoj(self, q: np.ndarray, *, gripper_closure: float | None = None) -> RobotState:
+    def servoj(self, q: np.ndarray, *, gripper_closure: float | None = None, drop: bool = False) -> RobotState:
         target = self._joint_vector(q)
         if np.any((target < UR12E_Q_MIN) | (target > UR12E_Q_MAX)):
             raise ValueError("servoJ position is outside the model's joint range")
         self.speed_reference = None
-        return self._step(target, gripper_closure)
+        return self._step(self.reference if drop else target, None if drop else gripper_closure)
 
     def speedj(
         self, qdot: np.ndarray, acceleration: float, *, gripper_closure: float | None = None,

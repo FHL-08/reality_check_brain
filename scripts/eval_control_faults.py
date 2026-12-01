@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QP_TESTS = "tests/control/test_rate_qp.py"
 BOUND_TESTS = "tests/control/test_barrier_certificates.py"
 SERVO_TESTS = "tests/control/test_ur_driver.py"
+CONTROLLER_TESTS = "tests/control/test_servoj_controller.py"
 
 MUTANTS = {
     "box plane signs": (
@@ -30,11 +31,11 @@ ctl.learned_rows = barrier.learned_rows""",
     ),
     "substep position reserve zero": (
         f"{QP_TESTS}::test_joint_feedforward_reserve_binds_inside_protective_stop",
-        """source = dedent(inspect.getsource(ctl.VPPController.step)).replace(
+        """source = dedent(inspect.getsource(ctl.LegacyRateFilter.step)).replace(
     "substep_travel = self.limits.physics_dt * self.rate_cap", "substep_travel = np.zeros(6)"
 )
 exec(source, ctl.__dict__)
-ctl.VPPController.step = ctl.step""",
+ctl.LegacyRateFilter.step = ctl.step""",
     ),
     "learned curvature zero": (
         f"{BOUND_TESTS}::test_learned_curvature_certificate_against_true_action_box",
@@ -58,14 +59,13 @@ ctl.VPPController.step = ctl.step""",
     ),
     "witness admission disabled": (
         f"{QP_TESTS}::test_negative_braking_witness_rejected_before_solving",
-        "inject(ctl, 'VPPController', 'if witness_error > _NUMERIC_TOL:', 'if False:')",
+        "inject(ctl, 'LegacyRateFilter', 'if witness_error > _NUMERIC_TOL:', 'if False:')",
     ),
     "object motion support omitted": (
         f"{QP_TESTS}::test_moving_object_uses_declared_support_in_the_qp",
         """import brain.control.env_viability as environment
 inject(
-    environment, "_pose_radius", "linear + remainder + drift * np.linalg.norm(weights[:, :3], axis=1)",
-    "linear + remainder",
+    environment, "_pose_radius", "+ drift * np.linalg.norm(weights[:, :3], axis=1)", "",
 )""",
     ),
     "servoJ lookahead damping omitted": (
@@ -77,6 +77,27 @@ inject(ur_servo, "ServoJ", "return self.lookahead_s * self.stiffness", "return n
         f"{SERVO_TESTS}::test_prepared_servoj_chart_admits_a_later_encoder_sample",
         """import brain.control.servo_chart as chart
 inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarray(entry_radius).copy()", "np.zeros(12)")""",
+    ),
+    "refresh worker drops the payload": (
+        f"{CONTROLLER_TESTS}::test_worker_binds_identified_payload_and_posterior",
+        'inject(servoj, "_ChartCompiler", "RigidToolInertia(rigid_payload=nominal)", "RigidToolInertia()")',
+    ),
+    "handoff radius evaluates only half the interval": (
+        f"{CONTROLLER_TESTS}::test_handoff_radius_contains_commands_in_last_half_of_preparation",
+        'inject(chart, "ServoJChart", "powers = matrix_powers(self.transition, ticks)", '
+        '"powers = matrix_powers(self.transition, ticks // 2)")',
+    ),
+    "refresh request halves the handoff interval": (
+        f"{CONTROLLER_TESTS}::test_worker_receives_radius_for_its_entire_deadline",
+        'inject(servoj, "VPPController", "landing, ticks, midpoint", "landing, ticks // 2, midpoint")',
+    ),
+    "joint score band ignores environment": (
+        f"{CONTROLLER_TESTS}::test_joint_near_threshold_band_uses_both_margins",
+        'inject(learned, "joint_score_band", "min(environment, self_collision)", "self_collision")',
+    ),
+    "late chart reaches admission": (
+        f"{CONTROLLER_TESTS}::test_late_refresh_does_not_reach_admission",
+        'inject(servoj, "VPPController", "if late or not self._admit", "if not self._admit")',
     ),
 }
 
@@ -97,9 +118,11 @@ from textwrap import dedent
 import inspect
 import numpy as np
 import pytest
-import brain.control.vpp_controller as ctl
+import scripts.eval_control_legacy as ctl
 import brain.control.hard_barrier as barrier
 import brain.control.learned_envelope as learned
+import brain.control.servo_chart as chart
+import brain.control.vpp_controller as servoj
 
 def inject(module, name, before, after):
     source = dedent(inspect.getsource(getattr(module, name)))

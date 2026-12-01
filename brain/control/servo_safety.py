@@ -1,0 +1,243 @@
+"""Frozen servoJ collision models and their admitted perception domain."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import cache
+from hashlib import file_digest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from brain.control.engine_limits import engine_limits
+from brain.control.env_viability import (
+    ARM_CONTACT_GROUPS,
+    SCENE_TYPES,
+    SceneSupportError,
+    _covariance_features,
+    _pose_radius,
+    _table_input_covariance,
+    pose_feature_radius,
+)
+from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet
+from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
+
+MODEL_DIR = Path(__file__).with_name("models")
+
+
+@cache
+def catalogue():
+    engine_limits()
+    from rc_engine.tasks.tabletop import KIT, PART_DENSITY
+
+    geometry = {}
+    for name, part in KIT.items():
+        mass, _, _ = part.mass_properties(PART_DENSITY)
+        geometry[name] = np.array(
+            [mass, part.footprint, part.across_flats, part.outer_diameter, part.length, part.thickness,
+             part.head_height, part.diameter, part.hole], dtype=np.float32,
+        )
+    scale = np.stack(list(geometry.values())).max(axis=0)
+    scale[scale == 0] = 1
+    return {name: part.shape for name, part in KIT.items()}, {name: value / scale for name, value in geometry.items()}
+
+
+def catalogue_id(obj):
+    name = getattr(obj, "catalogue_id", None) or obj.type_id
+    if name not in catalogue()[0]:
+        raise SceneSupportError(f"{obj.id} requires an identified catalogue part")
+    return name
+
+
+def payload_hypothesis(scene):
+    hypotheses = tuple(item for item in getattr(scene, "held_parts", ()) if item.probability > 0)
+    if len(hypotheses) > 1:
+        raise SceneSupportError("servoJ held model requires one identified rigid grasp")
+    if not hypotheses:
+        return None
+    hypothesis, = hypotheses
+    part = next((obj for obj in scene.objects if obj.id == hypothesis.object_id), None)
+    if part is None:
+        raise SceneSupportError("held hypothesis has no catalogue object")
+    return catalogue_id(part), hypothesis
+
+
+def _object_rows(scene, held):
+    if scene.world_frame != "survey_world_z_up_nominal_table":
+        raise SceneSupportError("servoJ requires the cell survey frame")
+    table = scene.table
+    if np.shape(table.normal) != (3,) or not np.isclose(np.linalg.norm(table.normal), 1):
+        raise SceneSupportError("table needs a unit plane normal")
+    table_pose = np.r_[table.normal, -table.offset, np.zeros(5)]
+    table_cov = np.r_[_covariance_features(_table_input_covariance(table), 4), np.zeros(11)]
+    names, types = ["table"], [0]
+    region = [np.r_[table_pose, table_cov, np.zeros(9)]]
+    drifts = [0.]
+    active_objects = []
+    kinds, geometry = catalogue()
+    for obj in scene.objects:
+        if held and obj.id == held[1].object_id:
+            continue
+        if getattr(obj, "existence_probability", 1.) == 0:
+            continue
+        if obj.type_id == "fixture":
+            kind, dims = "fixture", np.zeros(9)
+        else:
+            name = catalogue_id(obj)
+            kind, dims = kinds[name], geometry[name]
+        pose = np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()]
+        region.append(np.r_[pose, _covariance_features(obj.pose_covariance, 6), dims])
+        names.append(obj.id)
+        types.append(SCENE_TYPES.index(kind))
+        drifts.append(getattr(obj, "translation_drift_m", 0.))
+        active_objects.append(obj)
+    if len(set(names)) != len(names):
+        raise SceneSupportError("servoJ scene IDs must be unique")
+    return names, types, np.stack(region), tuple(drifts), tuple(active_objects)
+
+
+@dataclass(frozen=True)
+class ServoSceneBound:
+    """Projected input domain held fixed across chart handoffs."""
+
+    names: tuple
+    types: tuple
+    features: np.ndarray
+    drifts: tuple
+    pose_weights: np.ndarray
+    pose_radius: np.ndarray
+    part_keys: tuple
+    covariances: tuple
+    held: tuple | None
+    aperture: tuple[float, float]
+    context: tuple
+
+    def check(self, scene, state):
+        if scene.world_frame != "survey_world_z_up_nominal_table":
+            raise SceneSupportError("servoJ requires the cell survey frame")
+        held = payload_hypothesis(scene)
+        if (held is None) != (self.held is None):
+            raise SceneSupportError("rigid grasp changed outside the admitted support")
+        if held is not None:
+            name, h = held
+            old_name, old_id, pose, covariance = self.held
+            if (name != old_name or h.object_id != old_id or not np.array_equal(h.T_hand_object, pose)
+                    or not np.array_equal(h.pose_covariance, covariance)):
+                raise SceneSupportError("rigid grasp changed outside the admitted support")
+        aperture = state.gripper_aperture_m if held else 1 - state.gripper_norm
+        if aperture is None:
+            aperture = getattr(scene, "gripper_aperture_m", None)
+        if aperture is None or not self.aperture[0] <= np.float32(aperture) <= self.aperture[1]:
+            raise SceneSupportError("measured aperture outside the frozen model support")
+        objects = tuple(obj for obj in scene.objects if (not held or obj.id != held[1].object_id)
+                        and getattr(obj, "existence_probability", 1.) != 0)
+        if tuple(obj.id for obj in objects) != self.names[1:]:
+            raise SceneSupportError("scene IDs changed outside the admitted support")
+        if not np.array_equal(scene.table.covariance, self.covariances[0]):
+            raise SceneSupportError("table covariance changed outside the admitted support")
+        poses = np.zeros_like(self.features[:, :9])
+        poses[0, :3] = scene.table.normal
+        poses[0, 3] = -scene.table.offset
+        if not np.isclose(poses[0, :3] @ poses[0, :3], 1):
+            raise SceneSupportError("table needs a unit plane normal")
+        for index, obj in enumerate(objects, 1):
+            key = "fixture" if obj.type_id == "fixture" else catalogue_id(obj)
+            drift = getattr(obj, "translation_drift_m", 0.)
+            if (key != self.part_keys[index - 1] or drift != self.drifts[index]
+                    or not np.array_equal(obj.pose_covariance, self.covariances[index])):
+                raise SceneSupportError("catalogue identity or covariance changed outside the admitted support")
+            poses[index, :3] = obj.pose.pos
+            poses[index, 3:] = obj.pose.rot_matrix()[:, :2].T.ravel()
+        displacement = np.abs((poses - self.features[:, :9]) @ self.pose_weights.T)
+        if not np.isfinite(displacement).all():
+            raise SceneSupportError("nonfinite scene pose")
+        if np.any(displacement > self.pose_radius + 32 * np.finfo(float).eps):
+            raise SceneSupportError("pose estimate left the admitted posterior feature support")
+
+
+class ServoSafety:
+    def __init__(self, env_path: Path, sca_path: Path):
+        paths = (Path(env_path), Path(sca_path))
+        frozen = json.loads(paths[0].with_name("cuts.json").read_text())
+        self.cuts = frozen["cuts"]
+        self.held = frozen["held_part"]
+        self.groups = (*ARM_CONTACT_GROUPS, "payload") if self.held else ARM_CONTACT_GROUPS
+        self.models = {}
+        self.support = {}
+        for kind, path in zip(("env", "sca"), paths, strict=True):
+            with path.open("rb") as stream:
+                if file_digest(stream, "sha256").hexdigest() != frozen["model_sha256"][kind]:
+                    raise ValueError(f"{kind} weights differ from the calibration")
+            artifact = torch.load(path, weights_only=True, map_location="cpu")
+            if artifact.get("brake_policy") != SERVOJ_BRAKE_POLICY or artifact["held_part"] != self.held:
+                raise ValueError("servoJ weights and cuts use different plant or payload domains")
+            weights = artifact["state"]
+            hidden, width = weights["first.weight"].shape
+            model = MarginNet(width - 12, hidden)
+            model.load_state_dict(weights)
+            self.models[kind] = MarginEnvelope(model, 0)
+            self.support[kind] = artifact["training_support"]
+
+    def bind(self, scene, pairs, held):
+        if bool(held) != self.held:
+            raise SceneSupportError("the frozen model does not cover this payload configuration")
+        names, types, features, drifts, objects = _object_rows(scene, held)
+        groups, kinds = len(self.groups), len(SCENE_TYPES)
+        env_first = self.models["env"].net.first.weight.detach().numpy()
+        pose_start = 12 + groups + kinds
+        pose_weights = env_first[:, pose_start:pose_start + 9]
+        from types import SimpleNamespace
+
+        radii = _pose_radius(pose_weights, SimpleNamespace(objects=objects, table=scene.table))
+        fingerprint = None
+        payload_radius = 0.
+        if held:
+            part, h = held
+            pose = np.asarray(h.T_hand_object)
+            covariance = np.asarray(h.pose_covariance)
+            _covariance_features(covariance, 6)
+            supplied = np.r_[pose[:3, 3], pose[:3, :2].T.ravel(), catalogue()[1][part]]
+            features = np.column_stack((features, np.broadcast_to(supplied, (len(names), len(supplied)))))
+            start = pose_start + 39
+            payload_radius = pose_feature_radius(env_first[:, start:start + 9], pose[:3, :3], covariance)
+            fingerprint = part, h.object_id, pose.copy(), covariance.copy()
+
+        low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
+        encoded = features.astype(np.float32)
+        if np.any(encoded < low) or np.any(encoded > high):
+            raise SceneSupportError("scene features outside the frozen training support")
+        links = np.tile(np.eye(groups), (len(names), 1))
+        kinds_one_hot = np.repeat(np.eye(kinds)[types], groups, axis=0)
+        env_features = np.column_stack((links, kinds_one_hot, np.repeat(features, groups, axis=0)))
+        selected = np.array([
+            frozenset((group, name)) not in pairs for name in names for group in self.groups
+        ])
+        roles = np.repeat(types, groups) * groups + np.tile(np.arange(groups), len(types))
+        scalars = (
+            ("sca", np.empty((1, 0)), 0., self.cuts["sca"]),
+            ("env", env_features[selected], np.repeat(radii + payload_radius, groups, axis=0)[selected],
+             np.asarray(self.cuts["role"])[roles[selected]]),
+        )
+        compiled = []
+        aperture = []
+        for kind, context, radius, cut in scalars:
+            lo, hi = (float(v.item()) for v in self.support[kind]["aperture"])
+            aperture.append((lo, hi))
+            w = self.models[kind].net.first.weight.detach().numpy()[:, -1]
+            context = np.column_stack((context, np.full(len(context), (lo + hi) / 2)))
+            compiled.append((kind, context, radius + np.abs(w) * (hi - lo) / 2, cut))
+        raw_features = features[:, :39]
+        keys = tuple("fixture" if obj.type_id == "fixture" else catalogue_id(obj) for obj in objects)
+        covariances = (np.array(scene.table.covariance), *(np.array(obj.pose_covariance) for obj in objects))
+        return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, radii, keys, covariances, fingerprint,
+                               (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)), tuple(compiled))
+
+    def jets(self, compiled, q, width):
+        result = []
+        for kind, context, radius, cut in compiled:
+            jets = self.models[kind].jets(np.repeat(q, len(context), 0), context,
+                                         np.repeat(width, len(context), 0), radius)
+            result.append(MarginJets(jets.values - cut, jets.gradients, jets.hessians))
+        return tuple(result)

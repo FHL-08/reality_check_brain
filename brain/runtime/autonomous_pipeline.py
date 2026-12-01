@@ -1059,7 +1059,7 @@ class AutonomousPipeline:
         if self._viability_scene is None:
             raise RuntimeError("autonomous control requires the perception scene and planner contact pairs")
         if dt_s != self.vpp.limits.dt:
-            raise ValueError("control tick must match the Reality Check command period")
+            raise ValueError("control tick must match the servoJ actuator period")
         estimated_scene, allowed_pairs = self._viability_scene(belief, act)
         vpp_cmd = self.vpp.step(
             state=robot_state, twist_cmd=twist_cmd, scene=estimated_scene, allowed_contact_pairs=allowed_pairs,
@@ -1080,9 +1080,8 @@ class AutonomousPipeline:
             sim_options["allow_grasp"] = False
         self.adapter.apply_joint_command(
             q_target=vpp_cmd.q_cmd,
-            q_dot_target=vpp_cmd.q_dot_cmd,
             gripper_norm=vpp_cmd.gripper_norm,
-            mode="velocity",
+            mode="position",
             step_sim=step_sim,
             **sim_options,
         )

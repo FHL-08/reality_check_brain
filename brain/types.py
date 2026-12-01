@@ -546,6 +546,8 @@ class RobotState:
     gripper_norm: float
     timestamp: float
     tau: np.ndarray | None = None
+    servo_reference: np.ndarray | None = None
+    gripper_aperture_m: float | None = None
 
     def __post_init__(self) -> None:
         self.q = _as_vec(self.q, 6, "q").copy()
@@ -554,6 +556,8 @@ class RobotState:
         self.timestamp = float(self.timestamp)
         if self.tau is not None:
             self.tau = _as_vec(self.tau, 6, "tau").copy()
+        if self.servo_reference is not None:
+            self.servo_reference = _as_vec(self.servo_reference, 6, "servo_reference").copy()
 
 
 @dataclass

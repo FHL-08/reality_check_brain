@@ -1,48 +1,34 @@
-"""One hard joint-rate QP over an invariant discrete braking envelope."""
+"""Asynchronous plant certificates and a hard servoJ rate QP."""
 
 from __future__ import annotations
 
-import itertools
+import os
 import time
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
+from multiprocessing import get_context
 from pathlib import Path
 
 import clarabel
 import numpy as np
 from scipy import sparse
 
-from brain.control.braking import brake, stoppable_rate
-from brain.control.dq_kinematics import (
-    UR12E_DH_A,
-    UR12E_DH_D,
-    UR12E_Q_DDOT_MAX,
-    UR12E_Q_DOT_MAX,
-    UR12eDQKinematics,
-)
-from brain.control.engine_limits import EngineLimits, engine_limits
-from brain.control.env_viability import ContactPair, EnvViability, ViabilityScene
-from brain.control.hard_barrier import box_rows, braking_chart, learned_rows
-from brain.control.learned_envelope import MarginEnvelope, load_envelope
-from brain.control.servo_filter import ServoEstimate, filtered_substeps
-from brain.types import RobotState, SafetyStatus, TwistCommand
+from brain.control.dq_kinematics import UR12E_Q_DOT_MAX, UR12eDQKinematics
+from brain.control.engine_limits import engine_limits
+from brain.control.env_viability import SceneSupportError
+from brain.control.hard_barrier import box_geometry
+from brain.control.payload_bounds import rigid_payload_bounds
+from brain.control.rigid_dynamics import RigidToolInertia
+from brain.control.servo_chart import ServoJChart, servo_chart_rows, speed_enclosure
+from brain.control.servo_filter import ServoEstimate
+from brain.control.servo_safety import MODEL_DIR, ServoSafety, payload_hypothesis
+from brain.control.ur_servo import UR_SERVO_DT, ServoJ
+from brain.types import SafetyStatus
 
-_MODEL_DIR = Path(__file__).resolve().parents[2] / "assets" / "models"
-DEFAULT_SCA_ENVELOPE_PATH = _MODEL_DIR / "ur12e_sca_envelope.pt"
-DEFAULT_ENV_ENVELOPE_PATH = _MODEL_DIR / "ur12e_env_envelope.pt"
-
-_a2, _a3 = abs(UR12E_DH_A[1]), abs(UR12E_DH_A[2])
-_d4, _d5, _d6 = UR12E_DH_D[3:]
-_FLANGE_LEVER = np.array(
-    [_a2 + _a3 + _d4 + _d5 + _d6, _a2 + _a3 + _d5 + _d6, _a3 + _d5 + _d6, _d5 + _d6, _d6, 0.0]
-)
-_ELBOW_LEVER = np.array([_a2, _a2, 0.0, 0.0, 0.0, 0.0])
+DEFAULT_SCA_ENVELOPE_PATH = MODEL_DIR / "unladen" / "sca.pt"
+DEFAULT_ENV_ENVELOPE_PATH = MODEL_DIR / "unladen" / "env.pt"
 _NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
-
-
-def _sign_rows(joints: int) -> np.ndarray:
-    signs = np.array(list(itertools.product((-1.0, 1.0), repeat=joints)))
-    return np.pad(signs, ((0, 0), (0, 6 - joints)))
 
 
 @dataclass(frozen=True)
@@ -63,192 +49,405 @@ class VPPCommand:
 
 
 class CommandKernelError(ValueError):
-    """The supplied command reference and scene admit no certified brake witness."""
+    """The measured state or its command receipt is outside the certificate."""
+
+
+def _limits(servo):
+    return replace(
+        engine_limits(), dt=UR_SERVO_DT, physics_dt=UR_SERVO_DT, servo_lookahead_s=servo.lookahead_s,
+        servo_lead_s=np.zeros(6), joint_step_cap=float(UR12E_Q_DOT_MAX.max() * UR_SERVO_DT),
+    )
+
+
+_worker = None
+
+
+def _init_refresh(kin, servo, model_paths, cpu, disturbance):
+    global _worker
+    if cpu is not None:
+        os.sched_setaffinity(0, {cpu})
+    laws = {held: ServoSafety(*paths) for held, paths in model_paths.items()}
+    _worker = _ChartCompiler(kin, servo, laws, disturbance)
+
+
+def _bind_worker(scene, nominal):
+    return _worker.bind_plant(scene, nominal)
+
+
+def _prepare_worker(*args):
+    return _worker.prepare(*args)
+
+
+@dataclass(frozen=True)
+class PreparedChart:
+    chart: ServoJChart
+    tracking: tuple
+    margins: np.ndarray
+    seconds: float
+    finished: float
+
+
+class _ChartCompiler:
+    def __init__(self, kin, servo, laws, disturbance=None):
+        self.kin, self.servo, self.laws = kin, servo, laws
+        self.limits = _limits(servo)
+        self.scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, UR12E_Q_DOT_MAX.sum())]
+        self.ridge = np.diag((self.limits.dt * UR12E_Q_DOT_MAX.sum() / UR12E_Q_DOT_MAX) ** 2)
+        self.tool = None
+        self.nominal = None
+        self.reference_samples = None
+        self.disturbance = np.zeros(6) if disturbance is None else np.asarray(disturbance)
+
+    def bind_plant(self, scene, nominal):
+        start = time.perf_counter()
+        same = (self.tool is not None and self.nominal is None and nominal is None) or (
+            self.nominal is not None and nominal is not None and self.nominal[0] == nominal[0]
+            and np.array_equal(self.nominal[1], nominal[1])
+        )
+        if not same:
+            self.tool = RigidToolInertia(rigid_payload=nominal)
+            self.reference_samples = None
+        self.nominal = nominal
+        self.payload = rigid_payload_bounds(scene, self.kin.tcp_offset, np.linalg.norm(self.tool.model.opt.gravity),
+                                             nominal=nominal is not None)
+        return time.perf_counter() - start
+
+    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None):
+        started = time.perf_counter()
+        servo, tool = self.servo, self.tool
+        local = tool.local(q)
+        objective = self.kin.jacobian(q) / self.scale[:, None]
+        tracking = objective.T / self.scale, objective.T @ objective + self.ridge
+        preferred = np.linalg.solve(tracking[1], tracking[0] @ twist)
+        # Cover the next chart's construction and the subsequent handoff.
+        # Extra travel past those two measured windows slows certification
+        # and increases the interval remainder without increasing throughput.
+        # The search resolution is the travel of one actuator sample.
+        _, _, levers = speed_enclosure(self.kin, self.limits, q, np.zeros(6))
+        cap = np.minimum(UR12E_Q_DOT_MAX, np.min(np.divide(
+            np.array([self.limits.flange_mps, self.limits.elbow_mps, self.limits.tcp_mps])[:, None],
+            levers, out=np.full_like(levers, np.inf), where=levers > 0,
+        ), axis=0))
+        reference_rate = np.minimum(np.abs(preferred), cap)
+        direction = reference_rate * self.limits.dt
+        entry_width = np.zeros(6) if landing is None else landing
+        upper = min(2 * ticks, int(np.ceil(servo.lookahead_s / self.limits.dt)))
+        law = self.laws[self.nominal is not None]
+
+        reason = ""
+
+        def candidate(samples):
+            nonlocal reason
+            try:
+                chart = ServoJChart(local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
+                                    self.disturbance, ticks, self.payload, entry_radius=entry_radius,
+                                    reference_rate=reference_rate)
+            except (ValueError, np.linalg.LinAlgError) as error:
+                reason = str(error)
+                return None
+            jets = law.jets(compiled, q[None], chart.joint_width[None])
+            chart.reference_rate = reference_rate
+            speeds, limits, chart.levers = speed_enclosure(self.kin, self.limits, q, chart.joint_width)
+            rows = servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high, speeds, limits, *jets)
+            if not chart.certifies_anchor_hold(rows):
+                reason = "hard hold rows"
+                return None
+            margins = np.array([jet.values.min(initial=np.inf) for jet in jets] +
+                               [box_geometry(self.kin, self.limits, q[None])[0].min()])
+            return chart, rows, margins
+
+        # Track the largest useful box online. At a warm handoff try
+        # one more actuator sample than the preceding enclosure.
+        probe = upper if self.reference_samples is None else min(upper, self.reference_samples + 1)
+        best = candidate(probe)
+        chosen = probe
+        if best is None:
+            chosen = max(0, probe - 1)
+            best = candidate(chosen)
+            if best is None:
+                lo, hi = 0, chosen
+                best = candidate(lo)
+                if best is None:
+                    return CommandKernelError(f"no chart certifies the current held reference: {reason}")
+                while hi - lo > 1:
+                    middle = (lo + hi) // 2
+                    next_chart = candidate(middle)
+                    if next_chart is None:
+                        hi = middle
+                    else:
+                        lo, best = middle, next_chart
+                chosen = lo
+
+        self.reference_samples = chosen
+        chart, rows, margins = best
+        chart.attach(rows)
+        finished = time.perf_counter()
+        return PreparedChart(chart, tracking, margins, finished - started, finished)
 
 
 class VPPController:
-    """Track the skill twist from an admitted stationary command reference."""
+    """Track a twist relative to the receiver's acknowledged servoJ target."""
 
-    def __init__(
-        self,
-        kinematics: UR12eDQKinematics | None = None,
-        *,
-        limits: EngineLimits | None = None,
-        sca: MarginEnvelope | None = None,
-        environment: EnvViability | None = None,
-        sca_model_path: str | Path = DEFAULT_SCA_ENVELOPE_PATH,
-        env_model_path: str | Path = DEFAULT_ENV_ENVELOPE_PATH,
-    ) -> None:
-        self.limits = engine_limits() if limits is None else limits
-        self.kin = kinematics or UR12eDQKinematics.official_cell()
-        self.sca = sca if sca is not None else load_envelope(str(sca_model_path))
-        self.environment = environment if environment is not None else EnvViability(env_model_path)
-        for envelope in (self.sca, self.environment.envelope):
-            if envelope.dt is not None and (
-                envelope.dt != self.limits.dt or not np.array_equal(envelope.acceleration, UR12E_Q_DDOT_MAX)
-            ):
-                raise ValueError("learned envelope was calibrated under a different braking law")
-        self.rate_cap = np.minimum(UR12E_Q_DOT_MAX, self.limits.joint_step_cap / self.limits.dt)
-        self.slew = self.limits.dt * UR12E_Q_DDOT_MAX
-        self.q_min = np.maximum(self.kin.q_min, self.limits.joint_min)
-        self.q_max = np.minimum(self.kin.q_max, self.limits.joint_max)
-        tcp = (
-            _FLANGE_LEVER
-            + np.r_[
-                np.repeat(np.linalg.norm(self.kin.tcp_offset), 5), np.linalg.norm(self.kin.tcp_offset[:2])
-            ]
-        )
-        levers = (
-            (5, _FLANGE_LEVER, self.limits.flange_mps),
-            (2, _ELBOW_LEVER, self.limits.elbow_mps),
-            (6, tcp, self.limits.tcp_mps),
-        )
-        self.speed_rows = np.concatenate([_sign_rows(n) * lever for n, lever, _ in levers])
-        self.speed_bounds = np.concatenate([np.full(2**n, cap) for n, _, cap in levers]) * (1 - _NUMERIC_TOL)
+    def __init__(self, kinematics=None, *, servoj=None, refresh_cpu=None,
+                 disturbance_torque=None,
+                 sca_model_path=DEFAULT_SCA_ENVELOPE_PATH, env_model_path=DEFAULT_ENV_ENVELOPE_PATH):
+        self.kin = kinematics if kinematics is not None else UR12eDQKinematics.official_cell()
+        self.servo = servoj or ServoJ.cell_model()
+        self.limits = _limits(self.servo)
+        self.rate_cap = UR12E_Q_DOT_MAX
+        self.q_min = np.maximum(self.limits.joint_min, self.kin.q_min)
+        self.q_max = np.minimum(self.limits.joint_max, self.kin.q_max)
+        model_paths = {
+            False: (Path(env_model_path), Path(sca_model_path)),
+            True: (MODEL_DIR / "held" / "env.pt", MODEL_DIR / "held" / "sca.pt"),
+        }
+        self.laws = {held: ServoSafety(*paths) for held, paths in model_paths.items()}
+        if disturbance_torque is not None:
+            disturbance_torque = np.asarray(disturbance_torque, dtype=float)
+            if (disturbance_torque.shape != (6,) or not np.isfinite(disturbance_torque).all()
+                    or np.any(disturbance_torque < 0)):
+                raise ValueError("disturbance envelope requires six finite nonnegative efforts")
+        self._worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
+                                           initializer=_init_refresh,
+                                           initargs=(self.kin, self.servo, model_paths, refresh_cpu, disturbance_torque))
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
         self.settings.max_threads = 1
         self.settings.tol_feas = _NUMERIC_TOL
         self.settings.tol_gap_abs = _NUMERIC_TOL
         self.settings.tol_gap_rel = _NUMERIC_TOL
+        self.settings.presolve_enable = False
+        self.settings.input_sparse_dropzeros = False
+        columns, rows = np.tril_indices(6)
+        self._box_hessian_entries = (rows, columns)
+        self._box_solver = self._box_hessian = self._pending = None
         self.reset()
 
-    def reset(self, q_reference: np.ndarray | None = None) -> None:
-        self._q_ref = None if q_reference is None else np.asarray(q_reference, dtype=float).reshape(6).copy()
+    def reset(self, q_reference=None):
+        if self._pending is not None:
+            self._pending.result()
+        self._pending = self.chart = None
+        self._reference = None if q_reference is None else np.asarray(q_reference).copy()
+        self._tick = self.dropped_ticks = 0
+        self.late_refreshes = self.rejected_refreshes = self.handoffs = 0
+        self.refresh_times, self.reference_widths = [], []
+        self.refresh_rejections = Counter()
+        self._latency = deque()
         self._previous_rate = np.zeros(6)
-        self._filtered_target = self._q_ref
-        self._filtered_rate = np.zeros(6)
-        self.environment.reset()
+        self.handoff_ms = 0.
 
-    def step(
-        self,
-        state: RobotState,
-        twist_cmd: TwistCommand,
-        *,
-        scene: ViabilityScene,
-        allowed_contact_pairs: AbstractSet[ContactPair] = frozenset(),
-    ) -> VPPCommand:
-        """Solve one program with no slack variables on safety rows."""
+    def close(self):
+        self._worker.shutdown(wait=True)
+
+    @staticmethod
+    def _twist(command):
+        return np.r_[command.linear_vel, command.angular_vel] if command is not None else np.zeros(6)
+
+    def refresh(self, state, scene, allowed_contact_pairs=frozenset(), *, twist_cmd=None):
+        """Admit a phase before pacing, using physical encoder and target feedback."""
+        reference = state.servo_reference
+        if reference is None:
+            raise CommandKernelError("servoJ requires the receiver's applied target feedback")
+        if self.chart is not None:
+            self._receive(state)
+        if self._pending is not None:
+            self._pending.result()
+            self._pending = None
+        held = payload_hypothesis(scene)
+        nominal = None if held is None else (held[0], np.asarray(held[1].T_hand_object))
+        law = self.laws[held is not None]
+        self._scene = law.bind(scene, allowed_contact_pairs, held)
+        self._scene.check(scene, state)
+        self._worker.submit(_bind_worker, scene, nominal).result()
+        # Warm startup includes process imports and one-time inertia compilation.
+        # Measure warm IPC separately from those costs.
+        sent = time.perf_counter()
+        in_worker = self._worker.submit(_bind_worker, scene, nominal).result()
+        self._ipc_s = max(0., time.perf_counter() - sent - in_worker)
+        self._reference = self._last_sent = reference.copy()
+        self._stamp = state.timestamp
+        bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
+        bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
+                                        self._twist(twist_cmd), self._scene.context).result()
+        if isinstance(bootstrap, CommandKernelError) or not self._admit(bootstrap, state, reference):
+            raise CommandKernelError("initial servoJ chart cannot certify the held reference")
+        self._latency.clear()
+        self._latency.append((time.perf_counter(), bootstrap.seconds + self._ipc_s))
+        self.refresh_times.append(bootstrap.seconds * 1000)
+        self._pairs = frozenset(allowed_contact_pairs)
+
+    def _admit(self, prepared, state, reference):
+        chart = prepared.chart
+        if not chart.enter(state.q, state.q_dot, reference, _NUMERIC_TOL * self.limits.dt):
+            self.refresh_rejections["entry state or reference"] += 1
+            return False
+        a, b = chart.matrices(chart.reference_rate, rate_tolerance=_NUMERIC_TOL)
+        if np.max(a @ chart.witness(a.shape[1]) - b) > _NUMERIC_TOL:
+            self.refresh_rejections["entry hold witness"] += 1
+            return False
+        self.chart = chart
+        prepared.tracking[1].setflags(write=False)
+        self._tracking = prepared.tracking
+        self._margins = prepared.margins
+        self.reference_widths.append(chart.reference_width.copy())
+        return True
+
+    def _receive(self, state):
+        reference = state.servo_reference
+        if reference is None:
+            raise CommandKernelError("servoJ requires the receiver's applied target feedback")
         dt = self.limits.dt
-        q = state.q if self._q_ref is None else self._q_ref
-        previous = self._previous_rate
-        filtered = q if self._filtered_target is None else self._filtered_target
-        servo = ServoEstimate(
-            filtered.copy(),
-            self._filtered_rate.copy(),
-            state.q - filtered,
-            state.q_dot - self._filtered_rate,
-        )
-        twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
-        if not np.isfinite(np.r_[q, state.q, state.q_dot, twist]).all():
-            raise ValueError("controller requires finite joint coordinates and twist")
-        # A zero rate at an exact hard joint limit is admissible. Model the
-        # actuator's velocity feed-forward as position lead, which vanishes at rest.
-        lower_gap, upper_gap = q - self.q_min, self.q_max - q
-        if np.any(lower_gap < -_NUMERIC_TOL) or np.any(upper_gap < -_NUMERIC_TOL):
-            raise ValueError("initial actuator reference is outside engine joint limits")
-        lead = self.limits.servo_lead_s
-        # Do not spend the last physics substep of travel on outward motion.
-        # A resting reference in that strip retains the admissible zero rate.
-        substep_travel = self.limits.physics_dt * self.rate_cap
-        vmax = np.minimum.reduce(
-            (
-                self.rate_cap * (1 - _NUMERIC_TOL),
-                previous + self.slew,
-                stoppable_rate(np.maximum(0, upper_gap - substep_travel), self.slew, dt, lead),
-            )
-        )
-        vmin = np.maximum.reduce(
-            (
-                -self.rate_cap * (1 - _NUMERIC_TOL),
-                previous - self.slew,
-                -stoppable_rate(np.maximum(0, lower_gap - substep_travel), self.slew, dt, lead),
-            )
-        )
-        witness = brake(previous, self.slew)
-        chart = braking_chart(q, witness, vmin, vmax, self.slew, dt, round(dt / self.limits.physics_dt))
-        q_width = (chart.q_slope + chart.q_radius) * chart.width
-        box_a, box_b, box_margin = box_rows(self.kin, self.limits, chart, witness)
-        sca = self.sca.jets(chart.q, np.empty((len(chart.q), 0)), q_width)
-        env = self.environment.jets(chart.q, q_width, scene, allowed_contact_pairs)
-        sca_a, sca_b = learned_rows(sca, chart, witness)
-        env_a, env_b = learned_rows(env, chart, witness)
+        elapsed = state.timestamp - self._stamp
+        ticks = round(elapsed / dt)
+        if ticks < 0 or abs(ticks * dt - elapsed) > _NUMERIC_TOL * max(1., abs(state.timestamp)):
+            raise CommandKernelError("servoJ encoder samples must align with the actuator clock")
+        dropped = np.array_equal(reference, self._reference)
+        if not dropped and not np.array_equal(reference, self._last_sent):
+            raise CommandKernelError("receiver acknowledged an uncertified target")
+        if ticks:
+            for _ in range(ticks):
+                if self.chart.elapsed >= self.chart.horizon:
+                    raise CommandKernelError("servoJ exhausted the admitted plant prefix")
+                self.chart.advance((reference - self.chart.applied_reference) / dt)
+            self.dropped_ticks += int(dropped and not np.array_equal(self._last_sent, reference)) + ticks - 1
+            self._tick += ticks
+            self._stamp = state.timestamp
+            self._reference = reference.copy()
+        if not self.chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * dt):
+            raise CommandKernelError("encoder state left the certified servoJ refresh tube")
 
-        eye = np.eye(6)
-        rate_rows = np.vstack((eye, -eye, self.speed_rows))
-        A = sparse.csc_matrix(
-            np.vstack(
-                (
-                    np.pad(rate_rows, ((0, 0), (0, 6))),
-                    np.column_stack((eye, -eye)),
-                    np.column_stack((-eye, -eye)),
-                    np.column_stack((np.zeros((6, 6)), eye)),
-                    box_a,
-                    sca_a,
-                    env_a,
+    def _poll_refresh(self, state, twist):
+        now = time.perf_counter()
+        if self._pending is not None and self._pending.done():
+            prepared = self._pending.result()
+            self._pending = None
+            self._latency.append((now, now - self._sent))
+            if isinstance(prepared, CommandKernelError):
+                self.rejected_refreshes += 1
+                self.refresh_rejections[str(prepared)] += 1
+            else:
+                self.refresh_times.append(prepared.seconds * 1000)
+                late = self._tick > self._refresh_deadline or prepared.finished > self._deadline_wall
+                self.late_refreshes += int(late)
+                if late or not self._admit(prepared, state, self._reference):
+                    if late:
+                        self.refresh_rejections["late"] += 1
+                    self.rejected_refreshes += 1
+                else:
+                    self.handoffs += 1
+        if self._pending is None:
+            while len(self._latency) > 1 and now - self._latency[0][0] > self.servo.lookahead_s:
+                self._latency.popleft()
+            latency = max(duration for _, duration in self._latency)
+            ticks = int(np.ceil(latency / self.limits.dt)) + 1
+            ticks = min(ticks, self.chart.horizon - self.chart.elapsed)
+            if ticks < 1:
+                raise CommandKernelError("no certified interval remains for servoJ refresh")
+            ref = self._reference
+            preferred = np.linalg.solve(self._tracking[1], self._tracking[0] @ twist)
+            cap = self.chart.reference_rate
+            travel = np.clip(preferred, -cap, cap) * (self.limits.dt * ticks)
+            lower = np.maximum(self.chart.reference - self.chart.reference_width - ref, np.minimum(travel, 0.))
+            upper = np.minimum(self.chart.reference + self.chart.reference_width - ref, np.maximum(travel, 0.))
+            midpoint, landing = (lower + upper) / 2, (upper - lower) / 2
+            transition = np.linalg.matrix_power(self.chart.transition, ticks)
+            relative = np.r_[state.q - ref - midpoint, self.limits.dt * state.q_dot]
+            center_shift = (transition @ relative - relative) / 2
+            radius = self.chart.handoff_radius(state.q, state.q_dot, landing, ticks, midpoint, center_shift)
+            self._landing = ref + midpoint, landing
+            self._sent = now
+            self._refresh_deadline = self._tick + ticks
+            self._deadline_wall = now + ticks * self.limits.dt
+            self._pending = self._worker.submit(
+                _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
+                ref + midpoint, radius, ticks, twist, self._scene.context, landing,
+            )
+
+    def _solver(self, hessian, linear, a, b, fixed=None):
+        fixed = np.zeros(6, dtype=bool) if fixed is None else fixed
+        if a.shape == (12, 6) and not fixed.any():
+            if self._box_solver is None:
+                values = hessian[self._box_hessian_entries]
+                p = sparse.csc_matrix((values, self._box_hessian_entries), shape=(6, 6))
+                self._box_solver = clarabel.DefaultSolver(
+                    p, linear, sparse.csc_matrix(a), b, [clarabel.NonnegativeConeT(12)], self.settings,
                 )
-            )
+            elif hessian is self._box_hessian and not hessian.flags.writeable:
+                self._box_solver.update(q=linear, b=b)
+            else:
+                self._box_solver.update(P=hessian[self._box_hessian_entries], q=linear, b=b)
+            self._box_hessian = hessian
+            return self._box_solver
+        variables = a.shape[1]
+        p = np.pad(np.triu(hessian), ((0, variables - 6), (0, variables - 6)))
+        keep = np.r_[np.ones(len(a) - 12, dtype=bool), ~fixed, ~fixed]
+        equalities = np.pad(np.eye(6)[fixed], ((0, 0), (0, variables - 6)))
+        a = np.vstack((equalities, a[keep]))
+        b = np.r_[np.zeros(fixed.sum()), b[keep]]
+        cones = [clarabel.ZeroConeT(int(fixed.sum()))] if fixed.any() else []
+        cones.append(clarabel.NonnegativeConeT(int(keep.sum())))
+        return clarabel.DefaultSolver(
+            sparse.csc_matrix(p), np.pad(linear, (0, variables - 6)), sparse.csc_matrix(a), b,
+            cones, self.settings,
         )
-        b = np.r_[vmax, -vmin, self.speed_bounds, witness, -witness, chart.width, box_b, sca_b, env_b]
-        J = self.kin.jacobian(state.q)
-        scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
-        task_J = J / scale[:, None]
-        ridge = (dt * self.rate_cap.sum() / self.rate_cap) ** 2
-        P = np.pad(np.triu(task_J.T @ task_J + np.diag(ridge)), ((0, 6), (0, 6)))
-        cost = np.r_[-task_J.T @ (twist / scale), np.zeros(6)]
-        if not np.isfinite(np.r_[A.data, b, P.ravel(), cost]).all():
-            raise ValueError("QP requires finite constraints and objectives")
-        # The reference, previous command and current scene must belong to the
-        # kernel. Inconsistent perception or externally disturbed states are inadmissible.
-        witness_error = float(np.max(A @ np.r_[witness, np.zeros(6)] - b))
-        if witness_error > _NUMERIC_TOL:
-            raise CommandKernelError(
-                f"braking state outside certified command kernel, residual={witness_error:g}"
-            )
-        solver = clarabel.DefaultSolver(
-            sparse.csc_matrix(P), cost, A, b, [clarabel.NonnegativeConeT(len(b))], self.settings
-        )
+
+    def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset()):
+        if self.chart is None:
+            self.refresh(state, scene, allowed_contact_pairs, twist_cmd=twist_cmd)
+        elif self._pairs != allowed_contact_pairs:
+            raise SceneSupportError("planner permissions require phase admission")
+        self._scene.check(scene, state)
+        self._receive(state)
         start = time.perf_counter()
+        self._poll_refresh(state, self._twist(twist_cmd))
+        self.handoff_ms = (time.perf_counter() - start) * 1000
+        return self._solve_chart(state, twist_cmd)
+
+    def _solve_chart(self, state, twist_cmd):
+        chart = self.chart
+        dt, reference = self.limits.dt, self._reference
+        estimate = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
+        boxes = (self._landing,) if self._pending is not None and self._tick < self._refresh_deadline else ()
+        a, b = chart.matrices(chart.reference_rate, boxes, rate_tolerance=_NUMERIC_TOL)
+        self.row_count = len(b)
+        twist_to_linear, hessian = self._tracking
+        scale = np.max(np.abs(a), axis=1)
+        scale[scale == 0.] = 1.
+        witness = chart.witness(a.shape[1])
+        clearance = (b - a @ witness) / scale
+        if clearance.min() < -_NUMERIC_TOL:
+            raise CommandKernelError(f"servoJ hold witness violates a normalized hard row by {-clearance.min():g}")
+        # Reparameterize the epigraph at the known feasible hold. Where
+        # clearance permits, reserve two solver tolerances for rounding.
+        inner = clearance - np.minimum(2 * _NUMERIC_TOL, np.maximum(0., clearance) / 2)
+        upper, negative_lower = b[-12:-6], b[-6:]
+        quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / dt
+        fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
+        solver = self._solver(
+            hessian, -twist_to_linear @ self._twist(twist_cmd), a / scale[:, None], inner, fixed
+        )
+        started = time.perf_counter()
         result = solver.solve()
-        qp_ms = 1000 * (time.perf_counter() - start)
-        variables = np.asarray(result.x)
-        residual = max(0.0, float(np.max(A @ variables - b)))
-        if (
-            result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
-            or residual > _NUMERIC_TOL
-        ):
-            raise RuntimeError(f"joint-rate QP failed: {result.status}, residual={residual:g}")
-        u = variables[:6]
-        q_cmd = q + dt * u
-        positions, rates = filtered_substeps(filtered, q_cmd, self.limits)
-        self._q_ref = q_cmd.copy()
-        self._previous_rate = u.copy()
-        self._filtered_target = positions[-1].copy()
-        self._filtered_rate = rates[-1].copy()
-        sca_margin = float(sca.values.min())
-        env_margin = float(env.values.min(initial=np.inf))
+        solve_ms = (time.perf_counter() - started) * 1000
+        rate = np.asarray(result.x[:6])
+        excess = a @ chart.decision(rate, a.shape[1]) - b
+        residual = max(0., float(excess.max()))
+        if (result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
+                or np.max(excess / scale) > _NUMERIC_TOL):
+            raise CommandKernelError(
+                f"servoJ QP failed: {result.status}, residual={residual:g}, rows={len(b)}, "
+                f"normalized witness clearance={clearance.min():g}"
+            )
+        target = reference + dt * rate
+        acceleration = (rate - self._previous_rate) / dt
+        self._last_sent, self._previous_rate = target.copy(), rate.copy()
+        predicted = chart.transition @ chart.x + chart.position_input @ (target - chart.reference)
+        speed = (np.abs(predicted[6:]) + chart.error[chart.elapsed + 1, 6:]) / dt
+        sca_margin, env_margin, box_margin = self._margins
         return VPPCommand(
-            q_cmd,
-            u,
-            (u - previous) / dt,
-            twist_cmd.gripper_norm,
-            SafetyStatus(
-                qp_ms,
-                sca_margin,
-                float("inf"),
-                bool(np.any(np.isclose(u, vmin) | np.isclose(u, vmax))),
-                bool(len(sca_b)),
-                bool(len(env_b)),
-                True,
-                solver_status=str(result.status),
-                min_env_margin=env_margin if np.isfinite(env_margin) else None,
-            ),
-            float(_FLANGE_LEVER @ np.abs(u)),
-            float(_ELBOW_LEVER @ np.abs(u)),
-            box_margin,
-            sca_margin,
-            env_margin,
-            residual,
-            servo,
-            positions[-1].copy(),
+            target, rate, acceleration, twist_cmd.gripper_norm,
+            SafetyStatus(solve_ms, sca_margin, np.inf, True, True, True, True,
+                         solver_status=str(result.status), min_env_margin=env_margin),
+            float(chart.levers[0] @ speed), float(chart.levers[1] @ speed), box_margin,
+            sca_margin, env_margin, residual, estimate, target.copy(),
         )

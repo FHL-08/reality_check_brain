@@ -13,6 +13,57 @@ from brain.control.plant_servo import AffineServo, held_tail_bounds, matrix_powe
 from brain.control.ur_servo import UR_SERVO_DT
 
 _RATE_SIGNS = np.vstack((np.eye(6), -np.eye(6)))
+_CHAIN_LENGTH = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
+
+
+def speed_enclosure(kin, limits, q, joint_width):
+    """Bound Cartesian speed by a local weighted one-norm of encoder rates."""
+    frames, origins, axes = kin.fk_chain(q)
+    tcp = frames["tool0"][0] + frames["tool0"][1] @ kin.tcp_offset
+    flange = np.array([
+        -UR12E_DH_A[1] - UR12E_DH_A[2] + UR12E_DH_D[3:6].sum(),
+        -UR12E_DH_A[1] - UR12E_DH_A[2] + UR12E_DH_D[4:6].sum(),
+        -UR12E_DH_A[2] + UR12E_DH_D[4:6].sum(),
+        UR12E_DH_D[4:6].sum(), UR12E_DH_D[5], 0.,
+    ])
+    palm = flange + np.r_[np.repeat(np.linalg.norm(kin.tcp_offset), 5), np.linalg.norm(kin.tcp_offset[:2])]
+    elbow = np.r_[np.repeat(abs(UR12E_DH_A[1]), 2), np.zeros(4)]
+    levers, rows, bounds = [], [], []
+    joints = np.arange(6)
+    for point, global_bound, limit in (
+        (frames["tool0"][0], flange, limits.flange_mps),
+        (frames["forearm_link"][0], elbow, limits.elbow_mps),
+        (tcp, palm, limits.tcp_mps),
+    ):
+        active = np.flatnonzero(global_bound)
+        jacobian = kin.link_point_jacobian(origins, axes, active[-1] + 1, point)
+        # Upstream rotations, including joint i, preserve the length of
+        # column i. A downstream rotation translates the endpoint by no
+        # more than its own lever times its angular displacement.
+        downstream = np.triu(np.broadcast_to(global_bound * joint_width, (6, 6)), k=1).sum(axis=1)
+        lever = np.minimum(global_bound, np.linalg.norm(jacobian, axis=0) + downstream)
+        n = 2 ** len(active)
+        signs = 2 * ((np.arange(n)[:, None] >> joints[None, :len(active)]) & 1) - 1
+        rows.append(np.pad(signs, ((0, 0), (0, 6 - len(active)))) * lever)
+        bounds.append(np.full(n, limit * (1 - np.sqrt(np.finfo(float).eps))))
+        levers.append(lever)
+    return np.vstack(rows), np.concatenate(bounds), np.array(levers)
+
+
+def _dominated_hold_rows(rows, bounds, channels, centre, width, channel_count):
+    """Identify rows implied by a tighter sample of the same physical limit."""
+    slack = bounds - rows @ centre
+    minimum = np.full(channel_count, np.inf)
+    np.minimum.at(minimum, channels, slack)
+    indices = np.arange(len(rows))
+    reference = np.full(channel_count, len(rows), dtype=int)
+    tied = slack == minimum[channels]
+    np.minimum.at(reference, channels[tied], indices[tied])
+    chosen = reference[channels]
+    variation = np.abs(rows - rows[chosen]) @ width
+    clearance = slack - slack[chosen]
+    rounding = np.finfo(float).eps * (np.abs(slack) + np.abs(slack[chosen]) + variation)
+    return (indices != chosen) & (variation + rounding < clearance)
 
 
 @dataclass(frozen=True)
@@ -31,7 +82,7 @@ class ServoJChart:
 
     def __init__(
         self, inertia, servo, q, velocity, reference, reference_width,
-        external_torque, refresh_ticks, payload=None, *, entry_radius=None,
+        external_torque, refresh_ticks, payload=None, *, entry_radius=None, reference_rate=None,
     ) -> None:
         if refresh_ticks < 1:
             raise ValueError("servoJ chart requires a positive refresh interval")
@@ -54,20 +105,58 @@ class ServoJChart:
         # verifies contraction across the chosen block of steps.
         self.horizon = refresh_ticks + prefix
         self.powers = matrix_powers(self.transition, self.horizon)
-        base, gain = held_tail_bounds(
-            self.powers[:prefix + 1], self.force_input, self.x[:, None], self.entry_radius, np.empty(0),
+        reference_input = -self.transition[:, :6]
+        base, combined_gain = held_tail_bounds(
+            self.powers[:prefix + 1], np.column_stack((self.force_input, reference_input)),
+            self.x[:, None], self.entry_radius, np.empty(0),
         )
+        gain, rate_gain = np.split(combined_gain, 2, axis=1)
         force = np.asarray(external_torque, dtype=float).copy()
-        inverse = np.abs(self.lti.gain) / UR_SERVO_DT**2
+        inverse = self.lti.gain / UR_SERVO_DT**2
+        acceleration_map = -np.column_stack((inverse * self.kp, inverse * (self.kv / UR_SERVO_DT)))
         equilibrium_offset = np.abs(self.reference - self.q)
+        homogeneous = self.powers[:prefix + 1] @ self.x
+        prefix_displacement = (
+            np.abs(homogeneous[:, :6] - self.x[:6])
+            + np.abs(self.powers[:prefix + 1, :6]) @ self.entry_radius
+        ).max(axis=0)
+        tail_displacement = equilibrium_offset + np.abs(self.powers[prefix, :6]) @ base
+        angle_base = np.maximum(prefix_displacement, tail_displacement)
+        projected_acceleration = acceleration_map @ self.powers[:prefix + 1]
+        # Preserve the position/velocity correlation of the servo. Bounding
+        # the P and D torques separately counts the tracking lag twice.
+        acceleration_base = np.maximum(
+            (np.abs(projected_acceleration @ self.x) + np.abs(projected_acceleration) @ self.entry_radius).max(axis=0),
+            np.abs(projected_acceleration[-1]) @ base,
+        )
+        acceleration_gain = (
+            np.abs(projected_acceleration[:-1] @ self.force_input).sum(axis=0)
+            + np.abs(projected_acceleration[-1]) @ gain
+        )
+        acceleration_rate_gain = (
+            np.abs(projected_acceleration[:-1] @ reference_input).sum(axis=0)
+            + np.abs(projected_acceleration[-1]) @ rate_gain
+        )
+        rate_width = UR_SERVO_DT * (UR12E_Q_DOT_MAX if reference_rate is None else reference_rate)
+        rate_reachable = base + rate_gain @ rate_width
+        reference_force = self.kp * self.reference_width
+        acceleration_change = np.abs(inverse * self.kp)
         for _ in range(np.finfo(float).nmant):
-            reachable = base + gain @ (self.kp * self.reference_width + force)
-            position, velocity = reachable[:6], reachable[6:12] / UR_SERVO_DT
-            nominal_acceleration = inverse @ (
-                self.kp * (position + self.reference_width) + self.kv * velocity
+            forcing = reference_force + force
+            reachable = base + gain @ forcing
+            joint_width = angle_base + gain[:6] @ forcing
+            # A second enclosure expresses the state relative to the last
+            # applied target. Its input is the certified target increment,
+            # so it never assumes a full-box reference jump in one tick.
+            rate_state = rate_reachable + gain @ force
+            joint_width = np.minimum(joint_width, equilibrium_offset + self.reference_width + rate_state[:6])
+            velocity = np.minimum(reachable[6:12], rate_state[6:12]) / UR_SERVO_DT
+            nominal_acceleration = acceleration_base + acceleration_gain @ force + np.minimum(
+                acceleration_change @ self.reference_width + acceleration_gain @ reference_force,
+                (acceleration_change + acceleration_rate_gain) @ rate_width,
             )
             needed = inertia.torque_error(
-                self.lti, equilibrium_offset + position, np.zeros(6), velocity, nominal_acceleration,
+                self.lti, joint_width, np.zeros(6), velocity, nominal_acceleration,
                 np.zeros(18), external_torque, payload,
             )
             if np.all(needed <= force):
@@ -76,7 +165,7 @@ class ServoJChart:
         else:
             raise ValueError("servoJ refresh interval has no certified inertia tube")
         self.state_width = reachable[:12]
-        self.joint_width = equilibrium_offset + self.state_width[:6]
+        self.joint_width = joint_width
         self.force = force
         self.infinite_error = gain @ force
         p = solve_discrete_lyapunov(self.transition.T, np.eye(12))
@@ -86,6 +175,17 @@ class ServoJChart:
             raise ValueError("servoJ refresh interval has no contractive tail metric")
         impulse = self.powers[:-1] @ self.force_input
         self.error = np.vstack((np.zeros(12), (np.abs(impulse) @ force).cumsum(axis=0)))
+
+    def certifies_anchor_hold(self, rows: ServoChartRows) -> bool:
+        """Check the preparation snapshot's hold before caching its rows."""
+        plant = rows.plant
+        absolute = np.abs(plant)
+        state = self.powers @ self.x
+        if np.any(state @ plant.T + self.error @ absolute.T > rows.limits):
+            return False
+        terminal = np.sum(np.abs(self.metric @ state[-1]))
+        upper = np.linalg.norm(plant @ self.metric_inverse, axis=1) * terminal + absolute @ self.infinite_error
+        return bool(np.all(upper <= rows.limits))
 
     def attach(self, rows: ServoChartRows) -> None:
         """Cache the plant rows that can become active over this chart."""
@@ -104,7 +204,6 @@ class ServoJChart:
         self.tail_bounds = limit - np.abs(c) @ self.infinite_error
         self.tail_rows = np.linalg.norm(c @ self.metric_inverse, axis=1)
         self.epigraph_scale = max(1.0, float(self.tail_rows.max(initial=0)))
-        self._handoff_powers = self.powers[:self.refresh_ticks + 1].copy()
         del self.powers
         self._tail_elapsed = None
 
@@ -131,7 +230,8 @@ class ServoJChart:
         for anchor, half_width in boxes:
             lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT)
             upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)
-        rate_bounds = np.r_[upper, -lower] - rate_tolerance
+        rate_bounds = np.r_[upper, -lower]
+        rate_bounds -= np.minimum(rate_tolerance, np.maximum(0., rate_bounds) / 2)
         if not self.tail_rows.size:
             return _RATE_SIGNS, rate_bounds
         centre = (lower + upper) / 2
@@ -143,6 +243,11 @@ class ServoJChart:
         rhs -= self.state_rows[:end] @ self.x + targets @ ref
         keep = samples @ centre + np.abs(samples) @ width > rhs
         a, b = samples[keep], rhs[keep]
+        if len(b):
+            redundant = _dominated_hold_rows(
+                a, b, self.sample_channel[:end][keep], centre, width, len(self.steady_rows),
+            )
+            a, b = a[~redundant], b[~redundant]
         tail_gradient = self._tail_gradient()
         tail_center = tail_gradient @ np.r_[self.x[:6] - ref, self.x[6:]]
         tail_epigraph = np.column_stack((-UR_SERVO_DT * tail_gradient[:, :6], -np.eye(12)))
@@ -174,15 +279,23 @@ class ServoJChart:
     def witness(self, variables: int) -> np.ndarray:
         return self.decision(np.zeros(6), variables)
 
-    def handoff_radius(self, q: np.ndarray, velocity: np.ndarray, width: np.ndarray, ticks: int) -> np.ndarray:
+    def handoff_radius(self, q: np.ndarray, velocity: np.ndarray, width: np.ndarray, ticks: int,
+                       midpoint: np.ndarray | None = None, center_shift=None) -> np.ndarray:
         """Bound changes from this encoder sample during chart preparation."""
         initial = np.r_[q - self.applied_reference, UR_SERVO_DT * velocity]
-        powers = self._handoff_powers[:ticks + 1]
-        drift = np.abs(powers @ initial - initial)
+        if not 0 <= ticks <= self.horizon - self.elapsed:
+            raise ValueError("handoff radius requires the full requested interval")
+        powers = matrix_powers(self.transition, ticks)
+        drift = powers @ initial - initial
+        if midpoint is not None:
+            steady = np.r_[midpoint, np.zeros(6)]
+            drift += steady - powers @ steady
+        if center_shift is not None:
+            drift -= center_shift
         impulse = powers[:-1] @ self.force_input
         forcing = self.force + self.kp * width
         reach = np.vstack((np.zeros_like(initial), (np.abs(impulse) @ forcing).cumsum(axis=0)))
-        return (drift + reach).max(axis=0)
+        return (np.abs(drift) + reach).max(axis=0)
 
     def enter(self, q: np.ndarray, velocity: np.ndarray, reference: np.ndarray, tolerance: float) -> bool:
         """Start a prepared chart from an encoder state in its proven entry set."""
@@ -213,15 +326,17 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
     c_torque = np.column_stack((-np.diag(chart.kp), -np.diag(chart.kv / UR_SERVO_DT)))
     plant = [
         np.pad(joints, ((0, 0), (0, 6))),
+        np.zeros((12, 12)),
         np.pad(joints / UR_SERVO_DT, ((0, 0), (6, 0))),
         np.pad(speed_rows / UR_SERVO_DT, ((0, 0), (6, 0))),
         np.vstack((c_torque, -c_torque)),
     ]
     reference = [
-        np.zeros((12, 6)), np.zeros((12, 6)), np.zeros_like(speed_rows),
+        np.zeros((12, 6)), joints, np.zeros((12, 6)), np.zeros_like(speed_rows),
         np.vstack((np.diag(chart.kp), -np.diag(chart.kp))),
     ]
     bounds = [
+        np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
         np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
         np.tile(UR12E_Q_DOT_MAX, 2),
         speed_bounds,
@@ -235,8 +350,7 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
 
     box, gradient, joint_count = box_geometry(kin, limits, chart.q[None])
     active = np.arange(6) < joint_count[:, None]
-    length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
-    box_error = 0.5 * length * (active @ chart.joint_width) ** 2
+    box_error = 0.5 * _CHAIN_LENGTH * (active @ chart.joint_width) ** 2
     add_margin(box.ravel(), gradient.reshape(-1, 6), np.repeat(box_error, len(limits.box_axes)))
     for jets in margin_jets:
         remainder = 0.5 * np.einsum("i,nij,j->n", chart.joint_width, jets.hessians, chart.joint_width)

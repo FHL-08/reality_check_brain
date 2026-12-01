@@ -19,7 +19,7 @@ from eval_control_train_envelope import load_data, path_scores
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 from brain.control.learned_envelope import MarginNet
-from brain.control.vpp_controller import DEFAULT_ENV_ENVELOPE_PATH
+from scripts.eval_control_legacy import DEFAULT_ENV_ENVELOPE_PATH
 
 
 def scores(net, file, device) -> tuple[np.ndarray, np.ndarray]:

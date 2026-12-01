@@ -20,18 +20,18 @@ from brain.control.plant_prediction import PlantPredictor
 from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_chart import ServoJChart, servo_chart_rows
 from brain.control.servo_filter import ServoEstimate, filtered_substeps
-from brain.control.vpp_controller import (
+from scripts.eval_control_legacy import (
     _ELBOW_LEVER,
     _FLANGE_LEVER,
     _NUMERIC_TOL,
     CommandKernelError,
     VPPCommand,
-    VPPController,
+    LegacyRateFilter,
 )
 from brain.types import SafetyStatus
 
 
-class PlantRateExperiment(VPPController):
+class PlantRateExperiment(LegacyRateFilter):
     """Offline experiment with a stated test disturbance, separate from deployment."""
 
     def __init__(self, kinematics, *, servoj=None) -> None:

@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+import brain.control.vpp_controller as vpp
+from brain.control.dq_kinematics import CELL_HOME_Q
+from brain.control.learned_envelope import MarginEnvelope, MarginNet, joint_score_band
+from brain.control.servo_chart import ServoJChart
+from brain.control.ur_servo import UR_SERVO_DT, ServoJ
+from brain.types import RobotState
+
+
+@pytest.fixture
+def controller():
+    ctl = vpp.VPPController()
+    yield ctl
+    ctl.close()
+
+
+def test_worker_binds_identified_payload_and_posterior(controller):
+    transport = np.eye(4)
+    transport[:3, 3] = [0.005, -0.006, 0.043]
+    covariance = np.diag([1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4])
+    part_id = "bolt_m16x50"
+    held = SimpleNamespace(object_id="bolt", T_hand_object=transport, pose_covariance=covariance, probability=1.)
+    scene = SimpleNamespace(objects=[SimpleNamespace(id="bolt", type_id=part_id)], held_parts=[held])
+    compiler = vpp._ChartCompiler(controller.kin, controller.servo, controller.laws)
+    compiler.bind_plant(scene, (part_id, transport))
+    unloaded = vpp.RigidToolInertia().mass_at(CELL_HOME_Q)
+    expected = vpp.RigidToolInertia(rigid_payload=(part_id, transport)).mass_at(CELL_HOME_Q)
+    assert not np.allclose(expected, unloaded)
+    np.testing.assert_allclose(compiler.tool.mass_at(CELL_HOME_Q), expected, atol=1e-11)
+    assert np.all(compiler.payload.mass_matrix > 0)
+    assert np.all(compiler.payload.gravity > 0)
+
+
+def test_handoff_radius_contains_commands_in_last_half_of_preparation():
+    tool = vpp.RigidToolInertia()
+    q = CELL_HOME_Q
+    width = np.array([.0015, 0., 0., 0., 0., 0.])
+    chart = ServoJChart(tool.local(q), ServoJ.cell_model(), q, np.zeros(6), q, width, np.zeros(6), 8)
+    ticks = 12
+    midpoint = width.copy()
+    radius = chart.handoff_radius(q, np.zeros(6), width, ticks, midpoint)
+    x = np.zeros(12)
+    for _ in range(ticks):
+        x = chart.transition @ x + chart.position_input @ (midpoint + width)
+        assert np.all(np.abs(x) <= radius + 1e-13)
+
+
+def _ready_to_refresh(ctl):
+    q = CELL_HOME_Q
+    ctl._reference = q.copy()
+    ctl._scene = SimpleNamespace(context=())
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._latency = deque(((10., .016),))
+    return RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+
+
+def test_worker_receives_radius_for_its_entire_deadline(controller, monkeypatch):
+    ctl = controller
+    state = _ready_to_refresh(ctl)
+    monkeypatch.setattr(vpp.time, "perf_counter", lambda: 10.)
+    intervals = []
+    requests = []
+
+    def radius(q, velocity, width, ticks, midpoint, center_shift):
+        intervals.append(ticks)
+        return np.full(12, ticks, dtype=float)
+
+    def submit(_, *args):
+        requests.append(args)
+        return Future()
+
+    ctl.chart = SimpleNamespace(horizon=900, elapsed=0, reference=state.q,
+                                reference_width=np.full(6, .01), reference_rate=ctl.rate_cap,
+                                transition=np.eye(12), handoff_radius=radius)
+    monkeypatch.setattr(ctl._worker, "submit", submit)
+    ctl._poll_refresh(state, np.zeros(6))
+    assert intervals == [ctl._refresh_deadline - ctl._tick]
+    assert intervals[0] >= np.ceil(.016 / UR_SERVO_DT)
+    np.testing.assert_array_equal(requests[0][3], np.full(12, intervals[0]))
+    ctl._pending.cancel()
+    ctl._pending = None
+
+
+@pytest.mark.parametrize("tick", [9, 10])
+def test_late_refresh_does_not_reach_admission(controller, monkeypatch, tick):
+    ctl = controller
+    state = _ready_to_refresh(ctl)
+    ctl._tick = tick
+    ctl._refresh_deadline = 9
+    ctl._deadline_wall = 10.015
+    ctl._sent = 10.
+    ctl._pending = Future()
+    finished = 10.016 if tick == 9 else 10.014
+    ctl._pending.set_result(vpp.PreparedChart(None, (), np.zeros(3), .014, finished))
+    monkeypatch.setattr(vpp.time, "perf_counter", lambda: 10.020)
+    monkeypatch.setattr(ctl, "_admit", lambda *args: pytest.fail("late chart reached admission"))
+    ctl.chart = SimpleNamespace(horizon=80, elapsed=10, reference=state.q, reference_width=np.full(6, .01),
+                                reference_rate=ctl.rate_cap, transition=np.eye(12),
+                                handoff_radius=lambda *args: np.zeros(12))
+    monkeypatch.setattr(ctl._worker, "submit", lambda *args: Future())
+    ctl._poll_refresh(state, np.zeros(6))
+    assert ctl.late_refreshes == ctl.rejected_refreshes == 1
+    ctl._pending.cancel()
+    ctl._pending = None
+
+
+def test_joint_near_threshold_band_uses_both_margins():
+    assert joint_score_band(.15, .60, .20) == "positive"
+    assert joint_score_band(-.10, .60, .20) == "nonpositive"
+    assert joint_score_band(.60, -.10, .20) == "nonpositive"
+    assert joint_score_band(-.21, .10, .20) is None
+
+
+def test_analytic_servo_jets_match_autograd_with_posterior_shift():
+    rng = np.random.default_rng(3487)
+    net = MarginNet(5, 7).double()
+    envelope = MarginEnvelope(net, .5)
+    q = torch.tensor(rng.uniform(-np.pi, np.pi, (8, 6)), requires_grad=True)
+    context = torch.tensor(rng.normal(size=(8, 5)))
+    radius = torch.tensor(rng.uniform(0, 1, (8, 7)))
+    hidden = net.first(torch.cat((q.sin(), q.cos(), context), dim=-1))
+    robust = net.last((hidden - net.last.weight.sign() * radius).tanh()).ravel()
+    gradient, = torch.autograd.grad(robust.sum(), q)
+    jets = envelope.jets(q.detach().numpy(), context.numpy(), np.zeros((8, 6)), radius.numpy())
+    np.testing.assert_allclose(jets.values, robust.detach().numpy() - .5, atol=1e-13)
+    np.testing.assert_allclose(jets.gradients, gradient.numpy(), atol=1e-13)

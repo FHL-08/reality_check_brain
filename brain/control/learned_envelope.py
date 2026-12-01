@@ -16,6 +16,16 @@ def interval_margin(features: torch.Tensor, lower: torch.Tensor, upper: torch.Te
     return (torch.minimum(features - low, high - features) / torch.where(span > 0, span, 1)).amin(dim=-1)
 
 
+def joint_score_band(environment: float, self_collision: float, width: float) -> str | None:
+    """Classify the guarded union margin on either side of its boundary."""
+    margin = min(environment, self_collision)
+    if 0 < margin <= width:
+        return "positive"
+    if -width < margin <= 0:
+        return "nonpositive"
+    return None
+
+
 class MarginNet(nn.Module):
     """A tanh classifier over periodic joint features and fixed scene features."""
 
@@ -55,7 +65,6 @@ class MarginEnvelope:
         self.amplitude = np.hypot(W[:, :6], W[:, 6:12])
         self.out_abs = np.abs(net.last.weight.detach().numpy()[0])
 
-    @torch.enable_grad()
     def jets(
         self,
         q: np.ndarray,
@@ -63,20 +72,22 @@ class MarginEnvelope:
         q_width: np.ndarray,
         context_radius: np.ndarray | None = None,
     ) -> MarginJets:
-        qt = torch.tensor(q, dtype=torch.float64, requires_grad=True)
-        ct = torch.as_tensor(context, dtype=torch.float64)
-        hidden = self.net.first(torch.cat((qt.sin(), qt.cos(), ct), dim=-1))
+        first, last = self.net.first, self.net.last
+        weights = first.weight.detach().numpy()
+        sine, cosine = np.sin(q), np.cos(q)
+        hidden = np.column_stack((sine, cosine, context)) @ weights.T + first.bias.detach().numpy()
+        output = last.weight.detach().numpy().ravel()
         if context_radius is not None:
             # The pose support bounds every hidden preactivation independently.
             # Tanh is monotone, so this is a lower envelope of all supported scores.
-            sign = self.net.last.weight.detach().sign()[0]
-            hidden = hidden - sign * torch.as_tensor(context_radius, dtype=qt.dtype)
-        values = self.net.last(hidden.tanh()).squeeze(-1)
-        (gradients,) = torch.autograd.grad(values.sum(), qt)
-        center = hidden.detach().numpy()
+            hidden -= np.sign(output) * context_radius
+        activated = np.tanh(hidden)
+        values = activated @ output + last.bias.item()
+        derivative = output * (1 - activated**2)
+        gradients = cosine * (derivative @ weights[:, :6]) - sine * (derivative @ weights[:, 6:12])
         radius = q_width @ self.amplitude.T
-        z_min, z_max = center - radius, center + radius
-        closest = np.maximum.reduce((z_min, -z_max, np.zeros_like(center)))
+        z_min, z_max = hidden - radius, hidden + radius
+        closest = np.maximum.reduce((z_min, -z_max, np.zeros_like(hidden)))
         farthest = np.maximum(np.abs(z_min), np.abs(z_max))
         tangent_low, tangent_high = np.tanh(closest), np.tanh(farthest)
         # |tanh''| is maximized at |tanh|=1/sqrt(3), or at an interval endpoint.
@@ -85,7 +96,7 @@ class MarginEnvelope:
         tanh_second = 2 * extremum * (1 - extremum**2)
         H = np.einsum("nh,hi,hj->nij", tanh_second * self.out_abs, self.amplitude, self.amplitude)
         H[:, np.arange(6), np.arange(6)] += (tanh_first * self.out_abs) @ self.amplitude
-        return MarginJets(values.detach().numpy() - self.threshold, gradients.detach().numpy(), H)
+        return MarginJets(values - self.threshold, gradients, H)
 
 
 def load_envelope(path: str) -> MarginEnvelope:

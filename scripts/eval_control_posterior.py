@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from brain.control.env_viability import POSTERIOR_TRANSITION_TAIL, posterior_radius
 from brain.control.learned_envelope import load_envelope
-from brain.control.vpp_controller import DEFAULT_ENV_ENVELOPE_PATH
+from scripts.eval_control_legacy import DEFAULT_ENV_ENVELOPE_PATH
 
 
 def measure(samples: int, seed: int, correlated: bool) -> dict:

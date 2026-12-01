@@ -10,7 +10,7 @@ from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_Q_DDOT_MAX, UR12eDQKi
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import EnvViability, SceneObject, TablePlane, ViabilityScene
 from brain.control.learned_envelope import MarginEnvelope, MarginNet
-from brain.control.vpp_controller import VPPController
+from scripts.eval_control_legacy import LegacyRateFilter
 from brain.types import PoseSE3, RobotState, TwistCommand
 
 
@@ -46,7 +46,7 @@ def controller(kin, tmp_path):
         },
         path,
     )
-    return VPPController(kin, sca=MarginEnvelope(sca, 0), environment=EnvViability(path))
+    return LegacyRateFilter(kin, sca=MarginEnvelope(sca, 0), environment=EnvViability(path))
 
 
 def command(ctl, q, desired, scene, pairs=frozenset()):

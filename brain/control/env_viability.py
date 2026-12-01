@@ -32,6 +32,7 @@ class SceneObject:
     pose: PoseSE3
     pose_covariance: np.ndarray
     translation_drift_m: float = 0.0
+    catalogue_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ class ViabilityScene:
     objects: tuple[SceneObject, ...]
     table: TablePlane
     world_frame: str = "survey_world_z_up_nominal_table"
+    held_parts: tuple = ()
+    gripper_aperture_m: float | None = None
 
 
 def _table_input_covariance(table: TablePlane) -> np.ndarray:
@@ -113,29 +116,32 @@ def posterior_radius(dimension: int) -> float:
     return float(np.sqrt(chi2.isf(POSTERIOR_TRANSITION_TAIL / 2, dimension)))
 
 
+def pose_feature_radius(weights, rotation, covariance):
+    """Enclose projected SE(3) feature changes between two supported draws."""
+    rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
+    # w · (omega × r) = (r × w) · omega, for each encoded rotation column.
+    rotation_grad = np.cross(rotation[:, :2].T, rotation_weights).sum(axis=1)
+    grad = np.column_stack((weights[:, :3], rotation_grad))
+    k = posterior_radius(6)
+    linear = np.sqrt(2) * k * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", grad, covariance, grad)))
+    angular_variance = max(0, np.linalg.eigvalsh(covariance[3:, 3:])[-1])
+    # The matrix-exponential difference integral bounds the remainder by
+    # (||a|| + ||b||) ||a - b|| / 2 using whitened sum and difference.
+    remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
+    return linear + remainder
+
+
 def _pose_radius(weights: np.ndarray, scene: ViabilityScene) -> np.ndarray:
     """Enclose feature changes between two supported draws of an SE(3) estimate."""
     radii = []
     for obj in scene.objects:
-        cov = np.asarray(obj.pose_covariance)
-        R = obj.pose.rot_matrix()
-        rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
-        # w · (omega × r) = (r × w) · omega, for each encoded rotation column.
-        rotation_grad = np.cross(R[:, :2].T, rotation_weights).sum(axis=1)
-        grad = np.column_stack((weights[:, :3], rotation_grad))
-        k = posterior_radius(6)
-        linear = np.sqrt(2) * k * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", grad, cov, grad)))
-        angular_variance = max(0, np.linalg.eigvalsh(cov[3:, 3:])[-1])
-        # The matrix-exponential difference integral bounds the remainder by
-        # (||a|| + ||b||) ||a - b|| / 2. Express the two bounds using the
-        # whitened sum and difference of the posterior draws.
-        remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
         # A bounded shift of the true object centre is independent of
         # measurement noise. Its support function adds to the Gaussian bound.
         drift = getattr(obj, "translation_drift_m", 0.0)
         if not np.isfinite(drift) or drift < 0:
             raise ValueError("object translation drift must be finite and nonnegative")
-        radii.append(linear + remainder + drift * np.linalg.norm(weights[:, :3], axis=1))
+        radii.append(pose_feature_radius(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance))
+                     + drift * np.linalg.norm(weights[:, :3], axis=1))
     cov = _table_input_covariance(scene.table)
     table = (
         np.sqrt(2)

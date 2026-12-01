@@ -216,6 +216,7 @@ class ClosedLoopVisits:
 
     def observe(self, path, aperture, env_hit, sca_hit):
         from eval_control_dynamic import NEAR_THRESHOLD_LOGIT
+        from brain.control.learned_envelope import joint_score_band
 
         # Saved arrays use float32. Account only for its representation error.
         tolerance = np.finfo(path.dtype).eps
@@ -237,7 +238,7 @@ class ClosedLoopVisits:
             if 0 < margin <= NEAR_THRESHOLD_LOGIT:
                 self.band[kind] += 1
                 self.band[f"{kind}_contacts"] += int(hit)
-        if 0 < min(margins) <= NEAR_THRESHOLD_LOGIT:
+        if joint_score_band(*margins, NEAR_THRESHOLD_LOGIT) == "positive":
             self.band["joint_band"] += 1
             self.band["joint_band_contacts"] += int(env_hit.any() or sca_hit)
 
