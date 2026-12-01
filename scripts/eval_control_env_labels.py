@@ -531,7 +531,7 @@ def label_scene_block(
                 reference = visit.run(
                     data, scene[i], rng.integers(episode_ticks[0], episode_ticks[1] + 1), closure, kit_rank,
                     copies, rate, boundary_target, live_status,
-                    int(rng.integers(40, 81)), int(rng.integers(0, 2**31 - 1)),
+                    int(rng.integers(40, 601)), int(rng.integers(0, 2**31 - 1)),
                 )
                 if reference is None:
                     visited[i] = False

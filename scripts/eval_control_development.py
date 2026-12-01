@@ -154,7 +154,7 @@ class ProductionVisits:
         self.terminations = Counter()
         self.records = []
         self.histograms = {name: np.zeros(TIMING_BINS, dtype=np.int64)
-                           for name in ("compute", "qp", "cycle", "refresh")}
+                           for name in ("compute", "qp", "receipt", "cycle", "refresh")}
         self.maxima = Counter()
         self.attempts = 0
         self.solver_failure_ticks = frozenset()
@@ -262,9 +262,10 @@ class ProductionVisits:
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
             "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed), "solver_failures": 0,
-            "lead_failure_tick": None,
+            "lead_failure_tick": None, "initial_q": None, "initial_reference": None,
+            "lead_q_tail": [], "lead_rate_tail": [], "lead_reference_tail": [],
             "solver_statuses": [], "command_alpha": [],
-            "refresh_ms": [], "compute_ms": [], "qp_ms": [], "cycle_ms": [],
+            "refresh_ms": [], "compute_ms": [], "qp_ms": [], "receipt_ms": [], "cycle_ms": [],
         }
         self.records.append(record)
         episode_rng = np.random.default_rng(episode_seed)
@@ -280,6 +281,8 @@ class ProductionVisits:
         self.driver.reference = encoder.q.copy()
         data.ctrl[self.driver.actuators] = encoder.q
         state = self.driver.read()
+        record["initial_q"] = state.q.tolist()
+        record["initial_reference"] = state.servo_reference.tolist()
         dt = self.control.limits.dt
         initial_q = state.q.copy()
         cmd = self._intent(state.q, rate, boundary_target, closure)
@@ -306,10 +309,19 @@ class ProductionVisits:
                 state = self.driver.servoj(
                     lead_command.q_cmd, gripper_closure=lead_command.gripper_norm,
                 )
+                lead_q_tail = record["lead_q_tail"]
+                lead_q_tail.append(state.q.tolist())
+                del lead_q_tail[:-4]
+                lead_rate_tail = record["lead_rate_tail"]
+                lead_rate_tail.append(state.q_dot.tolist())
+                del lead_rate_tail[:-4]
+                lead_reference_tail = record["lead_reference_tail"]
+                lead_reference_tail.append(state.servo_reference.tolist())
+                del lead_reference_tail[:-4]
                 if self.driver.stop:
                     break
             if self.driver.stop:
-                raise CommandKernelError(f"lead-in protective stop: {self.driver.stop.limit}")
+                raise CommandKernelError(f"protective stop: {self.driver.stop.limit}")
         except (CommandKernelError, SceneSupportError) as exc:
             record["lead_failure_tick"] = lead_failure_tick
             reason = "lead-in " + str(exc).split("\n", 1)[0]
@@ -414,6 +426,7 @@ class ProductionVisits:
                 record["deadline_drops"] += int(deadline_miss)
                 record["compute_ms"].append(compute_ms)
                 record["qp_ms"].append(command.safety.qp_ms)
+                record["receipt_ms"].append((command_time - target_time) * 1000)
                 record["cycle_ms"].append((finished - target_time) * 1000)
                 sim_tick += 1
                 record["ticks"] += 1
@@ -434,7 +447,7 @@ class ProductionVisits:
             record["rejected_refreshes"] = self.control.rejected_refreshes
             record["handoffs"] = self.control.handoffs
             record["refresh_ms"] = list(self.control.refresh_times)
-            for name in ("compute", "qp", "cycle", "refresh"):
+            for name in ("compute", "qp", "receipt", "cycle", "refresh"):
                 values = record[f"{name}_ms"]
                 _histogram_add(self.histograms[name], values)
                 if values:
@@ -603,7 +616,7 @@ def episode_shard(run: str, population: str, index: int, count: int, seed: int, 
     # Per-tick timing remains in the fixed-resolution histograms. Do not ship or
     # persist hundreds of redundant scalars for every episode.
     for episode in admitted:
-        for name in ("compute_ms", "qp_ms", "cycle_ms", "refresh_ms"):
+        for name in ("compute_ms", "qp_ms", "receipt_ms", "cycle_ms", "refresh_ms"):
             episode.pop(name, None)
     payload = {"protocol": PROTOCOL, "metadata": expected, "summary": summary, "episodes": admitted}
     _write_shard(path, payload)
@@ -688,7 +701,7 @@ def _new_stats():
     ) | {
         "roles": Counter(), "catalogue": Counter(), "admission": Counter(), "terminations": Counter(),
         "timing_maxima_ms": Counter(), "low_travel_episodes": 0, "travel_extrema": [],
-        "histograms": {name: np.zeros(TIMING_BINS, dtype=np.int64) for name in ("compute", "qp", "cycle", "refresh")},
+        "histograms": {name: np.zeros(TIMING_BINS, dtype=np.int64) for name in ("compute", "qp", "receipt", "cycle", "refresh")},
     }
 
 
