@@ -106,3 +106,42 @@ def test_saturated_torque_is_not_used_as_linear_evidence():
     _chirp(driver, estimator, ticks=150)
     assert estimator.updates == 0
     np.testing.assert_array_equal(estimator.current.stiffness_low, estimator.prior.stiffness_low)
+
+
+def test_parameter_box_propagates_drift_before_use():
+    ones = np.ones(6)
+    zero = np.zeros(6)
+    estimator = ServoIdentification(ones, ones, min_new_samples=2)
+    width = estimator._strip_width(0)
+    for stamp, reference in [(0.0, ones), (0.002, ones), (1.0, zero), (2.0, zero)]:
+        truth = 1 + estimator.drift_ratio_per_s * stamp
+        estimator.observe(zero, zero, reference, truth * reference - width * np.abs(reference), timestamp=stamp)
+    assert estimator.jump_count == 0
+    assert estimator.current_at(2.0).stiffness_high[0] >= 1.002
+    assert estimator.current_at(2.0).stiffness_low[0] <= 1.002
+
+
+def test_jump_allowance_is_carried_before_detection():
+    ones = np.ones(6)
+    zero = np.zeros(6)
+    estimator = ServoIdentification(ones, ones, min_new_samples=4)
+    width = estimator._strip_width(0)
+    for stamp in (0.0, 0.002):
+        estimator.observe(zero, zero, ones, (1.0 - width) * ones, timestamp=stamp)
+    assert estimator.current_at(0.004).stiffness_high[0] >= 1.01
+
+
+def test_edge_numerical_residual_does_not_create_false_jumps():
+    ones = np.ones(6)
+    estimator = ServoIdentification(
+        100 * ones, 4 * ones, friction_torque=.02, model_error_torque=.01,
+        encoder_position_error=.00002, encoder_velocity_error=.0002, reference_error=.00001,
+    )
+    zero = np.zeros(6)
+    for tick in range(100):
+        sign = (-1) ** tick
+        reference = sign * .01 * ones
+        velocity = (-1) ** (tick // 2) * .3 * ones
+        torque = 150 * (reference + sign * .00003) - 6 * (velocity - sign * .0002) + sign * .08
+        estimator.observe(zero, velocity, reference, torque, timestamp=tick * 0.002)
+    assert estimator.jump_count == 0

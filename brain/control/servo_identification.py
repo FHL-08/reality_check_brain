@@ -33,6 +33,7 @@ class ServoIdentification:
     encoder_velocity_error: float = 1e-4
     reference_error: float = 0.0
     drift_ratio_per_s: float = 0.001
+    jump_ratio: float = 0.01
     min_new_samples: int = 100
     torque_limit: np.ndarray | None = None
 
@@ -44,7 +45,7 @@ class ServoIdentification:
         widths = (
             self.torque_noise, self.friction_torque, self.model_error_torque,
             self.encoder_position_error, self.encoder_velocity_error,
-            self.reference_error, self.drift_ratio_per_s,
+            self.reference_error, self.drift_ratio_per_s, self.jump_ratio,
         )
         if any(not np.isfinite(value) or value < 0 for value in widths):
             raise ValueError("identification error widths must be finite and nonnegative")
@@ -67,6 +68,7 @@ class ServoIdentification:
         self._seen_ticks = set()
         self._synthetic_tick = 0
         self.evidence_time = 0.0
+        self.current_time = 0.0
 
     def _strip_width(self, joint: int) -> float:
         stiffness = self.prior.stiffness_high[joint] * self.nominal_stiffness[joint]
@@ -108,6 +110,7 @@ class ServoIdentification:
                 self.prior.delay_ticks, min(0.999, self.prior.inflation + 0.5),
             )
             self.pending = 0
+            self.current_time = time_s
         for joint in range(6):
             if unsaturated[joint]:
                 width = self._strip_width(joint)
@@ -120,11 +123,12 @@ class ServoIdentification:
             self.update(time_s)
         return True
 
-    def _prediction_interval(self, x):
-        kl = self.current.stiffness_low * self.nominal_stiffness
-        kh = self.current.stiffness_high * self.nominal_stiffness
-        dl = self.current.damping_low * self.nominal_damping
-        dh = self.current.damping_high * self.nominal_damping
+    def _prediction_interval(self, x, parameters=None):
+        parameters = self.current if parameters is None else parameters
+        kl = parameters.stiffness_low * self.nominal_stiffness
+        kh = parameters.stiffness_high * self.nominal_stiffness
+        dl = parameters.damping_low * self.nominal_damping
+        dh = parameters.damping_high * self.nominal_damping
         low = np.where(x[:, 0] >= 0, kl * x[:, 0], kh * x[:, 0])
         high = np.where(x[:, 0] >= 0, kh * x[:, 0], kl * x[:, 0])
         low += np.where(x[:, 1] >= 0, dl * x[:, 1], dh * x[:, 1])
@@ -132,12 +136,15 @@ class ServoIdentification:
         return low, high
 
     def _check_consistency(self, x, torque, unsaturated, time_s) -> bool:
-        low, high = self._prediction_interval(x)
+        low, high = self._prediction_interval(x, self.current_at(time_s))
         residual = np.zeros(6)
         for joint in range(6):
             if unsaturated[joint]:
                 noise = self._strip_width(joint)
-                residual[joint] = max(low[joint] - torque[joint], torque[joint] - high[joint], 0.0) - noise
+                tolerance = 32 * np.finfo(float).eps * max(
+                    1.0, noise, abs(torque[joint]), abs(low[joint]), abs(high[joint])
+                )
+                residual[joint] = max(low[joint] - torque[joint], torque[joint] - high[joint], 0.0) - noise - tolerance
         self.last_residual_max = max(self.last_residual_max, float(residual.max(initial=0.0)))
         if np.any(residual > 0):
             self.inconsistencies += 1
@@ -160,8 +167,9 @@ class ServoIdentification:
         if not rows:
             return None
         nominal = np.array([self.nominal_stiffness[joint], self.nominal_damping[joint]])
-        lower_ratio = np.array([self.current.stiffness_low[joint], self.current.damping_low[joint]])
-        upper_ratio = np.array([self.current.stiffness_high[joint], self.current.damping_high[joint]])
+        base = self.current_at(now)
+        lower_ratio = np.array([base.stiffness_low[joint], base.damping_low[joint]])
+        upper_ratio = np.array([base.stiffness_high[joint], base.damping_high[joint]])
         bounds = list(zip(lower_ratio * nominal, upper_ratio * nominal, strict=True))
         lo = np.empty(2)
         hi = np.empty(2)
@@ -174,12 +182,17 @@ class ServoIdentification:
                 return None
             lo[coordinate] = minimum.fun
             hi[coordinate] = -maximum.fun
-        return lo / nominal, hi / nominal
+        outward = 32 * np.finfo(float).eps * (1 + np.maximum(np.abs(lo), np.abs(hi)))
+        return (lo - outward) / nominal, (hi + outward) / nominal
 
     def current_at(self, timestamp: float) -> ServoUncertaintySet:
-        """Bounded-drift reachable parameter box at a future actuator time."""
-        age = max(0.0, float(timestamp) - self.evidence_time)
+        """Bounded-drift and bounded-jump reachable parameter box at an actuator time."""
+        age = max(0.0, float(timestamp) - self.current_time)
         drift = self.drift_ratio_per_s * age
+        if age > 0:
+            # A bounded jump may occur after the newest measurement before it
+            # can be observed. Detection must not be required for reachability.
+            drift += self.jump_ratio
         return ServoUncertaintySet(
             np.maximum(self.prior.stiffness_low, self.current.stiffness_low - drift),
             np.minimum(self.prior.stiffness_high, self.current.stiffness_high + drift),
@@ -229,6 +242,7 @@ class ServoIdentification:
             or np.any(candidate.damping_high < self.current.damping_high)
         ):
             self.current = candidate
+            self.current_time = now
             self.updates += 1
             return True
         return False
