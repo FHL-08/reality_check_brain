@@ -104,15 +104,18 @@ class SceneObservation:
         deceleration = friction * np.linalg.norm(env.model.opt.gravity)
         self.translation_drift[name] = float(velocity_support**2 / (2 * deceleration))
 
-    def estimate(self, env):
+    def prepare_noise(self, steps):
+        draws = self.rng.normal(size=(steps, 2, len(self.names), 3))
+        self.translation_noise = draws[:, 0] * self.sigma[:, None]
+        angles = draws[:, 1] * self.angle_sigma[:, None]
+        self.rotation_noise = Rotation.from_rotvec(angles.reshape(-1, 3)).as_quat().reshape(steps, len(self.names), 4)
+
+    def estimate(self, env, step):
         positions = np.concatenate((self.fixture_position, env.data.xpos[self.part_bodies]))
-        part_rotations = Rotation.from_matrix(env.data.xmat[self.part_bodies].reshape(-1, 3, 3)).as_quat()
+        part_rotations = np.roll(env.data.xquat[self.part_bodies], -1, axis=1)
         truth = Rotation.from_quat(np.concatenate((self.fixture_rotation, part_rotations)))
-        poses_count = len(self.names)
-        bias = self.rng.normal(size=(poses_count, 3)) * self.sigma[:, None]
-        rotation_bias = Rotation.from_rotvec(
-            self.rng.normal(size=(poses_count, 3)) * self.angle_sigma[:, None]
-        )
+        bias = self.translation_noise[step]
+        rotation_bias = Rotation.from_quat(self.rotation_noise[step])
         rotations = (rotation_bias * truth).as_quat()
         objects = tuple(
             SceneObject(
@@ -145,6 +148,7 @@ def main():
     ap.add_argument("--audit-stride", type=int, default=1, help="Sample a hold replay every N control ticks")
     ap.add_argument("--pace-control", action="store_true", help="Release servoJ control ticks on a 2 ms wall clock")
     ap.add_argument("--spin-release", action="store_true", help="Reserve a CPU for precise paced releases")
+    ap.add_argument("--cpu-pair", nargs=2, type=int, metavar=("CONTROL", "REFRESH"), help="Pin the paced loop and refresh worker to separate Linux CPUs")
     ap.add_argument("--reference-ticks", type=int, default=1, help="Uniform-rate ticks of reference displacement per chart")
     ap.add_argument("--plant-program", action="store_true", help="Exercise the conditional plant QP in simulation")
     ap.add_argument("--servoj", action="store_true", help="Exercise the plant program with the 2 ms servoJ model")
@@ -165,6 +169,13 @@ def main():
         ap.error("--pace-control requires cached servoJ and a separate run from the offline brake audit")
     if args.spin_release and not args.pace_control:
         ap.error("--spin-release requires --pace-control")
+    control_cpu = refresh_cpu = None
+    if args.cpu_pair is not None:
+        allowed = os.sched_getaffinity(0)
+        if not args.pace_control or len(set(args.cpu_pair)) != 2 or not set(args.cpu_pair) <= allowed:
+            ap.error("--cpu-pair requires paced control and two distinct allowed CPUs")
+        control_cpu, refresh_cpu = args.cpu_pair
+        os.sched_setaffinity(0, {control_cpu})
     if args.reference_ticks < 1 or (args.reference_ticks != 1 and args.refresh_ticks is None):
         ap.error("--reference-ticks requires a positive displacement budget and cached servoJ")
     if args.moving_kick_mps is not None and not (np.isfinite(args.moving_kick_mps) and args.moving_kick_mps > 0):
@@ -249,6 +260,7 @@ def main():
             controller = (
                 CachedPlantRateExperiment(
                     kin, servoj=servoj, refresh_ticks=args.refresh_ticks, reference_ticks=args.reference_ticks,
+                    refresh_cpu=refresh_cpu,
                 )
                 if args.refresh_ticks is not None else PlantRateExperiment(kin, servoj=servoj)
             )
@@ -267,6 +279,7 @@ def main():
         report["reference_ticks"] = args.reference_ticks
         if args.pace_control:
             report["release_wait"] = "spin" if args.spin_release else "sleep"
+            report["cpu_pair"] = args.cpu_pair
         metrics = {}
         records = []
         for profile in profiles:
@@ -311,9 +324,11 @@ def main():
                     estimator = SceneObservation(rng, env)
                     if moving_name is not None:
                         estimator.admit_sliding_part(env, moving_name, cell_limits.dt)
+                    estimator.prepare_noise(args.steps)
                     if profile != "nominal" and group == "fixture":
                         pose = env.fixture_pose
                         goal = PoseSE3(np.r_[pose.x, pose.y, goal.pos[2]], goal.quat_xyzw)
+                    goal_rotation = Rotation.from_quat(goal.quat_xyzw)
 
                     solver_ms, wall_ms, refresh_ms, response_ms = [], [], [], []
                     timing = {name: [] for name in (
@@ -350,16 +365,14 @@ def main():
                             1 - obs.gripper,
                             step * limits.dt,
                         )
-                        angular_error = Rotation.from_matrix(
-                            goal.rot_matrix() @ state.ee_pose.rot_matrix().T
-                        ).as_rotvec()
+                        angular_error = (goal_rotation * Rotation.from_quat(state.ee_pose.quat_xyzw).inv()).as_rotvec()
                         twist = TwistCommand(
                             amplitude * (goal.pos - state.ee_pose.pos) / limits.servo_lookahead_s,
                             amplitude * angular_error / limits.servo_lookahead_s,
                             args.gripper_closure,
                             group,
                         )
-                        scene = estimator.estimate(env)
+                        scene = estimator.estimate(env, step)
                         if args.pace_control:
                             observation_end = time.perf_counter()
                             observation_cpu = time.thread_time() - observation_cpu_start

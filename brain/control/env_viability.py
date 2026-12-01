@@ -177,15 +177,18 @@ class _SceneSupport:
             drifts, object_types, covariance, pose_weights,
         )
 
-    def checked_context(self, scene: ViabilityScene, exemptions: AbstractSet[ContactPair]):
+    def selection(self, exemptions: AbstractSet[ContactPair]):
+        chosen = np.array([pair not in exemptions for pair in self.keys])
+        active = chosen.reshape(-1, len(ARM_CONTACT_GROUPS)).any(axis=1)
+        return chosen, active
+
+    def check(self, scene: ViabilityScene, active: np.ndarray) -> None:
         _check_free_tool_scene(scene)
         objects = {obj.id: obj for obj in scene.objects}
         if len(objects) != len(scene.objects) or objects.keys() != self.object_types.keys():
             raise SceneSupportError("scene identifiers changed outside the admitted scene support")
         if any(getattr(obj, "translation_drift_m", 0.0) != self.drifts[obj.id] for obj in scene.objects):
             raise SceneSupportError("object drift bounds changed outside the admitted scene support")
-        chosen = np.array([pair not in exemptions for pair in self.keys])
-        active = chosen.reshape(-1, len(ARM_CONTACT_GROUPS)).any(axis=1)
         pose_start = len(ARM_CONTACT_GROUPS) + len(SCENE_TYPES)
         groups = len(ARM_CONTACT_GROUPS)
         current = np.empty((len(self.covariance), 9))
@@ -206,7 +209,6 @@ class _SceneSupport:
             difference > self.radii[::groups][active] + 32 * np.finfo(float).eps
         ):
             raise SceneSupportError("pose estimate left the admitted posterior feature support")
-        return self.context[chosen], self.radii[chosen]
 
 
 class EnvViability:
@@ -272,8 +274,25 @@ class EnvViability:
 
     def checked_context(self, scene: ViabilityScene, allowed_contact_pairs: AbstractSet[ContactPair]):
         """Check posterior support without evaluating learned derivatives."""
+        support = self._scene_support(scene)
+        selected, active = support.selection(allowed_contact_pairs)
+        support.check(scene, active)
+        return support.context[selected], support.radii[selected]
+
+    def bind_support(self, scene: ViabilityScene, allowed_contact_pairs: AbstractSet[ContactPair]):
+        """Compile selection once for a chart with fixed planner contact pairs."""
+        support = self._scene_support(scene)
+        selected, active = support.selection(allowed_contact_pairs)
+
+        def check(estimate: ViabilityScene) -> None:
+            support.check(estimate, active)
+
+        check(scene)
+        return check, support.context[selected], support.radii[selected]
+
+    def _scene_support(self, scene: ViabilityScene) -> _SceneSupport:
         # Keep a single uncertainty set for the admitted episode. Recentring
         # a fresh k-sigma set at each measurement loses recursive feasibility.
         if self._support is None:
             self._support = _SceneSupport.from_estimate(self.envelope, scene)
-        return self._support.checked_context(scene, allowed_contact_pairs)
+        return self._support

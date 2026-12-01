@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
@@ -149,12 +150,14 @@ class PlantRateExperiment(VPPController):
 _refresh_model = None
 
 
-def _init_refresh_model(kinematics, servoj):
+def _init_refresh_model(kinematics, servoj, cpu):
     global _refresh_model
+    if cpu is not None:
+        os.sched_setaffinity(0, {cpu})
     _refresh_model = PlantRateExperiment(kinematics, servoj=servoj)
 
 
-def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, context, scene_radius):
+def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, context, scene_radius, scale, ridge):
     started = time.perf_counter()
     model = _refresh_model
     tool = model.predictor.tool
@@ -174,18 +177,20 @@ def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, 
         servo_chart_rows(chart, model.kin, model.limits, tool.force_low, tool.force_high,
                          model.speed_rows, model.speed_bounds, sca, env)
     )
+    normalized = model.kin.jacobian(chart.q) / scale[:, None]
+    tracking = (normalized.T / scale, normalized.T @ normalized + ridge)
     prepared = (chart, float(sca.values.min()), float(env.values.min(initial=np.inf)),
-                float(box_geometry(model.kin, model.limits, q)[0].min()))
+                float(box_geometry(model.kin, model.limits, q)[0].min()), tracking)
     return prepared, (time.perf_counter() - started) * 1000
 
 
 class CachedPlantRateExperiment(PlantRateExperiment):
     """Measure the fast QP with an explicitly refreshed plant chart."""
 
-    def __init__(self, kinematics, *, servoj, refresh_ticks: int, reference_ticks: int = 1) -> None:
+    def __init__(self, kinematics, *, servoj, refresh_ticks: int, reference_ticks: int = 1, refresh_cpu=None) -> None:
         self._worker = ProcessPoolExecutor(
             max_workers=1, mp_context=get_context("spawn"),
-            initializer=_init_refresh_model, initargs=(kinematics, servoj),
+            initializer=_init_refresh_model, initargs=(kinematics, servoj, refresh_cpu),
         )
         self._pending = None
         super().__init__(kinematics, servoj=servoj)
@@ -200,6 +205,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         columns, rows = np.tril_indices(6)
         self._box_hessian_entries = (rows, columns)  # Upper triangle in CSC order.
         self._box_solver = None
+        self._box_hessian = None
 
     def reset(self, q_reference=None) -> None:
         if self._pending is not None:
@@ -218,8 +224,8 @@ class CachedPlantRateExperiment(PlantRateExperiment):
 
     def refresh(self, state, scene, allowed_contact_pairs=frozenset()) -> None:
         reference = state.q if self._q_ref is None else self._q_ref
-        context, scene_radius = self.environment.checked_context(scene, allowed_contact_pairs)
-        prepared, elapsed_ms = self._submit(state, reference, None, context, scene_radius).result()
+        self._check_scene, self._context, self._scene_radius = self.environment.bind_support(scene, allowed_contact_pairs)
+        prepared, elapsed_ms = self._submit(state, reference, None).result()
         if isinstance(prepared, CommandKernelError):
             raise prepared
         if not self._admit(prepared, state, reference, allowed_contact_pairs):
@@ -227,25 +233,27 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         self.refresh_times.append(elapsed_ms)
         self._next_refresh = self.refresh_ticks
 
-    def _submit(self, state, reference, radius, context, scene_radius):
+    def _submit(self, state, reference, radius):
         return self._worker.submit(
             _prepare_servoj_chart, state.q, state.q_dot, reference, self.reference_width,
-            radius, self.refresh_ticks, context, scene_radius,
+            radius, self.refresh_ticks, self._context, self._scene_radius, self._scale, self._ridge,
         )
 
     def _admit(self, prepared, state, reference, pairs) -> bool:
-        chart, sca_margin, environment_margin, box_margin = prepared
+        chart, sca_margin, environment_margin, box_margin, tracking = prepared
         if not chart.enter(state.q, state.q_dot, reference, _NUMERIC_TOL * self.limits.dt):
             return False
         a, b = chart.matrices(self.rate_cap, rate_tolerance=_NUMERIC_TOL)
         if np.max(a @ chart.witness(a.shape[1]) - b) > _NUMERIC_TOL:
             return False
         self.chart = chart
+        tracking[1].setflags(write=False)
+        self._tracking = tracking
         self.sca_margin, self.environment_margin, self.safety_box_margin = sca_margin, environment_margin, box_margin
         self._exemptions = frozenset(pairs)
         return True
 
-    def _poll_refresh(self, state, pairs, reference, context, scene_radius):
+    def _poll_refresh(self, state, pairs, reference):
         if self._pending is not None and self._pending.done():
             prepared, elapsed_ms = self._pending.result()
             self._pending = None
@@ -259,7 +267,7 @@ class CachedPlantRateExperiment(PlantRateExperiment):
             self._refresh_deadline = self._tick + self.refresh_ticks
             self._next_refresh = self._refresh_deadline
             radius = self.chart.handoff_radius(state.q, state.q_dot, self.reference_width, self.refresh_ticks)
-            self._pending = self._submit(state, reference, radius, context, scene_radius)
+            self._pending = self._submit(state, reference, radius)
         return (
             ((self._refresh_anchor, self.reference_width),)
             if self._pending is not None and self._tick < self._refresh_deadline else ()
@@ -268,14 +276,17 @@ class CachedPlantRateExperiment(PlantRateExperiment):
     def _solver(self, hessian, linear, a, b):
         if a.shape == (12, 6):
             # When all certificate rows are proven redundant, matrices() returns the fixed ±I rate box.
-            values = hessian[self._box_hessian_entries]
             if self._box_solver is None:
+                values = hessian[self._box_hessian_entries]
                 p = sparse.csc_matrix((values, self._box_hessian_entries), shape=(6, 6))
                 self._box_solver = clarabel.DefaultSolver(
                     p, linear, sparse.csc_matrix(a), b, [clarabel.NonnegativeConeT(12)], self.settings,
                 )
+            elif hessian is self._box_hessian and not hessian.flags.writeable:
+                self._box_solver.update(q=linear, b=b)
             else:
-                self._box_solver.update(P=values, q=linear, b=b)
+                self._box_solver.update(P=hessian[self._box_hessian_entries], q=linear, b=b)
+            self._box_hessian = hessian
             return self._box_solver
         variables = a.shape[1]
         p = np.pad(np.triu(hessian), ((0, variables - 6), (0, variables - 6)))
@@ -288,13 +299,13 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         chart = self.chart
         if chart is None or allowed_contact_pairs != self._exemptions:
             raise CommandKernelError("servoJ plant chart requires the current scene and planner contact pairs")
-        context, scene_radius = self.environment.checked_context(scene, allowed_contact_pairs)
+        self._check_scene(scene)
         if not chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * self.limits.dt):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
         dt = self.limits.dt
         reference = chart.applied_reference.copy()
         handoff_start = time.perf_counter()
-        boxes = self._poll_refresh(state, allowed_contact_pairs, reference, context, scene_radius)
+        boxes = self._poll_refresh(state, allowed_contact_pairs, reference)
         self.handoff_ms = (time.perf_counter() - handoff_start) * 1000
         chart = self.chart
         servo = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
@@ -304,12 +315,10 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         witness_excess = float((a @ chart.witness(a.shape[1]) - b).max())
         if witness_excess > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ chart lost its held-reference continuation, residual={witness_excess:g}")
-        jacobian = self.kin.jacobian(state.q)
-        normalized = jacobian / self._scale[:, None]
+        twist_to_linear, hessian = self._tracking
         variables = a.shape[1]
         twist = np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
-        linear = -normalized.T @ (twist / self._scale)
-        solver = self._solver(normalized.T @ normalized + self._ridge, linear, a, b)
+        solver = self._solver(hessian, -twist_to_linear @ twist, a, b)
         started = time.perf_counter()
         result = solver.solve()
         solve_ms = (time.perf_counter() - started) * 1000

@@ -219,6 +219,7 @@ def test_posterior_updates_keep_the_same_certified_pose_support(controller, scen
     first = replace(scene, objects=(original,))
     zero = np.zeros(6)
     initial = command(controller, CELL_HOME_Q, zero, first)
+    check, context, radius = controller.environment.bind_support(first, frozenset())
     q = torch.from_numpy(CELL_HOME_Q)
     for x in (-0.006, -0.002, 0.0, 0.004, 0.008):
         pose = PoseSE3.from_pos_rot(
@@ -226,10 +227,16 @@ def test_posterior_updates_keep_the_same_certified_pose_support(controller, scen
             np.array([[np.cos(x), -np.sin(x), 0.0], [np.sin(x), np.cos(x), 0.0], [0.0, 0.0, 1.0]]),
         )
         revised = replace(scene, objects=(replace(original, pose=pose),))
+        check(revised)
+        updated_context, updated_radius = controller.environment.checked_context(revised, frozenset())
+        np.testing.assert_array_equal(context, updated_context)
+        np.testing.assert_array_equal(radius, updated_radius)
         next_result = command(controller, CELL_HOME_Q, zero, revised)
         assert next_result.brake_env_margin == pytest.approx(initial.brake_env_margin, abs=1e-8)
         assert next_result.brake_env_margin <= controller.environment(q, torch.zeros_like(q), revised).item()
     departed = replace(scene, objects=(replace(original, pose=PoseSE3(np.array([2.0, 0.0, 0.0]))),))
+    with pytest.raises(SceneSupportError, match="left the admitted"):
+        check(departed)
     with pytest.raises(SceneSupportError, match="left the admitted"):
         command(controller, CELL_HOME_Q, zero, departed)
 
