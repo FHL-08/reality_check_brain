@@ -1243,6 +1243,46 @@ exercised at their frozen cuts in the development audit. Across the
 four local runs on these cores, two cycle misses and zero command
 misses occurred in 40,320 ticks.
 
+### Unladen development result
+
+The audit drew 18,432 independent starts per aperture with base seed
+404213. Each admitted episode contributed one powered hold. The
+training geometry and brake protocol were fixed before calibration and
+all learned cuts were fixed before visiting the held-out scenes.
+
+| Aperture | Eligible visits | Environment / SCA false viable | Common role and SCA upper, 95% | Peak flange, m/s |
+|---|---:|---:|---:|---:|
+| Open | 3,717 | 0 / 0 | 8.06e-4 | 0.00787 |
+| Half | 3,657 | 0 / 0 | 8.19e-4 | 0.00801 |
+| Closed | 3,682 | 0 / 0 | 8.13e-4 | 0.00804 |
+
+Every one of the 25 contact roles recorded zero false-viable holds
+in each aperture. The common one-sided 95% bound over all of them,
+SCA and all apertures is 8.19e-4. There were zero live contacts,
+protective stops and tube violations in the admitted episodes.
+The randomized starts rejected by the initial workspace, model
+support or held-reference witness account for about 80% of attempts.
+The measured rates are conditional on actual admission.
+
+The independent contact-surface approach check used 1,152 starts
+per aperture with base seed 404313. Its positive band ends at
+0.20067 logit. The band denominators are visits, with zero contacts
+in every nonempty band.
+
+| Aperture | Eligible targeted visits | Environment band | SCA band | Union band | 95% upper in union band |
+|---|---:|---:|---:|---:|---:|
+| Open | 259 | 19 | 4 | 21 | 0.133 |
+| Half | 289 | 17 | 1 | 18 | 0.153 |
+| Closed | 269 | 15 | 0 | 15 | 0.181 |
+
+In the ordinary audit the environment band had 111, 90 and 101
+visits. The SCA band had 30, 20 and 36. The union band had 141, 109
+and 136, with zero contacts. Its 95% upper bounds were 0.0210,
+0.0271 and 0.0218. The small band samples are a distribution-specific
+stress check.
+[Unladen development audit](https://modal.com/apps/fhl-08/main/ap-raZfLAxnR1xGl2xy7bJqUT)
+[Boundary check](https://modal.com/apps/fhl-08/main/ap-dI1roU2jiypgtjW8nEiKaM)
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
