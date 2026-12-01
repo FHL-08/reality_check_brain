@@ -112,6 +112,7 @@ class ServoSceneBound:
     covariances: tuple
     held: tuple | None
     aperture: tuple[float, float]
+    aperture_center_radius: tuple[float, float]
     context: tuple
 
     def check(self, scene, state):
@@ -127,6 +128,9 @@ class ServoSceneBound:
                     or not np.array_equal(h.pose_covariance, covariance)):
                 raise SceneSupportError("rigid grasp changed outside the admitted support")
         aperture = state.gripper_aperture_m if held else 1 - state.gripper_norm
+        center, radius = self.aperture_center_radius
+        if abs(aperture - center) > radius + 32 * np.finfo(float).eps:
+            raise SceneSupportError("gripper aperture left the admitted support")
         if aperture is None:
             aperture = getattr(scene, "gripper_aperture_m", None)
         if aperture is None or not self.aperture[0] <= np.float32(aperture) <= self.aperture[1]:
@@ -183,7 +187,7 @@ class ServoSafety:
             self.models[kind] = MarginEnvelope(model, 0)
             self.support[kind] = artifact["training_support"]
 
-    def bind(self, scene, pairs, held):
+    def bind(self, scene, pairs, held, measured_aperture=None, aperture_radius=0.):
         if bool(held) != self.held:
             raise SceneSupportError("the frozen model does not cover this payload configuration")
         names, types, features, drifts, objects = _object_rows(scene, held)
@@ -238,13 +242,22 @@ class ServoSafety:
             lo, hi = (float(v.item()) for v in self.support[kind]["aperture"])
             aperture.append((lo, hi))
             w = self.models[kind].net.first.weight.detach().numpy()[:, -1]
-            context = np.column_stack((context, np.full(len(context), (lo + hi) / 2)))
-            compiled.append((kind, context, radius + np.abs(w) * (hi - lo) / 2, cut))
+            center = (lo + hi) / 2 if measured_aperture is None else float(measured_aperture)
+            if not lo <= center <= hi:
+                raise SceneSupportError("measured aperture outside the frozen model support")
+            uncertainty = (hi - lo) / 2 if measured_aperture is None else float(aperture_radius)
+            if uncertainty < 0 or center - uncertainty < lo or center + uncertainty > hi:
+                raise SceneSupportError("aperture uncertainty leaves the frozen model support")
+            context = np.column_stack((context, np.full(len(context), center)))
+            compiled.append((kind, context, radius + np.abs(w) * uncertainty, cut))
         raw_features = features[:, :39]
         keys = tuple("fixture" if obj.type_id == "fixture" else catalogue_id(obj) for obj in objects)
         covariances = (np.array(scene.table.covariance), *(np.array(obj.pose_covariance) for obj in objects))
+        aperture_center = (lo + hi) / 2 if measured_aperture is None else float(measured_aperture)
+        aperture_width = (hi - lo) / 2 if measured_aperture is None else float(aperture_radius)
         return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, radii, keys, covariances, fingerprint,
-                               (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)), tuple(compiled))
+                               (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)),
+                               (aperture_center, aperture_width), tuple(compiled))
 
     def jets(self, compiled, q, width):
         result = []

@@ -258,7 +258,14 @@ class VPPController:
         held = payload_hypothesis(scene)
         nominal = None if held is None else (held[0], np.asarray(held[1].T_hand_object))
         law = self.laws[held is not None]
-        self._scene = law.bind(scene, allowed_contact_pairs, held)
+        # The measured aperture is a state input, not a free full-range
+        # uncertainty. These deliberately small tracking widths are local
+        # assumptions until gripper actuator identification replaces them.
+        if held is None:
+            aperture, aperture_radius = 1 - state.gripper_norm, 0.01
+        else:
+            aperture, aperture_radius = state.gripper_aperture_m, 0.002
+        self._scene = law.bind(scene, allowed_contact_pairs, held, aperture, aperture_radius)
         self._scene.check(scene, state)
         self._worker.submit(_bind_worker, scene, nominal).result()
         # Warm startup includes process imports and one-time inertia compilation.
@@ -287,7 +294,10 @@ class VPPController:
             self.refresh_rejections["entry state or reference"] += 1
             return False
         a, b = chart.matrices(chart.reference_rate, rate_tolerance=_NUMERIC_TOL)
-        if np.max(a @ chart.witness(a.shape[1]) - b) > _NUMERIC_TOL:
+        witness_excess = a @ chart.witness(a.shape[1]) - b - _NUMERIC_TOL
+        self.entry_witness_excess_max = float(witness_excess.max(initial=-np.inf))
+        self.entry_witness_violations = int(np.count_nonzero(witness_excess > 0))
+        if witness_excess.max(initial=-np.inf) > 0:
             self.refresh_rejections["entry hold witness"] += 1
             return False
         self.chart = chart

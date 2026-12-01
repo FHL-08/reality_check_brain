@@ -276,8 +276,12 @@ class ProductionVisits:
         audit_scene = _audit_scene(scene, rank, copies, self._drift(data), carried)
 
         encoder = self.driver.read()
-        # Resetting MuJoCo does not model a receiver target by itself. The audited
-        # receiver starts powered with its current posture as the acknowledged target.
+        # Episodes are independent cabinet power cycles. Resetting MuJoCo does
+        # not clear the driver latch or model a receiver target by itself. The
+        # audited receiver starts powered with its current posture as the
+        # acknowledged target.
+        self.driver.stop = None
+        self.driver.speed_reference = None
         self.driver.reference = encoder.q.copy()
         data.ctrl[self.driver.actuators] = encoder.q
         state = self.driver.read()
@@ -296,19 +300,31 @@ class ProductionVisits:
                 lead_goal = state.q.copy()
                 sign = np.sign(state.q[0]) or 1.0
                 lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
-            # The lead-in generates a representative actuator trajectory. It is
-            # not deadline evidence: control latency is injected and measured in
-            # the powered hold below. Each command therefore advances exactly one
-            # actuator tick here.
+            # The lead-in generates a representative servoJ skill trajectory.
+            # It is not controller evidence and not deadline evidence: the
+            # audited certificate begins when the independently selected cut
+            # re-admits the measured moving state below. Command the receiver's
+            # target directly at the task rate so the sampled speed distribution
+            # does not depend on this host's refresh timing.
             for lead_tick in range(lead_ticks):
-                cmd = self._intent(state.q, rate, lead_goal, closure)
+                desired = self._desired_rate(state.q, rate, lead_goal)
+                from brain.control.servo_chart import speed_enclosure
+
+                _, _, levers = speed_enclosure(self.kin, self.control.limits, state.q, np.zeros(6))
+                cap = np.minimum(np.abs(rate), np.min(np.divide(
+                    np.array([
+                        self.control.limits.flange_mps,
+                        self.control.limits.elbow_mps,
+                        self.control.limits.tcp_mps,
+                    ])[:, None],
+                    levers, out=np.full_like(levers, np.inf), where=levers > 0,
+                ), axis=0))
+                desired = np.clip(desired, -cap, cap)
                 lead_failure_tick = lead_tick
-                lead_command = self.control.step(state, cmd, scene=audit_scene)
-                lead_alpha.append(lead_command.safety.slack)
-                lead_rate.append(float(np.max(np.abs(lead_command.q_dot_cmd))))
-                state = self.driver.servoj(
-                    lead_command.q_cmd, gripper_closure=lead_command.gripper_norm,
-                )
+                target = state.servo_reference + dt * desired
+                lead_alpha.append(1.0)
+                lead_rate.append(float(np.max(np.abs(desired))))
+                state = self.driver.servoj(target, gripper_closure=closure)
                 lead_q_tail = record["lead_q_tail"]
                 lead_q_tail.append(state.q.tolist())
                 del lead_q_tail[:-4]
@@ -350,6 +366,12 @@ class ProductionVisits:
         except (CommandKernelError, SceneSupportError) as exc:
             reason = str(exc).split("\n", 1)[0]
             self.admission[reason] += 1
+            record["moving_reject_reason"] = reason
+            record["moving_witness_excess_max"] = getattr(self.control, "entry_witness_excess_max", None)
+            record["moving_witness_violations"] = getattr(self.control, "entry_witness_violations", None)
+            record["moving_margins"] = np.asarray(self.control.margins_at(state.q), dtype=float).tolist()
+            if self.probe_rejected_hold and isinstance(exc, CommandKernelError):
+                self._probe_rejected_hold(record, state, closure, label_live, ticks)
             self.control.reset()
             return None
         record["admitted"] = True
