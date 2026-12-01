@@ -11,6 +11,11 @@ Audit of the twin for this use (read from sim/env/official_cell_env.py):
   restores the scene); this backend never calls them during execution. Scenario setup (below)
   places parts once, before the first step, exactly like an engine reset.
 - The twin has no protective stops (force, speed, safety box): they are not counted here.
+- Actuation: the UR controller carries the arm's and the tool's weight, and the a4979fc engine
+  models that with gravcomp=1 on every arm and gripper body. The twin's PD joint drives have no
+  gravity term, so its arm hangs below its joint targets under load. `setup_scenario` gives the
+  robot's links the same compensation (PhysX: no gravity on the robot's rigid links), so the two
+  simulators differ in contact and friction physics, not in what the robot's servo does.
 - Perception stand-in: object poses read from the PhysX rigid prims (`get_world_pose`) with zero
   covariance, through the same contract objects as the MuJoCo stand-in (scene.Scene).
 """
@@ -92,12 +97,25 @@ class IsaacAdapter(ServoAdapter):
                      {"step": int(self.e.step_count)})
 
 
+def compensate_robot_gravity(ienv) -> None:
+    """The robot's own gravity compensation (module docstring): its rigid links feel no gravity,
+    as with MuJoCo's gravcomp=1. Parts, fixture and everything else keep gravity."""
+    from pxr import PhysxSchema, UsdPhysics  # noqa: PLC0415
+
+    for prim in ienv.stage.Traverse():
+        if str(prim.GetPath()).startswith("/World/UR12e") and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            PhysxSchema.PhysxRigidBodyAPI.Apply(prim).CreateDisableGravityAttr(True)
+
+
 def setup_scenario(ienv, scenario: dict) -> dict:
     """Place the fixture and the scenario's parts (base-frame poses from the MuJoCo reset of the
-    same task and seed), park every other kit body, home the arm. Returns the name map."""
+    same task and seed), park every other kit body, home the arm with the robot's gravity
+    compensation. Returns the name map."""
     import math  # noqa: PLC0415
 
     from pxr import Gf  # noqa: PLC0415
+
+    compensate_robot_gravity(ienv)
 
     base_z = float(ienv.base_z)
     fx, fy, fyaw = scenario["fixture_xy_yaw"]

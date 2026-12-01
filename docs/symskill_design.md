@@ -66,7 +66,16 @@ The skills are rate-independent. Each skill is a continuous-time SE(3) vector fi
 20 Hz real data and any other sampling fit the same way; `tests/symskill/test_lpv_ds.py::
 test_fit_is_rate_independent`), certified in continuous time (A_kᵀP+PA_k ≼ −εI, B_k+B_kᵀ ≼ −εI), and
 its learned time scale comes from adaptive ODE rollouts. No skill, executor or teacher code
-contains a control period or a per-step limit.
+contains a control period or a per-step limit. Audit (2026-12-01, `grep` over `brain/symskill`
+for periods, step clamps and sample counts outside `sim_interface.py`/`isaac_cell.py`): two
+couplings were left in the teacher and are fixed: the recorded episode's rate was the literal
+`fps=20.0` (now `1 / sim.PERIOD`, stored as `meta.sample_period_s`), and "the gripper has stopped
+moving" was a per-sample threshold (5e-4 between consecutive samples, i.e. a 25x looser criterion
+at 500 Hz) and is now a rate on the interface clock (`GRIP_STILL_RATE = 0.01 /s`, identical at
+20 Hz). `tests/symskill/test_teacher.py::test_gripper_settle_wait_is_rate_independent` runs the
+same first-order gripper at 20 Hz and 500 Hz; with the per-sample threshold re-injected it fails
+(the 500 Hz wait ends 1.02 s early). Remaining rate-like constants are geometric resolutions of
+the teacher's planner (`CART_STEP` 2 mm, `RRT_STEP` 0.2 rad, `EDGE_RES`), not control periods.
 
 `brain/symskill/sim_interface.py` is the only module that knows a simulator's rate and per-step
 limits. `ServoAdapter.advance` integrates the field exactly over the adapter's own period
@@ -225,7 +234,7 @@ PYTHONPATH=. uv run python scripts/symskill_learn.py --workers 4   # --reuse-ext
 bash scripts/symskill_eval_until_done.sh heldout 1000-1002 381   # re-runs with --resume after preemption
 bash scripts/symskill_eval_until_done.sh train 1000-1002 144
 uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000 --scenarios
-uv run --with modal python -m modal run scripts/modal_symskill_isaac.py
+uv run --with modal python -m modal run scripts/modal_symskill_isaac.py::main
 python3 scripts/symskill_eval_summary.py out/symskill_stats/eval_heldout.jsonl --isaac out/symskill_stats/isaac_eval.jsonl
 # tests
 PYTHONPATH=. uv run python -m pytest -q tests/symskill

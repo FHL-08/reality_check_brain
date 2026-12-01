@@ -17,7 +17,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 
-def run_one(spec: str, seed: int, lib_path: str) -> dict:
+def run_one(spec: str, seed: int, lib_path: str, env_hook=None) -> dict:
+    """env_hook(env), if given, is applied after reset (counterfactual physics experiments)."""
     from brain.symskill import cell  # noqa: PLC0415
 
     cell.import_engine()
@@ -35,6 +36,8 @@ def run_one(spec: str, seed: int, lib_path: str) -> dict:
         env = TabletopEnv(task)
         env.render = False
         env.reset(seed, {"profile": "public"})
+        if env_hook is not None:
+            env_hook(env)
         goal, missing = goal_atoms(env.task_def.scenes[env.variant], seed, lib)
         out["goal"] = sorted(map(str, goal))
         out["goal_unmapped_parts"] = missing
