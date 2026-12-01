@@ -14,7 +14,7 @@ import clarabel
 import numpy as np
 from scipy import sparse
 
-from brain.control.dq_kinematics import UR12E_Q_DOT_MAX, UR12eDQKinematics
+from brain.control.dq_kinematics import UR12E_Q_DOT_MAX, UR12E_TAU_MAX, UR12eDQKinematics
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import SceneSupportError
 from brain.control.hard_barrier import box_geometry
@@ -22,6 +22,7 @@ from brain.control.payload_bounds import rigid_payload_bounds
 from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_chart import ServoJChart, servo_chart_rows, speed_enclosure
 from brain.control.servo_filter import ServoEstimate
+from brain.control.servo_identification import ServoIdentification
 from brain.control.servo_safety import MODEL_DIR, ServoSafety, payload_hypothesis
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import SafetyStatus
@@ -113,7 +114,7 @@ class _ChartCompiler:
                                              nominal=nominal is not None)
         return time.perf_counter() - start
 
-    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None):
+    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None):
         started = time.perf_counter()
         servo, tool = self.servo, self.tool
         local = tool.local(q)
@@ -142,7 +143,7 @@ class _ChartCompiler:
             try:
                 chart = ServoJChart(local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
                                     self.disturbance, ticks, self.payload, entry_radius=entry_radius,
-                                    reference_rate=reference_rate)
+                                    reference_rate=reference_rate, servo_uncertainty=servo_uncertainty)
             except (ValueError, np.linalg.LinAlgError) as error:
                 reason = str(error)
                 return None
@@ -211,6 +212,7 @@ class VPPController:
         self._worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
                                            initializer=_init_refresh,
                                            initargs=(self.kin, self.servo, model_paths, refresh_cpu, disturbance_torque))
+        self.identification = ServoIdentification(self.servo.stiffness, self.servo.damping, torque_limit=UR12E_TAU_MAX)
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
         self.settings.max_threads = 1
@@ -224,6 +226,14 @@ class VPPController:
         self._box_hessian_entries = (rows, columns)
         self._box_solver = self._box_hessian = self._pending = None
         self.reset()
+
+    def observe(self, state):
+        """Feed one applied-target actuator measurement to slow servo identification."""
+        if state.servo_reference is not None and state.tau is not None:
+            q = state.actuator_q if state.actuator_q is not None else state.q
+            velocity = state.actuator_q_dot if state.actuator_q_dot is not None else state.q_dot
+            reference = state.actuator_reference if state.actuator_reference is not None else state.servo_reference
+            self.identification.observe(q, velocity, reference, state.tau)
 
     def reset(self, q_reference=None):
         if self._pending is not None:
@@ -250,6 +260,7 @@ class VPPController:
         reference = state.servo_reference
         if reference is None:
             raise CommandKernelError("servoJ requires the receiver's applied target feedback")
+        self.observe(state)
         if self.chart is not None:
             self._receive(state)
         if self._pending is not None:
@@ -277,7 +288,7 @@ class VPPController:
         self._stamp = state.timestamp
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
-                                        self._twist(twist_cmd), self._scene.context).result()
+                                        self._twist(twist_cmd), self._scene.context, None, self.identification.current).result()
         if isinstance(bootstrap, CommandKernelError):
             raise bootstrap
         if not self._admit(bootstrap, state, reference):
@@ -375,7 +386,7 @@ class VPPController:
             self._deadline_wall = now + ticks * self.limits.dt
             self._pending = self._worker.submit(
                 _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
-                ref + midpoint, radius, ticks, twist, self._scene.context, landing,
+                ref + midpoint, radius, ticks, twist, self._scene.context, landing, self.identification.current,
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):

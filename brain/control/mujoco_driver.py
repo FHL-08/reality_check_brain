@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -41,6 +42,9 @@ class MujocoURDriver:
         *,
         kinematics: UR12eDQKinematics | None = None,
         rigid_payload_body: str | None = None,
+        servo_stiffness_scale=None,
+        servo_damping_scale=None,
+        actuator_delay_ticks: int = 0,
     ) -> None:
         engine_limits()
         from rc_engine.arm_limits import SafetyBox, SafetyMeter
@@ -85,7 +89,18 @@ class MujocoURDriver:
         # speedJ writes an equivalent force command through the same PD
         # actuator. The joint range applies to servoJ's real position target.
         servo.configure_actuators(model, self.actuators)
+        stiffness_scale = np.ones(6) if servo_stiffness_scale is None else np.asarray(servo_stiffness_scale, dtype=float)
+        damping_scale = np.ones(6) if servo_damping_scale is None else np.asarray(servo_damping_scale, dtype=float)
+        if stiffness_scale.shape != (6,) or damping_scale.shape != (6,) or np.any(stiffness_scale <= 0) or np.any(damping_scale < 0):
+            raise ValueError("servo actuator mutation requires six nonnegative scales")
+        if not 0 <= actuator_delay_ticks <= 8:
+            raise ValueError("actuator delay mutation requires 0..8 ticks")
+        model.actuator_gainprm[self.actuators, 0] *= stiffness_scale
+        model.actuator_biasprm[self.actuators, 1] *= stiffness_scale
+        model.actuator_biasprm[self.actuators, 2] *= damping_scale
+        self.actuator_delay_ticks = int(actuator_delay_ticks)
         self.reference = data.qpos[self.qadr].copy()
+        self._target_queue = deque((self.reference.copy() for _ in range(self.actuator_delay_ticks)), maxlen=max(1, self.actuator_delay_ticks + 1))
         self.speed_reference: np.ndarray | None = None
         self.stop: ProtectiveStop | None = None
         self.box_checks = 0
@@ -108,6 +123,8 @@ class MujocoURDriver:
         return RobotState(
             q, data.qvel[self.dofs], self.kinematics.fk_ee(q), closure, data.time,
             tau=data.actuator_force[self.actuators], servo_reference=self.reference, gripper_aperture_m=aperture,
+            actuator_q=getattr(self, "_actuator_q", q), actuator_q_dot=getattr(self, "_actuator_q_dot", data.qvel[self.dofs]),
+            actuator_reference=getattr(self, "_actuator_reference", self.reference),
         )
 
     def servoj(self, q: np.ndarray, *, gripper_closure: float | None = None, drop: bool = False) -> RobotState:
@@ -145,11 +162,18 @@ class MujocoURDriver:
             raise ValueError("gripper closure must be in [0, 1]")
         m, d = self.model, self.data
         if self.stop is None:
-            self.reference = target.copy()
+            if self.actuator_delay_ticks:
+                self._target_queue.append(target.copy())
+                self.reference = self._target_queue.popleft()
+            else:
+                self.reference = target.copy()
             if closure is not None:
                 opened, closed = m.actuator_ctrlrange[self.gripper]
                 d.ctrl[self.gripper] = opened + closure * (closed - opened)
         d.ctrl[self.actuators] = self.reference
+        self._actuator_q = d.qpos[self.qadr].copy()
+        self._actuator_q_dot = d.qvel[self.dofs].copy()
+        self._actuator_reference = self.reference.copy()
         mujoco.mj_step(m, d)
         # Force data belong to the integrated tick's contact solve.
         safety = self.meter.measure(d)

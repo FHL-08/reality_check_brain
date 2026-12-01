@@ -10,6 +10,7 @@ from scipy.linalg import cholesky, solve_discrete_lyapunov
 from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D, UR12E_Q_DOT_MAX
 from brain.control.hard_barrier import box_geometry
 from brain.control.plant_servo import AffineServo, held_tail_bounds, matrix_powers
+from brain.control.servo_uncertainty import ServoUncertaintySet
 from brain.control.ur_servo import UR_SERVO_DT
 
 _RATE_SIGNS = np.vstack((np.eye(6), -np.eye(6)))
@@ -98,6 +99,7 @@ class ServoJChart:
     def __init__(
         self, inertia, servo, q, velocity, reference, reference_width,
         external_torque, refresh_ticks, payload=None, *, entry_radius=None, reference_rate=None,
+        servo_uncertainty: ServoUncertaintySet | None = None,
     ) -> None:
         if refresh_ticks < 1:
             raise ValueError("servoJ chart requires a positive refresh interval")
@@ -170,9 +172,15 @@ class ServoJChart:
                 acceleration_change @ self.reference_width + acceleration_gain @ reference_force,
                 (acceleration_change + acceleration_rate_gain) @ rate_width,
             )
+            additive_torque = external_torque
+            if servo_uncertainty is not None:
+                tracking_width = equilibrium_offset + joint_width + self.reference_width
+                additive_torque = external_torque + servo_uncertainty.torque_error_width(
+                    self.kp, self.kv, tracking_width, velocity, rate_width,
+                )
             needed = inertia.torque_error(
                 self.lti, joint_width, np.zeros(6), velocity, nominal_acceleration,
-                np.zeros(18), external_torque, payload,
+                np.zeros(18), additive_torque, payload,
             )
             if np.all(needed <= force):
                 break

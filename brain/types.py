@@ -548,6 +548,9 @@ class RobotState:
     tau: np.ndarray | None = None
     servo_reference: np.ndarray | None = None
     gripper_aperture_m: float | None = None
+    actuator_q: np.ndarray | None = None
+    actuator_q_dot: np.ndarray | None = None
+    actuator_reference: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.q = _as_vec(self.q, 6, "q").copy()
@@ -558,6 +561,9 @@ class RobotState:
             self.tau = _as_vec(self.tau, 6, "tau").copy()
         if self.servo_reference is not None:
             self.servo_reference = _as_vec(self.servo_reference, 6, "servo_reference").copy()
+        for name in ("actuator_q", "actuator_q_dot", "actuator_reference"):
+            if getattr(self, name) is not None:
+                setattr(self, name, _as_vec(getattr(self, name), 6, name).copy())
 
 
 @dataclass

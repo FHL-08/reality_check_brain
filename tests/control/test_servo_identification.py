@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import mujoco
+import numpy as np
+
+from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_TAU_MAX
+from brain.control.mujoco_driver import MujocoURDriver
+from brain.control.servo_identification import ServoIdentification
+from brain.control.ur_servo import ServoJ
+
+
+def _driver(stiffness_scale=None, damping_scale=None, delay=0):
+    servo = ServoJ.cell_model()
+    from rc_engine.embodiment import robot_spec
+
+    model = robot_spec().compile()
+    data = mujoco.MjData(model)
+    data.qpos[:6] = CELL_HOME_Q
+    return servo, MujocoURDriver(
+        model, data, {}, servo, servo_stiffness_scale=stiffness_scale,
+        servo_damping_scale=damping_scale, actuator_delay_ticks=delay,
+    )
+
+
+def _chirp(driver, estimator, ticks=600):
+    state = driver.read()
+    for tick in range(ticks):
+        target = CELL_HOME_Q + 0.03 * np.sin(
+            2 * np.pi * np.array([3.0, 4.0, 5.0, 6.0, 7.0, 8.0]) * tick * driver.dt
+        )
+        state = driver.servoj(target)
+        estimator.observe(state.actuator_q, state.actuator_q_dot, state.actuator_reference, state.tau)
+    return state
+
+
+def test_identification_shrinks_to_corner_plant_ratios():
+    stiffness = np.array([0.8, 1.2, 0.9, 1.1, 0.75, 1.3])
+    damping = np.array([1.2, 0.8, 1.1, 0.9, 1.25, 0.7])
+    servo, driver = _driver(stiffness, damping)
+    estimator = ServoIdentification(servo.stiffness, servo.damping, torque_limit=UR12E_TAU_MAX)
+    _chirp(driver, estimator)
+    assert np.all(estimator.current.stiffness_low <= stiffness)
+    assert np.all(estimator.current.stiffness_high >= stiffness)
+    assert np.all(estimator.current.damping_low <= damping)
+    assert np.all(estimator.current.damping_high >= damping)
+    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.02
+    assert estimator.inconsistencies == 0
+
+
+def test_identification_inflates_after_nominal_theta_mutation():
+    servo, driver = _driver()
+    estimator = ServoIdentification(servo.stiffness, servo.damping, torque_limit=UR12E_TAU_MAX)
+    _chirp(driver, estimator)
+    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.02
+    driver.model.actuator_gainprm[driver.actuators, 0] *= 1.2
+    driver.model.actuator_biasprm[driver.actuators, 1] *= 1.2
+    before = estimator.inconsistencies
+    state = driver.read()
+    for _ in range(20):
+        state = driver.servoj(CELL_HOME_Q + 0.02)
+        estimator.observe(state.actuator_q, state.actuator_q_dot, state.actuator_reference, state.tau)
+    assert estimator.inconsistencies > before
+    assert estimator.current.inflation > 0
+    assert np.all(estimator.current.stiffness_low >= estimator.prior.stiffness_low)
+    assert np.all(estimator.current.stiffness_high <= estimator.prior.stiffness_high)
+
+
+def test_actuator_delay_is_visible_in_acknowledged_target():
+    servo, driver = _driver(delay=2)
+    target = CELL_HOME_Q + 0.01
+    first = driver.servoj(target)
+    np.testing.assert_array_equal(first.servo_reference, CELL_HOME_Q)
+    driver.servoj(target)
+    third = driver.servoj(target)
+    np.testing.assert_array_equal(third.servo_reference, target)
+
+
+def test_saturated_torque_is_not_used_as_linear_evidence():
+    servo, driver = _driver()
+    estimator = ServoIdentification(
+        servo.stiffness, servo.damping, torque_limit=np.full(6, 1e-9), min_new_samples=100,
+    )
+    _chirp(driver, estimator, ticks=150)
+    assert estimator.updates == 0
+    np.testing.assert_array_equal(estimator.current.stiffness_low, estimator.prior.stiffness_low)

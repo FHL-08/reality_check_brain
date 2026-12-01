@@ -289,10 +289,8 @@ class ProductionVisits:
         record["initial_reference"] = state.servo_reference.tolist()
         dt = self.control.limits.dt
         initial_q = state.q.copy()
-        cmd = self._intent(state.q, rate, boundary_target, closure)
         lead_failure_tick = -1
         try:
-            self.control.refresh(state, audit_scene, twist_cmd=cmd)
             lead_alpha = []
             lead_rate = []
             lead_goal = boundary_target
@@ -300,6 +298,33 @@ class ProductionVisits:
                 lead_goal = state.q.copy()
                 sign = np.sign(state.q[0]) or 1.0
                 lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
+            # Per-joint identification is a deliberate pre-certification
+            # calibration segment. It is small, slow and documented as an
+            # ASSUMED-safe maintenance motion; it is not certified evidence.
+            # The certificate starts only after the moving-state admission below.
+            identification_q = state.q.copy()
+            record["identification_ticks"] = 0
+            for joint in range(6):
+                centre_sign = -1.0 if identification_q[joint] > (self.control.q_min[joint] + self.control.q_max[joint]) / 2 else 1.0
+                amplitude = 0.03 * centre_sign
+                frequency = 4.0 + 0.35 * joint
+                for identification_tick in range(150):
+                    target = identification_q.copy()
+                    phase = 2 * np.pi * frequency * identification_tick * dt
+                    target[joint] += amplitude * np.sin(phase)
+                    state = self.driver.servoj(target, gripper_closure=closure)
+                    self.control.observe(state)
+                    record["identification_ticks"] += 1
+                    if self.driver.stop:
+                        break
+                if self.driver.stop:
+                    break
+            if not self.driver.stop:
+                for _ in range(100):
+                    state = self.driver.servoj(identification_q, gripper_closure=closure)
+                    self.control.observe(state)
+                    if self.driver.stop:
+                        break
             # The lead-in generates a representative servoJ skill trajectory.
             # It is not controller evidence and not deadline evidence: the
             # audited certificate begins when the independently selected cut
@@ -325,6 +350,10 @@ class ProductionVisits:
                 lead_alpha.append(1.0)
                 lead_rate.append(float(np.max(np.abs(desired))))
                 state = self.driver.servoj(target, gripper_closure=closure)
+                # The direct skill lead-in is also the local servo excitation
+                # segment. Adaptation observes the applied target and actuator
+                # force but issues no command before certificate admission.
+                self.control.observe(state)
                 lead_q_tail = record["lead_q_tail"]
                 lead_q_tail.append(state.q.tolist())
                 del lead_q_tail[:-4]
@@ -354,6 +383,17 @@ class ProductionVisits:
         record["lead_command_rate_tail"] = lead_rate[-10:]
         record["entry_desired_radps"] = 0.0
         record["entry_target_lag_rad"] = float(np.max(np.abs(state.servo_reference - state.q)))
+        uncertainty = self.control.identification.current
+        record["servo_uncertainty"] = {
+            "stiffness_low": uncertainty.stiffness_low.tolist(),
+            "stiffness_high": uncertainty.stiffness_high.tolist(),
+            "damping_low": uncertainty.damping_low.tolist(),
+            "damping_high": uncertainty.damping_high.tolist(),
+            "delay_ticks": uncertainty.delay_ticks,
+            "inflation": uncertainty.inflation,
+            "updates": self.control.identification.updates,
+            "inconsistencies": self.control.identification.inconsistencies,
+        }
         from brain.types import TwistCommand
 
         cmd = TwistCommand(np.zeros(3), np.zeros(3), closure, "powered hold after skill lead-in")
