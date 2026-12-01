@@ -57,6 +57,9 @@ class Executor:
         self.grip = deque()  # (time, measured opening, command)
         self.log = RunLog()
         self.trace: list | None = None  # optional per-tick skill trace
+        # The gripper command actually sent last (owned here, never the plan's intention): holds and
+        # transports continue it. Initially the measured opening, i.e. leave the gripper as it is.
+        self.g_sent = float(sim.gripper())
 
     # ---- state
     def now(self) -> float:
@@ -91,6 +94,7 @@ class Executor:
         t_end = self.now() + seconds
         while not self.out_of_time() and self.now() < t_end:
             self.sim.hold(g, 0.0)
+            self.g_sent = float(g)
             self._record_gripper(g)
 
     # ---- skills
@@ -130,6 +134,7 @@ class Executor:
                 self.trace.append((round(t, 3), kind, ds.lyapunov(X[:3, 3]), float(np.linalg.norm(v)),
                                    float(np.linalg.norm(w))))
             moved = self.sim.advance(SkillTick(X, ds, to_tcp, g))
+            self.g_sent = float(g)
             if self.trace is not None and not moved:
                 self.trace.append((round(t, 3), "limits", 0.0, 0.0, 0.0))
             self._record_gripper(g)
@@ -202,7 +207,6 @@ class Executor:
     # ---- the one loop
     def run(self, goal: frozenset) -> RunLog:
         pending = None
-        g_now = 1.0
         # Part of the belief: grounded actions found unable to start (no reachable target) from the
         # abstract state they were tried in. Without it an unchanged belief re-yields the same plan
         # while no time passes. It is cleared whenever the abstract state changes.
@@ -218,7 +222,7 @@ class Executor:
                 cannot_start, cannot_start_in = set(), atoms
             self.log.goal_reached = bool(goal <= atoms)
             if goal <= atoms:
-                self.hold(g_now, self.settle_s)
+                self.hold(self.g_sent, self.settle_s)
                 continue
             objects = {o.id: o.type_id for o in scene.objects}
             objects[TABLE] = TABLE
@@ -227,24 +231,19 @@ class Executor:
                 self.log.failure = "no plan from the current belief"
                 self.log.events.append({"t": round(self.now(), 2), "state": sorted(map(str, atoms)),
                                         "cannot_start": sorted(cannot_start)})
-                self.hold(g_now, self.settle_s)  # the belief may change (parts settling); plan again
+                self.hold(self.g_sent, self.settle_s)  # the belief may change (parts settling); plan again
                 continue
             act = p[0]
             pending = {"t": round(self.now(), 2), "action": str(act), "op": act.op.name, "kind": act.op.kind,
                        "plan_len": len(p), "_add": act.add}
             self.log.actions.append(pending)
             t_start = self.sim.time()
-            if act.op.kind == "pick":
-                res = self.do_pick(act, scene)
-                g_next = act.op.gripper.get("close", 0.0)
-            else:
-                res = self.do_place(act, scene, g_now)
-                g_next = act.op.gripper.get("release", 1.0)
+            # whatever the outcome, the gripper keeps the command last sent (a failed transport keeps
+            # holding; only a completed place sends its release) -- effects are read from perception
+            res = self.do_pick(act, scene) if act.op.kind == "pick" else self.do_place(act, scene, self.g_sent)
             pending["result"] = res
             if self.sim.time() == t_start:  # the action could not start; the robot did not move
                 cannot_start.add(str(act))
-            else:
-                g_now = g_next
         if pending is not None:
             pending.pop("_add", None)
         return self.log

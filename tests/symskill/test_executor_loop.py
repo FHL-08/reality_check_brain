@@ -94,3 +94,45 @@ def _run_without_belief(self, goal):
             continue
         self.do_pick(p[0], scene)
     return self.log
+
+
+class _GripperLog(_Sim):
+    """Records every gripper command the executor sends; the gripper reads closed on a part."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def hold(self, g, _s):
+        self.sent.append(float(g))
+        self.t += self.PERIOD
+
+    def gripper(self):
+        return 0.4
+
+
+def test_failed_transport_keeps_holding(monkeypatch):
+    """A place whose transport fails must not release the part: the gripper keeps the command it
+    was last sent (the hold), whatever the plan intended (P0 safety)."""
+    held = frozenset({("H0", ("a",))})
+    monkeypatch.setattr(E, "abstract_state", lambda *a, **k: (held, {}, "a"))
+    monkeypatch.setattr(E.ur_ik, "fk_tcp", lambda q: np.eye(4))
+    sim = _GripperLog()
+    lib = _lib()
+    ex = E.Executor(sim, lib)
+    ex.g_sent = 0.0  # holding the part
+    calls = []
+
+    def failed_transport(act, scene, g_hold):
+        calls.append(g_hold)
+        ex.hold(g_hold, 0.2)  # the transport moved the robot while holding, then did not converge
+        return "transport did not converge"
+
+    monkeypatch.setattr(ex, "do_place", failed_transport)
+    plans = iter([True])
+    real_plan = E.plan
+    monkeypatch.setattr(E, "plan", lambda s, g, acts: real_plan(s, g, acts) if next(plans, False) else None)
+    log = ex.run(frozenset({("R2", ("a", "table")), ("F0", ())}))
+    assert [a["result"] for a in log.actions] == ["transport did not converge"]
+    assert calls == [0.0]
+    assert sim.sent and set(sim.sent) == {0.0}, f"release sent after a failed transport: {sorted(set(sim.sent))}"
