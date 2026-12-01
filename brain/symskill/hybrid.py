@@ -55,6 +55,9 @@ JAW_HALF_SPAN_M = 0.046
 WRIST_SIDE_M = 0.110
 MIN_HORIZONTAL_CLEARANCE_M = 0.006
 POSE_MARGIN_M = 0.004
+ROTATION_RATE_RAD_S = 2.0
+CLEARANCE_RISK_FREE_M = 0.050
+CLEARANCE_RISK_SECONDS = 0.20
 
 
 def rz(a: float) -> np.ndarray:
@@ -436,6 +439,24 @@ class HybridExecutor:
     def nut_posture(self, T: np.ndarray) -> str:
         return "flat" if abs(float(T[2, 2])) > 0.65 else "on_edge"
 
+    def rotation_error_to(self, R_tool: np.ndarray, p_world: np.ndarray) -> float:
+        """Orientation error (rad) from the current TCP to a candidate tool pose."""
+        Tcur = ur_ik.fk_tcp(self.sim.q())
+        e = ur_ik._pose_err(Tcur, self.tcp_target_for_pinch(p_world, R_tool))
+        return float(np.linalg.norm(e[3:]))
+
+    def yaw_total_cost(self, center: np.ndarray, yaw: float, fixture_xy: np.ndarray, fyaw: float) -> tuple[float, float, float]:
+        """Expected cost: rotation time plus clearance risk; lexicographically risk first, then time.
+
+        Clearance risk decays to zero at 50 mm. Inside the feasible set a 1-2 mm clearance difference
+        is therefore not allowed to beat a multi-radian reorientation.
+        """
+        R = R_down_with_yaw(yaw)
+        clearance = tool_clearance(center[:2], yaw, fixture_xy, fyaw)
+        rotation_time = self.rotation_error_to(R, center + np.array([0.0, 0.0, 0.15])) / ROTATION_RATE_RAD_S
+        risk = CLEARANCE_RISK_SECONDS * max(0.0, 1.0 - min(clearance / CLEARANCE_RISK_FREE_M, 1.0))
+        return risk + rotation_time, rotation_time, clearance
+
     def pick_flat_nut(self, part: str, preferred_yaw: float) -> bool:
         poses = self.scene_parts()
         mid, T, cov = poses[part]
@@ -520,14 +541,19 @@ class HybridExecutor:
             d = sign * axis
             behind = center[:2] - 0.055 * d[:2]
             end = center[:2] + 0.040 * d[:2]
-            score = min(obb_xy_distance(behind, fx, fyaw), obb_xy_distance(end, fx, fyaw))
-            if best is None or score > best[0]:
-                best = (score, d)
-        if best is None or best[0] < 0.018:
+            clearance = min(obb_xy_distance(behind, fx, fyaw), obb_xy_distance(end, fx, fyaw))
+            if clearance < 0.018:
+                continue
+            yaw_c = math.atan2(d[1], d[0]) + math.pi / 2.0
+            cost, rotation_time, tool_cl = self.yaw_total_cost(center, yaw_c, fx, fyaw)
+            cand = (cost, rotation_time, min(clearance, tool_cl), d, yaw_c)
+            if best is None or cand[:3] < best[:3]:
+                best = cand
+        if best is None:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "no push direction clears fixture"})
             return False
-        d = best[1]
-        yaw = math.atan2(d[1], d[0]) + math.pi / 2.0  # fingers span the push direction, closed pads push
+        _cost, _rotation_time, _clearance, d, yaw = best
+        # fingers span the push direction, closed pads push
         R = R_down_with_yaw(yaw)
         af = float(spec["across_flats"])
         zpush = 0.78 * af + 0.0055
@@ -577,7 +603,20 @@ class HybridExecutor:
 
     def pick_flat_bolt_head(self, part: str) -> dict:
         """Vertical-slice bolt pick approach. Returns approach metrics, including minimum pinch height."""
-        head, yaw, width = self.flat_bolt_head_target(part)
+        head, preferred_yaw, width = self.flat_bolt_head_target(part)
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
+        candidates = []
+        for k in range(6):
+            cand = (preferred_yaw + k * math.pi / 3.0 + math.pi) % (2 * math.pi) - math.pi
+            if tool_clearance(head[:2], cand, fx, fyaw) < MIN_HORIZONTAL_CLEARANCE_M:
+                continue
+            cost, rotation_time, clearance = self.yaw_total_cost(head, cand, fx, fyaw)
+            candidates.append((cost, rotation_time, clearance, cand))
+        if not candidates:
+            return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
+                    "failure": "no clearance-feasible grasp yaw"}
+        _cost, _rotation_time, _clearance, yaw = min(candidates)
         R = R_down_with_yaw(yaw)
         preopen = g2f_cmd_for_gap(width + 0.024)
         close = g2f_cmd_for_gap(max(0.004, width - 0.006))

@@ -167,7 +167,10 @@ def test_bolt_high_approach_failure_never_descends(monkeypatch):
     h.motion_observer = None
     T = np.eye(4)
     T[:3, 3] = [0.6, 0.0, 0.025]
-    h.scene_parts = lambda: {"short_bolt": ("bolt_m16x50", T, None)}
+    Tf = np.eye(4)
+    Tf[:3, 3] = [-10.0, 0.0, 0.0]
+    h.scene_parts = lambda: {"short_bolt": ("bolt_m16x50", T, None), "fixture": ("fixture", Tf, None)}
+    h.yaw_total_cost = lambda center, yaw, fx, fyaw: (0.0, 0.0, 1.0)
     calls = []
 
     def fake_move(p_world, *args, **kwargs):
