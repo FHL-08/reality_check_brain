@@ -1,0 +1,29 @@
+{
+  "sources": "MuJoCo seeds 2:7, three tasks; validation/covariance seeds 8:13; test seeds 0:1",
+  "existence": [
+    0.5824702584420295,
+    1.1155559684899368
+  ],
+  "base_rate": 0.19230769230769232,
+  "part": {
+    "intercept": 0.8967195087099564,
+    "logit_gain": 13.62730810695801,
+    "sigma_px": 0.22948486498303594,
+    "dof": 2.234725378931989,
+    "dimension": 2
+  },
+  "part_edge": {
+    "intercept": 2.191479566743976,
+    "logit_gain": 1.7952362284476249,
+    "sigma_px": 0.4072599640493497,
+    "dof": 3.853680908116934,
+    "dimension": 1
+  },
+  "arm_edge": {
+    "intercept": 4.361605945371463,
+    "logit_gain": 3.262514328243161,
+    "sigma_px": 0.9992095348405707,
+    "dof": 21.74022039232301,
+    "dimension": 1
+  }
+}

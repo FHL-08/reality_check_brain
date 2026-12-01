@@ -1,0 +1,209 @@
+import cv2
+from copy import deepcopy
+
+import numpy as np
+import pytest
+from types import SimpleNamespace
+from scipy.spatial.transform import Rotation
+
+from brain.perception.association import partition
+from brain.perception.held_target import detect_target, faces
+from brain.perception.joint_pose import JointPose
+from brain.perception.keypoint_observations import PARTS
+from brain.perception import pose_distribution
+from brain.perception.exposure import stored_intrinsics
+from brain.perception.keypoint_observations import heatmap_pixels
+from brain.perception.pose_distribution import calibrate_object, mode_logpdf
+from brain.perception.online_calibration import project_points
+from brain.perception.visibility import table_field
+from scripts.perception_round5_eval import conformal
+
+# Field slopes follow visibility.design: free = [1, 6 own-emptiness hinges, 6 neighbour hinges, heat,
+# neighbour heat, footprint, unseen neighbours]; occupied = [1, footprint, undetected, heat, emptiness, unseen].
+MODEL={"scales":{"all":[1.,1.],"nut/1/direct":[2.,3.]},"tail":{"all":[1.5,1.5]},"existence":[.2,1.,-.5],
+       "axis_sets":{"grasp":{"all":1.},"insertion":{"all":1.}},
+       "field":{"prior":.01,"knots":[1.,2.,3.,4.,5.],"free":[8.,-3.,*[0.]*5,*[0.]*6,0.,0.,0.,0.],
+                "occupied":[-4.,1.,1.,.5,.1,0.]}}
+
+
+def test_competing_associations_preserve_clutter_and_fractional_existence():
+    # Unnormalized partitions: clutter=1, L=2, R=3, L+R=6, stereo=7.
+    l,r=("left",0),("right",0)
+    p,path=partition({(l,):np.log(2.),(r,):np.log(3.),(l,r):np.log(7.)},[l,r])
+    np.testing.assert_allclose([p[(l,)],p[(r,)],p[(l,r)]],[8/19,9/19,7/19])
+    assert path==((l,r),)
+
+
+def test_quotient_density_ignores_spin_alias_and_preserves_shared_covariance():
+    P=np.eye(4); V=np.diag([1e-6]*3+[.05]*3); shared=V*.5
+    m=dict(pose=P.tolist(),covariance=V.tolist(),shared_covariance=shared.tolist(),weight=1.,label="direct")
+    obj=dict(views=["left"],object_type="nut",pose_modes=[m],raw_existence=.3,existence_probability=.3)
+    calibrate_object(obj,MODEL)
+    # Scale and tail act on local error only; the shared calibration part is not inflated twice.
+    np.testing.assert_allclose(obj["pose_covariance"],shared+(V-shared)*np.repeat([2.,3.],3)*1.5)
+    truth=P.copy();truth[:3,:3]=Rotation.from_euler("z",60,degrees=True).as_matrix()
+    assert mode_logpdf(m,"nut",P[None])[0]==pytest.approx(mode_logpdf(m,"nut",truth[None])[0],abs=1e-10)
+    truth[:3,:3]=Rotation.from_euler("y",90,degrees=True).as_matrix()   # 90 deg from every D6 element
+    assert mode_logpdf(m,"nut",truth[None])[0]<mode_logpdf(m,"nut",P[None])[0]-5
+    # A half turn about a hex mirror axis is the same nut (D6), and a washer's axis has no sign.
+    truth[:3,:3]=Rotation.from_euler("y",180,degrees=True).as_matrix()
+    assert mode_logpdf(m,"nut",truth[None])[0]==pytest.approx(mode_logpdf(m,"nut",P[None])[0],abs=1e-10)
+    assert mode_logpdf(m,"washer",truth[None])[0]==pytest.approx(mode_logpdf(m,"washer",P[None])[0],abs=1e-10)
+
+
+def test_missing_calibration_raises_instead_of_defaulting(monkeypatch, tmp_path):
+    m=dict(pose=np.eye(4).tolist(),covariance=np.eye(6).tolist(),shared_covariance=np.zeros((6,6)).tolist(),
+           weight=1.,label="direct")
+    obj=dict(views=["left"],object_type="bolt",pose_modes=[m],raw_existence=.3)
+    with pytest.raises(KeyError):
+        calibrate_object(deepcopy(obj),{k:v for k,v in MODEL.items() if k!="tail"})
+    with pytest.raises(KeyError):
+        calibrate_object(deepcopy(obj),dict(MODEL,scales={"nut":[1.,1.]}))  # no pooled cell to fall back on
+    monkeypatch.setattr(pose_distribution,"MODEL",tmp_path/"absent.json")
+    monkeypatch.setattr(pose_distribution,"_installed",None)
+    with pytest.raises(FileNotFoundError):
+        pose_distribution.calibration()
+
+
+def test_calibrated_existence_stays_a_probability():
+    m=dict(pose=np.eye(4).tolist(),covariance=np.eye(6).tolist(),shared_covariance=np.zeros((6,6)).tolist(),
+           weight=1.,label="direct")
+    obj=dict(views=["left","right"],object_type="bolt",pose_modes=[m],raw_existence=.3,existence_probability=.3)
+    calibrate_object(obj,MODEL)
+    expected=1/(1+np.exp(-(.2+np.log(.3/.7)-.5*np.log(2))))
+    assert obj["existence_probability"]==pytest.approx(expected)
+    assert 0<obj["existence_probability"]<1
+
+
+def test_conformal_rank_is_the_finite_sample_95_percent_order_statistic():
+    assert conformal(list(range(18))) is None                    # 18 groups: no finite 95% radius
+    assert conformal(list(range(1,20)))==19                      # 19 groups: the maximum
+    assert conformal(list(range(1,40)))==38                      # 39 groups: first rank below the maximum
+    assert conformal(list(range(1,60)))==57
+
+
+def test_pixel_conventions_at_ingestion():
+    # Stride-4 cell 0 covers OpenCV pixels 0..3, centred at 1.5.
+    np.testing.assert_allclose(heatmap_pixels(np.array([0]),np.array([0]),np.zeros((1,2))),[[1.5,1.5]])
+    K=np.array([[346.5,0,320.],[0,346.5,180.],[0,0,1.]])
+    np.testing.assert_allclose(stored_intrinsics({"K":K})[:2,2],[319.5,179.5])          # legacy Kit, pixel edges
+    mujoco=K.copy(); mujoco[:2,2]=[319.5,179.5]
+    np.testing.assert_allclose(stored_intrinsics({"K":mujoco}),mujoco)                    # MuJoCo, pixel centres
+    np.testing.assert_allclose(stored_intrinsics({"K":K,"pixel_origin":"opencv_centre"}),K)
+    with pytest.raises(ValueError):
+        stored_intrinsics({"K":K+[[0,0,1.],[0,0,0],[0,0,0]]})
+
+
+def test_missed_obstacle_is_never_called_free():
+    # Two cells, both with a catalogue part that no detector retained (miss likelihood high).
+    base=dict(occupied=np.zeros(2),undetected=np.full(2,.01),heat=np.zeros(2),heat_neighbours=np.zeros(2),
+              emptiness_neighbours=np.zeros(2),unseen_neighbours=np.zeros(2))
+    hidden=table_field(dict(base,emptiness=np.array([np.inf,np.inf])),MODEL)
+    assert np.all(hidden["p_free"]==0)                           # no view sees the cell whole
+    seen=table_field(dict(base,emptiness=np.array([400.,3.])),MODEL)
+    assert seen["p_free"][0]<.01                                 # pixels are not bare table
+    assert seen["p_free"][1]>.5                                  # pixels are bare table
+    # The detector's miss likelihood is not a feature of the free stage: it only splits the rest
+    # between occupied and unknown, and never creates or removes free mass.
+    lower=table_field(dict(base,undetected=np.full(2,1e-6),emptiness=np.array([400.,3.])),MODEL)
+    np.testing.assert_array_equal(lower["p_free"],seen["p_free"])
+    assert np.all(lower["p_occupied"]<seen["p_occupied"])
+    np.testing.assert_allclose(seen["p_occupied"]+seen["p_free"]+seen["p_unknown"],1.)
+
+
+def test_printed_corner_order_matches_detector():
+    img=np.full((360,640,3),255,np.uint8)
+    tag=cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),3,120)
+    img[100:220,200:320]=tag[:,:,None]
+    [(xyz,uv)]=detect_target(img,faces())
+    np.testing.assert_array_equal(xyz,faces()[3])
+    # Black pixels 200..319 span OpenCV coordinates 199.5..319.5 (pixel centres at integers).
+    np.testing.assert_allclose(uv,[[199.5,99.5],[319.5,99.5],[319.5,219.5],[199.5,219.5]],atol=.05)
+
+
+def test_target_corners_are_unbiased_in_opencv_pixels():
+    """Supersampled, blurred, noisy markers with exact corners. Saddle refinement is 0.2 px inside;
+    AprilTag refinement is offset by about 0.4 px. Either would bias every camera pose."""
+    rng=np.random.default_rng(3); ss=8
+    tag=np.pad(cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),2,600),
+               120,constant_values=255)
+    src=np.float32([[119.5,119.5],[719.5,119.5],[719.5,719.5],[119.5,719.5]])
+    errors=[]
+    for trial in range(30):
+        side=rng.uniform(20,70); centre=rng.uniform([150,100],[490,260]); a=rng.uniform(0,2*np.pi)
+        R=np.array([[np.cos(a),-np.sin(a)],[np.sin(a),np.cos(a)]])
+        dst=(np.array([[-1,-1],[1,-1],[1,1],[-1,1]])*side/2@R.T)*(1+rng.normal(0,.1,(4,2)))+centre
+        big=cv2.warpPerspective(tag,cv2.getPerspectiveTransform(src,np.float32(dst*ss)),(640*ss,360*ss),
+                                flags=cv2.INTER_LINEAR,borderValue=200)
+        img=cv2.GaussianBlur(cv2.resize(big,(640,360),interpolation=cv2.INTER_AREA),(0,0),trial%3*.6+1e-3)
+        img=np.clip(img+rng.normal(0,2,img.shape),0,255).astype(np.uint8)
+        found=detect_target(np.repeat(img[:,:,None],3,axis=2),{2:np.zeros((4,3))})
+        if not found: continue
+        truth=(dst*ss+.5)/ss-.5  # INTER_AREA maps supersampled OpenCV x to (x+.5)/ss-.5
+        outward=(truth-truth.mean(0))/np.linalg.norm(truth-truth.mean(0),axis=1,keepdims=True)
+        e=found[0][1]-truth
+        errors.append(np.c_[e,(e*outward).sum(1)])
+    errors=np.concatenate(errors)
+    assert len(errors)>=100
+    assert np.all(abs(errors.mean(0))<.03)
+    assert np.sqrt(np.mean(errors[:,:2]**2))<.2
+
+
+def test_joint_pose_publishes_fractional_existence_before_recalibration(monkeypatch):
+    est = JointPose.__new__(JointPose)
+    name = "nut_m16"
+    vertices = np.array([[x, y, z] for x in (-0.01, 0.01) for y in (-0.01, 0.01) for z in (-0.005, 0.005)])
+    est.cad = {name: (vertices, {"kind": "nut"})}
+    camera = np.eye(4)
+    camera[:3, 3] = [0.0, 0.0, 1.0]
+    reg = np.zeros((1, 9))
+    reg[0, 7] = 1.0
+    modes = {"left": SimpleNamespace(T=camera, reg=reg)}
+    X = np.array([0.0, 0.0, 0.3])
+    onehot_nut = np.zeros(len(PARTS))
+    onehot_nut[PARTS.index(name)] = 1.0
+    monkeypatch.setattr(est, "associate", lambda *args: [({"left": 0}, 0.37, onehot_nut, X)])
+
+    fitted_pose = np.eye(4)
+    fitted_pose[:3, :3] = Rotation.from_euler("z", 0.3).as_matrix()
+    fitted_pose[:3, 3] = X
+
+    def fake_fit(*args):
+        return {
+            "pose": fitted_pose.copy(),
+            "covariance": np.eye(6),
+            "shared_covariance": np.zeros((6, 6)),
+            "shared_jacobian": np.zeros((6, 15)),
+            "log_mass": 0.0,
+            "area_px": 10.0,
+            "converged": True,
+        }
+
+    monkeypatch.setattr(est, "_fit_mode", fake_fit)
+    o = est.estimate(modes, np.zeros(3), np.eye(15))[0]
+    assert o["existence_probability"] == pytest.approx(0.37)
+    # Every distinct start is one mixture component; the weights are a probability vector.
+    assert sum(m["weight"] for m in o["pose_modes"]) == pytest.approx(1.0)
+
+
+
+def test_free_evidence_certifies_the_column_not_just_the_plane_point():
+    """An oblique view can see the table under a lying bolt. A cell counts as seen empty only if its
+    plane points and the points above it up to the tallest part all look like table."""
+    from brain.perception.visibility import surface_evidence, table_grid
+    est=SimpleNamespace(table_size=np.array([.2,.2]),table_xy=np.zeros(2),table_yaw=0.,scene_height=.1,
+                        cad={"x":(np.array([[0,0,0],[.02,.02,.02]]),None)},
+                        detected_probability=lambda X,m,size:np.zeros(len(X)))
+    grid=table_grid(est,np.zeros(3))
+    T=np.eye(4); T[:3,:3]=Rotation.from_euler("x",145,degrees=True).as_matrix(); T[:3,3]=[0,.45,.6]
+    K=np.array([[900.,0,319.5],[0,900.,179.5],[0,0,1]])
+    rgb=np.full((360,640,3),60,np.uint8)+np.random.default_rng(0).integers(0,5,(360,640,3)).astype(np.uint8)
+    cell=len(grid["xyz"])//2+grid["shape"][1]//2              # a cell near the middle
+    top=grid["points"][cell]+[0,0,est.scene_height]
+    uv,_=project_points(top,T,K)
+    for u,v in np.rint(uv).astype(int):
+        rgb[max(v-2,0):v+3,max(u-2,0):u+3]=220                  # a bright part where the column top projects
+    m=SimpleNamespace(K=K,T=T,occluder=np.zeros((360,640)),heat=np.zeros((90,160)),threshold=-np.inf)
+    E=surface_evidence(est,{"left":rgb},{"left":m},grid)["E"][:,0]
+    assert np.isfinite(E[cell]) and E[cell]>100                 # the plane points alone look like table
+    assert np.median(E[np.isfinite(E)])<30

@@ -1,0 +1,26 @@
+{
+  "renderer": "Isaac RTX",
+  "files": [
+    "a1_washer_over_hole_1_0_left.npz",
+    "a1_washer_over_hole_1_0_right.npz",
+    "a1_washer_over_hole_1_0_wrist.npz",
+    "bolt_and_nut_to_fixture_1_0_left.npz",
+    "bolt_and_nut_to_fixture_1_0_right.npz",
+    "bolt_and_nut_to_fixture_1_0_wrist.npz",
+    "bolt_to_tray_1_0_left.npz",
+    "bolt_to_tray_1_0_right.npz",
+    "bolt_to_tray_1_0_wrist.npz",
+    "bolt_to_tray_1_1_left.npz",
+    "bolt_to_tray_1_1_right.npz",
+    "bolt_to_tray_1_1_wrist.npz",
+    "bolt_to_tray_1_2_left.npz",
+    "bolt_to_tray_1_2_right.npz",
+    "bolt_to_tray_1_2_wrist.npz"
+  ],
+  "model": {
+    "intercept": 1.5428651218579421,
+    "logit_gain": 2.4268135099574133,
+    "sigma_px": 0.2794155154212784,
+    "dof": 1.60621824364847
+  }
+}
