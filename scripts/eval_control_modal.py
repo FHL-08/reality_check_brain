@@ -64,7 +64,8 @@ def _stored_shard(target, expected, count, held):
         return None
     try:
         with np.load(target) as stored:
-            metadata = {"posterior_orientations": False, **{key: stored[key].item() for key in expected if key in stored}}
+            metadata = {"posterior_orientations": False, "boundary_role": ""}
+            metadata.update({key: stored[key].item() for key in expected if key in stored})
             if not set(expected) <= metadata.keys() or not {"q", "collision", "self_collision"} <= set(stored.files):
                 return None
             if metadata != expected or len(stored["q"]) != count:
@@ -80,7 +81,7 @@ def _stored_shard(target, expected, count, held):
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
 def label_shard(
     run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
-    copies: int, held: bool, hard_boundaries: bool, servoj: bool, posterior_orientations: bool,
+    copies: int, held: bool, hard_boundaries: bool, servoj: bool, posterior_orientations: bool, boundary_role: str,
 ):
     import mujoco
     import numpy as np
@@ -103,6 +104,7 @@ def label_shard(
         "sampling": "contact-boundary" if hard_boundaries else "random",
         "brake_policy": SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
         "posterior_orientations": posterior_orientations,
+        "boundary_role": boundary_role,
     }
     stored_counts = _stored_shard(target, expected, count, held)
     if stored_counts is not None:
@@ -110,6 +112,7 @@ def label_shard(
     result = label_scene_block(
         (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
         hard_boundaries=hard_boundaries, servoj=servoj, posterior_orientations=posterior_orientations,
+        boundary_role=boundary_role,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     # Write then rename, so a preempted container never leaves a partial shard.
@@ -129,6 +132,7 @@ def label_shard(
         brake_policy=SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
         label_source="dynamic",
         posterior_orientations=posterior_orientations,
+        boundary_role=boundary_role,
     )
     partial.replace(target)
     environment = result["collision"].any(axis=(1, 2))
@@ -145,19 +149,19 @@ def label_shard(
 def main(
     run: str, samples_per_population: int = 300_000, seed: int = 419751,
     shard_size: int = 256, copies: int = 1, held_part: bool = False, hard_boundaries: bool = False,
-    servoj: bool = False, posterior_orientations: bool = False,
+    servoj: bool = False, posterior_orientations: bool = False, boundary_role: str = "",
 ):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
-    if held_part and hard_boundaries:
-        raise ValueError("the boundary sampler currently targets the unladen arm")
+    if boundary_role and not hard_boundaries:
+        raise ValueError("select --hard-boundaries when specifying a boundary role")
     totals = {name: [0, 0, 0] for name in POPULATIONS}
     pack_sha = (PACK / "PUBLISHED_FROM").read_text().strip()
     shards = (samples_per_population + shard_size - 1) // shard_size
     work = [
         (
             run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop,
-            pack_sha, copies, held_part, hard_boundaries, servoj, posterior_orientations,
+            pack_sha, copies, held_part, hard_boundaries, servoj, posterior_orientations, boundary_role,
         )
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)

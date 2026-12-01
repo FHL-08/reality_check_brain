@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from eval_control_sca_calibration import event_summary
+from eval_control_env_labels import environment_arrays
 from scipy.special import logit
 
 from brain.control.braking import torch_braking_positions
@@ -38,31 +39,23 @@ def load_data(path, device, *, self_collision=False):
     with np.load(path) as data:
         q = torch.as_tensor(data["q"], device=device, dtype=torch.float32)
         v = torch.as_tensor(data["qdot"], device=device, dtype=torch.float32)
-        scene = None
         if "scene" in data and not self_collision:
-            scene = torch.as_tensor(data["scene"], device=device)
-        contact = torch.as_tensor(data["self_collision" if self_collision else "collision"], device=device)
-        if "payload_collision" in data and scene is not None:
-            payload = data["payload_pose"]
-            pose = np.concatenate(
-                (payload[:, :3, 3], payload[:, :3, :2].transpose(0, 2, 1).reshape(len(payload), 6)), axis=1
-            )
-            features = np.concatenate((pose, data["payload_geometry"]), axis=1)
-            carried = torch.as_tensor(features, device=device, dtype=scene.dtype)
-            scene = torch.cat((scene, carried[:, None].expand(-1, scene.shape[1], -1)), dim=-1)
-            payload_hit = torch.as_tensor(data["payload_collision"], device=device)
-            contact = torch.cat((contact, payload_hit[..., None]), dim=-1)
+            values, hits = environment_arrays(data)
+            scene = torch.as_tensor(values, device=device)
+        else:
+            scene, hits = None, data["self_collision"]
+        contact = torch.as_tensor(hits, device=device)
         plant = torch.as_tensor(data["path"], device=device) if "path" in data else None
         aperture_key = "aperture_m" if "aperture_m" in data else "opening"
         opening = torch.as_tensor(data[aperture_key], device=device) if plant is not None else None
     return Rollouts(q, v, scene, contact, plant, opening)
 
 
-def contexts(scene):
+def contexts(scene, groups=len(ARM_CONTACT_GROUPS)):
     if scene is None:
         return None
     o = scene.shape[1]
-    l = len(ARM_CONTACT_GROUPS) + int(scene.shape[-1] > 30)
+    l = groups
     kinds = len(SCENE_TYPES)
     types = [0, 1] + list(range(2, kinds)) * ((o - 2) // (kinds - 2))
     if len(types) != o:
@@ -96,9 +89,9 @@ def trajectory_scores(model, q_path, ctx, opening=None):
     return model.last((pos[:, :, None, :] + hidden_context[:, None, :, :]).tanh()).squeeze(-1).amin(dim=1)
 
 
-def path_scores(model, q, v, scene, dt, substeps, *, plant_path=None, opening=None):
+def path_scores(model, q, v, scene, dt, substeps, *, plant_path=None, opening=None, groups=len(ARM_CONTACT_GROUPS)):
     q_path = positions(q, v, dt, substeps) if plant_path is None else plant_path
-    return trajectory_scores(model, q_path, None if scene is None else contexts(scene), opening)
+    return trajectory_scores(model, q_path, contexts(scene, groups), opening)
 
 
 def train(model, data, dt, substeps, epochs, batch_size, seed, *, role_balanced=False):
@@ -123,7 +116,8 @@ def train(model, data, dt, substeps, epochs, batch_size, seed, *, role_balanced=
             ctx = None if scene is None else scene[idx]
             path = None if plant is None else plant[idx, ::substeps]
             aperture = None if opening is None else opening[idx, ::substeps]
-            score = path_scores(model, q[idx], v[idx], ctx, dt, 1, plant_path=path, opening=aperture)
+            score = path_scores(model, q[idx], v[idx], ctx, dt, 1, plant_path=path, opening=aperture,
+                                groups=contact.shape[-1])
             hit = contact[idx]
             target = ~hit if scene is None else ~hit.flatten(1, 2)
             weights = torch.where(target, safe_weight, contact_weight)
@@ -147,7 +141,8 @@ def measure(model, data, dt, substeps, batch_size):
             ctx = None if scene is None else scene[idx]
             path = None if plant is None else plant[idx]
             aperture = None if opening is None else opening[idx]
-            out.append(path_scores(model, q[idx], v[idx], ctx, dt, substeps, plant_path=path, opening=aperture).cpu())
+            out.append(path_scores(model, q[idx], v[idx], ctx, dt, substeps, plant_path=path, opening=aperture,
+                                   groups=contact.shape[-1]).cpu())
     scores = torch.cat(out).numpy()
     hit = contact.cpu().numpy()
     if scores.ndim == 1:
@@ -219,10 +214,11 @@ def main():
         with np.load(source) as records:
             policy = str(records["brake_policy"]) if "brake_policy" in records else "slew"
             aperture_units = "metres" if "aperture_m" in records else "normalized"
-            protocols.add((policy, aperture_units, bool(records.get("posterior_orientations", False))))
+            protocols.add((policy, aperture_units, bool(records.get("posterior_orientations", False)),
+                           "payload_collision" in records, "scene_geometry" in records))
     if len(protocols) != 1:
         cli.error("training, calibration and evaluation must share brake, aperture and orientation protocols")
-    brake_policy, aperture_units, posterior_orientations = protocols.pop()
+    brake_policy, aperture_units, posterior_orientations, held_part, scene_geometry = protocols.pop()
     train_data = load_data(args.train, args.device, self_collision=args.self_collision)
     dynamic = train_data.plant_path is not None
     for path in args.augment:
@@ -236,7 +232,7 @@ def main():
     val = [load_data(p, args.device, self_collision=args.self_collision) for p in args.evaluate]
     if any(dynamic != (population.plant_path is not None) for population in val):
         cli.error("training and evaluation must use the same trajectory label source")
-    scene_dim = 0 if train_data.scene is None else contexts(train_data.scene[:1]).shape[-1]
+    scene_dim = 0 if train_data.scene is None else contexts(train_data.scene[:1], train_data.contact.shape[-1]).shape[-1]
     model = MarginNet(scene_dim + int(dynamic), args.hidden).to(args.device)
     limits = engine_limits()
     from rc_engine.embodiment import PHYSICS_DT
@@ -314,6 +310,8 @@ def main():
             "brake_policy": brake_policy,
             "aperture_units": aperture_units,
             "posterior_orientations": posterior_orientations,
+            "held_part": held_part,
+            "scene_geometry": scene_geometry,
         },
         args.output,
     )

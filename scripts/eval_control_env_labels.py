@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import mujoco
@@ -24,8 +25,57 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, ServoJ
 
 
-def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_orientations=False):
+def _ranked_parts(kit, rank, copies):
+    families = [
+        sorted((p for p in kit.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)
+        for shape in SCENE_TYPES[2:]
+    ]
+    return [family[(rank + copy) % len(family)] for copy in range(copies) for family in families]
+
+
+def _geometry(part, density):
+    mass, _, _ = part.mass_properties(density)
+    return [mass, part.footprint, part.across_flats, part.outer_diameter, part.length,
+            part.thickness, part.head_height, part.diameter, part.hole]
+
+
+@lru_cache
+def catalogue_geometry(rank, copies):
+    """Immutable cell catalogue dimensions for the object order in a label shard."""
+    engine_limits()
+    from rc_engine.tasks.tabletop import KIT, PART_DENSITY
+
+    geometry = np.asarray([_geometry(p, PART_DENSITY) for p in _ranked_parts(KIT, rank, copies)], dtype=np.float32)
+    return np.pad(geometry, ((2, 0), (0, 0)))  # Table and fixture types identify their fixed geometry.
+
+
+def environment_arrays(records, *, geometry=False):
+    """Use the same input and contact-role order during fit and audit."""
+    scene, hits = records["scene"], records["collision"]
+    dims = records.get("scene_geometry")
+    if dims is None and geometry:
+        dims = np.broadcast_to(catalogue_geometry(int(records["kit_rank"]), int(records["copies_per_type"])),
+                               (*scene.shape[:2], 9))
+    features = [scene] if dims is None else [scene, dims]
+    if "payload_collision" in records:
+        payload = records["payload_pose"]
+        pose = np.column_stack((payload[:, :3, 3], payload[:, :3, :2].transpose(0, 2, 1).reshape(len(payload), 6)))
+        carried = np.column_stack((pose, records["payload_geometry"])).astype(scene.dtype)
+        features.append(np.broadcast_to(carried[:, None], (*scene.shape[:2], carried.shape[-1])))
+        hits = np.concatenate((hits, records["payload_collision"][..., None]), axis=-1)
+    return np.concatenate(features, axis=-1) if len(features) > 1 else scene, hits
+
+
+def label_scene_block(
+    block, *, hard_boundaries=False, servoj=False, posterior_orientations=False, boundary_role="", replay_trial=None,
+):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
+    if replay_trial is not None and (hard_boundaries or not 0 <= replay_trial < count):
+        raise ValueError("a single-trial replay requires a valid index in a random shard")
+    kind, _, link = boundary_role.partition("/")
+    valid_links = (*ARM_CONTACT_GROUPS, "payload") if held else ARM_CONTACT_GROUPS
+    if boundary_role and (not hard_boundaries or kind not in SCENE_TYPES or link not in valid_links):
+        raise ValueError("boundary role must name a scene type and link present in the hard-boundary sampler")
     from rc_engine import cell
     from rc_engine.embodiment import (
         GRIPPER_ACTUATOR,
@@ -84,16 +134,11 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
         size=[*np.array(table["size"]) / 2, half_z],
     )
     add_fixture(spec)
-    kits = [
-        sorted((p for p in KIT.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)
-        for shape in SCENE_TYPES[2:]
-    ]
     parts = []
-    for copy in range(copies):
-        for kit in kits:
-            part = kit[(kit_rank + copy) % len(kit)]
-            name = part.shape if copies == 1 else f"{part.shape}_{copy}"
-            parts.append(TaskPart(name, part, Spawn((0.6, 0.0))))
+    for i, part in enumerate(_ranked_parts(KIT, kit_rank, copies)):
+        copy = i // (len(SCENE_TYPES) - 2)
+        name = part.shape if copies == 1 else f"{part.shape}_{copy}"
+        parts.append(TaskPart(name, part, Spawn((0.6, 0.0))))
     for part in parts:
         _add_part(spec, part)
     model = spec.compile()
@@ -135,6 +180,7 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
     objects = len(parts) + 2
     object_types = np.r_[0, 1, np.tile(np.arange(2, len(SCENE_TYPES)), copies)]
     groups = len(ARM_CONTACT_GROUPS)
+    group[payload_geom] = groups  # The payload has its own contact roles.
 
     q = np.clip(
         rng.normal(HOME_Q, [0.85, 0.95, 0.8, 1.35, 1.0, 1.3], size=(count, 6)),
@@ -250,10 +296,18 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
         focus = index % 3
         selected = 0
         member = groups - 1
-        if focus == 2:
+        if boundary_role:
+            candidates = np.flatnonzero(object_types == SCENE_TYPES.index(kind))
+            selected = candidates[i % len(candidates)]
+            member = groups if link == "payload" else ARM_CONTACT_GROUPS.index(link)
+        elif held:
+            selected = (i + index) % objects
+            member = groups
+        elif focus == 2:
             selected = 2 + (i % len(parts))
             member = (i // len(parts) + index) % groups
-            geom_ids = np.flatnonzero((group == member) & (model.geom_contype != 0) & ~payload_geom)
+        if selected >= 2:
+            geom_ids = np.flatnonzero((group == member) & (model.geom_contype != 0))
             if len(geom_ids):
                 mujoco.mj_kinematics(model, data)
                 low = geom_ids[np.argmin(data.geom_xpos[geom_ids, 2] - model.geom_rbound[geom_ids])]
@@ -285,7 +339,7 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
                 a, b = c.geom
                 if robot[b]:
                     a, b = b, a
-                if focus == 0:
+                if focus == 0 and not (held or boundary_role):
                     if robot[a] and robot[b] and not (tool[a] and tool[b]):
                         return True
                 elif group[a] == member and object_ids[b] == selected:
@@ -350,6 +404,8 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
         pad_l, pad_r = (model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
         pad_thickness = model.geom_size[[pad_l, pad_r], 2].sum()
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
+        if replay_trial is not None and i != replay_trial:
+            continue
         if dynamic:
             mujoco.mj_resetData(model, data)
             data.qpos[:6] = angles
@@ -408,18 +464,14 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_o
     if dynamic:
         result.update(path=paths, opening=openings, self_collision=self_collision, self_depth_m=self_depth)
     if held:
-        mass, _, _ = carried.mass_properties(PART_DENSITY)
         result.update(
             aperture_m=aperture_m,
             payload_collision=payload_contact,
             payload_pose=np.repeat(transform[None], count, axis=0),
-            payload_geometry=np.tile(
-                [mass, carried.footprint, carried.across_flats, carried.outer_diameter, carried.length,
-                 carried.thickness, carried.head_height, carried.diameter, carried.hole], (count, 1)
-            ),
+            payload_geometry=np.tile(_geometry(carried, PART_DENSITY), (count, 1)),
             payload_type=np.repeat(carried.part_id, count),
         )
-    return result
+    return result if replay_trial is None else {name: data[replay_trial:replay_trial + 1] for name, data in result.items()}
 
 
 def main() -> None:
