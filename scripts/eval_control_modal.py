@@ -64,9 +64,10 @@ def _stored_shard(target, expected, count, held):
         return None
     try:
         with np.load(target) as stored:
-            if not set(expected) | {"q", "collision", "self_collision"} <= set(stored.files):
+            metadata = {"posterior_orientations": False, **{key: stored[key].item() for key in expected if key in stored}}
+            if not set(expected) <= metadata.keys() or not {"q", "collision", "self_collision"} <= set(stored.files):
                 return None
-            if any(stored[key].item() != value for key, value in expected.items()) or len(stored["q"]) != count:
+            if metadata != expected or len(stored["q"]) != count:
                 raise ValueError(f"{target} was labelled under a different protocol")
             environment = stored["collision"].any(axis=(1, 2))
             if held:
@@ -79,7 +80,7 @@ def _stored_shard(target, expected, count, held):
 @app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
 def label_shard(
     run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
-    copies: int, held: bool, hard_boundaries: bool, servoj: bool,
+    copies: int, held: bool, hard_boundaries: bool, servoj: bool, posterior_orientations: bool,
 ):
     import mujoco
     import numpy as np
@@ -101,13 +102,14 @@ def label_shard(
         "copies_per_type": copies, "held_part": held,
         "sampling": "contact-boundary" if hard_boundaries else "random",
         "brake_policy": SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
+        "posterior_orientations": posterior_orientations,
     }
     stored_counts = _stored_shard(target, expected, count, held)
     if stored_counts is not None:
         return (population, index, *stored_counts)
     result = label_scene_block(
         (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
-        hard_boundaries=hard_boundaries, servoj=servoj,
+        hard_boundaries=hard_boundaries, servoj=servoj, posterior_orientations=posterior_orientations,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     # Write then rename, so a preempted container never leaves a partial shard.
@@ -126,6 +128,7 @@ def label_shard(
         sampling="contact-boundary" if hard_boundaries else "random",
         brake_policy=SERVOJ_BRAKE_POLICY if servoj else "hold-reference",
         label_source="dynamic",
+        posterior_orientations=posterior_orientations,
     )
     partial.replace(target)
     environment = result["collision"].any(axis=(1, 2))
@@ -142,7 +145,7 @@ def label_shard(
 def main(
     run: str, samples_per_population: int = 300_000, seed: int = 419751,
     shard_size: int = 256, copies: int = 1, held_part: bool = False, hard_boundaries: bool = False,
-    servoj: bool = False,
+    servoj: bool = False, posterior_orientations: bool = False,
 ):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
@@ -154,7 +157,7 @@ def main(
     work = [
         (
             run, name, index, min(shard_size, samples_per_population - index * shard_size), seed + pop,
-            pack_sha, copies, held_part, hard_boundaries, servoj,
+            pack_sha, copies, held_part, hard_boundaries, servoj, posterior_orientations,
         )
         for index in range(shards)
         for pop, name in enumerate(POPULATIONS)
@@ -193,6 +196,7 @@ def score_shard(
         ):
             raise ValueError(f"{path} does not match the holdout protocol")
         seed = int(records["seed"])
+        posterior_orientations = bool(records.get("posterior_orientations", False))
         q = torch.tensor(records["path"], dtype=torch.double)
         aperture = torch.tensor(records["opening"], dtype=torch.double)
         scene = torch.tensor(records["scene"], dtype=torch.double)
@@ -213,24 +217,43 @@ def score_shard(
         weights = torch.load(f"/opt/track-b/{kind}.pt", map_location="cpu", weights_only=True)
         if weights.get("brake_policy") != protocol:
             raise ValueError(f"{kind} weights were fitted for a different brake protocol")
+        if weights.get("posterior_orientations", False) != posterior_orientations:
+            raise ValueError(f"{kind} weights were fitted for a different orientation-estimate protocol")
         state = {key: value.double() for key, value in weights["state"].items()}
         first = state["first.weight"]
         context_enabled = kind == "env"
         expected = 12 + (features.shape[-1] if context_enabled else 0) + 1
         if first.shape[1] != expected:
             raise ValueError(f"{kind} artifact requires an aperture-conditioned model with {expected} inputs")
-        out = []
+        shape = env_hit.shape if context_enabled else sca_hit.shape
+        scores = torch.full(shape, -torch.inf, dtype=q.dtype)
+        hit = torch.from_numpy(env_hit if context_enabled else sca_hit)
         with torch.inference_mode():
             for selected in torch.arange(n).split(12):
+                if thresholds is None:
+                    # A threshold is the maximum score among observed contacts.
+                    # Omit every non-contact trajectory or pair from this reduction.
+                    if context_enabled:
+                        row, pair = hit[selected].nonzero(as_tuple=True)
+                        selected = selected[row]
+                    else:
+                        selected = selected[hit[selected]]
+                    if not selected.numel():
+                        continue
                 qr = q[selected]
                 x = torch.cat((qr.sin(), qr.cos()), dim=-1)
                 z = F.linear(x, first[:, :12], state["first.bias"])
                 z += aperture[selected, :, None] * first[:, -1]
                 if context_enabled:
+                    if thresholds is None:
+                        offset = F.linear(features[selected, pair], first[:, 12:-1])
+                        values = F.linear((z + offset[:, None]).tanh(), state["last.weight"], state["last.bias"])
+                        scores[selected, pair] = values.squeeze(-1).amin(dim=1)
+                        continue
                     offset = F.linear(features[selected], first[:, 12:-1])
                     z = z[:, :, None] + offset[:, None]
-                out.append(F.linear(z.tanh(), state["last.weight"], state["last.bias"]).squeeze(-1).amin(dim=1))
-        return torch.cat(out).numpy(), float(weights["threshold"]), weights.get("training_support")
+                scores[selected] = F.linear(z.tanh(), state["last.weight"], state["last.bias"]).squeeze(-1).amin(dim=1)
+        return scores.numpy(), float(weights["threshold"]), weights.get("training_support")
 
     env, env_baseline, scene_support = model_scores("env")
     sca, sca_baseline, tool_support = model_scores("sca")
@@ -287,7 +310,7 @@ def score_shard(
             ],
             "shard": index,
         }
-    return population, n, {**measured, "seed": seed, "copies": copies}
+    return population, n, {**measured, "seed": seed, "copies": copies, "shard": index}
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
@@ -309,6 +332,7 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict, prot
         records = label_scene_block(
             (index, count, seed, None, True, POPULATIONS[population], rank, True, 1, False),
             servoj=protocol == SERVOJ_BRAKE_POLICY,
+            posterior_orientations=bool(source.get("posterior_orientations", False)),
         )
         if not np.array_equal(source["collision"], records["collision"]) or not np.array_equal(
             source["self_collision"], records["self_collision"]
@@ -327,9 +351,14 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict, prot
 @app.local_entrypoint()
 def diagnose(run: str, score_report: str, output: str, shards: int = 1172):
     report = json.loads(Path(score_report).read_text())
+    if "holdout_run" in report and report["holdout_run"] != run:
+        raise ValueError("diagnostic run does not match the holdout score report")
+    locations = report.get("false_viable_shards")
+    if locations is None:
+        locations = [(name, index) for index in range(shards) for name in POPULATIONS]
     work = [
         (run, name, index, report["thresholds"], report.get("brake_policy", "hold-reference"))
-        for index in range(shards) for name in POPULATIONS
+        for name, index in locations
     ]
     measured = []
     for done, row in enumerate(diagnose_shard.starmap(work, order_outputs=False), 1):
@@ -439,6 +468,7 @@ def score(
     role_confidence = 1 - 0.05 / (len(names) * len(POPULATIONS))
     def measure(run, per_population, copies):
         observed = dict.fromkeys(POPULATIONS, 0)
+        false_viable_shards = []
         results = {
             pop: {"role_accepted": np.zeros(len(names)), "role_false_viable": np.zeros(len(names)),
                   "environment": np.zeros(2), "sca": np.zeros(2),
@@ -447,6 +477,9 @@ def score(
         }
         for pop, count, measured in observations(run, per_population, copies, cuts):
             observed[pop] += count
+            index = measured.pop("shard")
+            if measured["sca"][1] or measured["environment"][1] or any(measured["role_false_viable"]):
+                false_viable_shards.append((pop, index))
             for key, value in measured.items():
                 results[pop][key] += value
         if any(count != per_population for count in observed.values()):
@@ -470,7 +503,10 @@ def score(
                     )
                 },
             }
-        return {"holdout": observed, "populations": populations}
+        return {
+            "holdout_run": run, "holdout": observed, "populations": populations,
+            "false_viable_shards": sorted(false_viable_shards),
+        }
 
     report = {
         "pack": pack, "brake_policy": protocol, "model_sha256": model_hashes, "seeds": run_seeds,

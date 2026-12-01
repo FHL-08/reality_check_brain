@@ -32,6 +32,7 @@ def fit(
         arrays = ("q", "qdot", "path", "opening", "scene", "collision", "self_collision")
         parts = {name: [] for name in arrays}
         seeds = set()
+        orientation_protocols = set()
         for pop in POPULATIONS:
             files = sorted((DATA / run / pop).glob("*.npz"))
             if not files:
@@ -41,9 +42,15 @@ def fit(
                     if str(records["pack"]) != pack or str(records["brake_policy"]) != SERVOJ_BRAKE_POLICY:
                         raise ValueError(f"{path} uses a different geometry or brake protocol")
                     seeds.add(int(records["seed"]))
+                    orientation_protocols.add(bool(records.get("posterior_orientations", False)))
                     for name in arrays:
                         parts[name].append(records[name])
-        np.savez(output, **{name: np.concatenate(parts[name]) for name in arrays}, brake_policy=SERVOJ_BRAKE_POLICY)
+        if len(orientation_protocols) != 1:
+            raise ValueError(f"{run} mixes orientation-estimate protocols")
+        np.savez(
+            output, **{name: np.concatenate(parts[name]) for name in arrays}, brake_policy=SERVOJ_BRAKE_POLICY,
+            posterior_orientations=orientation_protocols.pop(),
+        )
         return seeds
 
     with TemporaryDirectory() as work:

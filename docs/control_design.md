@@ -879,3 +879,15 @@ support even when the robot stays far from contact. SCA accepted all
 216 snapshots with no false-viable labels and no near-threshold sample.
 The replay with the existing open-tool scores establishes neither
 acceptance nor a near-threshold rate for the servoJ Γ_env candidate.
+
+The new `--posterior-orientations` label protocol tilts each yaw mean
+with the sampled table normal and an orientation error drawn from the
+angular marginal of its pose covariance. The independent pose draw
+for the MuJoCo replay still uses the full 6×6 covariance. Training,
+calibration and scoring check this protocol on shards and weights so
+the frozen yaw-only audit remains reproducible. A 12-trial dynamic
+smoke check verified both vertical rotation components vary under the
+new protocol. A separate pilot uses 12,000 boundary-focused training
+trials and 1,536 trials in each calibration and validation split per
+aperture, with base seeds 736019, 736109 and 736211 respectively.
+[Orientation pilot training labels](https://modal.com/apps/fhl-08/main/ap-IQMTYLtJcFrq8Dm4zhg33w)

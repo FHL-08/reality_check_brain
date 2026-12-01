@@ -218,10 +218,11 @@ def main():
     for source in inputs:
         with np.load(source) as records:
             policy = str(records["brake_policy"]) if "brake_policy" in records else "slew"
-            protocols.add((policy, "metres" if "aperture_m" in records else "normalized"))
+            aperture_units = "metres" if "aperture_m" in records else "normalized"
+            protocols.add((policy, aperture_units, bool(records.get("posterior_orientations", False))))
     if len(protocols) != 1:
-        cli.error("training, calibration and evaluation must use the same brake policy and aperture units")
-    brake_policy, aperture_units = protocols.pop()
+        cli.error("training, calibration and evaluation must share brake, aperture and orientation protocols")
+    brake_policy, aperture_units, posterior_orientations = protocols.pop()
     train_data = load_data(args.train, args.device, self_collision=args.self_collision)
     dynamic = train_data.plant_path is not None
     for path in args.augment:
@@ -246,6 +247,8 @@ def main():
     substeps = 1 if brake_policy == SERVOJ_BRAKE_POLICY else round(limits.dt / PHYSICS_DT)
     if args.existing_model:
         weights = torch.load(args.existing_model, weights_only=True, map_location=args.device)
+        if weights.get("posterior_orientations", False) != posterior_orientations:
+            cli.error("existing weights use a different orientation-estimate protocol")
         model.load_state_dict(weights["state"])
     else:
         train(
@@ -310,6 +313,7 @@ def main():
             "training_support": support or None,
             "brake_policy": brake_policy,
             "aperture_units": aperture_units,
+            "posterior_orientations": posterior_orientations,
         },
         args.output,
     )

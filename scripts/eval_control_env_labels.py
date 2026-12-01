@@ -24,7 +24,7 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, ServoJ
 
 
-def label_scene_block(block, *, hard_boundaries=False, servoj=False):
+def label_scene_block(block, *, hard_boundaries=False, servoj=False, posterior_orientations=False):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     from rc_engine import cell
     from rc_engine.embodiment import (
@@ -166,6 +166,14 @@ def label_scene_block(block, *, hard_boundaries=False, servoj=False):
         covariance = factor @ factor.swapaxes(-1, -2)
         slope_limit = np.arctan(0.02 / np.linalg.norm(np.asarray(table["size"]) / 2))
         tilt = np.column_stack((rng.uniform(-slope_limit, slope_limit, (count, 2)), np.zeros(count)))
+        if posterior_orientations:
+            # The observed mean can lean with the supporting surface and with
+            # sensor error. The existing independent draw then realizes that posterior.
+            estimate_error = (factor @ rng.normal(size=(*jitter.shape, 6, 1)))[..., 3:, 0]
+            estimate_rotation = Rotation.from_rotvec(estimate_error.reshape(-1, 3))
+            surface_rotation = Rotation.from_rotvec(np.repeat(tilt, objects - 1, axis=0))
+            yaw_rotation = Rotation.from_matrix(observed_rot.reshape(-1, 3, 3))
+            observed_rot = (estimate_rotation * surface_rotation * yaw_rotation).as_matrix().reshape(observed_rot.shape)
     else:
         standard_draw = np.concatenate((translation_draw, rng.normal(size=nominal.shape)), axis=-1)
         uncertainty = (standard_draw * std)[..., None]
@@ -430,11 +438,12 @@ def main() -> None:
     parser.add_argument("--copies-per-type", type=int, default=1)
     parser.add_argument("--held-part", action="store_true", help="Rigidly attach a catalogue part at the hand")
     parser.add_argument("--hard-boundaries", action="store_true", help="Sample around real contact surfaces")
+    parser.add_argument("--posterior-orientations", action="store_true", help="Sample tilted orientation estimates")
     args = parser.parse_args()
     if args.servoj and not (args.hold_reference and args.dynamic):
         parser.error("--servoj requires --dynamic and --hold-reference")
-    if (args.hold_reference or args.held_part or args.hard_boundaries) and not args.dynamic:
-        parser.error("--hold-reference, --held-part and --hard-boundaries require --dynamic")
+    if (args.hold_reference or args.held_part or args.hard_boundaries or args.posterior_orientations) and not args.dynamic:
+        parser.error("--hold-reference, --held-part, --hard-boundaries and --posterior-orientations require --dynamic")
     if args.held_part and args.hard_boundaries:
         parser.error("the boundary sampler currently targets the unladen arm")
     if not 0 <= args.closure <= 1 or args.kit_rank < 0 or args.copies_per_type < 1:
@@ -457,7 +466,11 @@ def main() -> None:
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         from functools import partial
 
-        for block in pool.map(partial(label_scene_block, hard_boundaries=args.hard_boundaries, servoj=args.servoj), specs):
+        label = partial(
+            label_scene_block, hard_boundaries=args.hard_boundaries, servoj=args.servoj,
+            posterior_orientations=args.posterior_orientations,
+        )
+        for block in pool.map(label, specs):
             records.append(block)
             if len(records) % 16 == 0:
                 print(f"{len(records)}/{len(specs)} scene blocks", file=sys.stderr, flush=True)
@@ -473,6 +486,7 @@ def main() -> None:
         kit_rank=args.kit_rank,
         copies_per_type=args.copies_per_type,
         sampling="contact-boundary" if args.hard_boundaries else "random",
+        posterior_orientations=args.posterior_orientations,
     )
     print(f"{len(combined['q'])} scenes, {combined['collision'].any(axis=(1, 2)).sum()} collision scenes")
 
