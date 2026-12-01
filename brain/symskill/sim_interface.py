@@ -17,7 +17,7 @@ driver replaces it by implementing the same small interface; nothing above this 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
@@ -238,3 +238,37 @@ class EngineAdapter(ServoAdapter):
     def scene(self):
         """What the runtime perceives (scene contract): the perception stand-in over the truth."""
         return self.truth()
+
+class NoisyPoseEngineAdapter(EngineAdapter):
+    """Engine adapter whose perception stand-in samples one fixed pose error per object.
+
+    The physical simulator is unchanged. Each episode samples the published perception covariance
+    once per object and applies that constant error to every perceived mean pose. This is the
+    honest noisy-mean counterpart of the zero-mean GT stand-in: the covariance itself is still
+    published unchanged on every object.
+    """
+
+    def __init__(self, env, noise_seed: int, on_step=None):
+        super().__init__(env, on_step=on_step)
+        self.noise_rng = np.random.default_rng(int(noise_seed))
+        self._pose_errors = {}
+
+    def scene(self):
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+        from brain.types import PoseSE3  # noqa: PLC0415
+
+        scene = super().scene()
+        objs = []
+        for obj in scene.objects:
+            if obj.id not in self._pose_errors:
+                cov = np.asarray(obj.pose_covariance, dtype=np.float64)
+                self._pose_errors[obj.id] = self.noise_rng.multivariate_normal(np.zeros(6), cov)
+            err = self._pose_errors[obj.id]
+            T = obj.pose.to_matrix()
+            Tn = np.asarray(T, dtype=np.float64).copy()
+            # Contract convention: translation in base frame, rotational error as a left perturbation.
+            Tn[:3, :3] = Rotation.from_rotvec(err[3:]).as_matrix() @ Tn[:3, :3]
+            Tn[:3, 3] = Tn[:3, 3] + err[:3]
+            objs.append(replace(obj, pose=PoseSE3.from_matrix(Tn)))
+        return replace(scene, objects=tuple(objs))
+

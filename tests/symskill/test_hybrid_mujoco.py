@@ -45,3 +45,46 @@ def test_jm07_pick10_style_bolt_approach_never_descends_into_table():
         assert sim.stop is None
     finally:
         env.close()
+
+
+@pytest.mark.slow
+def test_w50_both_settled_lip_jam_poses_regrasp_and_seat_without_stop():
+    import mujoco
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from brain.symskill import cell
+    cell.import_engine()
+    from rc_engine.tasks.tabletop import TabletopEnv
+
+    from brain.symskill.hybrid import FIXTURE_SEATS_LOCAL, PARTS, HybridSymbolicExecutor, rz
+    from brain.symskill.sim_interface import EngineAdapter
+
+    spec = "out/symskill_evals/evals/tasks/packs/tier_w11/w_50_near_robot_nut_pocket.json"
+    part, seat = "large_nut", "hex_m36"
+    for sign in (1, -1):
+        env = TabletopEnv(cell.load_task_spec(spec))
+        env.render = False
+        env.reset(1002, {"profile": "public"})
+        sim = EngineAdapter(env)
+        try:
+            ex = HybridSymbolicExecutor(sim, {part: seat}, ordered=env.task.ordered)
+            poses = ex.driver.scene_parts()
+            fx, yaw = ex.driver.fixture_state(poses)
+            pocket = FIXTURE_SEATS_LOCAL[seat]
+            rest = pocket["floor_z"] + PARTS["nut_m36"]["thickness"] / 2.0
+            local = np.r_[np.asarray(pocket["xy"]) + [0.000179, 0.0], rest + 0.009362]
+            pos = rz(yaw) @ local + np.r_[fx, 0.0]
+            R = Rotation.from_euler("zy", [90 + sign * 11.9869, 0.8865], degrees=True)
+            quat = Rotation.from_matrix(rz(yaw) @ R.as_matrix()).as_quat(scalar_first=True)
+            env._set_part(env.data, part, pos, quat)
+            mujoco.mj_forward(env.model, env.data)
+            ex.driver.hold_gripper(1.0, 0.50)
+            out = ex.run()
+            if out["success"] and not sim.done():
+                ex.driver.hold_gripper(1.0, 1.0)
+            assert out["success"] is True
+            assert sim.success is True
+            assert sim.stop is None
+        finally:
+            env.close()

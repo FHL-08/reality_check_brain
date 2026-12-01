@@ -539,7 +539,7 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     best = (float("inf"), {"kind": "none"})
     part_data = None
     colliders = fixture_colliders_world(fixture_xy, fyaw)
-    if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] == "nut":
+    if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] in ("nut", "bolt"):
         part_data = part_hull_collision_data(part_class)
     for i, a in enumerate(times):
         p = (1.0 - a) * p0 + a * p1
@@ -612,6 +612,42 @@ def choose_clear_yaw(center_xy, fixture_xy, fyaw: float, preferred_yaw: float, s
     if best is None or best[1] < margin:
         return None
     return best
+
+
+def expected_tool_clearance(center_xy, yaw: float, fixture_xy, fyaw: float,
+                            cov: np.ndarray | None = None, nodes: int = 5) -> float:
+    """Gaussian expectation of horizontal tool/fixture clearance under the published pose covariance.
+
+    The nonlinear rectangle distance is integrated by tensor-product Gauss-Hermite quadrature.
+    This preserves the measured covariance instead of turning its 3-sigma radius into a hard
+    feasibility cut. Rotational modes are scored separately by callers rather than marginalised.
+    """
+    if cov is None or not np.asarray(cov).size:
+        return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
+    c = np.asarray(cov, dtype=np.float64)
+    sx = math.sqrt(max(float(c[0, 0]), 0.0))
+    sy = math.sqrt(max(float(c[1, 1]), 0.0))
+    if sx == 0.0 and sy == 0.0:
+        return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
+    x, w = np.polynomial.hermite_e.hermegauss(nodes)
+    total = 0.0
+    norm = 0.0
+    for i, xi in enumerate(x):
+        for j, xj in enumerate(x):
+            weight = float(w[i] * w[j])
+            p = np.asarray(center_xy, dtype=np.float64) + math.sqrt(2.0) * np.array([sx * xi, sy * xj])
+            total += weight * tool_clearance(p, yaw, fixture_xy, fyaw)
+            norm += weight
+    return float(total / max(norm, 1e-12))
+
+
+def combined_covariance(*covs: np.ndarray | None) -> np.ndarray | None:
+    """Sum independent pose-error covariances (relative pose uncertainty)."""
+    out = None
+    for cov in covs:
+        if cov is not None and np.asarray(cov).size:
+            out = np.asarray(cov, dtype=np.float64).copy() if out is None else out + np.asarray(cov, dtype=np.float64)
+    return out
 
 
 @dataclass(frozen=True)
@@ -928,7 +964,8 @@ class HybridExecutor:
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
         center = self._world_pos(T)
-        margin = MIN_HORIZONTAL_CLEARANCE_M + pose_uncertainty_margin(cov)
+        fixture_cov = poses.get("fixture", (None, None, None))[2]
+        rel_cov = combined_covariance(cov, fixture_cov)
         candidates = []
         Tcur = ur_ik.fk_tcp(self.sim.q())
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
@@ -938,8 +975,9 @@ class HybridExecutor:
             # Horizontal footprint filtering is needed only when the pad volume reaches fixture
             # height. A nut resting on a pocket lip protrudes high enough that the measured grasp is
             # above the rim; exact swept convex geometry remains the collision authority.
-            cl = tool_clearance(center[:2], cand, fx, fyaw) if horizontally_exposed else float("inf")
-            if cl < margin:
+            cl = (expected_tool_clearance(center[:2], cand, fx, fyaw, rel_cov)
+                  if horizontally_exposed else float("inf"))
+            if cl < MIN_HORIZONTAL_CLEARANCE_M:
                 continue
             Rtrial = R_down_with_yaw(cand)
             e = ur_ik._pose_err(Tcur, self.tcp_target_for_pinch(center + [0.0, 0.0, 0.15], Rtrial))
@@ -1215,7 +1253,164 @@ class HybridExecutor:
                "co_motion_verified": bool(attached),
                "bolt_z_before": bolt_z0, "bolt_z_at_closure": bolt_z_close, "bolt_z_after": bolt_z1,
                "bolt_displacement": bolt_displacement,
-               "min_pinch_z": zmin[0], "low_xy_travel": low_xy[0], "yaw": yaw}
+               "min_pinch_z": zmin[0], "low_xy_travel": low_xy[0], "yaw": yaw, "close_cmd": close}
+        self.events.append(out)
+        return out
+
+    def bolt_axis_world(self, part: str) -> np.ndarray:
+        """Measured bolt shaft axis (local +X) in tabletop world coordinates."""
+        T = self.scene_parts()[part][1]
+        axis = T[:3, 0].copy()
+        return axis / max(float(np.linalg.norm(axis)), 1e-9)
+
+    def _standing_bolt_target(self, part: str, yaw_delta: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Pinch pose that places the measured held bolt centre at the engine tray-standing pose.
+
+        The measured part-in-tool transform is preserved. yaw_delta rotates the cylindrically
+        symmetric standing bolt about world Z without changing its upright axis or target centre.
+        Returns (pinch, tool rotation, target centre, part-in-tool transform).
+        """
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+        poses = self.scene_parts()
+        _mid, Tpart_meas, _cov = poses[part]
+        Tpart = self.part_pose_world(Tpart_meas)
+        Ttool = self.tool_pose_world()
+        rel = np.linalg.inv(Ttool) @ Tpart
+        goal = next((g for g in self.sim.env.task.goals if g.get("part") == part and g.get("seat") == "tray"), None)
+        if goal is None:
+            raise ValueError(f"no standing tray goal for {part}")
+        slot, nslots = self.sim.env._tray_slots()[part]
+        target_pos, _target_quat = self.sim.env.seated_pose(goal, slot, nslots)
+        rzdelta = Rotation.from_euler("z", float(yaw_delta)).as_matrix()
+        Tpt = np.eye(4)
+        Tpt[:3, :3] = rzdelta @ Tpart[:3, :3]
+        Tpt[:3, 3] = np.asarray(target_pos, dtype=np.float64)
+        Ttarget_tool = Tpt @ np.linalg.inv(rel)
+        return Ttarget_tool[:3, 3].copy(), Ttarget_tool[:3, :3].copy(), np.asarray(target_pos, dtype=np.float64), rel
+
+    @staticmethod
+    def _upright_pad_yaw_delta(R_tool: np.ndarray) -> float:
+        """World-Z yaw aligning the horizontal 65 mm pad-depth axis with the tray's long axis."""
+        hz = R_tool[:, 2].copy()
+        hz[2] = 0.0
+        n = float(np.linalg.norm(hz[:2]))
+        if n < 1e-6:
+            return 0.0
+        hz /= n
+        ang = math.atan2(float(hz[1]), float(hz[0]))
+        plus = (math.pi / 2.0 - ang + math.pi) % (2.0 * math.pi) - math.pi
+        minus = (-math.pi / 2.0 - ang + math.pi) % (2.0 * math.pi) - math.pi
+        return float(plus if abs(plus) <= abs(minus) else minus)
+
+    def stand_bolt_in_tray(self, part: str) -> dict:
+        """Lift a lying bolt, reorient it head-down, release it in the tray, and verify standing.
+
+        Every contact-critical pose is measured through the perception scene. The vertical axis is
+        the measured bolt local +X axis; standing means that axis points downward. The tray target
+        is the engine seat definition, while success is the engine's own settled goal check.
+        """
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+        out = {"part": part, "primitive": "stand_bolt_in_tray", "ok": False}
+        pick = self.pick_flat_bolt_head(part)
+        out["pick"] = pick
+        if not pick.get("ok"):
+            out["failure"] = "pick failed"
+            self.events.append(out)
+            return out
+
+        close = float(pick.get("close_cmd", self.sim.gripper()))
+        mid = self.scene_parts()[part][0]
+
+        # Gain clearance before the large wrist reorientation.
+        p = self.pinch_pos_world().copy()
+        p[2] += 0.03
+        raise_move = self.move_pinch_checked(p, self.current_tool_rotation(), close, 0.006, 0.08, 0.15,
+                                             part_class=mid, part_name=part)
+        out["raise"] = {"ok": raise_move.ok, "reason": raise_move.reason, "pos_err": raise_move.pos_err}
+        if not raise_move.ok:
+            out["failure"] = "raise failed"
+            self.events.append(out)
+            return out
+
+        # Closed-loop reorientation. align_vectors supplies only the correcting rotation; the measured
+        # axis after the motion is the authority, not the commanded rotation.
+        desired = np.array([0.0, 0.0, -1.0])
+        reorient_moves = []
+        axis = self.bolt_axis_world(part)
+        for _ in range(3):
+            axis = self.bolt_axis_world(part)
+            tilt = float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired))))))
+            if tilt <= UPRIGHT_TILT_RAD * 0.35:
+                break
+            Rcur = self.current_tool_rotation()
+            correction, _ = Rotation.align_vectors([desired], [axis])
+            move = self.move_pinch_checked(self.pinch_pos_world(), correction.as_matrix() @ Rcur,
+                                           close, 0.004, 0.025, 0.12, 0.8,
+                                           part_class=mid, part_name=part)
+            reorient_moves.append({"ok": move.ok, "reason": move.reason, "pos_err": move.pos_err,
+                                   "ori_err": move.ori_err, "tilt_before": tilt})
+            if not move.ok:
+                break
+        axis = self.bolt_axis_world(part)
+        tilt_deg = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired)))))))
+        out["reorientation"] = {"axis": axis.tolist(), "tilt_deg": tilt_deg, "moves": reorient_moves,
+                                "measured_vertical": bool(tilt_deg <= math.degrees(UPRIGHT_TILT_RAD))}
+        if not out["reorientation"]["measured_vertical"]:
+            out["failure"] = "vertical axis not measured"
+            self.events.append(out)
+            return out
+
+        # Choose the yaw that points the long pad-depth envelope along the tray's long dimension.
+        p0, R0, _target0, _rel0 = self._standing_bolt_target(part, 0.0)
+        yaw_delta = self._upright_pad_yaw_delta(R0)
+        pdest, Rdest, target_pos, rel = self._standing_bolt_target(part, yaw_delta)
+        high = pdest.copy()
+        high[2] += 0.15
+        highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
+                                           part_class=mid, part_name=part)
+        out["transport"] = {"ok": highmove.ok, "reason": highmove.reason, "pos_err": highmove.pos_err,
+                            "yaw_delta_deg": math.degrees(yaw_delta)}
+        if not highmove.ok:
+            out["failure"] = "transport failed"
+            self.events.append(out)
+            return out
+
+        descend = self.move_pinch_checked(pdest, Rdest, close, 0.0025, 0.035, 0.08, 0.6,
+                                          part_class=mid, part_name=part)
+        out["descent"] = {"ok": descend.ok, "reason": descend.reason, "pos_err": descend.pos_err,
+                          "target_pinch": pdest.tolist(), "target_part": target_pos.tolist()}
+        if not descend.ok:
+            out["failure"] = "descent failed"
+            self.events.append(out)
+            return out
+
+        pose_before = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        self.hold_gripper(1.0, 0.7)
+        pose_after = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        retreat_p = self.pinch_pos_world().copy()
+        retreat_p[2] += 0.12
+        retreat = self.move_pinch_checked(retreat_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
+        self.sim.hold(1.0, 2.2)
+        final_pose = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        final_axis = self.bolt_axis_world(part)
+        goal = next(g for g in self.sim.env.task.goals if g.get("part") == part and g.get("seat") == "tray")
+        engine_goal = bool(self.sim.env._goal_ok(goal))
+        engine_success = bool(self.sim.success)
+        final_tilt = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(final_axis, desired)))))))
+        out.update({
+            "release": {"pose_before": pose_before.tolist(), "pose_after": pose_after.tolist()},
+            "retreat": {"ok": retreat.ok, "reason": retreat.reason},
+            "settled_pose": final_pose.tolist(), "settled_axis": final_axis.tolist(),
+            "settled_tilt_deg": final_tilt,
+            "engine_goal_ok": engine_goal, "engine_success": engine_success,
+            "protective_stop": self.sim.stop,
+            "co_motion_verified": bool(pick.get("co_motion_verified")),
+        })
+        out["ok"] = bool(engine_goal and engine_success and self.sim.stop is None and final_tilt <= math.degrees(UPRIGHT_TILT_RAD))
+        if not out["ok"]:
+            out["failure"] = "engine standing check failed"
         self.events.append(out)
         return out
 

@@ -14,6 +14,8 @@ from brain.symskill.hybrid import (
     fixture_sdf,
     swept_fixture_clearance,
     tool_clearance,
+    expected_tool_clearance,
+    tool_clearance,
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
     convex_polygons_overlap,
@@ -680,3 +682,40 @@ def test_engine_pad_envelope_catches_fixture_overlap_pose():
     clearance, witness = swept_fixture_clearance(p, R, p, R, np.zeros(2), 0.0, 0.08)
     assert clearance < 0.0
     assert witness["kind"] == "finger_pad"
+
+
+def test_expected_clearance_integrates_covariance_near_fixture_corner():
+    from brain.symskill.scene import perception_covariance
+
+    center = np.array([0.17, 0.12])
+    nominal = tool_clearance(center, 0.0, np.zeros(2), 0.0)
+    expected = expected_tool_clearance(center, 0.0, np.zeros(2), 0.0, perception_covariance())
+    assert nominal == pytest.approx(0.005)
+    assert expected > nominal
+    assert expected == pytest.approx(0.0061193858526180055)
+
+
+def test_noisy_pose_adapter_uses_fixed_sampled_error_and_keeps_covariance():
+    from types import SimpleNamespace
+    from brain.symskill.scene import perception_covariance, Scene, SceneObject, TablePlane
+    from brain.symskill.sim_interface import NoisyPoseEngineAdapter
+    from brain.types import PoseSE3
+
+    adapter = object.__new__(NoisyPoseEngineAdapter)
+    adapter.noise_rng = np.random.default_rng(7)
+    adapter._pose_errors = {}
+    cov = perception_covariance()
+    obj = SceneObject("part", "nut_m36", PoseSE3.identity(), cov, {"nut_m36": 1.0}, {})
+    scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(NoisyPoseEngineAdapter, "scene", NoisyPoseEngineAdapter.scene)
+        # Call the method with a synthetic parent scene by monkeypatching EngineAdapter.scene.
+        import brain.symskill.sim_interface as si
+        mp.setattr(si.EngineAdapter, "scene", lambda _self: scene)
+        first = NoisyPoseEngineAdapter.scene(adapter)
+        second = NoisyPoseEngineAdapter.scene(adapter)
+    T1 = first.objects[0].pose.to_matrix()
+    T2 = second.objects[0].pose.to_matrix()
+    assert np.allclose(T1, T2)
+    assert not np.allclose(T1, np.eye(4))
+    assert first.objects[0].pose_covariance is cov
