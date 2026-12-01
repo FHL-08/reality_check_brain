@@ -229,6 +229,13 @@ class ProductionVisits:
             record["nonpositive_margin"] = True
 
     def _observe_tick(self, record, state, label_live):
+        from brain.control.vpp_controller import CommandKernelError
+
+        if self.control.chart is not None:
+            try:
+                self.control.receive_receipt(state)
+            except CommandKernelError as exc:  # receiver faults are solved as zero-alpha commands in step
+                self.control.receiver_fault = str(exc)
         label_live()
         record["flange_peak_mps"] = max(record["flange_peak_mps"], self.driver.box.speed(self.driver.data))
         record["torque_peak_ratio"] = max(

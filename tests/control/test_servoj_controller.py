@@ -11,7 +11,7 @@ import torch
 import brain.control.vpp_controller as vpp
 from brain.control.dq_kinematics import CELL_HOME_Q
 from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet, joint_score_band
-from brain.control.servo_chart import ServoJChart
+from brain.control.servo_chart import ServoChartRows, ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import RobotState, TwistCommand
 
@@ -148,7 +148,7 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
-    ctl._reference = chart.applied_reference.copy()
+    ctl._reference = ctl._last_sent = chart.applied_reference.copy()
     ctl._previous_rate = np.zeros(6)
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "grouped hold"))
@@ -188,7 +188,7 @@ def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
-    ctl._reference = chart.applied_reference.copy()
+    ctl._reference = ctl._last_sent = chart.applied_reference.copy()
     ctl._previous_rate = np.zeros(6)
 
     class Result:
@@ -221,7 +221,7 @@ def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeyp
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
-    ctl._reference = chart.applied_reference.copy()
+    ctl._reference = ctl._last_sent = chart.applied_reference.copy()
     ctl._previous_rate = np.full(6, .3)
 
     def broken(*_args, **_kwargs):
@@ -244,8 +244,22 @@ def test_uncertainty_inflation_invalidates_old_narrow_chart(controller):
     ctl._reference = q.copy()
     ctl._previous_rate = np.zeros(6)
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
-    with pytest.raises(vpp.CommandKernelError, match="reachable parameter"):
-        ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "invalidated chart"))
+    chart.reference_rate = np.full(6, .4)
+    chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    chart.decision = lambda rate, variables: rate
+    chart.transition = np.eye(12)
+    chart.x = np.zeros(12)
+    chart.position_input = np.zeros((12, 6))
+    chart.reference = q.copy()
+    chart.error = np.zeros((2, 12))
+    chart.elapsed = 0
+    chart.levers = np.ones((3, 6))
+    ctl._last_sent = q.copy()
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._margins = np.zeros(3)
+    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "invalidated chart"))
+    assert command.safety.slack == 0.0
+    assert np.max(np.abs(command.q_dot_cmd)) == 0.0
 
 
 def test_refresh_dispatch_keeps_identified_nominal_payload(controller, monkeypatch):
@@ -335,7 +349,7 @@ def test_receiver_accepts_older_fifo_target_while_newer_is_outstanding(controlle
     zero = np.zeros(6)
     ctl.limits = SimpleNamespace(dt=UR_SERVO_DT)
     ctl._reference = zero.copy()
-    ctl._outstanding = deque([(1, np.full(6, .0002)), (2, np.full(6, .0004))])
+    ctl._outstanding = deque([(1, 1, np.full(6, .0002)), (2, 2, np.full(6, .0004))])
     ctl._stamp = .004
     ctl.chart = SimpleNamespace(
         elapsed=0, horizon=10, applied_reference=zero.copy(),
@@ -352,7 +366,7 @@ def test_receiver_rejects_application_beyond_assumed_delay_bound(controller):
     q = CELL_HOME_Q.copy()
     ctl._reference = q.copy()
     ctl._last_sent = q + .001
-    ctl._outstanding = deque([(1, q + .001)])
+    ctl._outstanding = deque([(1, 1, q + .001)])
     ctl._stamp = .008
     ctl._tick = 4
     ctl.chart = SimpleNamespace(
@@ -386,3 +400,85 @@ def test_effort_rows_include_preclipping_parameter_error_width(controller):
     torque_start = 37
     np.testing.assert_allclose(rows.limits[torque_start:torque_start + 6], vpp.UR12E_TAU_MAX - width)
     np.testing.assert_allclose(rows.limits[torque_start + 6:torque_start + 12], vpp.UR12E_TAU_MAX - width)
+
+
+def test_fifo_predecessor_constrains_rate_and_witness_repeats_last_sent():
+    q = CELL_HOME_Q.copy()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q,
+        np.full(6, .002), np.zeros(6), 4,
+    )
+    chart.reference_rate = np.full(6, .1)
+    chart.attach(ServoChartRows(np.zeros((0, 12)), np.zeros((0, 6)), np.zeros(0)))
+    predecessor = q + .0002
+    _a, b = chart.matrices(chart.reference_rate, predecessor=predecessor)
+    upper = b[:6]
+    lower = -b[6:12]
+    # With A = q + 0.0002 outstanding as the immediate predecessor, a negative
+    # rate from the still-acknowledged q would apply as a -0.2 rad/s step.
+    assert np.all(lower >= -vpp._NUMERIC_TOL)
+    witness_rate = (predecessor - q) / UR_SERVO_DT
+    np.testing.assert_allclose(witness_rate, np.full(6, .1), atol=1e-12)
+    assert np.all(witness_rate <= upper + vpp._NUMERIC_TOL)
+    assert np.all(witness_rate >= lower - vpp._NUMERIC_TOL)
+
+
+def _receiver_controller(controller):
+    ctl = controller
+    zero = np.zeros(6)
+    ctl.limits = SimpleNamespace(dt=UR_SERVO_DT)
+    ctl._reference = ctl._last_sent = zero.copy()
+    ctl._stamp = 0.
+    ctl._tick = 0
+    ctl.chart = SimpleNamespace(
+        elapsed=0, horizon=100, applied_reference=zero.copy(),
+        advance=lambda _rate: None, contains_measurement=lambda *_args: True,
+    )
+    return ctl, zero
+
+
+def _receipt(ctl, zero, tick, reference):
+    return RobotState(zero, zero, ctl.kin.fk_ee(zero), 0., tick * UR_SERVO_DT, servo_reference=reference)
+
+
+def test_every_sent_command_identity_allows_fifo_return_to_old_reference(controller):
+    ctl, zero = _receiver_controller(controller)
+    first = np.full(6, .0002)
+    ctl._outstanding = deque([(1, 1, first), (2, 2, zero.copy())])
+    ctl._receive(_receipt(ctl, zero, 1, zero))
+    ctl._receive(_receipt(ctl, zero, 2, first))
+    ctl._receive(_receipt(ctl, zero, 3, zero))
+    assert not ctl._outstanding
+    np.testing.assert_array_equal(ctl._reference, zero)
+
+
+def test_late_acknowledgement_rejects_before_queue_mutation(controller):
+    ctl, zero = _receiver_controller(controller)
+    first = np.full(6, .0002)
+    ctl._outstanding = deque([(1, 1, first)])
+    ctl._tick = 4
+    ctl._stamp = 4 * UR_SERVO_DT
+    before = deque(ctl._outstanding)
+    with pytest.raises(vpp.CommandKernelError, match="delay bound"):
+        ctl._receive(_receipt(ctl, zero, 5, first))
+    assert ctl._outstanding == before
+
+
+def test_receipt_gap_rejects_before_queue_mutation(controller):
+    ctl, zero = _receiver_controller(controller)
+    first = np.full(6, .0002)
+    ctl._outstanding = deque([(1, 1, first)])
+    before = deque(ctl._outstanding)
+    with pytest.raises(vpp.CommandKernelError, match="exact receiver receipt gap"):
+        ctl._receive(_receipt(ctl, zero, 2, first))
+    assert ctl._outstanding == before
+
+
+def test_newer_target_cannot_skip_older_fifo_target(controller):
+    ctl, zero = _receiver_controller(controller)
+    first = np.full(6, .0002)
+    second = np.full(6, .0004)
+    ctl._outstanding = deque([(1, 1, first), (2, 2, second)])
+    with pytest.raises(vpp.CommandKernelError, match="uncertified target"):
+        ctl._receive(_receipt(ctl, zero, 1, second))
+    assert len(ctl._outstanding) == 2

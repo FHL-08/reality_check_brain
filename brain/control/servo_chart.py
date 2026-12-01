@@ -248,7 +248,7 @@ class ServoJChart:
             self._gradient = self.epigraph_scale * self.metric @ np.linalg.matrix_power(self.transition, remaining)
         return self._gradient
 
-    def matrices(self, rate_cap: np.ndarray, boxes=(), *, rate_tolerance: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    def matrices(self, rate_cap: np.ndarray, boxes=(), *, rate_tolerance: float = 0.0, predecessor=None) -> tuple[np.ndarray, np.ndarray]:
         """Return the hard inequalities over [rate, tail norm epigraph].
 
         ``boxes`` holds further (anchor, half-width) reference domains that
@@ -259,8 +259,10 @@ class ServoJChart:
             raise ValueError("servoJ plant chart exhausted its certified prefix")
         remaining = self.horizon - self.elapsed
         ref = self.applied_reference - self.reference
-        lower = np.maximum(-rate_cap, (-self.reference_width - ref) / UR_SERVO_DT)
-        upper = np.minimum(rate_cap, (self.reference_width - ref) / UR_SERVO_DT)
+        predecessor = self.applied_reference if predecessor is None else np.asarray(predecessor, dtype=float)
+        predecessor_rate = (self.applied_reference - predecessor) / UR_SERVO_DT
+        lower = np.maximum(-rate_cap - predecessor_rate, (-self.reference_width - ref) / UR_SERVO_DT)
+        upper = np.minimum(rate_cap - predecessor_rate, (self.reference_width - ref) / UR_SERVO_DT)
         for anchor, half_width in boxes:
             lower = np.maximum(lower, (anchor - half_width - self.applied_reference) / UR_SERVO_DT)
             upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)

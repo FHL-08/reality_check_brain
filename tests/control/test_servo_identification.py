@@ -145,3 +145,16 @@ def test_edge_numerical_residual_does_not_create_false_jumps():
         torque = 150 * (reference + sign * .00003) - 6 * (velocity - sign * .0002) + sign * .08
         estimator.observe(zero, velocity, reference, torque, timestamp=tick * 0.002)
     assert estimator.jump_count == 0
+
+
+def test_strip_age_drift_inflates_lp_measurement_interval():
+    ones = np.ones(6)
+    zero = np.zeros(6)
+    estimator = ServoIdentification(
+        ones, ones, torque_noise=1e-6, friction_torque=0.0, model_error_torque=0.0,
+        encoder_position_error=0.0, encoder_velocity_error=0.0, reference_error=0.0,
+    )
+    estimator.observe(zero, zero, ones, ones, timestamp=0.0)
+    low, high = estimator._joint_box(0, 1.0)
+    assert low[0] <= 1.001 <= high[0]
+    assert high[0] >= 1.001 - 1e-12

@@ -242,12 +242,15 @@ class VPPController:
             self._pending.result()
         self._pending = self.chart = None
         self._reference = None if q_reference is None else np.asarray(q_reference).copy()
+        self._last_sent = None if q_reference is None else np.asarray(q_reference).copy()
         self._tick = self.dropped_ticks = 0
         self.late_refreshes = self.rejected_refreshes = self.handoffs = 0
         self.refresh_times, self.reference_widths = [], []
         self.refresh_rejections = Counter()
         self._latency = deque()
         self._outstanding = deque()
+        self._command_seq = 0
+        self.receiver_fault = None
         self._previous_rate = np.zeros(6)
         self.handoff_ms = 0.
 
@@ -293,7 +296,9 @@ class VPPController:
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
                                         self._twist(twist_cmd), self._scene.context, None,
-                                        self.identification.current_at(state.timestamp + bootstrap_ticks * self.limits.dt)).result()
+                                        self.identification.current_at(
+            state.timestamp + (bootstrap_ticks + self.identification.current.delay_ticks + 1) * self.limits.dt
+        )).result()
         if isinstance(bootstrap, CommandKernelError):
             raise bootstrap
         if not self._admit(bootstrap, state, reference):
@@ -304,13 +309,27 @@ class VPPController:
         self.refresh_times.append(bootstrap.seconds * 1000)
         self._pairs = frozenset(allowed_contact_pairs)
 
+    def _coverage_time(self, state):
+        return state.timestamp + (self.identification.current.delay_ticks + 1) * self.limits.dt
+
+    def _chart_covers_application(self, chart, state):
+        return chart.servo_uncertainty is not None and chart.servo_uncertainty.covers(
+            self.identification.current_at(self._coverage_time(state))
+        )
+
     def _admit(self, prepared, state, reference):
         chart = prepared.chart
+        if not self._chart_covers_application(chart, state):
+            self.refresh_rejections["reachable servo parameters"] += 1
+            return False
         if not chart.enter(state.q, state.q_dot, reference, _NUMERIC_TOL * self.limits.dt):
             self.refresh_rejections["entry state or reference"] += 1
             return False
-        a, b = chart.matrices(chart.reference_rate, rate_tolerance=_NUMERIC_TOL)
-        witness_excess = a @ chart.witness(a.shape[1]) - b - _NUMERIC_TOL
+        a, b = chart.matrices(
+            chart.reference_rate, rate_tolerance=_NUMERIC_TOL, predecessor=self._last_sent,
+        )
+        witness = chart.decision((self._last_sent - reference) / self.limits.dt, a.shape[1])
+        witness_excess = a @ witness - b - _NUMERIC_TOL
         self.entry_witness_excess_max = float(witness_excess.max(initial=-np.inf))
         self.entry_witness_violations = int(np.count_nonzero(witness_excess > 0))
         if witness_excess.max(initial=-np.inf) > 0:
@@ -323,6 +342,10 @@ class VPPController:
         self.reference_widths.append(chart.reference_width.copy())
         return True
 
+    def receive_receipt(self, state):
+        """Consume one exact actuator-tick applied-target receipt."""
+        self._receive(state)
+
     def _receive(self, state):
         reference = state.servo_reference
         if reference is None:
@@ -331,41 +354,46 @@ class VPPController:
         dt = self.limits.dt
         elapsed = state.timestamp - self._stamp
         ticks = round(elapsed / dt)
-        if ticks < 0 or abs(ticks * dt - elapsed) > _NUMERIC_TOL * max(1., abs(state.timestamp)):
+        if ticks == 0 and abs(elapsed) <= _NUMERIC_TOL * max(1., abs(state.timestamp)):
+            return
+        if ticks < 1 or abs(ticks * dt - elapsed) > _NUMERIC_TOL * max(1., abs(state.timestamp)):
             raise CommandKernelError("servoJ encoder samples must align with the actuator clock")
-        unchanged = np.array_equal(reference, self._reference)
-        if not unchanged:
-            match = None
-            for index, (_send_tick, target) in enumerate(self._outstanding):
-                if np.array_equal(reference, target):
-                    match = index
-                    break
-            if match is None:
-                raise CommandKernelError("receiver acknowledged an uncertified target")
-            # The servo receiver is a FIFO command stream. If this target is
-            # applied, every older outstanding target must already have been
-            # applied, possibly inside an unobserved sample gap.
-            for _ in range(match + 1):
-                self._outstanding.popleft()
-        while self._outstanding and np.array_equal(self._outstanding[0][1], reference):
-            self._outstanding.popleft()
-        if ticks:
-            ambiguous_gap = ticks > 1 and any(
-                not np.array_equal(target, reference) for _send_tick, target in self._outstanding
-            )
-            if ambiguous_gap:
-                raise CommandKernelError("servoJ sample gap hides which outstanding target was applied")
-            for _ in range(ticks):
-                if self.chart.elapsed >= self.chart.horizon:
-                    raise CommandKernelError("servoJ exhausted the admitted plant prefix")
-                self.chart.advance((reference - self.chart.applied_reference) / dt)
-            self.dropped_ticks += int(unchanged and not np.array_equal(self._last_sent, reference)) + ticks - 1
-            self._tick += ticks
-            self._stamp = state.timestamp
-            self._reference = reference.copy()
-            delay = self.identification.current.delay_ticks
-            if self._outstanding and self._tick > self._outstanding[0][0] + delay + 1:
+        if ticks != 1:
+            # The certificate requires exact per-tick receipts. Validate before
+            # mutating the queue; an unobserved FIFO history is never guessed.
+            raise CommandKernelError("servoJ exact receiver receipt gap")
+
+        new_tick = self._tick + 1
+        delay = self.identification.current.delay_ticks
+        outstanding = deque(self._outstanding)
+        old_reference = self._reference
+        # Leading duplicates of the old target are physically indistinguishable
+        # from repeating that target. They do not affect order or position.
+        while outstanding and np.array_equal(outstanding[0][2], old_reference):
+            send_tick = outstanding[0][1]
+            if new_tick - send_tick > delay:
                 raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
+            outstanding.popleft()
+        if not np.array_equal(reference, old_reference):
+            if not outstanding or not np.array_equal(outstanding[0][2], reference):
+                raise CommandKernelError("receiver acknowledged an uncertified target")
+            send_tick = outstanding[0][1]
+            if new_tick - send_tick > delay:
+                raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
+            outstanding.popleft()
+        if outstanding:
+            first_tick = outstanding[0][1]
+            if new_tick - first_tick > delay:
+                raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
+
+        if self.chart.elapsed >= self.chart.horizon:
+            raise CommandKernelError("servoJ exhausted the admitted plant prefix")
+        self.chart.advance((reference - self.chart.applied_reference) / dt)
+        self.dropped_ticks += int(np.array_equal(reference, old_reference) and not np.array_equal(self._last_sent, reference))
+        self._tick = new_tick
+        self._stamp = state.timestamp
+        self._reference = reference.copy()
+        self._outstanding = outstanding
         if not self.chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * dt):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
 
@@ -414,7 +442,9 @@ class VPPController:
             self._pending = self._worker.submit(
                 _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
                 ref + midpoint, radius, ticks, twist, self._scene.context, landing,
-                self.identification.current_at(state.timestamp + ticks * self.limits.dt),
+                self.identification.current_at(
+                    state.timestamp + (ticks + self.identification.current.delay_ticks + 1) * self.limits.dt
+                ),
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):
@@ -451,7 +481,10 @@ class VPPController:
         elif self._pairs != allowed_contact_pairs:
             raise SceneSupportError("planner permissions require phase admission")
         self._scene.check(scene, state)
-        self._receive(state)
+        try:
+            self._receive(state)
+        except CommandKernelError as exc:
+            self.receiver_fault = str(exc)
         start = time.perf_counter()
         self._poll_refresh(state, self._twist(twist_cmd))
         self.handoff_ms = (time.perf_counter() - start) * 1000
@@ -469,17 +502,19 @@ class VPPController:
     def _solve_chart(self, state, twist_cmd):
         chart = self.chart
         dt, reference = self.limits.dt, self._reference
-        reachable = self.identification.current_at(state.timestamp + dt)
-        if chart.servo_uncertainty is None or not chart.servo_uncertainty.covers(reachable):
-            raise CommandKernelError("active servoJ chart does not cover the reachable parameter set")
+        reachable = self.identification.current_at(self._coverage_time(state))
+        covered = chart.servo_uncertainty is not None and chart.servo_uncertainty.covers(reachable)
         estimate = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         boxes = (self._landing,) if self._pending is not None and self._tick < self._refresh_deadline else ()
-        a, b = chart.matrices(chart.reference_rate, boxes, rate_tolerance=_NUMERIC_TOL)
+        a, b = chart.matrices(
+            chart.reference_rate, boxes, rate_tolerance=_NUMERIC_TOL, predecessor=self._last_sent,
+        )
         self.row_count, self.variable_count = len(b), a.shape[1]
         twist_to_linear, hessian = self._tracking
         scale = np.max(np.abs(a), axis=1)
         scale[scale == 0.] = 1.
-        witness = chart.witness(a.shape[1])
+        witness_rate = (self._last_sent - reference) / dt
+        witness = chart.decision(witness_rate, a.shape[1])
         witness_excess = a @ witness - b - _NUMERIC_TOL
         clearance = (b - a @ witness) / scale
         # Reparameterize the epigraph at the known feasible hold. Treat the
@@ -492,6 +527,8 @@ class VPPController:
         fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
         started = time.perf_counter()
         try:
+            if not covered:
+                raise CommandKernelError("active servoJ chart does not cover the reachable parameter set")
             solver = self._solver(
                 hessian, -twist_to_linear @ self._twist(twist_cmd), a / scale[:, None], inner, fixed
             )
@@ -501,7 +538,7 @@ class VPPController:
             proposal = (chart.decision(proposed_rate, a.shape[1])
                         if proposed_rate.shape == (6,) and np.isfinite(proposed_rate).all() else witness)
             solver_status = str(result.status)
-        except (ValueError, RuntimeError, FloatingPointError) as error:
+        except (ValueError, RuntimeError, FloatingPointError, CommandKernelError) as error:
             solve_ms = (time.perf_counter() - started) * 1000
             proposal = witness
             solver_status = type(error).__name__
@@ -509,6 +546,8 @@ class VPPController:
         direction = proposal_excess - witness_excess
         limiting = direction > 0
         alpha = 0.0
+        if getattr(self, "receiver_fault", None) is not None:
+            proposal = witness
         if proposal is not witness:
             alpha = 1.0
             if limiting.any():
@@ -523,8 +562,8 @@ class VPPController:
         residual = max(0., float(excess.max()))
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt
-        if not np.array_equal(target, self._reference):
-            self._outstanding.append((self._tick + 1, target.copy()))
+        self._command_seq = getattr(self, "_command_seq", 0) + 1
+        self._outstanding.append((self._command_seq, self._tick + 1, target.copy()))
         self._last_sent, self._previous_rate = target.copy(), rate.copy()
         predicted = chart.transition @ chart.x + chart.position_input @ (target - chart.reference)
         speed = (np.abs(predicted[6:]) + chart.error[chart.elapsed + 1, 6:]) / dt
