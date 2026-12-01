@@ -44,3 +44,44 @@ class MetricDepth:
         if z.ndim != 2 or not np.isfinite(z).all() or np.any(z <= 0):
             raise ValueError("DA3 returned invalid depth")
         return cv2.resize(z, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
+def plane_depth(K, T, plane, table_size, table_xy, table_yaw, shape=(360, 640)):
+    """Optical-axis depth of the calibrated support plane where pixel rays meet it inside the
+    surveyed table footprint; NaN elsewhere. Plane: z = a x + b y + h in world coordinates."""
+    v, u = np.indices(shape, dtype=float)
+    rays = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(K).T  # camera frame, z = 1
+    world = rays @ T[:3, :3].T
+    a, b, h = plane
+    normal = np.array([-a, -b, 1.0])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = (h - T[:3, 3] @ normal) / (world @ normal)
+    hit = T[:3, 3] + s[..., None] * world
+    axes = np.array([[np.cos(table_yaw), np.sin(table_yaw)], [-np.sin(table_yaw), np.cos(table_yaw)]])
+    local = (hit[..., :2] - table_xy) @ axes.T
+    inside = (s > 0) & np.all(np.abs(local) <= np.asarray(table_size) / 2, axis=-1)
+    return np.where(inside, s, np.nan)  # rays have unit z, so s is the optical-axis depth
+
+
+def align_depth(predicted, known, mask):
+    """Per-frame affine scale and shift of predicted depth onto known depth, robust to the parts and
+    clutter that stand on the anchors. Cauchy loss at the residual scale estimated from the data
+    (normalised median absolute deviation of a least-squares start); no fixed tolerance.
+
+    Returns the aligned depth and its relative noise (MAD of relative anchor residuals), or None when
+    the best affine map reverses depth order: then the frame carries no depth evidence at all."""
+    from scipy.optimize import least_squares
+
+    x, y = predicted[mask].astype(float), known[mask].astype(float)
+    if len(x) < 3:
+        raise ValueError("too few depth anchors to align the frame")
+    start = np.linalg.lstsq(np.c_[x, np.ones_like(x)], y, rcond=None)[0]
+    scale = 1.4826 * np.median(np.abs(y - np.c_[x, np.ones_like(x)] @ start))
+    fit = least_squares(lambda p: p[0] * x + p[1] - y, start, loss="cauchy", f_scale=max(scale, 1e-9))
+    a, b = fit.x
+    if a <= 0:
+        return None, float("inf"), dict(scale=float(a), shift=float(b), anchors=int(len(x)))
+    aligned = a * predicted + b
+    relative = (aligned[mask] - y) / y
+    noise = 1.4826 * np.median(np.abs(relative - np.median(relative)))
+    return aligned, float(noise), dict(scale=float(a), shift=float(b), anchors=int(len(x)))
