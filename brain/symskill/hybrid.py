@@ -8,7 +8,7 @@ object names, seat names, or contact-critical geometry here.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -853,6 +853,10 @@ class HybridSymbolicExecutor:
                     break
             if not occupied:
                 atoms.add(("SeatEmpty", (seat,)))
+        if self.ordered:
+            for pname in self.goal_seats:
+                if self._order_ready(pname):
+                    atoms.add(("OrderReady", (pname,)))
         return frozenset(atoms)
 
     def goal_atoms(self) -> frozenset:
@@ -862,7 +866,30 @@ class HybridSymbolicExecutor:
         part = act.args.get("?o")
         return part is None or self._order_ready(part)
 
+    def ordered_actions(self, actions):
+        """Encode task goal order as planner facts: a part is manipulable only when all earlier
+        goals are seated; seating one goal publishes readiness for the next goal."""
+        if not self.ordered:
+            return actions
+        order = list(self.goal_seats)
+        out = []
+        for act in actions:
+            part = act.args.get("?o")
+            if part not in self.goal_seats:
+                out.append(act)
+                continue
+            idx = order.index(part)
+            pre = set(act.pre) | {("OrderReady", (part,))}
+            add = set(act.add)
+            if act.op.name == "seat_nut_pocket" and idx + 1 < len(order):
+                add.add(("OrderReady", (order[idx + 1],)))
+            out.append(replace(act, pre=frozenset(pre), add=frozenset(add)))
+        return out
+
     def execute_action(self, act) -> bool:
+        if not self.action_order_allowed(act):
+            self.events.append({"failure": "ordered goal precondition violated", "action": str(act)})
+            return False
         args = act.args
         part = args.get("?o")
         if act.op.name == "topple_edge_nut":
@@ -894,8 +921,7 @@ class HybridSymbolicExecutor:
             for seat in set(self.goal_seats.values()):
                 objects[seat] = seat
             acts = [a for a in ground(self.operators, objects) if str(a) not in cannot_start]
-            if self.ordered:
-                acts = [a for a in acts if self.action_order_allowed(a)]
+            acts = self.ordered_actions(acts)
             p = plan(atoms, goal, acts)
             if not p:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
