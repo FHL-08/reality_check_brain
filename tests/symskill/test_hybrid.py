@@ -645,6 +645,9 @@ def test_bolt_pick_requires_observed_displacement_even_when_lift_motion_converge
     h.motion_observer = None
     h.events = []
     h.hold_gripper = lambda *_args: None
+    h.start_grasp_tracking = lambda *_args: None
+    h.verify_grasp_co_motion = lambda *_args: False
+    h.support_separation_m = lambda *_args: 0.0
     h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
     out = h.pick_flat_bolt_head("bolt")
     assert not out["ok"]
@@ -669,3 +672,11 @@ def test_holding_accepts_aperture_obstruction_with_verified_attachment():
     measured_cmd = g2f_cmd_for_gap(width)
     ex.sim = SimpleNamespace(gripper=lambda: measured_cmd, g_cmd=close_cmd)
     assert ex._holding_state("nut")
+
+
+def test_engine_pad_envelope_catches_fixture_overlap_pose():
+    p = np.array([0.1595, 0.0, 0.040])
+    R = R_down_with_yaw(0.0)
+    clearance, witness = swept_fixture_clearance(p, R, p, R, np.zeros(2), 0.0, 0.08)
+    assert clearance < 0.0
+    assert witness["kind"] == "finger_pad"

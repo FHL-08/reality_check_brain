@@ -475,11 +475,16 @@ def part_hull_collision_data(part_class: str) -> dict:
 
 
 def pad_box_collision_data() -> dict:
-    """Conservative rectangular pad volume: full 27 mm face, 12 mm thick and 12 mm high."""
+    """Conservative engine-pad envelope in pinch coordinates.
+
+    The compiled 2F-140 finger/pad collision geometry extends about 65 mm behind the pinch plane,
+    not merely 12 mm around it. The opening-axis centre is aperture-dependent and is applied by
+    pad_collision_boxes; this local solid spans the measured 7.8 mm pad thickness conservatively.
+    """
     global _PAD_BOX_CACHE
     if _PAD_BOX_CACHE is None:
-        lo = np.array([-PAD_RADIUS_M, -PAD_HALF_WIDTH_Y, -PAD_RADIUS_M])
-        hi = np.array([PAD_RADIUS_M, PAD_HALF_WIDTH_Y, PAD_RADIUS_M])
+        lo = np.array([-0.0040, -PAD_HALF_WIDTH_Y, -0.0650])
+        hi = np.array([0.0040, PAD_HALF_WIDTH_Y, 0.0010])
         _PAD_BOX_CACHE = convex_collision_data(box_vertices(lo, hi))
     return _PAD_BOX_CACHE
 
@@ -488,7 +493,7 @@ def pad_collision_boxes(center: np.ndarray, R: np.ndarray, gap_m: float) -> list
     out = []
     data = pad_box_collision_data()
     for sx in (-1.0, 1.0):
-        c = center + R @ np.array([sx * 0.5 * gap_m, 0.0, 0.0])
+        c = center + R @ np.array([sx * (0.5 * gap_m + 0.0040), 0.0, 0.0])
         out.append((transform_convex_data(data, R, c), c))
     return out
 
@@ -750,9 +755,13 @@ class HybridExecutor:
     def validate_grasp_attachment(self, part: str) -> bool:
         """Re-test the measured part-in-tool transform; clear belief when attachment is lost."""
         ev = self.grasp_evidence.get(part)
-        if not ev or not ev.get("verified") or part not in self.scene_parts():
+        poses = self.scene_parts()
+        if part not in poses:
+            self.grasp_evidence.pop(part, None)
             return False
-        Tpart = self.part_pose_world(self.scene_parts()[part][1])
+        if not ev or not ev.get("verified"):
+            return False
+        Tpart = self.part_pose_world(poses[part][1])
         pred = self.tool_pose_world() @ ev["rel"]
         _mid, _T, cov = self.scene_parts()[part]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
@@ -807,7 +816,10 @@ class HybridExecutor:
             window_expected += commanded
             if now - window_start >= progress_window_s - 1e-9:
                 actual = window_err0 - err_scalar
-                stall = window_expected > noise_norm and actual < noise_norm
+                near_tolerance = (pe <= pos_tol + COMMANDED_PROGRESS_RESOLUTION_M
+                                  and oe <= ori_tol + COMMANDED_PROGRESS_RESOLUTION_RAD)
+                stall = (not near_tolerance and window_expected > noise_norm
+                         and actual < noise_norm)
                 stall_votes = stall_votes + 1 if stall else 0
                 if stall_votes >= 2:
                     return MoveResult(False, pe, oe, "progress stall")
@@ -821,19 +833,23 @@ class HybridExecutor:
             if collision_context is not None:
                 # Gate the candidate joint motion before sending it. The gripper aperture is the
                 # commanded aperture for this candidate; opening can only lag smaller, never larger.
+                # Restart every segment at measured joints/aperture. The previous command is not
+                # state: joint servo lag and gripper contact can leave it millimetres from truth.
+                cur_p = self.pinch_pos_for_q(qcur)
+                cur_R = self.tool_rotation_for_q(qcur)
+                cur_gap = gap_for_g2f_cmd(float(self.sim.gripper()))
                 cand_p = self.pinch_pos_for_q(qnext)
                 cand_R = self.tool_rotation_for_q(qnext)
                 cand_gap = gap_for_g2f_cmd(float(gripper))
                 clearance, witness = swept_fixture_clearance(
-                    prev_p, prev_R, cand_p, cand_R,
+                    cur_p, cur_R, cand_p, cand_R,
                     collision_context["fixture_xy"], collision_context["fixture_yaw"],
-                    prev_gap, collision_context.get("part_class"),
+                    cur_gap, collision_context.get("part_class"),
                     part_rel=collision_context.get("part_rel"), gap1_m=cand_gap)
                 if clearance < collision_context.get("margin", -0.0002):
                     self.events.append({"primitive": "swept_clearance", "failure": "candidate joint path intersects fixture or table",
                                         "clearance": clearance, "witness": witness})
                     return MoveResult(False, pe, oe, "candidate path collision")
-                prev_p, prev_R, prev_gap = cand_p, cand_R, cand_gap
             self.sim._send(qnext - self.sim.target(), gripper)
             if collision_context is not None and collision_context.get("part_name") is not None:
                 self.update_grasp_tracking(collision_context["part_name"])
@@ -1175,16 +1191,30 @@ class HybridExecutor:
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         r = self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11) if high.ok else MoveResult(False, float("inf"), float("inf"), "high approach failed")
         lift = MoveResult(False, float("inf"), float("inf"), "not attempted")
+        attached = False
+        bolt_z_close = bolt_z0
         if r.ok:
             self.hold_gripper(close, 0.55)
-            lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18)
+            bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
+            try:
+                self.start_grasp_tracking(part)
+            except AttributeError:
+                pass
+            lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
+                                           part_class=poses[part][0], part_name=part)
+            try:
+                attached = self.verify_grasp_co_motion(part)
+            except AttributeError:
+                attached = False
         self.motion_observer = old_observer
         bolt_z1 = float(self._world_pos(self.scene_parts()[part][1])[2])
-        bolt_displaced = bolt_z1 > bolt_z0 + 0.025
-        out = {"part": part, "primitive": "pick_flat_bolt_head", "ok": bool(r.ok and lift.ok and bolt_displaced),
+        bolt_displacement = bolt_z1 - bolt_z_close
+        out = {"part": part, "primitive": "pick_flat_bolt_head", "ok": bool(r.ok and lift.ok and attached),
                "approach_err": r.pos_err, "lift_err": lift.pos_err, "lift_reason": lift.reason,
-               "lift_ok": bool(lift.ok and bolt_displaced),
-               "bolt_z_before": bolt_z0, "bolt_z_after": bolt_z1, "bolt_displacement": bolt_z1 - bolt_z0,
+               "lift_ok": bool(lift.ok and attached), "support_separation": self.support_separation_m(part),
+               "co_motion_verified": bool(attached),
+               "bolt_z_before": bolt_z0, "bolt_z_at_closure": bolt_z_close, "bolt_z_after": bolt_z1,
+               "bolt_displacement": bolt_displacement,
                "min_pinch_z": zmin[0], "low_xy_travel": low_xy[0], "yaw": yaw}
         self.events.append(out)
         return out
