@@ -281,7 +281,7 @@ def main():
                         mujoco.mj_forward(env.model, env.data)
                         obs = env._obs()
                     if servoj is not None:
-                        driver = MujocoURDriver(env.model, env.data, env.part_body, servoj)
+                        driver = MujocoURDriver(env.model, env.data, env.part_body, servoj, kinematics=kin)
                     moving_name = None
                     moving_displacement = 0.0
                     kick = 0.0

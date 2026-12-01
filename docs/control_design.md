@@ -693,3 +693,93 @@ The paced timing run releases at 2 ms intervals and measures
 scheduled release to command completion, including any serial
 simulation and observation delay from the previous tick. The
 independent hold replay runs outside the paced timing test.
+
+### ServoJ replay and timing evidence
+
+The a4979fc public-profile replay used seeds 631 and 937, an open
+gripper, 120 control ticks per episode and an independent hold replay
+every tenth tick. J3 includes both requested directions. The live
+replay used the existing open-tool margins while the servoJ candidate
+weights trained independently.
+
+| Rollout | Live ticks | Independent holds | Live flange peak, m/s | Hold flange peak, m/s |
+|---|---:|---:|---:|---:|
+| Reach | 960 | 96 | 0.02508 | 0.02470 |
+| Fixture | 240 | 24 | 0.02497 | 0.02472 |
+| J3 | 480 | 48 | 0.02419 | 0.02359 |
+| Stretched coherent | 240 | 24 | 0.04093 | 0.03994 |
+| Moving part | 240 | 24 | 0.02480 | 0.02444 |
+
+All 18 episodes completed. The replay had zero admission errors,
+protective stops, torque saturation samples, constraint residual
+violations, hold tube misses or global false-viable labels. One
+chart missed its refresh window and 251 chart handoffs completed.
+The reachable-goal median terminal position errors were 123.2 mm
+and 96.6 mm across the two seeds at 240 ms of virtual time.
+The one-tick reference support limits the rate of progress toward
+a distant goal. The replay did not exercise the flange near 0.6 m/s.
+[Modal replay](https://modal.com/apps/fhl-08/main/ap-1Pk3lAH6nZ0Y544LI2SYR0)
+
+The local paced runs used one reach per seed and the same other
+groups. They shared the dual-quaternion chain between encoder pose
+and Jacobian evaluation. The 8- and 16-tick worker windows were
+16 and 32 ms. Startup includes initializing the separate process
+and completes before the first timed release.
+
+| Refresh interval | Completed handoffs | Late refreshes | QP p50 / p95 / p99, ms | Controller p50 / p95 / p99, ms | Controller over 2 ms | Scheduled release over 2 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 ticks | 165 | 2 | 0.074 / 0.164 / 0.286 | 0.708 / 0.981 / 2.036 | 16 / 1,440 | 238 / 1,440 |
+| 16 ticks | 83 | 0 | 0.083 / 0.189 / 0.311 | 0.820 / 1.705 / 2.074 | 18 / 1,440 | 657 / 1,440 |
+
+The longer refresh window met the worker deadline in this run. The
+full loop still exceeded the 2 ms command deadline. The scheduled
+release metric includes serial MuJoCo and synthetic estimator work
+and host scheduling. It is a wall-clock measurement, with missed
+release time carried into the next tick.
+
+### ServoJ pilot calibration
+
+Separate 500 Hz candidates trained on 36,000 boundary-biased
+trajectories. Pilot calibration and validation each used 384
+independent trials per aperture. The table uses per-role thresholds
+and the training support filter.
+
+| Aperture | Γ_env false viable / accepted | SCA false viable / accepted | Near-threshold Γ_env / SCA | Worst isolated role |
+|---|---:|---:|---:|---|
+| Open | 0 / 305 | 0 / 293 | 0 / 7 and 0 / 3 | 0 false viable |
+| Half | 0 / 272 | 0 / 308 | 0 / 3 and 0 / 3 | Table/gripper, 1 / 287 |
+| Closed | 0 / 280 | 0 / 304 | 0 / 2 and 0 / 3 | 0 false viable |
+
+For each aperture, zero global events in 384 independent trials
+give a one-sided 95% per-trial upper bound of 0.00777. The isolated
+half-closure error was 0.377 logit above threshold with 4.73 mm
+penetration. The full-size independent calibration and holdout use
+separate seeds from the pilot. Both pilot candidates scored zero
+global false viable on the 216 saved closed-loop brake snapshots
+at their global pilot thresholds. Neither had a snapshot in the
+near-threshold band, so the closed-loop near-threshold rate is
+unmeasured. The snapshots are serially correlated.
+[Candidate fit](https://modal.com/apps/fhl-08/main/ap-Hd84dUO85xJsNErLMwrABe)
+[Pilot scoring](https://modal.com/apps/fhl-08/main/ap-h0DlDkw2T4wc9skLwnC1Dt)
+[Pair replay](https://modal.com/apps/fhl-08/main/ap-kzVYyx2K002KnKEC9CxMBP)
+
+The held-part and repeat-object pilot completed 3,000 raw dynamic
+labels per aperture. It observed 259 environment-contact trials in
+each aperture population, and 381, 374 and 328 self-contact trials
+for open, half and closed. It still requires a compatible fitted
+held-part score and independent per-role calibration. The candidate
+weights described above apply to the unladen schema.
+[Held-part label job](https://modal.com/apps/fhl-08/main/ap-uXiYQTOLWKlcLTzDVQFymU)
+
+```sh
+export RC_PACK_DIR=/path/to/reality-check-practice
+export PYTHONPATH=. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=egl
+uv run --locked --extra policy --extra dev python -m pytest -q tests/control
+uv run --locked --extra policy --extra dev python scripts/eval_control_faults.py
+uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_modal \
+  --servoj --refresh-ticks 8 --steps 120 --audit-stride 10 \
+  --output /tmp/servoj-replay.json --record-run servoj-2ms-closed-loop-handoff-v1
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --servoj --plant-program --refresh-ticks 16 --pace-control --reaches 1 \
+  --groups reach,fixture,J3,stretched-coherent,moving-part --seeds 631,937 --profiles public --steps 120
+```

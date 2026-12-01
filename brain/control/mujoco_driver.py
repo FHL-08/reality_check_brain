@@ -38,6 +38,8 @@ class MujocoURDriver:
         data: mujoco.MjData,
         part_bodies: Mapping[str, int],
         servo: ServoJ,
+        *,
+        kinematics: UR12eDQKinematics | None = None,
     ) -> None:
         engine_limits()
         from rc_engine.arm_limits import SafetyBox, SafetyMeter
@@ -62,7 +64,7 @@ class MujocoURDriver:
         self.gripper = model.actuator(GRIPPER_ACTUATOR).id
         self.gripper_pos = int(model.joint(GRIPPER_JOINT).qposadr[0])
         self.gripper_range = model.joint(GRIPPER_JOINT).range.copy()
-        self.kinematics = UR12eDQKinematics.official_cell()
+        self.kinematics = UR12eDQKinematics.official_cell() if kinematics is None else kinematics
         self.box = SafetyBox(model)
         self.meter = SafetyMeter(model, part_bodies)
         self._original_timestep = model.opt.timestep

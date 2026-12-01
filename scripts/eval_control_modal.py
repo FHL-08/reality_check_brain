@@ -291,13 +291,14 @@ def score_shard(
 
 
 @app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
-def diagnose_shard(run: str, population: str, index: int, thresholds: dict):
+def diagnose_shard(run: str, population: str, index: int, thresholds: dict, protocol: str):
     import numpy as np
     from eval_control_env_labels import label_scene_block
 
     from brain.control.engine_limits import engine_limits
+    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
-    _, _, result = score_shard.local(run, population, index, {**thresholds, "diagnostics": True})
+    _, _, result = score_shard.local(run, population, index, {**thresholds, "diagnostics": True}, protocol=protocol)
     details = result["diagnostics"]
     if not any(details[name] for name in ("global_environment", "roles", "sca")):
         return None
@@ -305,7 +306,10 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict):
     with np.load(DATA / run / population / f"{index:06d}.npz") as source:
         count = len(source["q"])
         seed, rank = int(source["seed"]), int(source["kit_rank"])
-        records = label_scene_block((index, count, seed, None, True, POPULATIONS[population], rank, True, 1, False))
+        records = label_scene_block(
+            (index, count, seed, None, True, POPULATIONS[population], rank, True, 1, False),
+            servoj=protocol == SERVOJ_BRAKE_POLICY,
+        )
         if not np.array_equal(source["collision"], records["collision"]) or not np.array_equal(
             source["self_collision"], records["self_collision"]
         ):
@@ -322,8 +326,11 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict):
 
 @app.local_entrypoint()
 def diagnose(run: str, score_report: str, output: str, shards: int = 1172):
-    thresholds = json.loads(Path(score_report).read_text())["thresholds"]
-    work = [(run, name, index, thresholds) for index in range(shards) for name in POPULATIONS]
+    report = json.loads(Path(score_report).read_text())
+    work = [
+        (run, name, index, report["thresholds"], report.get("brake_policy", "hold-reference"))
+        for index in range(shards) for name in POPULATIONS
+    ]
     measured = []
     for done, row in enumerate(diagnose_shard.starmap(work, order_outputs=False), 1):
         if row is not None:

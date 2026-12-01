@@ -216,6 +216,7 @@ class UR12eDQKinematics:
         self.tcp_yaw = tcp_yaw
         self._dq_base = dq_from_pos_quat_xyzw(self.base_pos, [0.0, 0.0, 1.0, 0.0])
         self._tcp_quat = Rotation.from_rotvec([0.0, 0.0, tcp_yaw]).as_quat()
+        self._chain_sample: tuple[tuple[float, ...], list[np.ndarray]] | None = None
 
     @classmethod
     def official_cell(cls, base_pos: Sequence[float] = CELL_BASE_POS) -> UR12eDQKinematics:
@@ -232,9 +233,14 @@ class UR12eDQKinematics:
         )
 
     def _chain_dq(self, q: Sequence[float] | np.ndarray) -> list[np.ndarray]:
+        sample = tuple(q)
+        cached = self._chain_sample
+        if cached is not None and cached[0] == sample:
+            return cached[1]
         chain = [self._dq_base]
-        for angle, d, a, alpha in zip(q, UR12E_DH_D, UR12E_DH_A, UR12E_DH_ALPHA, strict=True):
+        for angle, d, a, alpha in zip(sample, UR12E_DH_D, UR12E_DH_A, UR12E_DH_ALPHA, strict=True):
             chain.append(dq_mul(chain[-1], dq_from_dh(angle, d, a, alpha)))
+        self._chain_sample = sample, chain
         return chain
 
     def _tcp_dq(self, offset: Sequence[float]) -> np.ndarray:
