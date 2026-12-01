@@ -84,8 +84,8 @@ inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarr
     ),
     "handoff radius evaluates only half the interval": (
         f"{CONTROLLER_TESTS}::test_handoff_radius_contains_commands_in_last_half_of_preparation",
-        'inject(chart, "ServoJChart", "powers = matrix_powers(self.transition, ticks)", '
-        '"powers = matrix_powers(self.transition, ticks // 2)")',
+        ('inject(chart, "ServoJChart", "powers = matrix_powers(self.transition, ticks)", '
+         '"powers = matrix_powers(self.transition, ticks // 2)")'),
     ),
     "refresh request halves the handoff interval": (
         f"{CONTROLLER_TESTS}::test_worker_receives_radius_for_its_entire_deadline",
@@ -98,6 +98,15 @@ inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarr
     "late chart reaches admission": (
         f"{CONTROLLER_TESTS}::test_late_refresh_does_not_reach_admission",
         'inject(servoj, "VPPController", "if late or not self._admit", "if not self._admit")',
+    ),
+    "dropped tick zeroes predicted plant velocity": (
+        f"{CONTROLLER_TESTS}::test_dropped_receiver_tick_preserves_predicted_plant_velocity",
+        (r'inject(servoj, "VPPController", "self.chart.advance((reference - self.chart.applied_reference) / dt)", '
+         r'"self.chart.advance((reference - self.chart.applied_reference) / dt)\n                if dropped:\n                    self.chart.x[6:] = 0.")'),
+    ),
+    "QP result bypasses physical residual": (
+        f"{CONTROLLER_TESTS}::test_qp_residual_failure_returns_certified_hold",
+        'inject(servoj, "VPPController", "or residual > _NUMERIC_TOL)", "or False)")',
     ),
 }
 

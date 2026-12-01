@@ -156,6 +156,117 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     assert command.max_constraint_residual <= vpp._NUMERIC_TOL
 
 
+def test_dropped_receiver_tick_preserves_predicted_plant_velocity(controller):
+    q = CELL_HOME_Q.copy()
+    velocity = np.r_[.2, np.zeros(5)]
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, velocity, q,
+        np.full(6, .002), np.zeros(6), 8,
+    )
+    chart.contains_measurement = lambda *_args: True
+    controller.chart = chart
+    controller._reference = controller._last_sent = q.copy()
+    controller._stamp = 0.
+    state = RobotState(q, velocity, controller.kin.fk_ee(q), 0., UR_SERVO_DT, servo_reference=q)
+    controller._receive(state)
+    assert chart.x[6] > 1e-4
+
+
+def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    width = np.full(6, .002)
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q, width,
+        np.full(6, .005), 4,
+    )
+    chart.reference_rate = np.full(6, .4)
+    chart.levers = np.ones((3, 6))
+    chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    ctl.chart = chart
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._margins = np.zeros(3)
+    ctl._reference = chart.applied_reference.copy()
+    ctl._previous_rate = np.zeros(6)
+
+    class Result:
+        status = __import__("clarabel").SolverStatus.Solved
+        x = np.r_[np.full(6, 100.), np.zeros(18)]
+
+    class Solver:
+        def solve(self):
+            return Result()
+
+    monkeypatch.setattr(ctl, "_solver", lambda *args, **kwargs: Solver())
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "residual gate"))
+    np.testing.assert_array_equal(command.q_dot_cmd, np.zeros(6))
+    np.testing.assert_array_equal(command.q_cmd, q)
+    assert command.safety.solver_status.startswith("certified-hold-after-")
+
+
+def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeypatch):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q,
+        np.full(6, .002), np.full(6, .005), 4,
+    )
+    chart.reference_rate = np.full(6, .4)
+    chart.levers = np.ones((3, 6))
+    chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    ctl.chart = chart
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._margins = np.zeros(3)
+    ctl._reference = chart.applied_reference.copy()
+    ctl._previous_rate = np.full(6, .3)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("injected solver crash")
+
+    monkeypatch.setattr(ctl, "_solver", broken)
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "solver crash"))
+    np.testing.assert_array_equal(command.q_dot_cmd, np.zeros(6))
+    np.testing.assert_array_equal(command.q_cmd, q)
+    assert command.safety.solver_status == "certified-hold-after-RuntimeError"
+
+
+def test_refresh_dispatch_keeps_identified_nominal_payload(controller, monkeypatch):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    transport = np.eye(4)
+    transport[:3, 3] = [.005, -.006, .043]
+    held = SimpleNamespace(object_id="bolt", T_hand_object=transport, probability=1.)
+    scene = SimpleNamespace(objects=[SimpleNamespace(id="bolt", type_id="bolt_m16x50")], held_parts=[held])
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    bound = SimpleNamespace(context=(), check=lambda *_args: None)
+    law = SimpleNamespace(bind=lambda *_args, **_kwargs: bound)
+    monkeypatch.setitem(ctl.laws, True, law)
+    submissions = []
+
+    class Immediate:
+        def __init__(self, value):
+            self.value = value
+
+        def result(self):
+            return self.value
+
+    def submit(function, *args):
+        submissions.append((function, args))
+        if function is vpp._bind_worker:
+            return Immediate(.001)
+        return Immediate(vpp.PreparedChart(None, (), np.zeros(3), .001, 0.))
+
+    monkeypatch.setattr(ctl._worker, "submit", submit)
+    monkeypatch.setattr(ctl, "_admit", lambda *_args: True)
+    ctl.refresh(state, scene, twist_cmd=TwistCommand(np.zeros(3), np.zeros(3), 0., "payload"))
+    payload_calls = [args[1] for function, args in submissions if function is vpp._bind_worker]
+    assert payload_calls
+    assert all(nominal is not None and nominal[0] == "bolt_m16x50" for nominal in payload_calls)
+    assert all(np.array_equal(nominal[1], transport) for nominal in payload_calls)
+
+
 def test_joint_near_threshold_band_uses_both_margins():
     assert joint_score_band(.15, .60, .20) == "positive"
     assert joint_score_band(-.10, .60, .20) == "nonpositive"

@@ -214,6 +214,7 @@ class VPPController:
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
         self.settings.max_threads = 1
+        self.settings.time_limit = 0.0015
         self.settings.tol_feas = _SOLVER_TOL
         self.settings.tol_gap_abs = _SOLVER_TOL
         self.settings.tol_gap_rel = _SOLVER_TOL
@@ -430,21 +431,32 @@ class VPPController:
         upper, negative_lower = b[-12:-6], b[-6:]
         quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / dt
         fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
-        solver = self._solver(
-            hessian, -twist_to_linear @ self._twist(twist_cmd), a / scale[:, None], inner, fixed
-        )
         started = time.perf_counter()
-        result = solver.solve()
-        solve_ms = (time.perf_counter() - started) * 1000
-        rate = np.asarray(result.x[:6])
-        excess = a @ chart.decision(rate, a.shape[1]) - b
-        residual = max(0., float(excess.max()))
-        if (result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
-                or residual > _NUMERIC_TOL):
-            raise CommandKernelError(
-                f"servoJ QP failed: {result.status}, residual={residual:g}, rows={len(b)}, "
-                f"scaled witness clearance={clearance.min():g}"
+        try:
+            solver = self._solver(
+                hessian, -twist_to_linear @ self._twist(twist_cmd), a / scale[:, None], inner, fixed
             )
+            result = solver.solve()
+            solve_ms = (time.perf_counter() - started) * 1000
+            rate = np.asarray(result.x[:6])
+            excess = a @ chart.decision(rate, a.shape[1]) - b
+            residual = max(0., float(excess.max()))
+            solver_failed = (result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
+                             or residual > _NUMERIC_TOL)
+            solver_status = str(result.status)
+        except (ValueError, RuntimeError, FloatingPointError) as error:
+            solve_ms = (time.perf_counter() - started) * 1000
+            solver_failed = True
+            solver_status = type(error).__name__
+        if solver_failed:
+            rate = np.zeros(6)
+            excess = a @ chart.decision(rate, a.shape[1]) - b
+            residual = max(0., float(excess.max()))
+            if residual > _NUMERIC_TOL:
+                raise CommandKernelError(
+                    f"servoJ certified hold violates a hard row by {residual:g}, rows={len(b)}, "
+                    f"scaled witness clearance={clearance.min():g}"
+                )
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt
         self._last_sent, self._previous_rate = target.copy(), rate.copy()
@@ -454,7 +466,9 @@ class VPPController:
         return VPPCommand(
             target, rate, acceleration, twist_cmd.gripper_norm,
             SafetyStatus(solve_ms, sca_margin, np.inf, True, True, True, True,
-                         solver_status=str(result.status), min_env_margin=env_margin),
+                         solver_status=(f"certified-hold-after-{solver_status}" if solver_failed
+                                      else str(result.status)),
+                         min_env_margin=env_margin),
             float(chart.levers[0] @ speed), float(chart.levers[1] @ speed), box_margin,
             sca_margin, env_margin, residual, estimate, target.copy(),
         )
