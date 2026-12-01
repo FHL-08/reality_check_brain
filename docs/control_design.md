@@ -1745,15 +1745,20 @@ The audit now records actuator-receipt latency separately from controller
 compute and full simulation cycle time. A command deadline miss remains defined
 by the actuator tick on which the receiver can apply the command. The local
 production audit can pin the control process and refresh worker to separate
-CPUs. In a three-episode pinned local scan (control CPU 8, refresh CPU 10), one
-episode admitted and completed 509 control attempts with zero late commands,
-zero deadline drops and zero receiver catch-up repeats. Maxima were 1.466 ms
-controller compute, 0.925 ms QP solve, 1.537 ms actuator receipt and 1.951 ms
-full cycle. Refresh computation averaged 6.223 ms with a 25.081 ms maximum;
-one refresh was late/rejected and absorbed inside the certified chart horizon.
-This is promising pinned evidence, not final real-time certification: the scan
-is small, physics/perception still share the control process in this audit,
-and the loaded preallocated production fast path remains incomplete.
+CPUs. A 100,000-tick pinned local probe (control CPU 8, refresh CPU 10) with
+frozen held collision margins and the current slow calibration excitation
+completed without a protective stop. It made 15,602 control attempts and had
+3,607 late commands/deadline drops, 82,429 receiver catch-up repeats, and a
+longest repeat burst of 959 actuator ticks (1.918 s). There were 4,103 chart
+handoffs and 44 late/rejected refreshes. Median controller compute was about
+0.6 ms, but the compute histogram saturated its 100 ms bin and the maximum was
+1.331 s. QP maxima were only 1.117 ms, so the deadline failure is dominated by
+surrounding chart row/witness reconstruction and handoff work, not the QP
+solver. Refresh median was about 6.1 ms with a 16.672 ms maximum. This probe
+exercises real control/refresh IPC and adaptation batches, but physics and
+scene generation still share the audit process and no separate production
+perception/planner load exists. It is therefore evidence of a hard local
+real-time failure, not final real-time certification.
 
 Robust-adaptive servo uncertainty is now implemented as an explicit ASSUMPTION
 plus slow online identification. It is not manufacturer data and must not be
@@ -1847,6 +1852,36 @@ protective stops and zero consistency violations. Final speeds were between
 width was monotone in every case. The nominal-θ mutation test is separate:
 after shrinkage on a nominal plant, a 20% stiffness mutation increases the
 inconsistency count and inflates Θ_t rather than silently continuing.
+
+Frozen-margin conservatism was decomposed on 64 local hard-boundary servoJ
+replays before any retraining. Fourteen episodes had at least one labelled
+environment/payload contact, covering 29 contacting object-role pairs. Those
+contacting pairs already had negative raw Γ_env scores: median -7.220, range
+-12.381 to -4.445. Their final certified margins remained negative: median
+-7.551, range -18.787 to -4.496. In contrast, 581 non-contacting pair margins
+were positive and no contacting pair was positive. This separation means the
+measured batch does not by itself motivate broad Γ_env retraining. The dominant
+conservatism is posterior/pose deduction: median 28.492 logits on the
+boundary-minimizing pairs, while aperture deduction was about 0.005 and chart
+Taylor remainder stayed below 0.00055. Role cuts often raise rather than lower
+the score (median -0.407 signed contribution). The next repair is therefore
+posterior-bound tightening or calibration against the actual grasp-posterior
+distribution, not indiscriminate threshold loosening or retraining.
+
+A two-episode-per-case local combined pilot ran frozen collision margins,
+contact-boundary scenes, half-closed held payload, production refresh and
+acknowledgement order. It is only a pilot and does not yet cover every owner
+required variation. With the slower calibration excitation, both nominal
+episodes admitted and completed without protective stops or labelled contacts;
+peak actuator effort was below 0.0006 of the force range. Receiver repetition
+was large because this host is not a hard real-time system, but no repeat
+reordered an acknowledged target. The soft/underdamped plant with two ticks of
+actuator delay did not reach admission: even 0.02 rad sinusoidal calibration at
+0.35-0.6 Hz developed protective `power_w` stops. That result is direct evidence
+that open-loop identification excitation is not safe on that corner. It is not
+a certified rejection of all soft-delay operation, and it is not combined
+mismatch certification. A known-unsafe rejection case and an explicit changing
+target sequence remain missing from the pilot.
 
 The real-arm calibration sweep must include the matching servo-identification
 segment before certified operation. For each joint, command a small slow step
