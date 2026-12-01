@@ -1178,7 +1178,11 @@ in 3,000 eligible visits, the bound is 9.981e-4. The audit counts
 rejected initial charts separately and reports rates on states with
 an actual issued command. Calibration uses a small prefix of the saved
 label sets to freeze the role thresholds. It uses separate seeds from
-the closed-loop audit.
+the closed-loop audit. In each aperture the any-contact event includes
+all roles and SCA. The maximum of the aperture-level any-contact upper
+bounds is a common 95% bound on all of their risks. A failure to cover
+the largest true risk implies failure of that population's individual
+bound.
 
 The closed-loop evaluator samples a tick within one certified 16-tick
 refresh interval. It uses the same servoJ plant, chart preparation,
@@ -1198,7 +1202,11 @@ The random visit and stress distributions have separate denominators.
 The grip aperture remains inside the model interval covered by the
 hidden-layer aperture reserve. The scene inputs are posterior means
 and covariance, catalogue sizes and a rigid hand-to-payload transform
-where applicable. The audit's passive-sliding premise uses the
+where applicable. Each visit starts from rest at a sampled posture.
+Its commanded twist comes from the seeded task intent, or from the
+direction toward a contact surface in the boundary runs. Translation
+standard deviations span 2–6 mm and rotation deviations span 1–3°,
+with full synthesized pose covariance. The audit's passive-sliding premise uses the
 synthetic velocity support and table friction. Camera and grasp
 identification on the real cell remain separate work.
 

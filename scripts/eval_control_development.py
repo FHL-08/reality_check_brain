@@ -345,9 +345,10 @@ def run(calibration: str, output: str, seed: int, held_part: bool = False, attem
                                   for key in ("environment", "sca", "any_contact")})
         table["band_upper_95"] = {key: _upper(table["band"][f"{key}_contacts"], table["band"][key])
                                   for key in ("env", "sca", "joint_band")}
-        # A role collision is a subset of this union event. A correction across
-        # aperture populations is sufficient, irrespective of the role count.
-        simultaneous.append(_upper(table["counts"]["any_contact"], n, alpha=.05 / len(stats)))
+        # The maximum of the pointwise upper bounds covers the largest true
+        # population risk at 95%. Within each population every role collision
+        # is a subset of the observed union event.
+        simultaneous.append(table["upper_95"]["any_contact"])
     Path(output).write_text(json.dumps({"seed": seed, "held_part": held_part, "boundary": boundary, "populations": stats,
                                        "pack": calibration["pack"], "model_sha256": calibration["model_sha256"],
                                        "common_simultaneous_upper_95": max(simultaneous)
