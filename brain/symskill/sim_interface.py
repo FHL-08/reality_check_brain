@@ -97,6 +97,7 @@ class ServoAdapter:
         self.stop = None
         self.q_meas = np.zeros(6)
         self.g_meas = 1.0
+        self.step_diag: dict = {}
 
     # ---- to implement
     def _send(self, delta: np.ndarray, g: float) -> None: ...
@@ -122,17 +123,25 @@ class ServoAdapter:
         STOP_SPEED = _limits().STOP_SPEED
         s = 1.0
         m = float(np.abs(dq).max())
-        if m > self.CLAMP:
+        joint_clamped = m > self.CLAMP
+        if joint_clamped:
             s = self.CLAMP / m
         f0 = ur_ik.fk_tool0(self.q_meas)[:3, 3]
         f1 = ur_ik.fk_tool0(self.q_meas + dq * s)[:3, 3]
         v = float(np.linalg.norm(f1 - f0)) / self.PERIOD
         vmax = FLANGE_MARGIN * STOP_SPEED
-        if v > vmax:
+        flange_scaled = v > vmax
+        if flange_scaled:
             s *= vmax / v
         for frac in (1.0, 0.5, 0.25):
             if robot_limits_ok(self.q_meas + dq * s * frac):
-                return dq * s * frac
+                step = dq * s * frac
+                self.step_diag = {"input_max_rad": m, "output_max_rad": float(np.abs(step).max()),
+                                  "joint_clamped": joint_clamped, "flange_scaled": flange_scaled,
+                                  "safety_fraction": float(frac), "safety_veto": False}
+                return step
+        self.step_diag = {"input_max_rad": m, "output_max_rad": 0.0, "joint_clamped": joint_clamped,
+                          "flange_scaled": flange_scaled, "safety_fraction": 0.0, "safety_veto": True}
         return np.zeros(6)
 
     def advance(self, tick: SkillTick) -> bool:

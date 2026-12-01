@@ -33,14 +33,19 @@ class GroundedAction:
 
 
 def _compatible(obj_class: str, demo_classes: frozenset) -> bool:
+    if obj_class in demo_classes:
+        return True
     if obj_class in FIXED_CLASSES or any(c in FIXED_CLASSES for c in demo_classes):
-        return obj_class in demo_classes
-    fam = class_model(obj_class).family
-    return any(class_model(c).family == fam for c in demo_classes)
+        return False
+    try:
+        fam = class_model(obj_class).family
+        return any(class_model(c).family == fam for c in demo_classes)
+    except FileNotFoundError:
+        return False  # hand-owned schema types (seats) are exact-match only
 
 
 def _subst(atoms, b: dict) -> frozenset:
-    return frozenset((n, tuple(b[v] for v in args)) for n, args in atoms)
+    return frozenset((n, tuple(b.get(v, v) for v in args)) for n, args in atoms)
 
 
 def ground(operators, objects: dict) -> list[GroundedAction]:

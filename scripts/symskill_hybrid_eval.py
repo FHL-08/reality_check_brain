@@ -1,0 +1,63 @@
+"""Run the geometry-first hybrid SymSkill vertical slice on MuJoCo task specs.
+
+Unlike scripts/symskill_eval.py (pure co-invention evidence path), goals come from the task's
+explicit part/seat contract and symbols are the hand-owned schemas in brain/symskill/hybrid.py.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+os.environ["RC_SAFETY_STOP"] = "enforce"
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+
+def run_hybrid(spec: str, seed: int, safety: str = "enforce") -> dict:
+    from brain.symskill import cell  # noqa: PLC0415
+
+    cell.import_engine()
+    from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
+
+    from brain.symskill.hybrid import HybridSymbolicExecutor  # noqa: PLC0415
+    from brain.symskill.sim_interface import EngineAdapter  # noqa: PLC0415
+
+    t0 = time.time()
+    task = cell.load_task_spec(Path(spec))
+    out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
+           "safety_stop_mode": safety}
+    os.environ["RC_SAFETY_STOP"] = safety
+    try:
+        env = TabletopEnv(task)
+        env.render = False
+        env.reset(seed, {"profile": "public"})
+        goals = {g.part: g.seat for g in env.task.goals if g.seat.startswith("hex_")}
+        if len(goals) != len(env.task.goals):
+            raise ValueError("hybrid vertical slice currently supports explicit hex-pocket nut goals only")
+        sim = EngineAdapter(env)
+        ex = HybridSymbolicExecutor(sim, goals)
+        result = ex.run()
+        if result["success"] and not sim.done():
+            # let the engine's own geometric success verdict settle; never use it as a control input
+            ex.driver.hold_gripper(1.0, 1.0)
+        out.update(success=bool(sim.success), symbolic_success=bool(result["success"]),
+                   seconds=round(sim.time() - ex.driver.t0, 2), protective_stop=sim.stop,
+                   safety_peaks=sim.peaks, failure=result["failure"], actions=ex.actions,
+                   events=result["events"], final_atoms=sorted(map(str, result["atoms"])))
+        env.close()
+    except Exception as exc:
+        out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}")
+    out["wall_s"] = round(time.time() - t0, 1)
+    return out
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--seed", type=int, default=1000)
+    a = ap.parse_args()
+    print(json.dumps(run_hybrid(a.spec, a.seed), indent=1, default=str))

@@ -410,6 +410,70 @@ for `pick27`; do not mask this with executor recovery or an override envelope. A
 has not been rerun yet, so the older 101-scenario MuJoCo/Isaac table remains baseline evidence, not evidence
 for these fixes.
 
+
+### 5.7 Pivot to the hybrid production architecture (2026-12-01, round 3)
+
+The pure symbol/operator co-invention branch is now evidence and provenance, not the production
+direction. Its measured ceiling was structural rather than a single training bug: held-out MuJoCo
+success 35/381 (9.2%), train success 24/144, 276 converged pick approaches against 2077
+nonconverged approaches, advertised effects in only 122/276 converged picks, and 0/271 real-only
+operator effects. Round-2 measurements then showed the same failure in detail on
+`b3_two_nuts_to_pockets` seed 1000: the wrong nut-size relation was selected (`R15` instead of
+`R18` for `nut_m36`), nut-m30 pick fields approached the M36 nut, the TCP descended beside the
+fixture, contacted the fixture at 2.15 s, and then made almost no measured progress while nonzero
+joint steps were still commanded. No safety-plane veto or zero-motion servo decision caused that
+stall. A counterfactual that removed the support-count prior selected the correct M36 pick and the
+pick converged, but the learned place field then drove the held nut into the fixture and reached a
+292 N protective-stop peak. Thus even perfect size classification would not make mean-attractor
+fields contact-safe.
+
+Production direction: geometry first, learning second. `brain/symskill/hybrid.py` now owns explicit
+object-centric schemas (`pick_flat_nut`, `topple_edge_nut`, `seat_nut_pocket`, plus the vertical
+`pick_flat_bolt_head` approach), mesh/part dimensions, fixture seat geometry, gripper gap
+calibration, uncertainty margins, jaw/wrist footprint clearance, and high-before-low approach
+corridors. The shared FF/A* planner still sequences grounded operators, but the atoms and operator
+schemas are hand-owned and auditable; no invented object or seat names are used. Continuous motion
+is a rate-limited contractive pose-error servo inside those explicit valid regions. The legacy
+submission LPV-DS weight files named by the old runtime (`out/submission_weights/
+symskill_rc_lpvds.safetensors` and `symskill_rc_operators.json`) are absent in this worktree, so no
+weight prior is loaded; the physically validated part dimensions, fixture seats, 2F-140 gap model,
+and pinch geometry were ported as constants instead. Low-dimensional adaptation from outcomes is
+still future work, not claimed here.
+
+Measured vertical slice, MuJoCo protective stops enforced:
+
+* `b3_two_nuts_to_pockets` seed 1000: **pass**, engine success true, symbolic success true,
+  44.05 s, no protective stop. Planned hand-owned sequence: `pick_flat_nut(big_nut)`,
+  `seat_nut_pocket(big_nut,hex_m36)`, `topple_edge_nut(small_nut)`, `pick_flat_nut(small_nut)`,
+  `seat_nut_pocket(small_nut,hex_m24)`; every action reported done. Safety peaks: TCP force
+  1.58 N, momentum 1.87 kg m/s, power 14.32 W. Both final `InSeat` atoms were perceived
+  geometrically, not merely assumed from action completion.
+* `jm_07_short_bolt_stand_tray` seed 1001 pick10-style regression case: the geometry-first bolt
+  approach converged in 10.70 s, no protective stop, minimum pinch height 21.5 mm above the table,
+  and low-altitude lateral travel below the regression bound. Re-injecting the high-corridor defect
+  (removing the 15 cm pre-alignment waypoint) makes the focused test fail: low-altitude xy travel
+  rises to 52.9 mm versus the 12 mm bound. The test passes again after restoration.
+* Focused held-out vertical evaluation, one seed each, hex-pocket nut tasks only
+  (`out/symskill_stats/hybrid_heldout_vertical.jsonl`): **5/6 engine success**, 5/6 symbolic
+  success, 0/6 protective stops. Passed `b3_two_nuts_to_pockets` (44.05 s),
+  `gp_04_mid_nut_pocket_2decoys` (27.30 s), `nc_f1_nut_m24_on_edge_pocket` (27.95 s),
+  `hv_05_nut_m36_pocket` (28.65 s), and `on_02_far_nut_to_pocket` (27.55 s). Negative evidence:
+  `w_07_n36_on_edge_pocket` failed at `topple_edge_nut` after 11.0 s; the nut did not move, so the
+  planner correctly had no follow-on plan. This is a real limitation of the current topple contact
+  model, not a hidden success.
+* Architectural regression tests: explicit fixture clearance rejection, uncertainty-margin
+  feasibility rejection, hand-schema validation, explicit part/seat fit, no mean-only contact-critical
+  grasp attractor, planner sequencing, the b3 smoke test, and the jm07 low-altitude corridor test.
+  Focused result: 11/11 tests pass in `test_hybrid.py`, `test_hybrid_mujoco.py`, and
+  `test_planner.py`.
+
+Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus the bolt pick
+approach only; tray insertion/standing, washers, bolt insertion, regrasping, blocker clearing, real
+perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The
+topple primitive needs contact feedback or a better mesh-contact model before claiming the on-edge
+class generally. The 5/6 result is therefore evidence for the architecture on the implemented
+vertical slice, not a full replacement result across the 381-scenario suite.
+
 ## 6. Reproduce
 
 ```sh
@@ -440,6 +504,8 @@ uv run --with modal python -m modal volume get rcb-assets robot/ur_description a
 uv run --with modal python -m modal volume get rcb-assets robot/ros2_robotiq_gripper assets/robot/
 uv run --with modal python scripts/modal_symskill_isaac.py --python ~/isaacsim62/venv/bin/python --out out/symskill_stats/isaac_eval_local.jsonl
 uv run --with modal python scripts/modal_symskill_isaac.py --python ~/isaacsim62/venv/bin/python --diag gp_10_nut_m24_tray_m36_pocket,nc_b5_smallest_bolt_tray
+# hybrid vertical slice
+PYTHONPATH=. uv run python scripts/symskill_hybrid_eval.py --spec out/symskill_evals/evals/tasks/packs/tier_b/b3_two_nuts_to_pockets.json --seed 1000
 # pairing and tables
 python3 scripts/symskill_eval_summary.py out/symskill_stats/mujoco_paired.jsonl --isaac out/symskill_stats/isaac_eval_local.jsonl --markdown
 # tests

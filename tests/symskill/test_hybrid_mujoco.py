@@ -1,0 +1,46 @@
+"""Focused MuJoCo regression proof for the hybrid vertical slice."""
+import os
+
+import pytest
+
+os.environ["RC_SAFETY_STOP"] = "enforce"
+
+
+@pytest.mark.slow
+def test_b3_two_nuts_to_pockets_seed_1000_hybrid_passes_without_stop():
+    import sys
+    sys.path.insert(0, "scripts")
+    from symskill_hybrid_eval import run_hybrid
+
+    r = run_hybrid("out/symskill_evals/evals/tasks/packs/tier_b/b3_two_nuts_to_pockets.json", 1000)
+    assert r["success"] is True
+    assert r["symbolic_success"] is True
+    assert r["protective_stop"] is None
+    assert [a["result"] for a in r["actions"]] == ["done"] * 5
+
+
+@pytest.mark.slow
+def test_jm07_pick10_style_bolt_approach_never_descends_into_table():
+    import sys
+    sys.path.insert(0, "scripts")
+    from brain.symskill import cell
+
+    cell.import_engine()
+    from rc_engine.tasks.tabletop import TabletopEnv
+
+    from brain.symskill.hybrid import HybridExecutor
+    from brain.symskill.sim_interface import EngineAdapter
+
+    spec = "out/symskill_evals/evals/tasks/packs/tier_d2/jm_07_short_bolt_stand_tray.json"
+    env = TabletopEnv(cell.load_task_spec(spec))
+    env.render = False
+    env.reset(1001, {"profile": "public"})
+    sim = EngineAdapter(env)
+    try:
+        r = HybridExecutor(sim).pick_flat_bolt_head("short_bolt")
+        assert r["ok"] is True
+        assert r["min_pinch_z"] > 0.018  # pinch point stays above the tabletop through the approach
+        assert r["low_xy_travel"] < 0.012  # high corridor first: no long lateral drag near the table
+        assert sim.stop is None
+    finally:
+        env.close()
