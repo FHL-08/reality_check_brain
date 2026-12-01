@@ -204,6 +204,12 @@ def test_held_pose_hypothesis_changes_gravity_and_inertial_bounds():
     assert np.all(wider.gravity > one.gravity)
     assert np.all(wider.mass_matrix > one.mass_matrix)
     assert np.all(wider.connection > one.connection)
+    held.pose_covariance.fill(0)
+    objects[1].type_id = "bolt_m16x50"
+    identified = rigid_payload_bounds(SimpleNamespace(objects=objects, held_parts=[held]), kin.tcp_offset, 9.81)
+    assert np.all(identified.gravity < one.gravity)
+    assert np.all(identified.mass_matrix < one.mass_matrix)
+    assert np.all(identified.connection < one.connection)
 
 
 def test_training_support_margin_includes_closed_faces_and_rejects_outliers():

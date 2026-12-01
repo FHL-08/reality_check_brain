@@ -290,10 +290,12 @@ def calibrate(run: str, output: str, held_part: bool = False, shards: int = 12):
         counts[population] += count
         calibration_seeds.add(item["seed"])
     if held_part:
-        # Held parts assign a separate score to each pair role. A shared
-        # all-pairs cut can mask the calibration of a role with contacts.
-        # Keep the shared prior cut only for roles with no observed contact.
-        role = np.where(np.isfinite(contact_role), contact_role, role)
+        # A role without an observed contact uses the pooled contact cut.
+        # The frozen holdout still measures that role individually.
+        pooled_contact_cut = contact_role.max()
+        if not np.isfinite(pooled_contact_cut):
+            raise ValueError("held calibration requires at least one contact")
+        role = np.where(np.isfinite(contact_role), contact_role, pooled_contact_cut)
     hashes = _weight_hashes()
     Path(output).write_text(json.dumps({"cuts": {"role": role.tolist(), "sca": sca}, "pack": pack,
                                        "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part,
