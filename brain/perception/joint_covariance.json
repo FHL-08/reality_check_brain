@@ -1,0 +1,14 @@
+{
+  "source": "Shape seeds 8:13; split-conformal seeds 14:37; one maximum per seed over correctly identified objects. World dt/dr.",
+  "variance": [
+    1.3217149353394519e-05,
+    1.3217149353394519e-05,
+    1.3217149353394519e-05,
+    0.40012275876667425,
+    0.40012275876667425,
+    0.40012275876667425
+  ],
+  "seed_count": 24,
+  "rank": 24,
+  "matches": 173
+}

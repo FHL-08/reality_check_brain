@@ -207,7 +207,7 @@ def main():
     R0 = L.canonical_frames(records)
     rels = L.invent_relations(records, R0, plane_z)
     # grasp modes: canonical frame per family, then mixture
-    grecs = [(x["source"], g[0], g[1]) for x in xs for g in x["grasps"]]
+    grecs = [(x["source"], g[0], g[1], g[2]) for x in xs for g in x["grasps"]]
     R0g = {}
     for fam in sorted({class_model(g[1]).family for g in grecs}):
         Rs = [g[2][:3, :3] for g in grecs if class_model(g[1]).family == fam]

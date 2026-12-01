@@ -16,15 +16,15 @@ Audit of the twin for this use (read from sim/env/official_cell_env.py):
   gravity term, so its arm hangs below its joint targets under load. `setup_scenario` gives the
   robot's links the same compensation (PhysX: no gravity on the articulation's links), so the two
   simulators differ in contact and friction physics, not in what the robot's servo does.
-- Perception stand-in: object poses read from the PhysX rigid prims (`get_world_pose`) with zero
-  covariance, through the same contract objects as the MuJoCo stand-in (scene.Scene).
+- Perception stand-in: object poses read from the PhysX rigid prims (`get_world_pose`) and carry
+  the same measured Track-A covariance as the MuJoCo stand-in (scene.perception_covariance).
 """
 from __future__ import annotations
 
 import numpy as np
 
 from brain.symskill.invention import class_model
-from brain.symskill.scene import FIXTURE, Scene, SceneObject, TablePlane, _T
+from brain.symskill.scene import FIXTURE, Scene, SceneObject, TablePlane, _T, perception_covariance
 from brain.symskill.sim_interface import ServoAdapter
 from brain.types import PoseSE3
 
@@ -92,11 +92,11 @@ class IsaacAdapter(ServoAdapter):
             mid = self.e.parts[bid].part_id
             cm = class_model(mid)
             T = _T(_quat_wxyz_to_R(np.asarray(q, dtype=np.float64)), np.asarray(p, dtype=np.float64) - [0, 0, self.base_z])
-            objs.append(SceneObject(name, mid, PoseSE3.from_matrix(T), np.zeros((6, 6)), {mid: 1.0},
+            objs.append(SceneObject(name, mid, PoseSE3.from_matrix(T), perception_covariance(), {mid: 1.0},
                                     {"family": cm.family}))
         p, q = self.e.fixture_rp.get_world_pose()
         Tf = _T(_quat_wxyz_to_R(np.asarray(q, dtype=np.float64)), np.asarray(p, dtype=np.float64) - [0, 0, self.base_z])
-        objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), np.zeros((6, 6)), {FIXTURE: 1.0},
+        objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), perception_covariance(), {FIXTURE: 1.0},
                                 {"family": "C1"}))
         return Scene(tuple(objs), TablePlane(np.array([0.0, 0.0, 1.0]), -self.plane_z, np.zeros((4, 4))),
                      {"step": int(self.e.step_count)})

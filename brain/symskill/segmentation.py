@@ -85,16 +85,19 @@ class GripperModel:
     def fit(episodes, fps: float | None = None) -> "GripperModel":
         opens = [np.asarray(e.gripper_open, dtype=np.float64) for e in episodes]
         cmds = [np.asarray(e.gripper_cmd, dtype=np.float64) for e in episodes]
-        fps = float(fps or episodes[0].fps)
+        ep_fps = np.array([float(e.fps) for e in episodes], dtype=np.float64)
+        fps = float(fps or np.median(ep_fps))  # model rate; settle time is estimated in seconds below
 
         # noise floor per recording (each episode is its own sensor stream): robust scale of the
         # first difference, lower-half MAD (see module docstring)
         floors = [_noise_floor(np.abs(np.diff(o))) for o in opens]
         noise_floor = float(np.median(floors))
 
-        # settle time: command edge -> opening stationary, median over all edges
-        settle = []
-        for o, c, nf in zip(opens, cmds, floors):
+        # settle time: command edge -> opening stationary, median over all edges. Frames are
+        # converted to seconds within each episode before pooling; pooling frame counts would make
+        # the answer depend on the first episode's FPS whenever rates differ.
+        settle_s = []
+        for o, c, nf, rate in zip(opens, cmds, floors, ep_fps):
             dc = np.abs(np.diff(c))
             if len(dc) == 0:
                 continue
@@ -109,11 +112,11 @@ class GripperModel:
                     if do[u] <= nf:
                         s += 1
                         if s >= 2:  # two consecutive stationary frames: settled
-                            settle.append(u - t - 1)
+                            settle_s.append((u - t - 1) / float(rate))
                             break
                     else:
                         s = 0
-        settle_frames = int(round(float(np.median(settle)))) if settle else 1
+        settle_frames = int(round(float(np.median(settle_s)) * fps)) if settle_s else 1
 
         # stationary-frame residuals
         res = []

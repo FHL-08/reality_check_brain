@@ -7,13 +7,18 @@ class_distribution, symmetry_modes}, TablePlane{normal, offset, covariance}) and
 Track A's ViabilityScene are interchangeable: code here only reads those attributes.
 
 SIM STAND-IN (stated plainly): `sim_scene` fills the contract from the simulator's true object
-poses (part bodies, fixture mocap) with pose_covariance = 0 and a one-hot class distribution.
-It is the only place the runtime touches simulator state, and it is a stand-in for Track A's
-multi-camera perception, which is not deployment-accurate yet.
+poses (part bodies, fixture mocap) and a one-hot class distribution. The covariance is not zero:
+`perception_covariance()` publishes Track A's fitted joint perception covariance
+(`brain/perception/joint_covariance.json`: 173 matched simulator objects, seed-split conformal
+fit). This exercises planning and execution under the uncertainty Track F's world-model filter
+will publish through the same contract; it does not perturb the mean or claim real perception.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 
@@ -24,6 +29,14 @@ from brain.symskill.segmentation import support_poses
 from brain.types import PoseSE3
 
 FIXTURE = "fixture"
+
+
+@lru_cache(maxsize=1)
+def perception_covariance() -> np.ndarray:
+    """Track A's measured/calibrated 6x6 pose-error covariance [dp, dtheta] (data, not tuning)."""
+    p = Path(__file__).resolve().parents[1] / "perception" / "joint_covariance.json"
+    v = json.loads(p.read_text())["variance"]
+    return np.diag(np.asarray(v, dtype=np.float64))
 
 
 @dataclass(frozen=True)
@@ -51,7 +64,7 @@ class Scene:
 
 
 def sim_scene(env) -> Scene:
-    """Sim stand-in for perception (see module docstring): true poses, zero covariance."""
+    """Sim stand-in for perception (see module docstring): true mean poses, measured covariance."""
     from rc_engine.cell import BASE_Z  # noqa: PLC0415
 
     objs = []
@@ -61,11 +74,11 @@ def sim_scene(env) -> Scene:
         mid = env._parts[name].part.part_id
         cm = class_model(mid)
         objs.append(SceneObject(name, mid, PoseSE3.from_matrix(_T(R, np.asarray(pos) - [0, 0, BASE_Z])),
-                                np.zeros((6, 6)), {mid: 1.0},
+                                perception_covariance(), {mid: 1.0},
                                 {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order, "flip": cm.flip}))
     fid = env.model.body("fixture").id
     Tf = _T(np.array(env.data.xmat[fid]).reshape(3, 3), np.array(env.data.xpos[fid]) - [0, 0, BASE_Z])
-    objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), np.zeros((6, 6)), {FIXTURE: 1.0},
+    objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), perception_covariance(), {FIXTURE: 1.0},
                             {"family": "C1"}))
     from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
 

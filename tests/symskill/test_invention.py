@@ -42,3 +42,26 @@ def test_mixture_separates_seats():
     b = rng.normal([0.08, 0.0, 0.1], 0.001, size=(40, 3))
     lab = mixture_clusters(np.vstack([a, b]))
     assert len(set(lab[:40])) == 1 and len(set(lab[40:])) == 1 and lab[0] != lab[40]
+
+
+def test_plane_feature_invariant_under_dihedral_flip():
+    """Injected-defect target: the reflected azimuth of a C6+flip part must not invent a new table relation."""
+    cm = _cm(6, True)
+    R = rot_axis([0.2, -0.4, 0.8], 0.9)
+    T_obj = _T(R, [0.0, 0.0, 0.02])
+    flip = rot_axis([1.0, 0.0, 0.0], math.pi)
+    f0 = rel_feature(cm, None, T_obj, None, plane_z=0.0)
+    f1 = rel_feature(cm, None, T_obj @ _T(flip, [0.0, 0.0, 0.0]), None, plane_z=0.0)
+    np.testing.assert_allclose(f0, f1, atol=1e-10)
+
+
+def test_mixture_uses_measurement_covariance():
+    """Two noiseless clusters remain separate; the same points with overwhelming measurement
+    uncertainty cannot be published as two tight latent predicates."""
+    x = np.r_[np.full((12, 1), -0.02), np.full((12, 1), 0.02)]
+    tight = np.zeros((24, 1, 1))
+    lab = mixture_clusters(x, tight)
+    assert len(set(lab) - {-1}) == 2
+    huge = np.repeat(np.array([[[0.1 ** 2]]]), 24, axis=0)
+    lab2 = mixture_clusters(x, huge)
+    assert len(set(lab2) - {-1}) == 1

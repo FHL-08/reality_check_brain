@@ -169,16 +169,18 @@ def featurize(r: RelRecord, R0: dict, plane_z: float) -> tuple[np.ndarray, np.nd
 
 
 def _clusters_to_predicates(groups_X: dict, make) -> list:
-    """Density clusters per group -> Gaussian summaries. The covariance floor is the median
-    positive within-cluster variance pooled over every cluster of every group: the typical
-    spread of a demonstrated relation (exactly repeated rests would otherwise give zero-width
-    predicates)."""
+    """Density clusters per group -> Gaussian summaries. `groups_X[key] = (features,
+    measurement covariances)`; measurement noise enters the mixture and is deconvolved from the
+    latent predicate covariance. The covariance floor is the median positive within-cluster
+    variance pooled over every cluster of every group: the typical spread of a demonstrated
+    relation (exactly repeated rests would otherwise give zero-width predicates)."""
     found = []
-    for key, X in sorted(groups_X.items()):
+    for key, (X, MC) in sorted(groups_X.items()):
         dims = active_dims(X)
         if len(X) < len(dims) + 2:
             continue  # too few observations for a covariance: no predicate
-        lab = mixture_clusters(X[:, dims])
+        mdim = np.asarray(MC)[:, np.ix_(dims, dims)] if MC is not None else None
+        lab = mixture_clusters(X[:, dims], mdim)
         for k in sorted(set(lab) - {-1}):
             found.append((key, dims, np.flatnonzero(lab == k)))
     var = [np.var(groups_X[key][np.ix_(idx, dims)], axis=0) for key, dims, idx in found]
@@ -187,9 +189,14 @@ def _clusters_to_predicates(groups_X: dict, make) -> list:
     floor = float(np.median(pos)) if len(pos) else NUMERICAL_ZERO_VAR
     out = []
     for key, dims, idx in found:
-        X = groups_X[key]
+        X, MC = groups_X[key]
         cov = np.zeros((X.shape[1], X.shape[1]))
-        cov[np.ix_(dims, dims)] = np.atleast_2d(np.cov(X[np.ix_(idx, dims)].T, bias=True)) + floor * np.eye(len(dims))
+        obs = np.atleast_2d(np.cov(X[np.ix_(idx, dims)].T, bias=True))
+        noise = np.mean([MC[i][np.ix_(dims, dims)] for i in idx], axis=0) if MC is not None else 0.0
+        latent = obs - noise  # physical spread, with measurement covariance deconvolved
+        val, vec = np.linalg.eigh(0.5 * (latent + latent.T))
+        latent = vec @ np.diag(np.maximum(val, 0.0)) @ vec.T
+        cov[np.ix_(dims, dims)] = latent + floor * np.eye(len(dims))
         out.append(make(key, idx, X[idx].mean(axis=0), cov, dims))
     return out
 
@@ -198,7 +205,8 @@ def invent_relations(records, R0, plane_z) -> list[RelPredicate]:
     groups: dict[tuple, list] = {}
     for r in records:
         groups.setdefault((r.family, r.ref_class), []).append(r)
-    feats = {k: np.array([featurize(r, R0, plane_z)[0] for r in g]) for k, g in groups.items()}
+    feats = {k: (np.array([featurize(r, R0, plane_z)[0] for r in g]),
+                 np.array([featurize(r, R0, plane_z)[1] for r in g])) for k, g in groups.items()}
 
     def make(key, idx, mean, cov, dims):
         g = groups[key]
@@ -249,7 +257,8 @@ def invent_grasps(grecs: list, R0g: dict) -> list[GraspPredicate]:
     groups: dict[str, list] = {}
     for g in grecs:
         groups.setdefault(class_model(g[1]).family, []).append(g)
-    feats = {f: np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp])
+    feats = {f: (np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp]),
+                 np.array([feature_jacobian_cov(g[3], 6) if len(g) > 3 else np.zeros((6, 6)) for g in grp]))
              for f, grp in groups.items()}
 
     def make(fam, idx, mean, cov, dims):

@@ -35,3 +35,14 @@ def test_start_fails_seated_goal_succeeds():
     r = geometric_success(SPEC, 1000, [start, *seated])
     assert r["success"], r
     assert not geometric_success(SPEC, 1000, [start, seated[0], {**seated[1], "holding": True}])["success"]
+
+
+def test_sim_scene_carries_measured_perception_covariance():
+    """Regression: the runtime perception stand-in must not claim zero-covariance ground truth."""
+    import numpy as np
+
+    from brain.symskill.scene import perception_covariance
+
+    c = perception_covariance()
+    assert c.shape == (6, 6)
+    assert np.all(np.linalg.eigvalsh(c) > 0)

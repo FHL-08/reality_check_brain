@@ -150,3 +150,17 @@ def test_support_table_when_alone():
     }
     ep = Episode(**{**ep.__dict__, "objects": objects})
     assert support(ep, "bolt", 0) == "table"
+
+
+def test_settle_time_pooling_is_fps_independent():
+    """The same 0.2 s physical settle at 20 Hz and 100 Hz must pool as time, not frame counts."""
+    class E:
+        def __init__(self, fps, frames):
+            self.fps = fps
+            t = np.arange(frames) / fps
+            self.gripper_cmd = (t >= 0.1).astype(float)
+            # first-order opening, stationary after about 0.3 s; enough frames for the estimator
+            self.gripper_open = 1.0 - np.exp(-np.maximum(t - 0.1, 0.0) / 0.06) * (t >= 0.1)
+    m20 = GripperModel.fit([E(20.0, 100)], fps=20.0)
+    mmix = GripperModel.fit([E(20.0, 100), E(100.0, 500)], fps=20.0)
+    assert abs(mmix.settle_frames - m20.settle_frames) <= 2

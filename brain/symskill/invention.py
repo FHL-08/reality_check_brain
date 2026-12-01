@@ -157,6 +157,11 @@ class ClassModel:
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(a, e1)
         phi = math.atan2(perp @ e2, perp @ e1) * self.order
+        if self.flip:
+            # A perpendicular half-turn reflects the azimuth (phi -> 2 alpha - phi). cos(n phi)
+            # is invariant for every dihedral flip axis alpha = k pi/n; sin(n phi) changes sign,
+            # so carrying it would distinguish two images of the same physical pose.
+            return np.array([par, r * math.cos(phi)])
         return np.array([par, r * math.cos(phi), r * math.sin(phi)])
 
 
@@ -283,24 +288,88 @@ class GraspPredicate:
         return float(chi2.ppf(CHI2_GATE, len(self.dims)))
 
 
-def mixture_clusters(X: np.ndarray, seed: int = 0) -> np.ndarray:
-    """Predicate clusters: labels of a full-covariance Gaussian mixture whose size is chosen by
-    BIC (1..BIC_MAX_K, stopping after three consecutive BIC rises); components with fewer than
-    MIN_SUPPORT members are not predicates (label -1)."""
+def _gaussian_logpdf_noise(X, mu, cov, S):
+    """log N(x_i; mu, cov + S_i): the likelihood of noisy observations of one latent component."""
+    d = X.shape[1]
+    out = np.empty(len(X))
+    for i, x in enumerate(X):
+        C = cov + (S[i] if S is not None else 0.0)
+        sign, ld = np.linalg.slogdet(C)
+        if sign <= 0:
+            return np.full(len(X), -np.inf)
+        z = x - mu
+        out[i] = -0.5 * (z @ np.linalg.solve(C, z) + ld + d * math.log(2 * math.pi))
+    return out
+
+
+def _het_gmm(X, S, k: int, seed: int = 0):
+    """EM for a mixture observed through heteroscedastic measurement noise.
+
+    Model: x_i | z_i=k ~ N(mu_k, C_k + S_i). The latent component covariance C_k is the
+    covariance of the physical relation; the measured spread C_k + S_i is what the data show.
+    This is the same convolution used at classification time, so uncertain (real) tracks widen
+    their component instead of becoming spuriously precise evidence."""
     from sklearn.mixture import GaussianMixture  # noqa: PLC0415
 
+    X = np.asarray(X, dtype=np.float64)
+    n, d = X.shape
+    S = np.zeros((n, d, d)) if S is None else np.asarray(S, dtype=np.float64)
+    init = GaussianMixture(k, covariance_type="full", reg_covar=1e-9, n_init=2, random_state=seed).fit(X)
+    mu, C, w = init.means_.copy(), init.covariances_.copy(), init.weights_.copy()
+    ll_old, resp = -np.inf, None
+    floor = 1e-10 * np.eye(d)
+    for _it in range(100):
+        lp = np.empty((n, k))
+        for j in range(k):
+            lp[:, j] = math.log(max(w[j], 1e-300)) + _gaussian_logpdf_noise(X, mu[j], C[j] + floor, S)
+        lp -= lp.max(axis=1, keepdims=True)
+        resp = np.exp(lp)
+        resp /= resp.sum(axis=1, keepdims=True)
+        nk = resp.sum(axis=0) + 1e-12
+        w = nk / n
+        ll = float(np.log(resp + 1e-300).sum())  # responsibility-weighted bound; BIC uses observed ll below
+        for j in range(k):
+            mu[j] = resp[:, j] @ X / nk[j]
+            Y = X - mu[j]
+            obs = (resp[:, j, None, None] * np.einsum("ni,nj->nij", Y, Y)).sum(axis=0) / nk[j]
+            noise = (resp[:, j, None, None] * S).sum(axis=0) / nk[j]
+            Cj = obs - noise  # deconvolve measurement noise: latent physical spread
+            val, vec = np.linalg.eigh(0.5 * (Cj + Cj.T))
+            C[j] = vec @ np.diag(np.maximum(val, 1e-10)) @ vec.T
+        # observed-data log-likelihood (not the EM bound) for convergence and BIC
+        obs_ll = np.empty((n, k))
+        for j in range(k):
+            obs_ll[:, j] = math.log(max(w[j], 1e-300)) + _gaussian_logpdf_noise(X, mu[j], C[j] + floor, S)
+        ll = float(np.logaddexp.reduce(obs_ll, axis=1).sum()) if hasattr(np, "logaddexp") else ll_old
+        m = obs_ll.max(axis=1, keepdims=True)
+        ll = float((m[:, 0] + np.log(np.exp(obs_ll - m).sum(axis=1))).sum())
+        if ll - ll_old < 1e-7 * max(1.0, abs(ll)):
+            break
+        ll_old = ll
+    df = (k - 1) + k * d + k * d * (d + 1) / 2
+    bic = -2 * ll_old + df * math.log(n)
+    lab = resp.argmax(axis=1)
+    return lab, bic, (w, mu, C)
+
+
+def mixture_clusters(X: np.ndarray, meas_covs: np.ndarray | None = None, seed: int = 0) -> np.ndarray:
+    """Predicate clusters: labels of a full-covariance Gaussian mixture whose size is chosen by
+    BIC (1..BIC_MAX_K, stopping after three consecutive BIC rises). `meas_covs[i]` is the
+    covariance of observation i; it enters both assignment and component covariance (never
+    silently discarded), so noisy tracks cannot masquerade as tight physical evidence.
+    Components with fewer than MIN_SUPPORT members are not predicates (label -1)."""
+    X = np.asarray(X, dtype=np.float64)
     best, best_bic, rises, prev = None, np.inf, 0, np.inf
     for k in range(1, min(BIC_MAX_K, len(X)) + 1):
-        g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(X)
-        b = g.bic(X)
+        lab, b, _model = _het_gmm(X, meas_covs, k, seed)
         if b < best_bic:
-            best, best_bic = g, b
+            best, best_bic = lab, b
         rises = rises + 1 if b > prev else 0
         prev = b
         if rises >= 3:
             break
-    lab = best.predict(X)
-    for k in range(best.n_components):
+    lab = np.array(best, copy=True)
+    for k in sorted(set(lab)):
         if np.sum(lab == k) < MIN_SUPPORT:
             lab[lab == k] = -1
     return lab
