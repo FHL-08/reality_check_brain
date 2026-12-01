@@ -660,7 +660,7 @@ nominal continuation and absolute error bounds are the previous
 solution's suffix. This preserves the hold witness within the
 current chart.
 
-The replay evaluates an eight-tick refresh interval. Each chart
+The replays evaluate eight- and sixteen-tick refresh intervals. Each chart
 admits one tick of reference displacement at the largest uniform
 joint rate contained in the Cartesian speed rows. Its external torque box is the same
 explicit catalogue gravity premise used for the earlier plant
@@ -697,28 +697,30 @@ independent hold replay runs outside the paced timing test.
 ### ServoJ replay and timing evidence
 
 The a4979fc public-profile replay used seeds 631 and 937, an open
-gripper, 120 control ticks per episode and an independent hold replay
-every tenth tick. J3 includes both requested directions. The live
+gripper, 120 control ticks per episode, a 16-tick refresh interval
+and an independent hold replay every tenth tick. J3 includes both
+requested directions. The live
 replay used the existing open-tool margins while the servoJ candidate
 weights trained independently.
 
 | Rollout | Live ticks | Independent holds | Live flange peak, m/s | Hold flange peak, m/s |
 |---|---:|---:|---:|---:|
-| Reach | 960 | 96 | 0.02508 | 0.02470 |
-| Fixture | 240 | 24 | 0.02497 | 0.02472 |
-| J3 | 480 | 48 | 0.02419 | 0.02359 |
-| Stretched coherent | 240 | 24 | 0.04093 | 0.03994 |
-| Moving part | 240 | 24 | 0.02480 | 0.02444 |
+| Reach | 960 | 96 | 0.01274 | 0.01251 |
+| Fixture | 240 | 24 | 0.01279 | 0.01256 |
+| J3 | 480 | 48 | 0.01241 | 0.01208 |
+| Stretched coherent | 240 | 24 | 0.02092 | 0.02004 |
+| Moving part | 240 | 24 | 0.01267 | 0.01246 |
 
 All 18 episodes completed. The replay had zero admission errors,
 protective stops, torque saturation samples, constraint residual
 violations, hold tube misses or global false-viable labels. One
-chart missed its refresh window and 251 chart handoffs completed.
-The reachable-goal median terminal position errors were 123.2 mm
-and 96.6 mm across the two seeds at 240 ms of virtual time.
+chart took 34.88 ms and missed its 32 ms refresh window. The replay
+completed 124 chart handoffs. The reachable-goal median terminal
+position errors were 124.9 mm and 98.2 mm across the two seeds
+at 240 ms of virtual time.
 The one-tick reference support limits the rate of progress toward
 a distant goal. The replay did not exercise the flange near 0.6 m/s.
-[Modal replay](https://modal.com/apps/fhl-08/main/ap-1Pk3lAH6nZ0Y544LI2SYR0)
+[Modal replay](https://modal.com/apps/fhl-08/main/ap-FIG3r1ZeBTBFX0mzrnLpCu)
 
 The local paced runs used one reach per seed and the same other
 groups. They shared the dual-quaternion chain between encoder pose
@@ -754,10 +756,14 @@ and the training support filter.
 For each aperture, zero global events in 384 independent trials
 give a one-sided 95% per-trial upper bound of 0.00777. The isolated
 half-closure error was 0.377 logit above threshold with 4.73 mm
-penetration. The full-size independent calibration and holdout use
-separate seeds from the pilot. Both pilot candidates scored zero
-global false viable on the 216 saved closed-loop brake snapshots
-at their global pilot thresholds. Neither had a snapshot in the
+penetration. The recorded plane offset standard deviation was
+4.67 mm. Applying its Gaussian posterior support to this score
+left 0.348 logit of positive margin, so uncertainty inflation alone
+did not resolve this missed contact. The full-size independent
+calibration and holdout use separate seeds from the pilot. Both
+pilot candidates scored zero global false viable on the 216
+closed-loop brake snapshots saved during the preceding eight-tick
+refresh replay at their global pilot thresholds. Neither had a snapshot in the
 near-threshold band, so the closed-loop near-threshold rate is
 unmeasured. The snapshots are serially correlated.
 [Candidate fit](https://modal.com/apps/fhl-08/main/ap-Hd84dUO85xJsNErLMwrABe)
@@ -778,9 +784,15 @@ export PYTHONPATH=. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=egl
 uv run --locked --extra policy --extra dev python -m pytest -q tests/control
 uv run --locked --extra policy --extra dev python scripts/eval_control_faults.py
 uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_modal \
-  --servoj --refresh-ticks 8 --steps 120 --audit-stride 10 \
-  --output /tmp/servoj-replay.json --record-run servoj-2ms-closed-loop-handoff-v1
+  --servoj --refresh-ticks 16 --steps 120 --audit-stride 10 \
+  --output /tmp/servoj-replay.json --record-run servoj-2ms-closed-loop-pruned-v1
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
   --servoj --plant-program --refresh-ticks 16 --pace-control --reaches 1 \
   --groups reach,fixture,J3,stretched-coherent,moving-part --seeds 631,937 --profiles public --steps 120
 ```
+
+The resumed full-scale calibration and holdout each target
+300,000 dynamic samples per aperture. Their base seeds are 948311
+and 925177. The app jobs reuse complete, compatible shards.
+[Calibration labels](https://modal.com/apps/fhl-08/main/ap-GXMIKjCWk5sSABUawmA3Cn)
+[Holdout labels](https://modal.com/apps/fhl-08/main/ap-c6bTJtbbE92uT1QZQq1iVQ)
