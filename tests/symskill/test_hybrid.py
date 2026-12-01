@@ -16,6 +16,7 @@ from brain.symskill.hybrid import (
     tool_clearance,
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
+    convex_polygons_overlap,
     gap_for_g2f_cmd,
     rz,
     seat_tool_yaw_for_measured_nut,
@@ -227,9 +228,11 @@ def test_swept_held_part_uses_world_up_grasp_yaw_offset():
     yaw = desired - offset
     R = R_down_with_yaw(yaw)
     p = np.array([0.07735, -0.0050, 0.133])
+    Rpart = rz(desired + offset)
+    part_rel = (R.T @ Rpart, np.array([0.0, 0.0, 0.005]))
     clearance, witness = swept_fixture_clearance(
         p, R, p, R, np.array([0.0, 0.0]), 0.0, 0.048,
-        part_class="nut_m36", part_yaw_offset=offset)
+        part_class="nut_m36", part_rel=part_rel)
     assert clearance > 0.0, (clearance, witness)
 
 
@@ -344,3 +347,75 @@ def test_evaluator_restores_safety_env_even_when_close_fails(monkeypatch):
     with pytest.raises(RuntimeError, match="close"):
         symskill_hybrid_eval.run_hybrid("unused", 1)
     assert os.environ["RC_SAFETY_STOP"] == "report"
+
+
+def test_bolt_pick_not_successful_when_lift_fails():
+    h = object.__new__(HybridExecutor)
+    h.flat_bolt_head_target = lambda _part: (np.array([0.5, 0.0, 0.03]), 0.0, 0.024)
+    h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None)}
+    h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
+    h.rotation_error_to = lambda *_args: 0.0
+    h.motion_observer = None
+    h.events = []
+    h.hold_gripper = lambda *_args: None
+    calls = []
+
+    def fake_move(p_world, *_args, **_kwargs):
+        calls.append(float(np.asarray(p_world)[2]))
+        if len(calls) < 3:
+            return MoveResult(True, 0.001, 0.01)
+        return MoveResult(False, 0.05, 0.01, "progress stall")
+
+    h.move_pinch_checked = fake_move
+    out = h.pick_flat_bolt_head("bolt")
+    assert len(calls) == 3
+    assert not out["ok"]
+    assert not out["lift_ok"]
+
+
+def test_motion_fails_on_measured_progress_stall_not_clock_deadline():
+    class Sim:
+        PERIOD = 0.05
+
+        def __init__(self):
+            self.t = 0.0
+
+        def q(self):
+            return np.zeros(6)
+
+        def target(self):
+            return np.zeros(6)
+
+        def time(self):
+            return self.t
+
+        def done(self):
+            return False
+
+        def gripper(self):
+            return 1.0
+
+        def _admissible_step(self, dq):
+            return dq
+
+        def _send(self, _delta, _g):
+            self.t += self.PERIOD
+
+    h = object.__new__(HybridExecutor)
+    h.sim = Sim()
+    h.budget_s = 10.0
+    h.t0 = 0.0
+    h.events = []
+    h.motion_observer = None
+    out = h.move_pinch(np.array([0.5, 0.0, 0.2]), R_down_with_yaw(0.0), 1.0)
+    assert not out.ok
+    assert out.reason == "progress stall"
+    assert h.sim.time() < 2.0
+
+
+def test_convex_polygon_overlap_catches_crossing_without_vertex_inside():
+    pocket = np.array([[1.0, 0.0], [0.5, 0.866], [-0.5, 0.866], [-1.0, 0.0], [-0.5, -0.866], [0.5, -0.866]])
+    thin_crosser = np.array([[-2.0, -0.05], [2.0, -0.05], [2.0, 0.05], [-2.0, 0.05]])
+    assert convex_polygons_overlap(thin_crosser, pocket)
+    disjoint = thin_crosser + np.array([0.0, 2.0])
+    assert not convex_polygons_overlap(disjoint, pocket)

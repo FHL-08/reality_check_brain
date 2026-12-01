@@ -506,6 +506,60 @@ The six required pocket cases are `b3`, `gp_04`, `nc_f1`, `hv_05`, `on_02` and `
 passed with no stops. Both ordered specs seated the large nut first and the small nut second. The
 raw JSONL artifact is `out/symskill_stats/hybrid_required_round3.jsonl` (local ignored output).
 
+Round-4 review hardening:
+
+* Swept feasibility is checked twice at different levels: a conservative preflight sweep rejects
+  impossible commanded motions, then every executed control step sweeps the actual measured joint
+  trajectory segment with its measured changing gripper aperture. Rotation contributes to sample
+  density through wrist/pad lever-arm distance, so the reviewer's pure-rotation counterexample is
+  dense enough to catch the intermediate fixture penetration. Regression tests cover that
+  counterexample and tray-wall collision geometry.
+* The fixture collision model now includes the CAD tray floor and perimeter walls and the 4 mm
+  hex-pocket lead-ins. Pads are represented across the full 27 mm face by overlapping conservative
+  spheres. Carried nuts use all engine collision-hull vertices in the measured part-in-tool
+  transform captured at the start of the carry; they are no longer represented by a fixed 5 mm
+  offset, yaw-only correction, or sparse hand-written prism samples. A 0.5 mm table-contact slop is
+  used only for resting-contact numerical penetration; fixture penetration keeps the tighter swept
+  margin.
+* `Holding` no longer reads simulator contact internals. It uses only the public perception
+  stand-in and gripper observables: measured aperture versus the oriented hull width along the
+  actual opening axis, no-contact command aperture/finger stall, and part pose relative to the pads.
+  The 2 mm aperture slack and 6 mm pad-relative pose slack are explicit three-sigma calibration and
+  pose-covariance bounds. Because MuJoCo's small-nut compliant grasp can track the command almost
+  exactly while still carrying the nut, verified pad-centred lift height is used as additional
+  public grasp evidence; an untouched tabletop nut at the same aperture fails the predicate.
+* `SeatEmpty` uses oriented collision-hull overlap, so an edge-on nut over a pocket occupies it even
+  when its body centre projection looked empty.
+* Motion completion is progress-based. A stage fails when measured error reduction stalls relative
+  to the contraction commanded by the control field over a sliding window; there is no extrapolated
+  clock deadline or permanent global action exclusion. Failed actions are blocked only in the exact
+  perceived state that produced the failure, so a changed state can replan the same schema. The bolt
+  primitive reports success only when both approach and subsequent lift succeed.
+* Planner regression: the ordered-task test asserts the large nut is planned first and that removing
+  `OrderReady` makes the ordered plan impossible.
+* Evaluator regression: `RC_SAFETY_STOP` restoration is in the outer `finally`, so even a failing
+  `close()` cannot leave the process-wide setting mutated.
+
+Round-4 required evaluation, MuJoCo with protective stops enforced, local CPU, one process:
+
+| task | seed | engine success | symbolic success | protective stop | time |
+|---|---:|---:|---:|---:|---:|
+| `b3_two_nuts_to_pockets` | 1000 | yes | yes | no | 44.05 s |
+| `w_07_n36_on_edge_pocket` | 1000 | yes | yes | no | 28.35 s |
+| `nc_a2_large_nut_then_small_nut` | 1000 | yes | yes | no | 44.55 s |
+| `w_26_ord_two_nuts_pockets` | 1000 | yes | yes | no | 46.75 s |
+| `gp_04_mid_nut_pocket_2decoys` | 1000 | yes | yes | no | 27.30 s |
+| `nc_f1_nut_m24_on_edge_pocket` | 1000 | yes | yes | no | 27.95 s |
+| `hv_05_nut_m36_pocket` | 1000 | yes | yes | no | 28.65 s |
+| `on_02_far_nut_to_pocket` | 1000 | yes | yes | no | 27.55 s |
+| `w_46_near_tray_nut_pocket` | 1001 | yes | yes | no | 31.50 s |
+| `nc_f2_nut_m30_on_edge_pocket` | 1001 | yes | yes | no | 30.85 s |
+| `jm_07_short_bolt_stand_tray` bolt approach | 1000 | n/a primitive | n/a primitive | no | 9.45 s |
+
+The `jm_07` primitive converged with final approach error 1.45 mm, minimum pinch height 21.4 mm,
+low-altitude lateral travel 12.7 mm, and lift success. This remains a bolt pick regression, not a
+standing/tray task claim. Raw artifact: `out/symskill_stats/hybrid_round4_eval.jsonl`.
+
 Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus the bolt pick
 approach only; tray insertion/standing, washers, bolt insertion, regrasping, blocker clearing, real
 perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The

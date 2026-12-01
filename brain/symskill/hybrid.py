@@ -143,6 +143,7 @@ GRIPPER_RADIUS_M = 0.028
 PAD_HALF_WIDTH_Y = 0.0135
 PAD_RADIUS_M = 0.006
 SWEEP_STEP_M = 0.010
+TABLE_CONTACT_SLOP_M = 0.0005  # measured resting-contact numerical penetration allowance
 
 BORES_LOCAL = {
     "bore_m16": dict(xy=(0.0072, 0.0035), floor_z=0.060, top_z=0.115, radius=0.010),
@@ -166,6 +167,73 @@ def sd_box3(p: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> float:
     half = 0.5 * (hi - lo)
     q = np.abs(np.asarray(p, dtype=np.float64) - c) - half
     return float(np.linalg.norm(np.maximum(q, 0.0)) + min(float(np.max(q)), 0.0))
+
+
+def regular_hex_vertices(across_flats: float) -> np.ndarray:
+    r = float(across_flats) / math.sqrt(3.0)
+    return np.array([[r * math.cos(k * math.pi / 3.0), r * math.sin(k * math.pi / 3.0)]
+                     for k in range(6)], dtype=np.float64)
+
+
+def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    def orient(u, v, w):
+        return float((v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]))
+
+    o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+    if o1 * o2 < 0.0 and o3 * o4 < 0.0:
+        return True
+
+    def on_segment(u, v, w):
+        return (min(u[0], v[0]) - 1e-12 <= w[0] <= max(u[0], v[0]) + 1e-12
+                and min(u[1], v[1]) - 1e-12 <= w[1] <= max(u[1], v[1]) + 1e-12)
+
+    return ((abs(o1) < 1e-12 and on_segment(a, b, c))
+            or (abs(o2) < 1e-12 and on_segment(a, b, d))
+            or (abs(o3) < 1e-12 and on_segment(c, d, a))
+            or (abs(o4) < 1e-12 and on_segment(c, d, b)))
+
+
+def convex_hull_2d(points: np.ndarray) -> np.ndarray:
+    """Monotonic-chain convex hull, robust for duplicate and nearly collinear projected vertices."""
+    pts = sorted({(float(x), float(y)) for x, y in np.asarray(points, dtype=np.float64)})
+    if len(pts) <= 2:
+        return np.asarray(pts, dtype=np.float64)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for q in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], q) <= 1e-14:
+            lower.pop()
+        lower.append(q)
+    upper = []
+    for q in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], q) <= 1e-14:
+            upper.pop()
+        upper.append(q)
+    hull = lower[:-1] + upper[:-1]
+    return np.asarray(hull if hull else pts, dtype=np.float64)
+
+
+def convex_polygons_overlap(a: np.ndarray, b: np.ndarray) -> bool:
+    """Exact overlap test for two convex xy polygons, including edge crossing without vertices inside."""
+    def inside(poly, q):
+        signs = []
+        for i in range(len(poly)):
+            u, v = poly[i], poly[(i + 1) % len(poly)]
+            signs.append((v[0] - u[0]) * (q[1] - u[1]) - (v[1] - u[1]) * (q[0] - u[0]))
+        signs = np.asarray(signs)
+        return bool(np.all(signs >= -1e-12) or np.all(signs <= 1e-12))
+
+    if any(inside(b, q) for q in a) or any(inside(a, q) for q in b):
+        return True
+    for i in range(len(a)):
+        a0, a1 = a[i], a[(i + 1) % len(a)]
+        for j in range(len(b)):
+            if _segments_intersect(a0, a1, b[j], b[(j + 1) % len(b)]):
+                return True
+    return False
 
 
 def hex_xy_sd(p_xy: np.ndarray, across_flats: float) -> float:
@@ -199,8 +267,8 @@ def fixture_sdf(p_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> flo
     """CAD signed distance to the fixture solid in tabletop world coordinates.
 
     The raised block is exact. Hex pockets and cylindrical bores are subtracted as vertical CAD
-    prisms. Mouth chamfers are not expanded, making the void slightly conservative rather than
-    permissive. This is the collision geometry used for swept feasibility, not a target-point OBB.
+    prisms, including the 4 mm linear pocket lead-ins. This is the collision geometry used
+    for swept feasibility, not a target-point OBB.
     """
     x, y, z = np.asarray(p_world, dtype=np.float64)
     c, sn = math.cos(fyaw), math.sin(fyaw)
@@ -262,21 +330,6 @@ def part_hull_points(part_class: str) -> np.ndarray:
     return out
 
 
-def nut_prism_points(across_flats: float, thickness: float) -> np.ndarray:
-    """Vertices and edge midpoints of the exact regular hex prism in the nut body frame."""
-    r = float(across_flats) / math.sqrt(3.0)
-    xy = np.array([[r * math.cos(math.pi / 6.0 + k * math.pi / 3.0),
-                            r * math.sin(math.pi / 6.0 + k * math.pi / 3.0)]
-                   for k in range(6)], dtype=np.float64)
-    pts = []
-    for z in (-0.5 * thickness, 0.0, 0.5 * thickness):
-        pts.extend([np.array([x, y, z]) for x, y in xy])
-        for i in range(6):
-            m = 0.5 * (xy[i] + xy[(i + 1) % 6])
-            pts.append(np.array([m[0], m[1], z]))
-    return np.asarray(pts, dtype=np.float64)
-
-
 def tool_collision_spheres(center: np.ndarray, R: np.ndarray, gap_m: float) -> list[tuple[np.ndarray, float, str]]:
     """Conservative collision spheres of the camera bracket, gripper body and both pads.
 
@@ -296,14 +349,13 @@ def tool_collision_spheres(center: np.ndarray, R: np.ndarray, gap_m: float) -> l
 def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: np.ndarray,
                             fixture_xy: np.ndarray, fyaw: float, gap_m: float,
                             part_class: str | None = None, step_m: float = SWEEP_STEP_M,
-                            part_yaw_offset: float = 0.0,
                             part_rel: tuple[np.ndarray, np.ndarray] | None = None,
                             gap1_m: float | None = None) -> tuple[float, dict]:
     """Minimum fixture/table clearance along the swept pose path of tool and optional held nut.
 
     Linear translation and SLERP rotation sample the continuous path at <=10 mm translation. The
-    held nut is represented by its hex-prism boundary in the measured grasp orientation, not by a
-    mean TCP point. Positive means clear; negative means penetration.
+    held part is represented by all collision-hull vertices in the measured part-in-tool transform,
+    not by a mean TCP point. Positive means clear; negative means penetration.
     """
     from scipy.spatial.transform import Rotation, Slerp  # noqa: PLC0415
 
@@ -319,29 +371,36 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     best = (float("inf"), {"kind": "none"})
     part_pts = None
     if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] == "nut":
-        spec = PARTS[part_class]
         part_pts = part_hull_points(part_class)
     for i, a in enumerate(times):
         p = (1.0 - a) * p0 + a * p1
         R = rots[i].as_matrix()
         gap = gap_m if gap1_m is None else (1.0 - a) * gap_m + a * float(gap1_m)
         for c, rad, kind in tool_collision_spheres(p, R, gap):
-            cl = fixture_sdf(c, fixture_xy, fyaw) - rad
-            tbl = float(c[2] - rad)
-            cl = min(cl, tbl)
+            raw_tbl = float(c[2] - rad)
+            tbl = raw_tbl + TABLE_CONTACT_SLOP_M
+            # Fast exact-sign broadphase: above the highest fixture solid there can be no fixture
+            # contact. The positive value is a lower-bound surrogate only; negative/edge cases still
+            # use the detailed CAD signed distance. Contact slop applies to the table only, never
+            # to this fixture-height broadphase.
+            if raw_tbl > FIXTURE_TOP_Z:
+                cl = min(raw_tbl - FIXTURE_TOP_Z, tbl)
+            else:
+                cl = min(fixture_sdf(c, fixture_xy, fyaw) - rad, tbl)
             if cl < best[0]:
                 best = (cl, {"kind": kind, "point": c.tolist(), "radius": rad, "t": float(a)})
         if part_pts is not None:
-            if part_rel is not None:
-                rel_R, rel_pos = part_rel
-                centre = p + R @ rel_pos
-                world = centre[None, :] + (part_pts @ rel_R.T @ R.T)
-            else:
-                centre = p + R @ np.array([0.0, 0.0, 0.005])
-                # Nut body x/y span the grasp; its upward body z is opposite downward tool z.
-                world = centre[None, :] + (part_pts @ np.diag([1.0, 1.0, -1.0]) @ rz(part_yaw_offset) @ R.T)
+            if part_rel is None:
+                raise ValueError("carried-part sweep requires the measured part-in-tool transform")
+            rel_R, rel_pos = part_rel
+            centre = p + R @ rel_pos
+            world = centre[None, :] + (part_pts @ rel_R.T @ R.T)
             for j, q in enumerate(world):
-                cl = min(fixture_sdf(q, fixture_xy, fyaw), float(q[2]))
+                raw_z = float(q[2])
+                if raw_z > FIXTURE_TOP_Z:
+                    cl = min(raw_z - FIXTURE_TOP_Z, raw_z + TABLE_CONTACT_SLOP_M)
+                else:
+                    cl = min(fixture_sdf(q, fixture_xy, fyaw), raw_z + TABLE_CONTACT_SLOP_M)
                 if cl < best[0]:
                     best = (cl, {"kind": "held_part", "point": q.tolist(), "sample": int(j), "t": float(a)})
     return best
@@ -473,9 +532,9 @@ class HybridExecutor:
             pe, oe = float(np.linalg.norm(raw[:3])), float(np.linalg.norm(raw[3:]))
             err_scalar = pe / max(max_lin, 1e-9) + oe / max(max_ang, 1e-9)
             now = self.sim.time()
-            while progress and now - progress[0][0] > 1.0:
+            while progress and now - progress[0][0] > 1.0 + 1e-9:
                 progress.pop(0)
-            if progress and now - progress[0][0] >= 1.0:
+            if progress and now - progress[0][0] >= 1.0 - 1e-9:
                 expected = sum(row[2] for row in progress)
                 actual = progress[0][1] - err_scalar
                 if expected > 1e-6 and actual < 0.10 * expected:
@@ -526,19 +585,14 @@ class HybridExecutor:
         p0 = self.pinch_pos_world()
         R0 = self.current_tool_rotation()
         gap = gap_for_g2f_cmd(float(gripper))
-        part_yaw_offset = 0.0
         part_rel = None
         if part_name is not None and part_name in poses:
             Tpart = poses[part_name][1]
             Rpart = Tpart[:3, :3]
             part_centre = self._world_pos(Tpart)
             part_rel = (R0.T @ Rpart, R0.T @ (part_centre - p0))
-            part_yaw = math.atan2(float(Rpart[1, 0]), float(Rpart[0, 0]))
-            tool_yaw = math.atan2(float(R0[1, 0]), float(R0[0, 0]))
-            part_yaw_offset = (part_yaw - tool_yaw + math.pi) % (2.0 * math.pi) - math.pi
         clearance, witness = swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
                                                      fx, fyaw, gap, part_class,
-                                                     part_yaw_offset=part_yaw_offset,
                                                      part_rel=part_rel)
         if clearance < sweep_margin:
             self.events.append({"primitive": "swept_clearance", "failure": "swept path intersects fixture or table",
@@ -617,7 +671,7 @@ class HybridExecutor:
             return False
         self.hold_gripper(close, 0.65)
         lifted = center + [0.0, 0.0, 0.18]
-        if not self.move_pinch_checked(lifted, R, close, 3.5, 0.006, 0.08, 0.18, part_class=mid).ok:
+        if not self.move_pinch_checked(lifted, R, close, 3.5, 0.006, 0.08, 0.18, part_class=mid, part_name=part).ok:
             return False
         T2 = self.scene_parts()[part][1]
         z1 = float(self._world_pos(T2)[2])
@@ -859,13 +913,18 @@ def part_occupies_seat_geometry(part_class: str, T_world: np.ndarray, seat_id: s
     if not vertical_overlap:
         return False
     xy = world[:, :2] - centre
-    inside = np.array([hex_xy_sd(q, float(seat["flats_m"])) <= 0.0 for q in xy], dtype=bool)
-    if bool(np.any(inside)):
-        return True
-    # The body centre remains evidence for a deep symmetric insertion whose hull vertices straddle
-    # the mouth; horizontal tolerance is the half-width occupancy rule used by the engine.
-    pos = T[:3, 3]
-    return bool(np.linalg.norm(pos[:2] - centre) <= 0.5 * float(seat["flats_m"]))
+    # Projected occupancy is the convex hull of the oriented part hull vertices. Compare that full
+    # footprint with the CAD pocket hexagon; vertex-in-polygon alone misses thin edge-on overlaps.
+    footprint = convex_hull_2d(xy)
+    pocket = regular_hex_vertices(float(seat["flats_m"]))
+    if len(footprint) < 3:
+        # Degenerate edge-on projection: overlap if either endpoint is inside or the segment crosses
+        # the pocket boundary.
+        if any(hex_xy_sd(q, float(seat["flats_m"])) <= 0.0 for q in footprint):
+            return True
+        return any(_segments_intersect(footprint[0], footprint[-1], pocket[j], pocket[(j + 1) % 6])
+                   for j in range(6))
+    return convex_polygons_overlap(footprint, pocket)
 
 # ---------------------------------------------------------------------------
 # Hand-owned symbolic interface over the existing FF/A* planner
@@ -938,9 +997,9 @@ class HybridSymbolicExecutor:
     def _holding_state(self, part: str) -> bool:
         """Observable grasp belief: no-load-calibrated aperture, finger stall and pad-relative pose.
 
-        No private simulator contact state is used. A grasp must show all three public evidences:
-        the measured aperture is consistent with the part width, the fingers measurably stall above
-        the commanded no-contact aperture, and the perceived part is between the pads.
+        No private simulator contact state is used. Grasp evidence combines measured aperture
+        against part width, command/finger stall or verified pad-centred lift, and perceived part
+        pose relative to the pads.
         """
         poses = self.driver.scene_parts()
         if part not in poses:
