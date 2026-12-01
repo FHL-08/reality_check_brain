@@ -57,6 +57,7 @@ class ClosedLoopVisits:
         self.admission = Counter()
         self.band = Counter()
         self.flange_peak = 0.
+        self.attempts = 0
 
     def start(self, model, data, part_bodies, carried):
         from eval_control_env_labels import _geometry, payload_features
@@ -66,10 +67,13 @@ class ClosedLoopVisits:
         from brain.control.rigid_dynamics import RigidToolInertia
         from rc_engine.tasks.tabletop import PART_DENSITY
 
-        self.driver = MujocoURDriver(model, data, part_bodies, self.servo, kinematics=self.control.kin)
+        self.driver = MujocoURDriver(
+            model, data, part_bodies, self.servo, kinematics=self.control.kin,
+            rigid_payload_body=None if carried is None else carried[2],
+        )
         self.carried_features = np.empty(0)
         if carried is not None:
-            part, pose = carried
+            part, pose, _ = carried
             self.carried_features = payload_features(
                 pose[None], np.asarray([_geometry(part, PART_DENSITY)]), normalized=True
             )[0]
@@ -96,6 +100,7 @@ class ClosedLoopVisits:
         from brain.control.vpp_controller import CommandKernelError
         from brain.types import TwistCommand
 
+        self.attempts += 1
         groups = len(ARM_CONTACT_GROUPS) + int(self.held)
         kinds = len(SCENE_TYPES)
         object_types = [0, 1] + list(range(2, kinds)) * copies
@@ -184,7 +189,18 @@ class ClosedLoopVisits:
             command = ctl._solve_chart(encoder, intent)
             encoder = self.driver.servoj(command.q_cmd, gripper_closure=closure)
             if self.driver.stop or not ctl.chart.contains_measurement(encoder.q, encoder.q_dot, _NUMERIC_TOL * ctl.limits.dt):
-                raise RuntimeError("admitted closed-loop trajectory exceeded the plant certificate")
+                chart = ctl.chart
+                error = np.abs(np.r_[encoder.q - chart.reference, ctl.limits.dt * encoder.q_dot] - chart.x)
+                excess = (error - chart.error[chart.elapsed]).tolist()
+                contacts = {}
+                for c in data.contact:
+                    if c.dist < 0:
+                        pair = tuple(self.driver.model.body(self.driver.model.geom_bodyid[g]).name for g in c.geom)
+                        contacts[pair] = max(contacts.get(pair, 0.), -float(c.dist))
+                raise RuntimeError(
+                    f"visit {self.attempts}, tick {chart.elapsed}, stop={self.driver.stop}, "
+                    f"tube excess={excess}, contact depths={contacts}, starting q={reference.tolist()}"
+                )
             if not self.aperture_min <= self._aperture(data, encoder) <= self.aperture_max:
                 raise RuntimeError("admitted closed-loop aperture left its calibrated interval")
             self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
@@ -226,9 +242,18 @@ class ClosedLoopVisits:
             self.band["joint_band_contacts"] += int(env_hit.any() or sca_hit)
 
     def observe_hold_tick(self, data):
+        from rc_engine.arm_limits import SAFETY_LIMITS, over_limit
+
+        from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
+
         self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
-        if hit := self.driver.box.check(data):
+        hit = self.driver.box.check(data) or over_limit(
+            dict(zip(SAFETY_LIMITS, self.driver.meter.measure(data), strict=True))
+        )
+        if hit:
             raise RuntimeError(f"admitted servoJ hold tripped {hit[0]} at {hit[1]:g}")
+        if np.any(np.abs(data.qvel[self.driver.dofs]) > UR12E_Q_DOT_MAX):
+            raise RuntimeError("admitted servoJ hold exceeded an encoder joint-speed limit")
 
 
 @app.function(image=image, max_containers=CONTAINER_LIMIT, cpu=1, memory=2048, timeout=900, volumes={str(DATA): volume})
@@ -253,6 +278,8 @@ def episode_shard(population: str, index: int, count: int, base_seed: int, cuts:
             servoj=True, posterior_orientations=True, visit=visits, hard_boundaries=boundary,
             boundary_role="nut/forearm" if boundary and not held else "",
         )
+    except RuntimeError as exc:
+        raise RuntimeError(f"{population}/{index}, count={count}, seed={seed}: {exc}") from exc
     finally:
         visits.control.close()
     contacts = data["collision"]

@@ -40,6 +40,7 @@ class MujocoURDriver:
         servo: ServoJ,
         *,
         kinematics: UR12eDQKinematics | None = None,
+        rigid_payload_body: str | None = None,
     ) -> None:
         engine_limits()
         from rc_engine.arm_limits import SafetyBox, SafetyMeter
@@ -67,6 +68,14 @@ class MujocoURDriver:
         self.kinematics = UR12eDQKinematics.official_cell() if kinematics is None else kinematics
         self.box = SafetyBox(model)
         self.meter = SafetyMeter(model, part_bodies)
+        if rigid_payload_body is not None:
+            payload = model.body(rigid_payload_body).id
+            mount = model.body("gripper/base_mount").id
+            if model.body_parentid[payload] != mount or model.body_weldid[payload] != model.body_weldid[mount]:
+                raise ValueError("force measurement requires a payload rigidly attached to the gripper mount")
+            # The transducer encloses the rigid hand assembly. Its internal
+            # reactions cancel and payload contacts with the cell count.
+            self.meter.gripper_geom |= model.geom_bodyid == payload
         self._original_timestep = model.opt.timestep
         self._original_gain = model.actuator_gainprm[self.actuators].copy()
         self._original_bias = model.actuator_biasprm[self.actuators].copy()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mujoco
 import numpy as np
+import pytest
 
 from brain.control.dq_kinematics import CELL_HOME_Q, UR12E_TAU_MAX
 from brain.control.engine_limits import engine_limits
@@ -50,6 +51,23 @@ def test_servoj_speedj_and_latched_cell_stop():
     np.testing.assert_array_equal(driver.reference, held)
     assert driver.stop == stop
     assert np.all(np.abs(actual.tau) <= UR12E_TAU_MAX)
+
+
+def test_force_meter_encloses_the_rigid_tool_and_its_payload():
+    servo = ServoJ.cell_model()
+    from rc_engine.embodiment import robot_spec
+
+    spec = robot_spec()
+    payload = spec.body("gripper/base_mount").add_body(name="rigid_payload")
+    payload.add_geom(name="payload_geom", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.01])
+    spec.worldbody.add_geom(name="environment_geom", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.01])
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    driver = MujocoURDriver(model, data, {}, servo, rigid_payload_body="rigid_payload")
+    assert driver.meter.gripper_geom[model.geom("payload_geom").id]
+    assert not driver.meter.gripper_geom[model.geom("environment_geom").id]
+    with pytest.raises(ValueError, match="rigidly attached"):
+        MujocoURDriver(model, data, {}, servo, rigid_payload_body="base_link")
 
 
 def test_cached_rate_box_updates_all_qp_coefficients():

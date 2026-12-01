@@ -428,7 +428,7 @@ def label_scene_block(
         pad_thickness = model.geom_size[[pad_l, pad_r], 2].sum()
     if visit is not None:
         visit.start(model, data, {p.name: int(b) for p, b in zip(parts, body_id[2:], strict=True)},
-                    None if not held else (carried, transform))
+                    None if not held else (carried, transform, held_name))
         live_contact = np.zeros((count, 2), dtype=bool)
     visited = np.ones(count, dtype=bool)
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
