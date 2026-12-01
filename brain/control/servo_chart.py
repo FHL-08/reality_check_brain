@@ -107,6 +107,11 @@ class ServoJChart:
         self.reference = np.asarray(reference, dtype=float).copy()
         self.reference_width = np.asarray(reference_width, dtype=float).copy()
         self.kp, self.kv = servo.stiffness, servo.damping
+        if servo_uncertainty is not None:
+            # The adaptive nominal is the centre of the current certified set.
+            # Only the remaining half-width is unknown torque mismatch.
+            self.kp = self.kp * (servo_uncertainty.stiffness_low + servo_uncertainty.stiffness_high) / 2
+            self.kv = self.kv * (servo_uncertainty.damping_low + servo_uncertainty.damping_high) / 2
         self.refresh_ticks = refresh_ticks
         self.elapsed = 0
         self.x = np.r_[self.q - self.reference, UR_SERVO_DT * velocity]

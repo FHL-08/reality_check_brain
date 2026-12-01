@@ -66,7 +66,7 @@ def test_identification_inflates_after_nominal_theta_mutation():
 
 
 def test_actuator_delay_is_visible_in_acknowledged_target():
-    servo, driver = _driver(delay=2)
+    _servo, driver = _driver(delay=2)
     target = CELL_HOME_Q + 0.01
     first = driver.servoj(target)
     np.testing.assert_array_equal(first.servo_reference, CELL_HOME_Q)

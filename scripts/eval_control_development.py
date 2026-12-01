@@ -147,9 +147,12 @@ class ProductionVisits:
     episode_ticks = (240, 600)  # 0.48-1.2 s of actuator time.
     refresh_ticks = episode_ticks[1]  # Compatibility with the older label callback.
 
-    def __init__(self, held, *, drop_every=43):
+    def __init__(self, held, *, drop_every=43, servo_stiffness_scale=None, servo_damping_scale=None, actuator_delay_ticks=0):
         self.held = held
         self.drop_every = drop_every
+        self.servo_stiffness_scale = servo_stiffness_scale
+        self.servo_damping_scale = servo_damping_scale
+        self.actuator_delay_ticks = actuator_delay_ticks
         self.admission = Counter()
         self.terminations = Counter()
         self.records = []
@@ -185,6 +188,9 @@ class ProductionVisits:
         self.driver = MujocoURDriver(
             model, data, part_bodies, self.servo, kinematics=self.kin,
             rigid_payload_body=None if carried is None else carried[2],
+            servo_stiffness_scale=self.servo_stiffness_scale,
+            servo_damping_scale=self.servo_damping_scale,
+            actuator_delay_ticks=self.actuator_delay_ticks,
         )
 
     def _desired_rate(self, q, rate, boundary_target):

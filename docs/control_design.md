@@ -1694,11 +1694,13 @@ state, injected a solver crash at the first post-admission control tick,
 continued through the receiver and live labels, and completed with no
 environment or self-collision labels. Final speeds were 3.6e-4 and 5.7e-4
 rad/s. This is positive moving-hold evidence at ordinary task speed, but it is
-not acceptance-complete: only two episodes admitted, neither populated the
-positive near-threshold band, and four additional repeats in one run produced
-rare lead-in protective stops that did not reproduce in a second identical
-scan. Those stops remain an open certificate or audit-clock defect and forbid
-treating the pilot as certification evidence.
+not acceptance-complete: only two episodes admitted and neither populated the
+positive near-threshold band. The rare lead-in protective stops were later
+traced to a stale simulated-cabinet stop latch: the true-plant rejection probe
+latched `driver.stop`, and the next independent episode inherited it because
+episodes share one driver. The audit now resets the latch, receiver target and
+actuator command at the episode boundary. A 30-episode regression with probes
+enabled had zero lead-in protective stops and six admissions.
 
 Most initial stationary admissions still reject hard hold rows. True-plant
 replays show many rejected random postures trip the J3 protective limit or make
@@ -1726,17 +1728,88 @@ instrumentation. The pinned production architecture, preallocated fast path
 and separate physics/perception processes are not yet implemented in this
 audit.
 
-Robust-adaptive servo certification remains open for a structural reason. The
-URScript documentation gives commandable gain and lookahead ranges, but not the
-mapping from those dimensionless settings to joint stiffness, damping, tracking
-error or cabinet delay, nor tolerances on that mapping. Treating K, D and delay
-as spanning the whole commandable range would confuse user-selected settings
-with plant uncertainty. Treating the actuator as an unknown torque source
-bounded only by effort limits makes the hold uncertifiable against adversarial
-torque. A mathematically meaningful outer uncertainty set therefore requires a
-manufacturer servo performance specification or hardware identification; the
-present worktree has neither. No certainty-equivalence substitution has been
-made.
+Robust-adaptive servo uncertainty is now implemented as an explicit ASSUMPTION
+plus slow online identification. It is not manufacturer data and must not be
+read as an identified fact. The documented initial set Θ₀ allows each joint's
+stiffness and damping ratios, actual divided by nominal, to lie independently
+in [0.5, 1.5]. The ±50% width is a deliberate engineering assumption: wide
+enough to cover substantial unit-to-unit and installation variation, but not
+so wide that the actuator becomes an adversarial torque source. The delay
+dimension is 0-2 two-millisecond actuator ticks. Two ticks represent one
+control-cycle quantization plus one command/receipt pipeline tick. This count
+is likewise an assumption pending hardware identification.
+
+The receiver contract changes how delay appears in the certificate. Commands
+are never certified as plant input until the receiver acknowledges the applied
+target. Therefore hidden command delay is not an unmeasured actuator-torque
+state in the chart. Injected delay only increases acknowledged-target latency
+and receiver repetition, both of which the existing certificate measures. K and
+D remain physical plant parameters in the torque residual.
+
+Online identification uses the actuator-force regression
+
+```text
+tau = K (r - q) - D qdot
+```
+
+with the pre-step position, velocity and applied target that produced the
+reported actuator force. The implementation uses recursive per-joint linear
+regression, a documented torque-noise width of 0.05 N m for the noise-free
+MuJoCo force readout, three-standard-deviation marginal credible boxes, and
+slow batch updates every 100 new samples. That noise width is a measurement
+model assumption for simulation only; real-arm certification must recalibrate
+it from joint current/torque sensing. Saturated actuator samples are excluded
+because saturation violates the linear regression. Marginal boxes ignore
+posterior cross-correlation, so they are calibrated engineering credible boxes,
+not a proof of independent Gaussian uncertainty.
+
+Θ_t intersects with Θ₀ and otherwise only shrinks. Chart preparation recenters
+the nominal servo on the midpoint of Θ_t and uses only the remaining interval
+half-width as K/D mismatch torque. This recentering is required: shrinking
+around an off-nominal corner does not help if the chart still treats the
+original nominal coefficients as certain. The consistency monitor compares
+each unsaturated force residual with the interval prediction of every parameter
+box. A violation increments the owner-visible inconsistency counter and moves
+Θ_t explicitly halfway back toward the documented wide prior. This inflation
+is part of the same estimator and is recorded in the certificate input; it is
+not a fallback mode, silent continuation or switch outside the one certified
+flow.
+
+The wide Θ₀ is deliberately not claimed to admit a moving hold before
+identification. Treating ±50% K/D mismatch as a sign-independent additive
+torque makes the fixed point diverge because it discards the passive sign of
+the feedback. The present architecture therefore requires a short
+pre-certification identification segment. That motion is an assumed-safe
+maintenance/calibration action, not certified evidence. After shrinkage, the
+certificate uses Θ_t for every admission and refresh. Closing the remaining
+gap requires sign-aware robust linear bounds or a manufacturer passivity
+certificate; it is not hidden.
+
+The local servo mismatch matrix in `scripts/eval_control_servo_mismatch.py`
+uses hard joint, speed and force rows but open learned-collision margins. It
+is servo-layer evidence, not scene-collision certification. Seven MuJoCo cases
+ran with online identification: nominal, all-stiff/all-overdamped at 1.5,
+all-soft/all-underdamped at 0.5, stiff-underdamped (1.5, 0.5),
+soft-overdamped (0.5, 1.5), an interior case (1.2, 0.8) with one tick of
+actuator delay, and nominal K/D with two ticks of actuator delay. All seven
+admitted after identification and completed the powered hold with zero
+protective stops and zero consistency violations. Final speeds were between
+1.2e-4 and 3.8e-3 rad/s, target lag peaked below 0.0063 rad, and measured Θ_t
+width was monotone in every case. The nominal-θ mutation test is separate:
+after shrinkage on a nominal plant, a 20% stiffness mutation increases the
+inconsistency count and inflates Θ_t rather than silently continuing.
+
+The real-arm calibration sweep must include the matching servo-identification
+segment before certified operation. For each joint, command a small slow step
+or sinusoidal/chirp motion toward joint centre, with amplitude near 0.03 rad
+and frequency near 1-5 Hz, while recording applied target, pre-step encoder
+position/velocity, actuator current or torque estimate, saturation flags and
+receipt timestamps. Repeat long enough to decorrelate position-error and
+velocity regressors, then hold still for at least 100 actuator ticks. Validate
+or falsify the ±50% Θ₀ box per joint, measure any command-to-applied-target
+delay in ticks, calibrate torque measurement noise, and only then shrink Θ_t.
+If residuals falsify the box, the sweep must stop certification rather than
+treat the assumption as fact.
 
 No Modal development holdout is proposed from this evidence.
 

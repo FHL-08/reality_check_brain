@@ -86,8 +86,8 @@ class ServoUncertaintySet:
         reference_travel_per_tick: np.ndarray,
     ) -> np.ndarray:
         """Worst additive torque caused by every parameter in this set."""
-        stiffness_error = np.maximum(np.abs(self.stiffness_low - 1), np.abs(self.stiffness_high - 1))
-        damping_error = np.maximum(np.abs(self.damping_low - 1), np.abs(self.damping_high - 1))
+        stiffness_error = (self.stiffness_high - self.stiffness_low) / 2
+        damping_error = (self.damping_high - self.damping_low) / 2
         # Command-pipeline delay is represented in the receiver's applied-target
         # acknowledgement and repetition, not as hidden actuator torque. The
         # certificate never uses an unacknowledged target as plant input.
