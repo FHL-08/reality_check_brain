@@ -1723,10 +1723,17 @@ certification.
 
 The audit now records actuator-receipt latency separately from controller
 compute and full simulation cycle time. A command deadline miss remains defined
-by the actuator tick on which the receiver can apply the command. This is only
-instrumentation. The pinned production architecture, preallocated fast path
-and separate physics/perception processes are not yet implemented in this
-audit.
+by the actuator tick on which the receiver can apply the command. The local
+production audit can pin the control process and refresh worker to separate
+CPUs. In a three-episode pinned local scan (control CPU 8, refresh CPU 10), one
+episode admitted and completed 509 control attempts with zero late commands,
+zero deadline drops and zero receiver catch-up repeats. Maxima were 1.466 ms
+controller compute, 0.925 ms QP solve, 1.537 ms actuator receipt and 1.951 ms
+full cycle. Refresh computation averaged 6.223 ms with a 25.081 ms maximum;
+one refresh was late/rejected and absorbed inside the certified chart horizon.
+This is promising pinned evidence, not final real-time certification: the scan
+is small, physics/perception still share the control process in this audit,
+and the loaded preallocated production fast path remains incomplete.
 
 Robust-adaptive servo uncertainty is now implemented as an explicit ASSUMPTION
 plus slow online identification. It is not manufacturer data and must not be
