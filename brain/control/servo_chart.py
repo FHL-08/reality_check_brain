@@ -63,7 +63,22 @@ def _dominated_hold_rows(rows, bounds, channels, centre, width, channel_count):
     variation = np.abs(rows - rows[chosen]) @ width
     clearance = slack - slack[chosen]
     rounding = np.finfo(float).eps * (np.abs(slack) + np.abs(slack[chosen]) + variation)
-    return (indices != chosen) & (variation + rounding < clearance)
+    dominated = (variation + rounding < clearance) | ((variation == 0) & (clearance == 0))
+    return (indices != chosen) & dominated
+
+
+def _hold_envelopes(rows, bounds, channels):
+    """Enclose the time-varying row normal of each physical limit."""
+    _, inverse = np.unique(channels, return_inverse=True)
+    n = int(inverse.max()) + 1
+    low, high = np.full((n, 6), np.inf), np.full((n, 6), -np.inf)
+    upper = np.full(n, np.inf)
+    np.minimum.at(low, inverse, rows)
+    np.maximum.at(high, inverse, rows)
+    np.minimum.at(upper, inverse, bounds)
+    centre = (low + high) / 2
+    radius = np.maximum(high - centre, centre - low)
+    return centre, radius, upper
 
 
 @dataclass(frozen=True)
@@ -243,11 +258,10 @@ class ServoJChart:
         rhs -= self.state_rows[:end] @ self.x + targets @ ref
         keep = samples @ centre + np.abs(samples) @ width > rhs
         a, b = samples[keep], rhs[keep]
+        channels = self.sample_channel[:end][keep]
         if len(b):
-            redundant = _dominated_hold_rows(
-                a, b, self.sample_channel[:end][keep], centre, width, len(self.steady_rows),
-            )
-            a, b = a[~redundant], b[~redundant]
+            retained = ~_dominated_hold_rows(a, b, channels, centre, width, len(self.steady_rows))
+            a, b, channels = a[retained], b[retained], channels[retained]
         tail_gradient = self._tail_gradient()
         tail_center = tail_gradient @ np.r_[self.x[:6] - ref, self.x[6:]]
         tail_epigraph = np.column_stack((-UR_SERVO_DT * tail_gradient[:, :6], -np.eye(12)))
@@ -260,21 +274,38 @@ class ServoJChart:
             tail_upper[:, :6] @ centre + np.abs(tail_upper[:, :6]) @ width
             + tail_upper[:, 6:] @ eta_upper > tail_rhs
         )
-        if not tail_keep.any():
+        group = len(a) > len(np.unique(channels)) + 2 * len(rate_cap)
+        tail = bool(tail_keep.any())
+        if not tail and not group:
             return np.vstack((a, _RATE_SIGNS)), np.r_[b, rate_bounds]
-        a = np.pad(a, ((0, 0), (0, 12)))
-        rate_box = np.pad(_RATE_SIGNS, ((0, 0), (0, 12)))
-        constraints = np.vstack((a, tail_epigraph, np.c_[-tail_epigraph[:, :6], tail_epigraph[:, 6:]],
-                                 tail_upper[tail_keep], rate_box))
-        bounds = np.r_[b, -tail_center, tail_center, tail_rhs[tail_keep], rate_bounds]
-        return constraints, bounds
+        tail_count, group_count = 12 * tail, 6 * group
+        if group:
+            a, variation, b = _hold_envelopes(a, b, channels)
+        a = np.pad(a, ((0, 0), (0, tail_count)))
+        if group:
+            a = np.column_stack((a, variation))
+        constraints, bounds = [a], [b]
+        if tail:
+            rows = np.vstack((tail_epigraph, np.c_[-tail_epigraph[:, :6], tail_epigraph[:, 6:]],
+                              tail_upper[tail_keep]))
+            constraints.append(np.pad(rows, ((0, 0), (0, group_count))))
+            bounds.append(np.r_[-tail_center, tail_center, tail_rhs[tail_keep]])
+        if group:
+            constraints.append(np.column_stack((_RATE_SIGNS, np.zeros((12, tail_count)), -np.tile(np.eye(6), (2, 1)))))
+            bounds.append(np.zeros(12))
+        constraints.append(np.pad(_RATE_SIGNS, ((0, 0), (0, tail_count + group_count))))
+        bounds.append(rate_bounds)
+        return np.vstack(constraints), np.concatenate(bounds)
 
     def decision(self, rate: np.ndarray, variables: int) -> np.ndarray:
-        if variables == 6:
-            return rate
-        ref = self.applied_reference - self.reference + UR_SERVO_DT * rate
-        tail = self._tail_gradient() @ np.r_[self.x[:6] - ref, self.x[6:]]
-        return np.r_[rate, np.abs(tail)]
+        blocks = [rate]
+        if variables >= 18:
+            ref = self.applied_reference - self.reference + UR_SERVO_DT * rate
+            tail = self._tail_gradient() @ np.r_[self.x[:6] - ref, self.x[6:]]
+            blocks.append(np.abs(tail))
+        if variables in (12, 24):
+            blocks.append(np.abs(rate))
+        return np.concatenate(blocks) if len(blocks) > 1 else rate
 
     def witness(self, variables: int) -> np.ndarray:
         return self.decision(np.zeros(6), variables)

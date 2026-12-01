@@ -64,7 +64,6 @@ def run(args):
         state = driver.read()
         scene = observe_scene(env)
         goal = q0 + np.deg2rad(args.delta_deg)
-        dt = controller.limits.dt
 
         def intent(measurement):
             desired = np.clip((goal - measurement.q) / controller.servo.lookahead_s,
@@ -72,70 +71,76 @@ def run(args):
             twist = controller.kin.jacobian(measurement.q) @ desired
             return TwistCommand(twist[:3], twist[3:], measurement.gripper_norm, "paced target")
 
-        cmd = intent(state)
-        controller.refresh(state, scene, twist_cmd=cmd)
-        start_time = state.timestamp
-        release = time.perf_counter()
-        compute_ms, qp_ms, cycle_ms = [], [], []
-        faults = Counter()
-        flange = torque = 0.
-        qdot_peak = np.zeros(6)
-        trace = []
-        reached = None
-        for i in range(round(args.seconds / dt)):
-            target_time = release + i * dt
-            while time.perf_counter() < target_time:
-                pass
-            start = time.perf_counter()
-            try:
-                command = controller.step(state, cmd, scene=scene)
-            except CommandKernelError as error:
-                faults[str(error)] += 1
-                break
-            command_time = time.perf_counter()
-            injected = bool(args.drop_every and (i + 1) % args.drop_every == 0)
-            late_command = command_time > target_time + dt
-            drop = injected or late_command
-            state = driver.servoj(command.q_cmd, gripper_closure=command.gripper_norm, drop=drop)
-            flange = max(flange, driver.box.speed(env.data))
-            torque = max(torque, float(np.max(np.abs(state.tau) / env.model.actuator_forcerange[:6, 1])))
-            qdot_peak = np.maximum(qdot_peak, np.abs(state.q_dot))
-            cmd = intent(state)
-            finished = time.perf_counter()
-            compute_ms.append((command_time - start) * 1000)
-            cycle_ms.append((finished - target_time) * 1000)
-            qp_ms.append(command.safety.qp_ms)
-            faults["injected_drops"] += int(injected)
-            faults["late_commands"] += int(late_command)
-            if reached is None and np.max(np.abs(np.rad2deg(goal - state.q))) <= args.goal_tol_deg:
-                reached = state.timestamp - start_time
-            if i % round(controller.servo.lookahead_s / dt) == 0:
-                trace.append([state.timestamp, np.rad2deg(state.q - q0).tolist(),
-                              controller._margins.tolist(), controller.chart.reference_width.tolist(),
-                              {"rate": command.q_dot_cmd.tolist(), "rows": controller.row_count,
-                               "lag": (state.servo_reference - state.q).tolist(),
-                               "force": controller.chart.force.tolist(), "bound": command.flange_bound_mps}])
-            if driver.stop:
-                faults[driver.stop.limit] += 1
-                break
-        summary = {
-            "seconds": state.timestamp - start_time, "goal_deg": args.delta_deg, "travel_deg": np.rad2deg(state.q - q0).tolist(),
-            "terminal_mm": 1000 * np.linalg.norm(controller.kin.fk_ee(goal).pos - state.ee_pose.pos),
-            "peak_joint_rad_s": qdot_peak.tolist(), "peak_flange_mps": flange, "peak_torque_ratio": torque,
-            "ticks": len(cycle_ms), "late_cycles": sum(t > 1000 * dt for t in cycle_ms),
-            "within_goal_s": reached, "goal_tolerance_deg": args.goal_tol_deg,
-            "dropped_ticks": controller.dropped_ticks, "refreshes": controller.handoffs,
-            "late_refreshes": controller.late_refreshes, "rejected_refreshes": controller.rejected_refreshes,
-            "refresh_rejections": dict(controller.refresh_rejections),
-            "faults": dict(faults), "trace": trace,
-        }
-        for name, values in (("qp", qp_ms), ("compute", compute_ms), ("cycle", cycle_ms),
-                             ("refresh", controller.refresh_times)):
-            summary[f"{name}_ms_p50_p95_p99_max"] = np.percentile(values, [50, 95, 99, 100]).tolist() if values else []
-        return summary
+        return track(args, controller, driver, state, scene, intent, q0, goal)
     finally:
         controller.close()
         env.close()
+
+
+def track(args, controller, driver, state, scene, intent, q0, goal):
+    dt = controller.limits.dt
+    cmd = intent(state)
+    controller.refresh(state, scene, twist_cmd=cmd)
+    start_time = state.timestamp
+    release = time.perf_counter()
+    compute_ms, qp_ms, cycle_ms = [], [], []
+    faults = Counter()
+    flange = torque = 0.
+    qdot_peak = np.zeros(6)
+    trace = []
+    reached = None
+    for i in range(round(args.seconds / dt)):
+        target_time = release + i * dt
+        while time.perf_counter() < target_time:
+            pass
+        start = time.perf_counter()
+        try:
+            command = controller.step(state, cmd, scene=scene)
+        except CommandKernelError as error:
+            faults[str(error)] += 1
+            break
+        command_time = time.perf_counter()
+        injected = bool(args.drop_every and (i + 1) % args.drop_every == 0)
+        late_command = command_time > target_time + dt
+        drop = injected or late_command
+        state = driver.servoj(command.q_cmd, gripper_closure=command.gripper_norm, drop=drop)
+        flange = max(flange, driver.box.speed(driver.data))
+        torque = max(torque, float(np.max(np.abs(state.tau) / driver.model.actuator_forcerange[:6, 1])))
+        qdot_peak = np.maximum(qdot_peak, np.abs(state.q_dot))
+        cmd = intent(state)
+        finished = time.perf_counter()
+        compute_ms.append((command_time - start) * 1000)
+        cycle_ms.append((finished - target_time) * 1000)
+        qp_ms.append(command.safety.qp_ms)
+        faults["injected_drops"] += int(injected)
+        faults["late_commands"] += int(late_command)
+        if reached is None and np.max(np.abs(np.rad2deg(goal - state.q))) <= args.goal_tol_deg:
+            reached = state.timestamp - start_time
+        if i % round(controller.servo.lookahead_s / dt) == 0:
+            trace.append([state.timestamp, np.rad2deg(state.q - q0).tolist(),
+                          controller._margins.tolist(), controller.chart.reference_width.tolist(),
+                          {"rate": command.q_dot_cmd.tolist(), "rows": controller.row_count,
+                           "variables": controller.variable_count,
+                           "lag": (state.servo_reference - state.q).tolist(),
+                           "force": controller.chart.force.tolist(), "bound": command.flange_bound_mps}])
+        if driver.stop:
+            faults[driver.stop.limit] += 1
+            break
+    summary = {
+        "seconds": state.timestamp - start_time, "goal_deg": args.delta_deg, "travel_deg": np.rad2deg(state.q - q0).tolist(),
+        "terminal_mm": 1000 * np.linalg.norm(controller.kin.fk_ee(goal).pos - state.ee_pose.pos),
+        "peak_joint_rad_s": qdot_peak.tolist(), "peak_flange_mps": flange, "peak_torque_ratio": torque,
+        "ticks": len(cycle_ms), "late_cycles": sum(t > 1000 * dt for t in cycle_ms),
+        "within_goal_s": reached, "goal_tolerance_deg": args.goal_tol_deg,
+        "dropped_ticks": controller.dropped_ticks, "refreshes": controller.handoffs,
+        "late_refreshes": controller.late_refreshes, "rejected_refreshes": controller.rejected_refreshes,
+        "refresh_rejections": dict(controller.refresh_rejections),
+        "faults": dict(faults), "trace": trace,
+    }
+    for name, values in (("qp", qp_ms), ("compute", compute_ms), ("cycle", cycle_ms),
+                         ("refresh", controller.refresh_times)):
+        summary[f"{name}_ms_p50_p95_p99_max"] = np.percentile(values, [50, 95, 99, 100]).tolist() if values else []
+    return summary
 
 
 def main():

@@ -384,30 +384,9 @@ def score_shard(
 
 
 def _saved_scene(scene_features, object_types, drift=0.0):
-    """Decode the pose and covariance used for physical scene sampling."""
-    import numpy as np
-    from scipy.spatial.transform import Rotation
+    from eval_control_env_labels import saved_scene
 
-    from brain.control.env_viability import SCENE_TYPES, SceneObject, TablePlane, ViabilityScene
-    from brain.types import PoseSE3
-
-    def covariance(encoded, size):
-        row, col = np.triu_indices(size)
-        cov = np.zeros((size, size))
-        cov[row, col] = cov[col, row] = encoded * np.abs(encoded)
-        return cov
-
-    table, *objects = scene_features
-    # Undo the sign conversion from survey offset to signed plane height.
-    sign = np.array([1, 1, 1, -1])
-    plane = TablePlane(table[:3], -table[3], covariance(table[9:19], 4) * np.outer(sign, sign))
-    estimates = []
-    for i, (kind, obj) in enumerate(zip(object_types[1:], objects, strict=True), 1):
-        x, y = obj[3:9].reshape(2, 3)
-        rotation = Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y))))
-        estimates.append(SceneObject(str(i), SCENE_TYPES[kind], PoseSE3(obj[:3], rotation.as_quat()),
-                                     covariance(obj[9:30], 6), drift if kind > 1 else 0.0))
-    return ViabilityScene(tuple(estimates), plane)
+    return saved_scene(scene_features, object_types, drift)
 
 
 def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, features=None, object_types=None, groups=None):

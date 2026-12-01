@@ -13,7 +13,7 @@ from brain.control.dq_kinematics import CELL_HOME_Q
 from brain.control.learned_envelope import MarginEnvelope, MarginNet, joint_score_band
 from brain.control.servo_chart import ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
-from brain.types import RobotState
+from brain.types import RobotState, TwistCommand
 
 
 @pytest.fixture
@@ -111,6 +111,49 @@ def test_late_refresh_does_not_reach_admission(controller, monkeypatch, tick):
     assert ctl.late_refreshes == ctl.rejected_refreshes == 1
     ctl._pending.cancel()
     ctl._pending = None
+
+
+def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
+    ctl = controller
+    servo = ServoJ.cell_model()
+    q = CELL_HOME_Q.copy()
+    width = np.full(6, .002)
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), servo, q, np.zeros(6), q, width, np.full(6, .005), 4,
+    )
+    rng = np.random.default_rng(97)
+    rows = 18
+    chart.sample_index = np.zeros(rows, dtype=int)
+    chart.sample_channel = np.arange(rows) % 2
+    chart.state_rows = np.zeros((rows, 12))
+    chart.target_rows = rng.normal(size=(rows, 6))
+    chart.sample_bounds = np.full((chart.horizon + 1, 2), .0005)
+    chart.steady_rows = np.zeros((2, 6))
+    chart.tail_bounds = np.full(2, -1e-9)
+    chart.tail_rows = np.ones(2)
+    chart.epigraph_scale = 1.
+    chart._tail_elapsed = None
+    offset = np.zeros(6)
+    offset[0] = width[0] / 100
+    chart.applied_reference = chart.reference + offset
+    chart.reference_rate = np.full(6, .4)
+    chart.levers = np.ones((3, 6))
+
+    a, b = chart.matrices(chart.reference_rate)
+    assert a.shape == (52, 24)
+    witness = chart.witness(a.shape[1])
+    assert np.max(a @ witness - b) <= vpp._NUMERIC_TOL
+
+    ctl.chart = chart
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._margins = np.zeros(3)
+    ctl._reference = chart.applied_reference.copy()
+    ctl._previous_rate = np.zeros(6)
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "grouped hold"))
+    assert command.safety.solver_status.endswith("Solved")
+    assert np.max(np.abs(command.q_dot_cmd)) < 1e-9
+    assert command.max_constraint_residual <= vpp._NUMERIC_TOL
 
 
 def test_joint_near_threshold_band_uses_both_margins():

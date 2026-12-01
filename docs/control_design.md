@@ -1404,6 +1404,111 @@ uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_d
   --output /tmp/servoj-r3-held/near-threshold.json
 ```
 
+### Round 4 production servoJ rollout
+
+The Round 4 controller is the production `brain.control.vpp_controller`
+used by the runtime, not the offline cached experiment. Its refresh
+worker receives the identified payload inertia and the frozen unladen or
+held-payload models. The reference width is not a hand-set two-tick box:
+the worker derives it from the measured refresh latency, the next
+handoff interval and the largest certified tube admitted by the hard
+rows. Time-varying samples of one physical hard row are folded into a
+centre-plus-radius envelope when that reduces the QP. That envelope is a
+conservative implication of every sampled row. The solver result is not
+trusted as proof; every emitted rate is checked against the certificate
+rows through `decision()` before use.
+
+Clarabel runs with a stricter `eps^(2/3)` feasibility tolerance. The
+outer admission and emission check uses the coarser `sqrt(eps)` numerical
+zero in physical row units. This separation prevents row scaling from
+amplifying a physically tiny residual, while the shifted epigraph treats
+admitted numerical zero as active rather than infeasible. A regression
+test covers the combined 24-variable grouped-row/tail-epigraph form and
+catches the former negative-clearance mutation.
+
+The local rollout used the official MuJoCo cell, the production servoJ
+receiver feedback path, posterior scene inputs, a catalogue-payload
+disturbance budget, adaptive refreshes and injected packet drops. The
+host has no real-time priority budget; the control thread and refresh
+worker were pinned to cores 8 and 10.
+
+```sh
+export RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice
+PYTHONPATH=. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=disable \
+uv run --locked --extra modal --extra policy --extra dev python -m scripts.eval_control_round4 \
+  --pack "$RC_PACK_DIR" --cpu-pair 8 10 --start-offset-deg 0 20 -20 0 0 0 \
+  --seconds 2.5 --drop-every 43
+```
+
+The pinned run was repeated after the final solver change. Two earlier
+pinned repetitions also completed every tick; across the three runs the
+goal-entry time was 1.502-1.686 s and terminal error was 0.174-0.358 mm.
+The final pinned repetition measured:
+
+| Measure | Result |
+|---|---:|
+| Ticks completed | 1,250 / 1,250 |
+| J1 travel | 89.961° of 90° |
+| Within 1° of goal | 1.502 s |
+| Terminal position error at 2.5 s | 0.174 mm |
+| Peak J1 / any joint speed | 1.462 rad/s |
+| Peak flange speed | 0.523 m/s |
+| Peak actuator-force ratio | 9.21% |
+| Protective stops / hard violations / kernel exits | 0 / 0 / 0 |
+| Successful refreshes | 102 |
+| Injected packet drops | 29 |
+| Receiver-repeated ticks | 38 |
+| Late command packets | 11 |
+| Late 2 ms cycles | 86 |
+| Late / rejected refreshes | 9 / 72 |
+
+QP p50/p95/p99/max was 0.055/0.250/0.417/1.375 ms. Whole-step compute
+was 0.868/1.407/1.915/2.530 ms, cycle completion was
+1.460/2.068/2.600/3.169 ms and refresh preparation was
+7.247/33.612/38.854/42.073 ms. Most rejected refreshes were safe
+non-handoffs: a candidate chart could not prove the next hard hold rows,
+so the previously admitted chart remained in force. Nine candidates
+arrived late. The repeated-reference receiver model absorbed the injected
+and late drops without a `CommandKernelError` cascade.
+
+The same rollout without CPU pinning also completed all 1,250 ticks,
+entered the goal band in 1.630 s and finished 0.243 mm from the goal.
+Scheduler interference increased late command packets from 11 to 196 and
+late 2 ms cycles from 86 to 242. Cycle completion became
+1.205/6.752/10.850/13.041 ms at p50/p95/p99/max. Despite 218 repeated
+receiver ticks, there were again no protective stops, hard violations or
+kernel exits. These timings are honest for this shared non-real-time
+host, not a zero-miss real-time claim.
+
+The control regression now passes 51 tests. The mutation harness catches
+all 18 injected defects, including the five Round 4 review mutants:
+payload omission in the refresh worker, handoff radius over half the
+interval, half-interval handoff requests, an SCA-only near-threshold
+band, and admission of late refreshes.
+
+Round 4 also closes the two remaining model-knob questions. The posterior
+transition tail is a posterior risk budget for one comparison of two
+Gaussian posterior draws, not a hand-picked margin: it allocates 1e-4,
+one tenth of the 1e-3 development false-viable budget, to posterior
+representation error. The whitened sum and difference each receive half
+of that union budget, and the chi-square quantile sets the feature
+radius. A held contact role with no observed calibration contact uses
+the pooled highest contact cut because its data provide no evidence for a lower cut; the frozen holdout still scores that role
+individually. The SCA cut at 4.131706 logits was checked against 4,608
+saved servoJ samples containing 627 contacts. Its ROC area was 0.99787,
+safe-score 5/50/95% quantiles were 0.858/11.160/21.738, contact-score
+quantiles were -7.934/-4.007/-0.913 with a maximum of 1.133, and the
+frozen cut produced zero nominal false-viable labels. The high positive
+cut is therefore conservative calibration separation, not weak SCA
+discrimination.
+
+The genuine closed-loop certification in Round 4 item 6 remains gated.
+It must be run on long unified-runtime episodes with posterior grasp
+draws, calibration-matched scene uncertainty, injected drops and signed
+boundary distances. Modal use requires a separate estimate and approval.
+Hardware identification of the servo stiffness, damping and delay remains
+a pre-deployment item for the real arm.
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one

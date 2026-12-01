@@ -29,6 +29,7 @@ from brain.types import SafetyStatus
 DEFAULT_SCA_ENVELOPE_PATH = MODEL_DIR / "unladen" / "sca.pt"
 DEFAULT_ENV_ENVELOPE_PATH = MODEL_DIR / "unladen" / "env.pt"
 _NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
+_SOLVER_TOL = np.finfo(float).eps ** (2 / 3)
 
 
 @dataclass(frozen=True)
@@ -213,9 +214,9 @@ class VPPController:
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
         self.settings.max_threads = 1
-        self.settings.tol_feas = _NUMERIC_TOL
-        self.settings.tol_gap_abs = _NUMERIC_TOL
-        self.settings.tol_gap_rel = _NUMERIC_TOL
+        self.settings.tol_feas = _SOLVER_TOL
+        self.settings.tol_gap_abs = _SOLVER_TOL
+        self.settings.tol_gap_rel = _SOLVER_TOL
         self.settings.presolve_enable = False
         self.settings.input_sparse_dropzeros = False
         columns, rows = np.tril_indices(6)
@@ -409,17 +410,20 @@ class VPPController:
         estimate = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         boxes = (self._landing,) if self._pending is not None and self._tick < self._refresh_deadline else ()
         a, b = chart.matrices(chart.reference_rate, boxes, rate_tolerance=_NUMERIC_TOL)
-        self.row_count = len(b)
+        self.row_count, self.variable_count = len(b), a.shape[1]
         twist_to_linear, hessian = self._tracking
         scale = np.max(np.abs(a), axis=1)
         scale[scale == 0.] = 1.
         witness = chart.witness(a.shape[1])
+        witness_excess = a @ witness - b
+        if witness_excess.max() > _NUMERIC_TOL:
+            raise CommandKernelError(f"servoJ hold witness violates a hard row by {witness_excess.max():g}")
         clearance = (b - a @ witness) / scale
-        if clearance.min() < -_NUMERIC_TOL:
-            raise CommandKernelError(f"servoJ hold witness violates a normalized hard row by {-clearance.min():g}")
-        # Reparameterize the epigraph at the known feasible hold. Where
-        # clearance permits, reserve two solver tolerances for rounding.
-        inner = clearance - np.minimum(2 * _NUMERIC_TOL, np.maximum(0., clearance) / 2)
+        # Reparameterize the epigraph at the known feasible hold. Treat the
+        # admission tolerance as numerical zero, then reserve rounding room
+        # only where the certified hold has positive clearance.
+        positive = np.maximum(0., clearance)
+        inner = positive - np.minimum(2 * _SOLVER_TOL, positive / 2)
         upper, negative_lower = b[-12:-6], b[-6:]
         quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / dt
         fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
@@ -433,10 +437,10 @@ class VPPController:
         excess = a @ chart.decision(rate, a.shape[1]) - b
         residual = max(0., float(excess.max()))
         if (result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
-                or np.max(excess / scale) > _NUMERIC_TOL):
+                or residual > _NUMERIC_TOL):
             raise CommandKernelError(
                 f"servoJ QP failed: {result.status}, residual={residual:g}, rows={len(b)}, "
-                f"normalized witness clearance={clearance.min():g}"
+                f"scaled witness clearance={clearance.min():g}"
             )
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt

@@ -29,10 +29,10 @@ from brain.control.env_viability import (
     posterior_radius,
     scene_contexts,
 )
-from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 from brain.control.frame_audit import errors, frame_audit
-from brain.control.vpp_controller import CommandKernelError, VPPController
+from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 from brain.types import PoseSE3, RobotState, TwistCommand
+from scripts.eval_control_legacy import CommandKernelError, LegacyRateFilter
 
 
 def goals(kin, root, rng, reach_count):
@@ -253,6 +253,7 @@ def main():
         env.render = False
         if args.plant_program:
             from eval_control_plant import CachedPlantRateExperiment, PlantRateExperiment
+
             from brain.control.mujoco_driver import MujocoURDriver
             from brain.control.ur_servo import ServoJ
 
@@ -267,7 +268,7 @@ def main():
             limits = controller.limits
         else:
             servoj = None
-            controller = VPPController(kinematics=kin)
+            controller = LegacyRateFilter(kinematics=kin)
         if args.audit_plant:
             from brain.control.plant_prediction import PlantPredictor
             from brain.control.rigid_dynamics import RigidToolInertia
@@ -636,7 +637,7 @@ def main():
                     phase: percentiles(data[phase]) for phase in (
                         "observation", "wake_lateness", "arrival_lateness", "handoff", "plant_and_read", "metrics",
                         "cycle_completion", "active_cpu", "active_off_cpu",
-                    ) if phase in data and data[phase]
+                    ) if data.get(phase)
                 },
                 "missed_cycle_ms_p50_p95_p99_max": {
                     phase: percentiles(samples)
