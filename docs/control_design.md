@@ -1724,6 +1724,23 @@ objects, and one rigid grasp), or 1.111e-5 per comparison. Changing that radius
 requires retraining the posterior-boundary support before any frozen-stack
 certification.
 
+Measured grip aperture uncertainty is intersected with the physical and frozen
+model aperture support when the measured aperture itself is inside support. A
+symmetric interval crossing the boundary therefore does not reject a valid
+measurement; the stored interval remains nonempty, inside support, and contains
+the measurement. A measured aperture outside frozen support still rejects.
+Scene-feature support checks additionally include a small float32 encoding
+tolerance and clamp only representation-level excess back to the support box.
+This tolerance is quantization handling, not an enlargement of the trained
+model domain.
+
+The frozen held artifact's payload-pose support covers planar yaw rotation.
+Its exact-zero rotation-matrix rows reject full three-axis grasp-orientation
+error even when the model metadata enables posterior orientations. The present
+combined replay therefore uses a nominal rigid grasp with zero covariance for
+held evidence. Full three-axis posterior-held certification remains unsupported
+by this frozen artifact and must not be claimed.
+
 The audit now records actuator-receipt latency separately from controller
 compute and full simulation cycle time. A command deadline miss remains defined
 by the actuator tick on which the receiver can apply the command. The local
@@ -1756,34 +1773,56 @@ state in the chart. Injected delay only increases acknowledged-target latency
 and receiver repetition, both of which the existing certificate measures. K and
 D remain physical plant parameters in the torque residual.
 
+The receiver tracks every outstanding certified target in FIFO order. Each
+entry records the actuator tick on which it was sent. An acknowledgement for a
+newer target discharges all older outstanding targets because actuator command
+application is ordered. A gap containing more than one unresolved target is
+ambiguous and is rejected rather than guessed; exact repetition of the only
+outstanding target remains valid because it represents the same certified
+target. The plant envelope therefore covers every application history that is
+FIFO ordered, inside the configured delay bound, and unambiguous at one sample
+per actuator tick. Histories outside that contract do not enter the certificate.
+
 Online identification uses the actuator-force regression
 
 ```text
-tau = K (r - q) - D qdot
+tau = K (r - q) - D qdot + error
 ```
 
-with the pre-step position, velocity and applied target that produced the
-reported actuator force. The implementation uses recursive per-joint linear
-regression, a documented torque-noise width of 0.05 N m for the noise-free
-MuJoCo force readout, three-standard-deviation marginal credible boxes, and
-slow batch updates every 100 new samples. That noise width is a measurement
-model assumption for simulation only; real-arm certification must recalibrate
-it from joint current/torque sensing. Saturated actuator samples are excluded
-because saturation violates the linear regression. Marginal boxes ignore
-posterior cross-correlation, so they are calibrated engineering credible boxes,
-not a proof of independent Gaussian uncertainty.
+with the synchronised pre-step position, velocity, receipt tick and applied
+target that produced the reported actuator force. It is bounded-error
+set-membership, not repeated least-squares confidence intersection. Each
+actuator tick contributes one deduplicated strip per unsaturated joint. The
+strip width is an explicit sum of torque readout, friction, model error,
+encoder position and velocity quantisation, and reference/receipt error. The
+current simulation uses 0.05 N m torque readout, zero friction and model-error
+allowance, 1e-5 rad position error, 1e-4 rad/s velocity error, and zero
+reference error. The zero friction/model allowances are simulation assumptions,
+not hardware facts. Real-arm certification must calibrate every term from joint
+current/torque sensing, encoder resolution and command receipt evidence.
+Saturated actuator samples are excluded because saturation violates the linear
+regression.
 
-Θ_t intersects with Θ₀ and otherwise only shrinks. Chart preparation recenters
-the nominal servo on the midpoint of Θ_t and uses only the remaining interval
-half-width as K/D mismatch torque. This recentering is required: shrinking
-around an off-nominal corner does not help if the chart still treats the
-original nominal coefficients as certain. The consistency monitor compares
-each unsaturated force residual with the interval prediction of every parameter
-box. A violation increments the owner-visible inconsistency counter and moves
-Θ_t explicitly halfway back toward the documented wide prior. This inflation
-is part of the same estimator and is recorded in the certificate input; it is
-not a fallback mode, silent continuation or switch outside the one certified
-flow.
+Θ_t is the intersection of all strips since the last falsification, clipped to
+Θ₀. This construction contains the true ratio for every sample satisfying the
+stated bounded-error model. Its widths are wider than the old probabilistic
+boxes because worst-case correlated strips cannot honestly support those tight
+widths. Parameter drift is charged as an explicit rate of 0.001 ratio per
+second on both sides of every old strip. A bounded jump allowance resets stale
+evidence after falsification. The jump reset inflates the set halfway toward
+Θ₀, records `jump_count`, and prevents old evidence from immediately shrinking
+across a changed plant. This is deliberately conservative; it is not proof that
+an arbitrary jump is inside any particular physical magnitude.
+
+Chart preparation recenters the nominal servo on the midpoint of Θ_t and uses
+the remaining deviation from that midpoint as K/D mismatch torque, converted in
+the original ratio units. Before command issue, the active and pending charts
+must cover the parameter set reachable at the command application time. A
+chart that does not cover it cannot certify; there is no separate uncertified
+fallback flow. The consistency monitor compares each unsaturated force residual
+with the interval prediction of every parameter box. A violation increments the
+owner-visible inconsistency counter, discards stale strips, and applies the
+documented jump reset rather than silently continuing.
 
 The wide Θ₀ is deliberately not claimed to admit a moving hold before
 identification. Treating ±50% K/D mismatch as a sign-independent additive
@@ -1811,11 +1850,14 @@ inconsistency count and inflates Θ_t rather than silently continuing.
 
 The real-arm calibration sweep must include the matching servo-identification
 segment before certified operation. For each joint, command a small slow step
-or sinusoidal/chirp motion toward joint centre, with amplitude near 0.03 rad
-and frequency near 1-5 Hz, while recording applied target, pre-step encoder
+or sinusoidal/chirp motion toward joint centre, with amplitude near 0.02 rad
+and frequency near 0.35-0.6 Hz, while recording applied target, pre-step encoder
 position/velocity, actuator current or torque estimate, saturation flags and
 receipt timestamps. Repeat long enough to decorrelate position-error and
-velocity regressors, then hold still for at least 100 actuator ticks. Validate
+velocity regressors, then hold still for at least 100 actuator ticks. Faster
+sinusoidal excitation at several hertz already produced protective power stops
+on a soft, underdamped delayed MuJoCo plant. The amplitude and frequency are
+therefore part of the calibration safety envelope, not incidental test values. Validate
 or falsify the ±50% Θ₀ box per joint, measure any command-to-applied-target
 delay in ticks, calibrate torque measurement noise, and only then shrink Θ_t.
 If residuals falsify the box, the sweep must stop certification rather than

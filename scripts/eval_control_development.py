@@ -317,9 +317,9 @@ class ProductionVisits:
             record["identification_ticks"] = 0
             for joint in range(6):
                 centre_sign = -1.0 if identification_q[joint] > (self.control.q_min[joint] + self.control.q_max[joint]) / 2 else 1.0
-                amplitude = 0.03 * centre_sign
-                frequency = 4.0 + 0.35 * joint
-                for identification_tick in range(150):
+                amplitude = 0.02 * centre_sign
+                frequency = 0.35 + 0.05 * joint
+                for identification_tick in range(500):
                     target = identification_q.copy()
                     phase = 2 * np.pi * frequency * identification_tick * dt
                     target[joint] += amplitude * np.sin(phase)
