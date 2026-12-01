@@ -263,7 +263,8 @@ deployed weights retain the global threshold.
 
 For an object whose centre can move a bounded distance (d) from its
 initial posterior mean, each hidden pose feature gains a support radius
-(d|W_{m xyz}|_2). This follows from Cauchy–Schwarz and uses a fixed
+(d|W_{
+m xyz}|_2). This follows from Cauchy–Schwarz and uses a fixed
 motion envelope over the episode, so the braking suffix remains in the
 same scene set. Track A's current contract supplies pose covariance.
 The evaluator additionally supplies a translation envelope derived from
@@ -1004,6 +1005,8 @@ physical UR tracking and timing evidence remain open.
 [Revised fit](https://modal.com/apps/fhl-08/main/ap-C2W6Es1Lo28BnbYNUgIKMO)
 [Revised pilot score](https://modal.com/apps/fhl-08/main/ap-w8UZhr6SU8nBK6dYo0fSo8)
 
+These historical commands reproduce the frozen `a2c29b1` audit.
+
 ```sh
 export TRACK_B_ENV_MODEL=/path/to/frozen/env.pt TRACK_B_SCA_MODEL=/path/to/frozen/sca.pt
 uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::score \
@@ -1155,8 +1158,64 @@ uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::
 uv run --locked --extra modal modal run --detach -m scripts.eval_control_train_modal \
   --geometry --held-part --train servoj-2ms-v3-held-train --pilot-calibration servoj-2ms-v3-held-pilot-cal \
   --validation servoj-2ms-v3-held-pilot-hold --output /tmp/servoj-held-model
-export TRACK_B_ENV_MODEL=/tmp/servoj-held-model/env.pt TRACK_B_SCA_MODEL=/tmp/servoj-held-model/sca.pt
-uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::score \
-  --servoj --held-part --copies 2 --calibration-run servoj-2ms-v3-held-cal --calibration-per-population 300000 \
-  --holdout-run servoj-2ms-v3-held-hold --holdout-per-population 300000 --output /tmp/servoj-held-scores.json
 ```
+
+### Capped closed-loop development audit
+
+On 2026-12-01 at about 09:40 UTC, the four large label runs were
+stopped or completed. The volume retained 3,516 unladen calibration
+shards, 3,212 unladen holdout shards, 2,706 held calibration shards and
+3,487 held holdout shards. These remain available for reuse. The
+remaining full-scale stages were removed from the queue. On this host
+Track B entrypoints share a lock. Label, replay and audit functions cap
+their fan-out at 24 containers. A fit uses at most two.
+
+The development target is a one-sided 95% upper false-viable rate of
+1e-3 for each aperture and contact role. The unit is one sampled powered
+hold per independently seeded controller episode. For zero failures
+in 3,000 eligible visits, the bound is 9.981e-4. The audit counts
+rejected initial charts separately and reports rates on states with
+an actual issued command. Calibration uses a small prefix of the saved
+label sets to freeze the role thresholds. It uses separate seeds from
+the closed-loop audit.
+
+The closed-loop evaluator samples a tick within one certified 16-tick
+refresh interval. It uses the same servoJ plant, chart preparation,
+held-reference admission and hard QP as the paced experiment. The chart
+contains the geometry-aware environment score and the SCA score. For
+held runs, the plant carries a rigidly attached catalogue part and the
+chart includes its inertia, Coriolis and gravity bounds. Each selected
+encoder state supplies the start of a dynamic hold, with the last
+transmitted servoJ reference held. A recorded contact on an admitted
+hold counts as false viable for the corresponding role. Roles include
+the union over repeated objects of that type.
+
+The dedicated stress report uses the same controller and thresholds
+from independently sampled boundary starts. It counts visits within
+the existing 0.20067-logit score band and contacts within that band.
+The random visit and stress distributions have separate denominators.
+The grip aperture remains inside the model interval covered by the
+hidden-layer aperture reserve. The scene inputs are posterior means
+and covariance, catalogue sizes and a rigid hand-to-payload transform
+where applicable. The audit's passive-sliding premise uses the
+synthetic velocity support and table friction. Camera and grasp
+identification on the real cell remain separate work.
+
+Modal billing through 10:00 UTC accounts for 945.23 Track B
+container-hours in the logged rounds so far. This converts billed CPU
+and GPU usage to hours using the resource allocation of each function.
+The old 300,000-trial plan is superseded. Its remaining labels stay
+uncomputed.
+
+### Pre-deployment gate for unattended real-arm operation
+
+After perception, skills and the controller stabilize, run one
+pre-deployment certification on the frozen stack. Sample independent
+closed-loop episodes under the intended operation distribution,
+including the active aperture, payload and contact-role populations.
+The one-sided 95% false-viable upper bound must be at most 1e-4.
+With zero events this requires at least 29,956 eligible independent
+visits per population, about 30,000. Freeze the inputs, thresholds and
+populations before opening the certification set. Report the
+near-threshold audit, plant and deadline evidence with that gate.
+This deployment certification remains a later step.

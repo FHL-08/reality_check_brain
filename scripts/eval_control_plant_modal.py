@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import modal
-from scripts.eval_control_modal import DATA, PACK, REMOTE_PACK, ROOT, image, volume
+from scripts.eval_control_modal import CONTAINER_LIMIT, DATA, PACK, REMOTE_PACK, ROOT, image, track_b_job, volume
 
 files = (
     "scripts/eval_control_modal.py", "scripts/eval_control_plant.py", "scripts/eval_control_cell.py", "assets/official/cell/cell.json",
@@ -22,7 +22,7 @@ if modal.is_local():
 app = modal.App("track-b-plant-replay")
 
 
-@app.function(image=image, cpu=2, memory=4096, timeout=900, volumes={str(DATA): volume})
+@app.function(image=image, cpu=2, memory=4096, max_containers=CONTAINER_LIMIT, timeout=900, volumes={str(DATA): volume})
 def replay(
     seed: int, profile: str, groups: str, steps: int, closure: float, servoj: bool, refresh_ticks: int,
     audit_stride: int, record_run: str, reference_ticks: int, paced: bool,
@@ -49,6 +49,7 @@ def replay(
 
 
 @app.local_entrypoint()
+@track_b_job
 def main(output: str, seeds: str = "631,937", profile: str = "public", groups: str = "",
          steps: int = 60, closure: float = 0, servoj: bool = False, refresh_ticks: int = 0, audit_stride: int = 1,
          record_run: str = "", reference_ticks: int = 1, paced: bool = False):

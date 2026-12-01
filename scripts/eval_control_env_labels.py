@@ -25,6 +25,9 @@ from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, ServoJ
 
 
+SLIDE_MPS = 0.12  # Synthetic scenario velocity support, in metres per second per axis.
+
+
 def _ranked_parts(kit, rank, copies):
     families = [
         sorted((p for p in kit.values() if p.shape == shape), key=lambda p: p.footprint, reverse=True)
@@ -80,6 +83,7 @@ def environment_arrays(records, *, geometry=False):
 
 def label_scene_block(
     block, *, hard_boundaries=False, servoj=False, posterior_orientations=False, boundary_role="", replay_trial=None,
+    visit=None,
 ):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     if replay_trial is not None and (hard_boundaries or not 0 <= replay_trial < count):
@@ -88,6 +92,8 @@ def label_scene_block(
     valid_links = (*ARM_CONTACT_GROUPS, "payload") if held else ARM_CONTACT_GROUPS
     if boundary_role and (not hard_boundaries or kind not in SCENE_TYPES or link not in valid_links):
         raise ValueError("boundary role must name a scene type and link present in the hard-boundary sampler")
+    if visit is not None and not (dynamic and hold_reference and servoj):
+        raise ValueError("closed-loop visits require the dynamic servoJ hold")
     from rc_engine import cell
     from rc_engine.embodiment import (
         GRIPPER_ACTUATOR,
@@ -245,7 +251,7 @@ def label_scene_block(
     )
     actual_quat = actual_quat.reshape(count, objects - 1, 4)
     # Moving-part stress distribution with independent horizontal twist.
-    moving = rng.uniform(-0.12, 0.12, (count, objects - 2, 2))
+    moving = rng.uniform(-SLIDE_MPS, SLIDE_MPS, (count, objects - 2, 2))
     scene = np.zeros((count, objects, 30), dtype=np.float32)
     table_rot = Rotation.from_rotvec(tilt)
     table_normal = table_rot.apply([0, 0, 1])
@@ -417,6 +423,10 @@ def label_scene_block(
         aperture_m = np.empty_like(openings)
         pad_l, pad_r = (model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
         pad_thickness = model.geom_size[[pad_l, pad_r], 2].sum()
+    if visit is not None:
+        visit.start(model, data, {p.name: int(b) for p, b in zip(parts, body_id[2:], strict=True)},
+                    None if not held else (carried, transform))
+    visited = np.ones(count, dtype=bool)
     for i, (angles, rate) in enumerate(zip(q, v, strict=True)):
         if replay_trial is not None and i != replay_trial:
             continue
@@ -439,6 +449,13 @@ def label_scene_block(
                 q[i] = data.qpos[:6] = angles
             for dof, velocity in zip(part_dof, moving[i], strict=True):
                 data.qvel[dof : dof + 2] = velocity
+            reference = angles
+            if visit is not None:
+                reference = visit.run(data, scene[i], rng.integers(1, visit.refresh_ticks + 1), closure, kit_rank, copies)
+                if reference is None:
+                    visited[i] = False
+                    continue
+                q[i], v[i] = data.qpos[:6], data.qvel[:6]
             sample = 0
 
             def observe(_, qpos, _terminal, i=i):
@@ -453,11 +470,15 @@ def label_scene_block(
                 label_contacts(i)
 
             if servoj:
-                replay.replay(data, angles, observe)
+                replay.replay(data, reference, observe)
             else:
                 replay.replay(data, angles, angles, np.zeros_like(rate) if hold_reference else rate, slew, observe)
             paths[i, sample:] = paths[i, sample - 1]
             openings[i, sample:] = openings[i, sample - 1]
+            if visit is not None:
+                hits = np.concatenate((contact[i], payload_contact[i, :, None]), axis=-1) if held else contact[i]
+                aperture = aperture_m[i] if held else openings[i]
+                visit.observe(paths[i], aperture, hits, self_collision[i])
             if held:
                 aperture_m[i, sample:] = aperture_m[i, sample - 1]
             continue
@@ -486,6 +507,8 @@ def label_scene_block(
             payload_geometry=np.tile(_geometry(carried, PART_DENSITY), (count, 1)),
             payload_type=np.repeat(carried.part_id, count),
         )
+    if visit is not None:
+        return {name: values[visited] for name, values in result.items()}
     return result if replay_trial is None else {name: data[replay_trial:replay_trial + 1] for name, data in result.items()}
 
 

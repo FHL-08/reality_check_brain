@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+from functools import wraps
 from hashlib import file_digest
 from pathlib import Path
+from tempfile import gettempdir
 
 import modal
 
@@ -16,6 +18,25 @@ PACK = Path(os.environ["RC_PACK_DIR"])
 REMOTE_PACK = "/opt/rc-pack"
 DATA = Path("/track-b")
 POPULATIONS = {"open": 0.0, "half": 0.5, "closed": 1.0}
+
+CONTAINER_LIMIT = 24
+
+
+def track_b_job(entrypoint):
+    """Run one Track B fan-out at a time across local checkouts."""
+    @wraps(entrypoint)
+    def run(*args, **kwargs):
+        from fcntl import LOCK_EX, LOCK_NB, flock
+
+        path = Path(gettempdir()) / f"track-b-modal-{os.getuid()}.lock"
+        with path.open("a") as lock:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("another Track B Modal job already holds the container budget") from exc
+            return entrypoint(*args, **kwargs)
+
+    return run
 
 def control_image(torch_platform: str):
     image = (
@@ -78,7 +99,7 @@ def _stored_shard(target, expected, count, held):
         return None
 
 
-@app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
+@app.function(image=image, cpu=1, memory=2048, max_containers=CONTAINER_LIMIT, timeout=900, volumes={str(DATA): volume})
 def label_shard(
     run: str, population: str, index: int, count: int, seed: int, pack_sha: str,
     copies: int, held: bool, hard_boundaries: bool, servoj: bool, posterior_orientations: bool, boundary_role: str,
@@ -146,13 +167,16 @@ def label_shard(
 
 
 @app.local_entrypoint()
+@track_b_job
 def main(
-    run: str, samples_per_population: int = 300_000, seed: int = 419751,
+    run: str, samples_per_population: int = 3000, seed: int = 419751,
     shard_size: int = 256, copies: int = 1, held_part: bool = False, hard_boundaries: bool = False,
     servoj: bool = False, posterior_orientations: bool = False, boundary_role: str = "",
 ):
     if not run.replace("-", "").isalnum() or min(samples_per_population, shard_size, seed, copies) <= 0:
         raise ValueError("use a run name containing letters, numbers or hyphens, and positive counts and seed")
+    if samples_per_population >= 300_000:
+        raise ValueError("large-scale label generation is paused for development")
     if boundary_role and not hard_boundaries:
         raise ValueError("select --hard-boundaries when specifying a boundary role")
     totals = {name: [0, 0, 0] for name in POPULATIONS}
@@ -174,7 +198,7 @@ def main(
     print(json.dumps({"run": run, "pack": pack_sha, "counts": totals}, indent=2))
 
 
-@app.function(image=image, cpu=1, memory=2048, max_containers=96, timeout=900, volumes={str(DATA): volume})
+@app.function(image=image, cpu=1, memory=2048, max_containers=CONTAINER_LIMIT, timeout=900, volumes={str(DATA): volume})
 def score_shard(
     run: str, population: str, index: int, thresholds: dict | None, expected_pack: str | None = None,
     protocol: str = "hold-reference",
@@ -357,16 +381,12 @@ def score_shard(
     return population, n, {**measured, **provenance, "shard": index}
 
 
-def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, features=None, object_types=None, groups=None):
-    """Apply the runtime hidden-layer pose-support bound to a saved trajectory."""
+def _saved_scene(scene_features, object_types, drift=0.0):
+    """Decode the pose and covariance used for physical scene sampling."""
     import numpy as np
-    import torch
-    import torch.nn.functional as F
     from scipy.spatial.transform import Rotation
 
-    from brain.control.env_viability import (
-        ARM_CONTACT_GROUPS, SCENE_TYPES, SceneObject, TablePlane, ViabilityScene, _pose_radius,
-    )
+    from brain.control.env_viability import SCENE_TYPES, SceneObject, TablePlane, ViabilityScene
     from brain.types import PoseSE3
 
     def covariance(encoded, size):
@@ -375,9 +395,6 @@ def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, feat
         cov[row, col] = cov[col, row] = encoded * np.abs(encoded)
         return cov
 
-    kinds = len(SCENE_TYPES)
-    groups = len(ARM_CONTACT_GROUPS) if groups is None else groups
-    object_types = list(range(kinds)) if object_types is None else object_types
     table, *objects = scene_features
     # Undo the sign conversion from survey offset to signed plane height.
     sign = np.array([1, 1, 1, -1])
@@ -387,12 +404,26 @@ def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, feat
         x, y = obj[3:9].reshape(2, 3)
         rotation = Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y))))
         estimates.append(SceneObject(str(i), SCENE_TYPES[kind], PoseSE3(obj[:3], rotation.as_quat()),
-                                     covariance(obj[9:30], 6)))
+                                     covariance(obj[9:30], 6), drift if kind > 1 else 0.0))
+    return ViabilityScene(tuple(estimates), plane)
+
+
+def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, features=None, object_types=None, groups=None):
+    """Apply the runtime hidden-layer pose-support bound to a saved trajectory."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES, _pose_radius
+
+    kinds = len(SCENE_TYPES)
+    groups = len(ARM_CONTACT_GROUPS) if groups is None else groups
+    object_types = list(range(kinds)) if object_types is None else object_types
 
     w = state["first.weight"]
     pose_start = 12 + groups + kinds
     pose_weights = w[:, pose_start : pose_start + 9].numpy()
-    radii = _pose_radius(pose_weights, ViabilityScene(tuple(estimates), plane))
+    radii = _pose_radius(pose_weights, _saved_scene(scene_features, object_types))
     radius = torch.from_numpy(np.repeat(radii, groups, axis=0))
     if features is None:
         features = np.column_stack((np.tile(np.eye(groups), (len(object_types), 1)),
@@ -408,7 +439,7 @@ def _posterior_trial_margins(path, opening, scene_features, state, cuts, *, feat
     return scores.numpy() - cuts
 
 
-@app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
+@app.function(image=image, cpu=1, memory=2048, max_containers=CONTAINER_LIMIT, timeout=900, volumes={str(DATA): volume})
 def diagnose_shard(run: str, population: str, index: int, thresholds: dict, protocol: str):
     import numpy as np
     from eval_control_env_labels import label_scene_block
@@ -448,6 +479,7 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict, prot
 
 
 @app.local_entrypoint()
+@track_b_job
 def diagnose(run: str, score_report: str, output: str, shards: int = 1172):
     report = json.loads(Path(score_report).read_text())
     if "holdout_run" in report and report["holdout_run"] != run:
@@ -469,12 +501,13 @@ def diagnose(run: str, score_report: str, output: str, shards: int = 1172):
 
 
 @app.local_entrypoint()
+@track_b_job
 def score(
     calibration_run: str,
     holdout_run: str,
     output: str,
-    calibration_per_population: int = 50_000,
-    holdout_per_population: int = 300_000,
+    calibration_per_population: int = 3000,
+    holdout_per_population: int = 3000,
     shard_size: int = 256,
     repeated_holdout_run: str = "",
     repeated_per_population: int = 3000,
@@ -489,6 +522,8 @@ def score(
     from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
     from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
+    if max(calibration_per_population, holdout_per_population, repeated_per_population) >= 300_000:
+        raise ValueError("large-scale raw scoring is paused for development")
     if calibration_run in (holdout_run, repeated_holdout_run):
         raise ValueError("calibration and holdout runs must be independent")
     if not all(os.environ.get(f"TRACK_B_{kind.upper()}_MODEL") for kind in ("env", "sca")):

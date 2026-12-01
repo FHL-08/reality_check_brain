@@ -158,21 +158,31 @@ def _init_refresh_model(kinematics, servoj, cpu):
 
 
 def _prepare_servoj_chart(q, velocity, reference, width, radius, refresh_ticks, context, scene_radius, scale, ridge):
-    started = time.perf_counter()
     model = _refresh_model
+
+    def learned(q, q_width):
+        return (
+            model.sca.jets(q, np.empty((1, 0)), q_width),
+            model.environment.envelope.jets(
+                np.repeat(q, len(context), axis=0), context, np.repeat(q_width, len(context), axis=0), scene_radius,
+            ),
+        )
+
+    return prepare_servoj_chart(model, q, velocity, reference, width, radius, refresh_ticks, scale, ridge, learned)
+
+
+def prepare_servoj_chart(model, q, velocity, reference, width, radius, refresh_ticks, scale, ridge, learned, payload=None):
+    started = time.perf_counter()
     tool = model.predictor.tool
     try:
         chart = ServoJChart(
             tool.local(q), model.predictor.servoj, q, velocity, reference,
-            width, model.test_torque, refresh_ticks, entry_radius=radius,
+            width, model.test_torque, refresh_ticks, payload, entry_radius=radius,
         )
     except (ValueError, np.linalg.LinAlgError) as exc:
         return CommandKernelError(str(exc)), (time.perf_counter() - started) * 1000
-    q, q_width = chart.q[None], chart.joint_width[None]
-    sca = model.sca.jets(q, np.empty((1, 0)), q_width)
-    env = model.environment.envelope.jets(
-        np.repeat(q, len(context), axis=0), context, np.repeat(q_width, len(context), axis=0), scene_radius,
-    )
+    q = chart.q[None]
+    sca, env = learned(q, chart.joint_width[None])
     chart.attach(
         servo_chart_rows(chart, model.kin, model.limits, tool.force_low, tool.force_high,
                          model.speed_rows, model.speed_bounds, sca, env)
@@ -302,12 +312,17 @@ class CachedPlantRateExperiment(PlantRateExperiment):
         self._check_scene(scene)
         if not chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * self.limits.dt):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
-        dt = self.limits.dt
         reference = chart.applied_reference.copy()
         handoff_start = time.perf_counter()
         boxes = self._poll_refresh(state, allowed_contact_pairs, reference)
         self.handoff_ms = (time.perf_counter() - handoff_start) * 1000
+        return self._solve_chart(state, twist_cmd, boxes)
+
+    def _solve_chart(self, state, twist_cmd, boxes=()):
+        """Solve one tick of the admitted chart with an already checked scene support."""
+        dt = self.limits.dt
         chart = self.chart
+        reference = chart.applied_reference
         servo = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         if chart.elapsed >= chart.horizon:
             raise CommandKernelError("servoJ exhausted its certified prefix before a chart handoff")

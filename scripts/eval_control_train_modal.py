@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import modal
 
-from scripts.eval_control_modal import DATA, PACK, POPULATIONS, ROOT, control_image, volume
+from scripts.eval_control_modal import DATA, PACK, POPULATIONS, ROOT, control_image, track_b_job, volume
 
 TRAIN_SCRIPT = "scripts/eval_control_train_envelope.py"
 image = control_image("cu126")
@@ -20,7 +20,7 @@ if modal.is_local():
 app = modal.App("track-b-servoj-fit")
 
 
-@app.function(image=image, gpu="L4", cpu=4, memory=12288, timeout=3600, volumes={str(DATA): volume})
+@app.function(image=image, gpu="L4", cpu=4, memory=12288, max_containers=2, timeout=3600, volumes={str(DATA): volume})
 def fit(
     kind: str, train: str, pilot_calibration: str, validation: str, pack: str, epochs: int, hidden: int, seed: int,
     geometry: bool, held: bool,
@@ -65,7 +65,7 @@ def fit(
         if len(orientation_protocols) != 1:
             raise ValueError(f"{runs} mix orientation-estimate protocols")
         np.savez(
-            output, **{name: np.concatenate(parts[name]) for name in arrays}, brake_policy=SERVOJ_BRAKE_POLICY,
+            output, **{name: np.concatenate(values) for name, values in parts.items()}, brake_policy=SERVOJ_BRAKE_POLICY,
             posterior_orientations=orientation_protocols.pop(),
         )
         return seeds
@@ -87,19 +87,23 @@ def fit(
             stdout=subprocess.PIPE, text=True, check=True,
         )
         weights = torch.load(output, map_location="cpu", weights_only=True)
+        if weights["scene_geometry"] != geometry or weights["held_part"] != held:
+            raise ValueError("fit artifact is missing its requested geometry or payload schema")
         weights["fit_seeds"] = sorted(train_seeds)
         torch.save(weights, output)
         return kind, output.read_bytes(), json.loads(proc.stdout)
 
 
 @app.local_entrypoint()
+@track_b_job
 def main(train: str, pilot_calibration: str, validation: str, output: str, epochs: int = 18, seed: int = 6302,
-         geometry: bool = False, held_part: bool = False):
+         geometry: bool = False, held_part: bool = False, environment_only: bool = False):
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
+    models = [("env", 96)] if environment_only else [("env", 96), ("sca", 80)]
     jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed, geometry, held_part)
-            for kind, hidden in (("env", 96), ("sca", 80))]
+            for kind, hidden in models]
     for kind, model, report in fit.starmap(jobs):
         (root / f"{kind}.pt").write_bytes(model)
         (root / f"{kind}.json").write_text(json.dumps(report, indent=2) + "\n")
