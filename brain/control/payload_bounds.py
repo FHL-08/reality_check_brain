@@ -51,7 +51,8 @@ def rigid_payload_bounds(scene, tcp_offset: np.ndarray, gravity: float) -> Paylo
     catalogue = _catalogue()
     for hypothesis in hypotheses:
         obj = by_id[hypothesis.object_id]
-        geometry = [values for values in catalogue.values() if values[0] == obj.type_id]
+        geometry = ([catalogue[obj.type_id]] if obj.type_id in catalogue else
+                    [values for values in catalogue.values() if values[0] == obj.type_id])
         if not geometry:
             raise ValueError(f"unknown rigid payload type {obj.type_id!r}")
         transform = np.asarray(hypothesis.T_hand_object)

@@ -73,7 +73,7 @@ class ClosedLoopVisits:
             self.carried_features = payload_features(
                 pose[None], np.asarray([_geometry(part, PART_DENSITY)]), normalized=True
             )[0]
-            obj = SimpleNamespace(id="payload", type_id=part.shape)
+            obj = SimpleNamespace(id="payload", type_id=part.part_id)
             item = SimpleNamespace(object_id=obj.id, T_hand_object=pose, pose_covariance=np.zeros((6, 6)), probability=1.)
             self.payload = rigid_payload_bounds(SimpleNamespace(objects=[obj], held_parts=[item]), self.control.kin.tcp_offset,
                                                 np.linalg.norm(model.opt.gravity))
@@ -279,14 +279,21 @@ def calibrate(run: str, output: str, held_part: bool = False, shards: int = 12):
 
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
     rows = [(run, pop, index, None, pack, SERVOJ_BRAKE_POLICY) for pop in POPULATIONS for index in range(shards)]
-    role, sca, counts, calibration_seeds = None, -np.inf, Counter(), set()
+    role, contact_role, sca, counts, calibration_seeds = None, None, -np.inf, Counter(), set()
     for population, count, item in score_shard.starmap(rows, order_outputs=False):
         if item["held"] != held_part or item["copies"] != (2 if held_part else 1):
             raise ValueError("calibration data do not match the payload and repeat-object configuration")
         role = np.asarray(item["role"]) if role is None else np.maximum(role, item["role"])
+        contact_role = (np.asarray(item["contact_role"]) if contact_role is None
+                        else np.maximum(contact_role, item["contact_role"]))
         sca = max(sca, item["sca"])
         counts[population] += count
         calibration_seeds.add(item["seed"])
+    if held_part:
+        # Held parts assign a separate score to each pair role. A shared
+        # all-pairs cut can mask the calibration of a role with contacts.
+        # Keep the shared prior cut only for roles with no observed contact.
+        role = np.where(np.isfinite(contact_role), contact_role, role)
     hashes = _weight_hashes()
     Path(output).write_text(json.dumps({"cuts": {"role": role.tolist(), "sca": sca}, "pack": pack,
                                        "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part,

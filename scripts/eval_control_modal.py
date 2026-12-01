@@ -311,11 +311,12 @@ def score_shard(
     provenance = {"seed": seed, "copies": copies, "held": held}
     if thresholds is None:
         maximum = np.where(env_hit, env, -np.inf).max(axis=0)
-        role = np.full(kinds * groups, env_baseline)
-        np.maximum.at(role, role_index, maximum)
+        contact_role = np.full(kinds * groups, -np.inf)
+        np.maximum.at(contact_role, role_index, maximum)
         sca_max = sca[sca_hit].max(initial=-np.inf)
         return population, n, {
-            "role": role.tolist(), "sca": max(sca_baseline, float(sca_max)), **provenance,
+            "role": np.maximum(contact_role, env_baseline).tolist(), "contact_role": contact_role.tolist(),
+            "sca": max(sca_baseline, float(sca_max)), **provenance,
         }
     from eval_control_dynamic import NEAR_THRESHOLD_LOGIT
 
