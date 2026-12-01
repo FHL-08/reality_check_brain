@@ -53,12 +53,14 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce") -> dict:
         except Exception as exc:
             out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}")
     finally:
-        if env is not None:
-            env.close()
-        if old_safety is None:
-            os.environ.pop("RC_SAFETY_STOP", None)
-        else:
-            os.environ["RC_SAFETY_STOP"] = old_safety
+        try:
+            if env is not None:
+                env.close()
+        finally:
+            if old_safety is None:
+                os.environ.pop("RC_SAFETY_STOP", None)
+            else:
+                os.environ["RC_SAFETY_STOP"] = old_safety
     out["wall_s"] = round(time.time() - t0, 1)
     return out
 

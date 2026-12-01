@@ -16,6 +16,7 @@ from brain.symskill.hybrid import (
     tool_clearance,
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
+    gap_for_g2f_cmd,
     rz,
     seat_tool_yaw_for_measured_nut,
     HybridExecutor,
@@ -146,7 +147,7 @@ def test_seat_occupancy_includes_wrong_size_or_decoy_parts():
     assert part_occupies_seat_geometry("nut_m24", T, "hex_m36")
     T36 = _local_seated_T()  # correctly seated M36 stands proud but still occupies the pocket
     assert part_occupies_seat_geometry("nut_m36", T36, "hex_m36")
-    T_far = _local_seated_T(xy_offset=0.040)
+    T_far = _local_seated_T(xy_offset=0.070)
     assert not part_occupies_seat_geometry("nut_m36", T_far, "hex_m36")
 
 
@@ -249,3 +250,97 @@ def test_bolt_head_target_uses_measured_3d_axis_not_flat_projection():
     assert abs(head[1] - true_head[1]) < 1e-9
     projected_wrong = T[:3, 3] + np.array([axis[0], axis[1], 0.0]) / np.linalg.norm(axis[:2]) * 0.025
     assert np.linalg.norm(head[:2] - projected_wrong[:2]) > 0.005
+
+
+def test_seat_occupancy_uses_oriented_hull_for_edge_on_nut():
+    T = np.eye(4)
+    T[:3, :3] = rz(math.pi / 2) @ np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T[:3, 3] = [0.07735, -0.005, 0.138]
+    assert part_occupies_seat_geometry("nut_m36", T, "hex_m36")
+
+
+def test_pure_rotation_sweep_samples_intermediate_collision():
+    p = np.array([0.172, 0.0, 0.05])
+    sparse_catch, _witness = swept_fixture_clearance(
+        p, R_down_with_yaw(0.025), p, R_down_with_yaw(1.825), np.zeros(2), 0.0, 0.08)
+    assert sparse_catch < 0.0
+
+
+def test_tray_wall_is_fixture_collision_geometry():
+    p = np.array([-0.1225, 0.0, 0.015])
+    R = R_down_with_yaw(math.pi / 2)
+    clearance, _witness = swept_fixture_clearance(p, R, p, R, np.zeros(2), 0.0, 0.08)
+    assert clearance < 0.0
+
+
+def test_holding_requires_observable_stall_not_private_contact():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    T = np.eye(4)
+    T[:3, 3] = [0.6, 0.0, 0.0155]
+    ex.driver = SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", T, None)},
+                                _world_pos=lambda x: x[:3, 3],
+                                pinch_pos_world=lambda: np.array([0.6, 0.0, 0.035]),
+                                current_tool_rotation=lambda: np.eye(3))
+    from brain.symskill.hybrid import g2f_cmd_for_gap
+    close = g2f_cmd_for_gap(0.048)
+    ex.sim = SimpleNamespace(gripper=lambda: close, g_cmd=close,
+                             env=SimpleNamespace(_contact_parts=lambda: {"nut"}))
+    assert not ex._holding_state("nut")
+
+
+def test_ordered_planner_large_nut_first_and_order_fact_required():
+    from brain.symskill.planner import ground, plan
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.ordered = True
+    ex.goal_seats = {"large_nut": "hex_m36", "small_nut": "hex_m24"}
+    ex.operators = make_operators()
+    atoms = frozenset({
+        ("GripperOpen", ()),
+        ("AtTable", ("large_nut",)), ("AtTable", ("small_nut",)),
+        ("Posture", ("large_nut", "on_edge")), ("Posture", ("small_nut", "flat")),
+        ("SeatEmpty", ("hex_m36",)), ("SeatEmpty", ("hex_m24",)),
+        ("FitsSeat", ("large_nut", "hex_m36")), ("FitsSeat", ("small_nut", "hex_m24")),
+        ("OrderReady", ("large_nut",)),
+    })
+    objects = {"large_nut": "nut_m36", "small_nut": "nut_m24", "hex_m36": "hex_m36", "hex_m24": "hex_m24"}
+    actions = ex.ordered_actions(ground(ex.operators, objects))
+    goal = frozenset({("GripperOpen", ()), ("InSeat", ("large_nut", "hex_m36")),
+                      ("InSeat", ("small_nut", "hex_m24"))})
+    p = plan(atoms, goal, actions)
+    assert p is not None
+    assert "?o=large_nut" in str(p[0])
+    without_order = atoms - {("OrderReady", ("large_nut",))}
+    assert plan(without_order, goal, actions) is None
+
+
+def test_evaluator_restores_safety_env_even_when_close_fails(monkeypatch):
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, "scripts")
+    from brain.symskill import cell
+    import symskill_hybrid_eval
+
+    cell.import_engine()
+    from rc_engine.tasks import tabletop
+
+    class Env:
+        def __init__(self, task):
+            pass
+
+        def reset(self, *args):
+            raise RuntimeError("reset")
+
+        def close(self):
+            raise RuntimeError("close")
+
+    monkeypatch.setenv("RC_SAFETY_STOP", "report")
+    monkeypatch.setattr(tabletop, "TabletopEnv", Env)
+    monkeypatch.setattr(cell, "load_task_spec", lambda _path: SimpleNamespace(task_id="fake"))
+    with pytest.raises(RuntimeError, match="close"):
+        symskill_hybrid_eval.run_hybrid("unused", 1)
+    assert os.environ["RC_SAFETY_STOP"] == "report"
