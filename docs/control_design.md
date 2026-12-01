@@ -1227,6 +1227,9 @@ hold scored −2.206 logits after posterior inflation. Its measured
 penetration was 1.047 mm. The five nut-only counterfactuals produced
 zero contact and the same fit never saw this previously audited
 trajectory. The M12 replay is a regression check.
+The earlier half-closure table/gripper case had 4.734 mm of
+penetration. Its saved dynamic trace scores −2.180 logits at the
+same frozen cuts.
 [Size-aware fit](https://modal.com/apps/fhl-08/main/ap-1oxdJCrvei75fO8dkfKCIZ)
 
 Repeating the 10,080-tick local pacing command above on cores 8 and
