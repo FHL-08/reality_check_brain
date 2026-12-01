@@ -242,6 +242,9 @@ def main():
             print(f"  {op.name} ({op.n} inst): skill fit failed: {err}", flush=True)
     lib = Library(gripper_model=gm, relations=rels, grasps=grasps, operators=[o for o in ops if o.skill is not None],
                   R0={**{k: v for k, v in R0.items()}, **{("grasp", f): v for f, v in R0g.items()}})
+    problems = L.validate_operators(lib.operators)
+    if problems:  # never publish a library with an operator the planner could choose but not execute
+        raise SystemExit("library not published, invalid operators:\n  " + "\n  ".join(problems))
     report = summarize(lib, xs, insts, ops)
     lib.stats = report
     lib.save(args.out)

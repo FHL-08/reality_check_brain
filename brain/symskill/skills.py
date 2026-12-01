@@ -15,6 +15,13 @@ import math
 
 import numpy as np
 
+# The operator contract: the arguments a skill's reference frame is built from. A pick runs in the
+# canonical frame of the part to grasp (?o); a place moves the held part (?o) in the frame of its
+# reference (?r: the supporting object, or the table plane). Every operator carries these
+# parameters whether or not an invented atom mentions them; learning validates it before a
+# library is published and the executor reads exactly these arguments.
+FRAME_ARGS = {"pick": ("?o",), "place": ("?o", "?r")}
+
 
 def sym_T(cm, S: np.ndarray) -> np.ndarray:
     """Body symmetry element as a rigid transform about the symmetry centre."""

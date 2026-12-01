@@ -29,7 +29,7 @@ from brain.symskill.lpv_ds import CONVERGED_ANG, CONVERGED_POS
 from brain.symskill.planner import ground, plan
 from brain.symskill.scene import abstract_state, object_poses, plane_height, sim_scene
 from brain.symskill.sim_interface import SkillTick, robot_limits_ok
-from brain.symskill.skills import approach_frame, displacement, from_displacement, plane_frame, sym_T
+from brain.symskill.skills import FRAME_ARGS, approach_frame, displacement, from_displacement, plane_frame, sym_T
 
 SO2_CANDIDATES = 24  # discretisation of a continuous symmetry when choosing a grasp equivalent
 
@@ -143,7 +143,7 @@ class Executor:
     # ---- operators
     def do_pick(self, act, scene) -> str:
         op = act.op
-        o = act.args["?o"]
+        (o,) = (act.args[v] for v in FRAME_ARGS["pick"])
         mid, T_obj, _ = object_poses(scene)[o]
         cm = class_model(mid)
         ds = op.skill
@@ -173,7 +173,7 @@ class Executor:
 
     def do_place(self, act, scene, g_hold) -> str:
         op = act.op
-        o, r = act.args["?o"], act.args["?r"]
+        o, r = (act.args[v] for v in FRAME_ARGS["place"])
         poses = object_poses(scene)
         mid, T_obj, _ = poses[o]
         cm = class_model(mid)

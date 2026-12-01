@@ -30,6 +30,7 @@ from brain.symskill.invention import (
     T_of,
 )
 from brain.symskill.segmentation import GripperModel, segment, support
+from brain.symskill.skills import FRAME_ARGS
 
 FIXTURE = "fixture"
 NUMERICAL_ZERO_VAR = 1e-20  # m^2 (std 0.1 nm): float round-off, not a physical spread
@@ -370,7 +371,8 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
         n = len(group)
         cnt = Counter(a for g in group for a in g.before)
         pre = frozenset(a for a, c in cnt.items() if c / n > CONSENSUS) | dele
-        params = tuple(sorted({v for a in pre | add | dele for v in a[1]}))
+        # parameters: every variable of the atoms, plus the skill frame's arguments (skills.FRAME_ARGS)
+        params = tuple(sorted({v for a in pre | add | dele for v in a[1]} | set(FRAME_ARGS[kind])))
         pclasses = {v: frozenset(g.classes[v] for g in group if v in g.classes) for v in params}
         ops.append(Operator(name="", kind=kind, params=params, param_classes=pclasses, pre=pre, add=add,
                             delete=dele, n=n, sources=dict(Counter(g.source for g in group)),
@@ -378,3 +380,34 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
     for i, op in enumerate(ops):
         op.name = f"{'pick' if op.kind == 'pick' else 'place'}{i}"
     return ops
+
+
+def validate_operators(ops: list[Operator]) -> list[str]:
+    """Problems that would stop an operator from being planned or executed (empty = publishable):
+    every operator must ground on objects of its demonstrated classes, bind its skill frame's
+    arguments (skills.FRAME_ARGS), carry a certified skill and gripper commands for its kind."""
+    from brain.symskill.lpv_ds import certify  # noqa: PLC0415
+    from brain.symskill.planner import ground  # noqa: PLC0415
+
+    out = []
+    for op in ops:
+        missing = [v for v in FRAME_ARGS[op.kind] if v not in op.params]
+        if missing:
+            out.append(f"{op.name}: skill frame arguments {missing} are not parameters")
+        objects = {TABLE: TABLE}  # one table; one object per other parameter, of a demonstrated class
+        for v in op.params:
+            cls = sorted(op.param_classes.get(v, ()))
+            if not cls:
+                out.append(f"{op.name}: parameter {v} has no demonstrated class")
+            elif cls[0] != TABLE:
+                objects[f"{v[1:]}_{cls[0]}"] = cls[0]
+        acts = ground([op], objects)
+        if not acts:
+            out.append(f"{op.name}: does not ground on objects of its own classes")
+        elif any(v not in acts[0].args for v in FRAME_ARGS[op.kind]):
+            out.append(f"{op.name}: grounded action lacks skill frame arguments")
+        if op.skill is None or not certify(op.skill)["ok"]:
+            out.append(f"{op.name}: no certified skill")
+        if op.kind == "pick" and "close" not in op.gripper or op.kind == "place" and "release" not in op.gripper:
+            out.append(f"{op.name}: no learned gripper command")
+    return out
