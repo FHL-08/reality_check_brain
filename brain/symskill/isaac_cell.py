@@ -14,7 +14,7 @@ Audit of the twin for this use (read from sim/env/official_cell_env.py):
 - Actuation: the UR controller carries the arm's and the tool's weight, and the a4979fc engine
   models that with gravcomp=1 on every arm and gripper body. The twin's PD joint drives have no
   gravity term, so its arm hangs below its joint targets under load. `setup_scenario` gives the
-  robot's links the same compensation (PhysX: no gravity on the robot's rigid links), so the two
+  robot's links the same compensation (PhysX: no gravity on the articulation's links), so the two
   simulators differ in contact and friction physics, not in what the robot's servo does.
 - Perception stand-in: object poses read from the PhysX rigid prims (`get_world_pose`) with zero
   covariance, through the same contract objects as the MuJoCo stand-in (scene.Scene).
@@ -98,13 +98,11 @@ class IsaacAdapter(ServoAdapter):
 
 
 def compensate_robot_gravity(ienv) -> None:
-    """The robot's own gravity compensation (module docstring): its rigid links feel no gravity,
-    as with MuJoCo's gravcomp=1. Parts, fixture and everything else keep gravity."""
-    from pxr import PhysxSchema, UsdPhysics  # noqa: PLC0415
-
-    for prim in ienv.stage.Traverse():
-        if str(prim.GetPath()).startswith("/World/UR12e") and prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            PhysxSchema.PhysxRigidBodyAPI.Apply(prim).CreateDisableGravityAttr(True)
+    """The robot's own gravity compensation (module docstring): its links feel no gravity, as with
+    MuJoCo's gravcomp=1. Parts, fixture and everything else keep gravity. Set through the
+    articulation's PhysX view (authoring USD physics attributes after the twin has built its views
+    invalidates them)."""
+    ienv.robot.disable_gravity()
 
 
 def setup_scenario(ienv, scenario: dict) -> dict:

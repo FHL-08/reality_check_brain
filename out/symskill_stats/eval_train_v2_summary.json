@@ -1,0 +1,416 @@
+{
+ "runs": 144,
+ "success": 24,
+ "goal_unmapped": 12,
+ "protective_stops": 6,
+ "failures": [
+  [
+   "budget",
+   78
+  ],
+  [
+   "no plan from the current belief",
+   36
+  ],
+  [
+   "ok",
+   24
+  ],
+  [
+   "protective stop",
+   6
+  ]
+ ],
+ "per_tier": {
+  "tasks": {
+   "ok": 0,
+   "n": 3
+  },
+  "tier_a": {
+   "ok": 1,
+   "n": 12
+  },
+  "tier_b": {
+   "ok": 2,
+   "n": 6
+  },
+  "tier_c": {
+   "ok": 1,
+   "n": 6
+  },
+  "tier_d1": {
+   "ok": 0,
+   "n": 12
+  },
+  "tier_s1": {
+   "ok": 3,
+   "n": 12
+  },
+  "tier_s2": {
+   "ok": 1,
+   "n": 12
+  },
+  "tier_s3": {
+   "ok": 2,
+   "n": 12
+  },
+  "tier_s4": {
+   "ok": 1,
+   "n": 12
+  },
+  "tier_s5": {
+   "ok": 2,
+   "n": 12
+  },
+  "tier_s6": {
+   "ok": 5,
+   "n": 12
+  },
+  "tier_s7": {
+   "ok": 1,
+   "n": 12
+  },
+  "tier_s8": {
+   "ok": 2,
+   "n": 12
+  },
+  "tier_s9": {
+   "ok": 3,
+   "n": 9
+  }
+ },
+ "skill_results": [
+  [
+   "pick",
+   "approach did not converge",
+   858
+  ],
+  [
+   "pick",
+   "done",
+   147
+  ],
+  [
+   "place",
+   "transport did not converge",
+   91
+  ],
+  [
+   "place",
+   "done",
+   21
+  ],
+  [
+   "pick",
+   "grasp pose unreachable",
+   15
+  ],
+  [
+   "place",
+   "release pose unreachable",
+   2
+  ]
+ ],
+ "per_operator_mujoco": {
+  "pick0": {
+   "n": 40,
+   "converged": 7,
+   "ok": 4,
+   "checked": 39
+  },
+  "pick1": {
+   "n": 67,
+   "converged": 23,
+   "ok": 21,
+   "checked": 58
+  },
+  "pick10": {
+   "n": 76,
+   "converged": 0,
+   "ok": 0,
+   "checked": 73
+  },
+  "pick13": {
+   "n": 6,
+   "converged": 6,
+   "ok": 5,
+   "checked": 6
+  },
+  "pick16": {
+   "n": 1,
+   "converged": 1,
+   "ok": 0,
+   "checked": 1
+  },
+  "pick17": {
+   "n": 3,
+   "converged": 0,
+   "ok": 0,
+   "checked": 2
+  },
+  "pick2": {
+   "n": 10,
+   "converged": 10,
+   "ok": 10,
+   "checked": 10
+  },
+  "pick20": {
+   "n": 3,
+   "converged": 3,
+   "ok": 0,
+   "checked": 3
+  },
+  "pick24": {
+   "n": 29,
+   "converged": 0,
+   "ok": 0,
+   "checked": 27
+  },
+  "pick27": {
+   "n": 1,
+   "converged": 1,
+   "ok": 0,
+   "checked": 1
+  },
+  "pick3": {
+   "n": 9,
+   "converged": 9,
+   "ok": 0,
+   "checked": 9
+  },
+  "pick30": {
+   "n": 2,
+   "converged": 2,
+   "ok": 1,
+   "checked": 2
+  },
+  "pick31": {
+   "n": 41,
+   "converged": 0,
+   "ok": 0,
+   "checked": 39
+  },
+  "pick36": {
+   "n": 34,
+   "converged": 2,
+   "ok": 2,
+   "checked": 32
+  },
+  "pick39": {
+   "n": 23,
+   "converged": 0,
+   "ok": 0,
+   "checked": 20
+  },
+  "pick4": {
+   "n": 10,
+   "converged": 10,
+   "ok": 8,
+   "checked": 10
+  },
+  "pick40": {
+   "n": 4,
+   "converged": 0,
+   "ok": 0,
+   "checked": 4
+  },
+  "pick45": {
+   "n": 7,
+   "converged": 7,
+   "ok": 0,
+   "checked": 7
+  },
+  "pick46": {
+   "n": 3,
+   "converged": 3,
+   "ok": 3,
+   "checked": 3
+  },
+  "pick5": {
+   "n": 181,
+   "converged": 11,
+   "ok": 5,
+   "checked": 176
+  },
+  "pick53": {
+   "n": 40,
+   "converged": 29,
+   "ok": 0,
+   "checked": 34
+  },
+  "pick65": {
+   "n": 10,
+   "converged": 8,
+   "ok": 7,
+   "checked": 8
+  },
+  "pick68": {
+   "n": 42,
+   "converged": 14,
+   "ok": 0,
+   "checked": 40
+  },
+  "pick7": {
+   "n": 116,
+   "converged": 0,
+   "ok": 0,
+   "checked": 111
+  },
+  "pick70": {
+   "n": 68,
+   "converged": 0,
+   "ok": 0,
+   "checked": 65
+  },
+  "pick73": {
+   "n": 86,
+   "converged": 1,
+   "ok": 0,
+   "checked": 82
+  },
+  "pick74": {
+   "n": 108,
+   "converged": 0,
+   "ok": 0,
+   "checked": 105
+  },
+  "place102": {
+   "n": 9,
+   "converged": 1,
+   "ok": 0,
+   "checked": 4
+  },
+  "place105": {
+   "n": 3,
+   "converged": 0,
+   "ok": 1,
+   "checked": 3
+  },
+  "place109": {
+   "n": 6,
+   "converged": 6,
+   "ok": 2,
+   "checked": 2
+  },
+  "place112": {
+   "n": 3,
+   "converged": 3,
+   "ok": 0,
+   "checked": 0
+  },
+  "place113": {
+   "n": 1,
+   "converged": 1,
+   "ok": 0,
+   "checked": 0
+  },
+  "place114": {
+   "n": 2,
+   "converged": 0,
+   "ok": 0,
+   "checked": 0
+  },
+  "place116": {
+   "n": 1,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place130": {
+   "n": 2,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place134": {
+   "n": 4,
+   "converged": 0,
+   "ok": 0,
+   "checked": 3
+  },
+  "place137": {
+   "n": 2,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place142": {
+   "n": 1,
+   "converged": 1,
+   "ok": 0,
+   "checked": 0
+  },
+  "place143": {
+   "n": 4,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place151": {
+   "n": 1,
+   "converged": 1,
+   "ok": 0,
+   "checked": 0
+  },
+  "place170": {
+   "n": 1,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place173": {
+   "n": 8,
+   "converged": 0,
+   "ok": 0,
+   "checked": 8
+  },
+  "place178": {
+   "n": 1,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place192": {
+   "n": 4,
+   "converged": 0,
+   "ok": 0,
+   "checked": 4
+  },
+  "place206": {
+   "n": 3,
+   "converged": 2,
+   "ok": 0,
+   "checked": 0
+  },
+  "place210": {
+   "n": 1,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place224": {
+   "n": 1,
+   "converged": 0,
+   "ok": 0,
+   "checked": 1
+  },
+  "place96": {
+   "n": 3,
+   "converged": 0,
+   "ok": 0,
+   "checked": 3
+  },
+  "place97": {
+   "n": 25,
+   "converged": 3,
+   "ok": 0,
+   "checked": 20
+  },
+  "place99": {
+   "n": 28,
+   "converged": 3,
+   "ok": 0,
+   "checked": 16
+  }
+ }
+}

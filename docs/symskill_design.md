@@ -166,26 +166,27 @@ relations do merge sizes (R30, R0).
 
 Splits: `task_split.py` over the allowed specs (engine tasks + cleaned suite; train = 48 specs —
 engine bolt_to_tray, tier_s1–s9, a1–a4, jm_01–04, b1, b2, c3, c4 — on which the teacher generated
-demos with seeds ≥ 0; held-out = the other 127, never used for demos). Evaluation seeds 1000–1002. Rate-independent skills executed through the 20 Hz
-`EngineAdapter`.
+demos with seeds ≥ 0; held-out = the other 127, never used for demos). Evaluation seeds 1000–1002.
+Rate-independent skills executed through the 20 Hz `EngineAdapter`. Numbers are from the run of
+2026-12-01 (`eval_{heldout,train}_v2.jsonl`, local, `scripts/symskill_eval_scenarios.py --split`)
+with the deterministic planner (§5.5 item 2).
 
 | split | runs | **task success** | protective stops | goal not expressible in the vocabulary | crashes |
 |---|---|---|---|---|---|
-| held-out | 381 | **34 (8.9 %)**; 21/127 tasks ≥ 1 seed | 31 | 38 | 0 |
-| train | 144 | **24 (16.7 %)**; 15/48 tasks ≥ 1 seed | 5 | 12 | 0 |
+| held-out | 381 | **35 (9.2 %)**; 21/127 tasks ≥ 1 seed | 33 | 38 | 0 |
+| train | 144 | **24 (16.7 %)**; 16/48 tasks ≥ 1 seed | 6 | 12 | 0 |
 
-Failure modes (held-out): "no plan from the current belief" 160, budget 156, protective stop 31.
-Skill outcomes (held-out, all attempts incl. replans): pick approach converged 284 / did not
-converge 1986 / grasp pose unreachable 70; place transport converged 69 / did not 173 / release pose
-unreachable 20. Add effects observed after a converged skill: pick 133/284, place 44/69.
-By operator support (held-out attempts / skill converged / effects observed): real+sim 418/72/37,
-sim-only 1940/248/147, **real-only 244/33/0** — real-only skills never produce their effect in sim.
+Failure modes (held-out): "no plan from the current belief" 163, budget 150, protective stop 33.
+Skill outcomes (held-out, all attempts incl. replans): pick approach converged 276 / did not
+converge 2077 / grasp pose unreachable 77; place transport converged 69 / did not 157 / release
+pose unreachable 26. Add effects observed after a converged skill: pick 122/276, place 40/69.
+By operator support (held-out attempts / skill converged / effects observed): real+sim 348/66/32,
+sim-only 2063/246/138, **real-only 271/33/0** (train: 191/43/0) — real-only skills never produce
+their effect in sim.
 
-Comparison with the previous measurements of the same library (runs interrupted at 22:15):
-held-out 34/344 then vs 34/381 now (identical on the 344 paired runs; the 37 runs that never
-finished before all fail), train 10/44 then vs 24/144 now (identical on the 44 paired runs). The
-coordinator's earlier "15/350 held-out, 3/25 train" were from an older library. The 37 + 6 runs
-that never finished hung in an executor spin (§5.5, fixed).
+The previous measurement of the same library on Modal (planner with process-dependent tie-breaking,
+2026-12-01 03:40, `eval_{heldout,train}.jsonl`) gave 34/381 and 24/144; the 101-scenario subset of
+§5.4 gave 10 then and 9 now. The difference is which of several equal-cost plans was executed.
 
 ### 5.4 Isaac PhysX cross-validation
 

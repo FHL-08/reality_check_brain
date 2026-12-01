@@ -44,11 +44,43 @@ def first_action_pairs(both) -> dict:
     return dict(sorted(out.items()))
 
 
+def markdown(out: dict, invention: dict) -> str:
+    """Paired MuJoCo/Isaac tables for the design doc: per operator (support from the invention
+    report) and per task."""
+    ops = {o["name"]: o for o in invention["operators"]}
+
+    def support(name):
+        src = (ops.get(name) or {}).get("sources") or {}
+        return "+".join(k for k in ("real", "sim") if src.get(k)) or "?"
+
+    def cell(v):
+        return f"{v['n']} / {v['converged']} / {v['ok']}" if v else "–"
+
+    fa = out["first_action_paired"]
+    lines = ["| operator | support (demos) | MuJoCo attempts / converged / effect | Isaac attempts / converged / effect "
+             "| same first action: n, converged MuJoCo / Isaac |", "|---|---|---|---|---|"]
+    rows = sorted(out["per_operator_paired"].items(),
+                  key=lambda kv: -sum((v or {}).get("n", 0) for v in kv[1].values()))
+    for name, v in rows:
+        f = fa.get(name)
+        first = f"{f['n']}: {f['mujoco_converged']} / {f['isaac_converged']}" if f else "–"
+        lines.append(f"| {name} | {support(name)} ({(ops.get(name) or {}).get('n', '?')}) | {cell(v['mujoco'])} | "
+                     f"{cell(v['isaac'])} | {first} |")
+    tasks = out["per_task_paired"]
+    either = [(k, v) for k, v in tasks.items() if v["mujoco_success"] or v["mujoco_goal_reached"] or v["isaac_goal_reached"]]
+    lines += ["", "| task (seed 1000) | MuJoCo engine success | MuJoCo goal atoms | Isaac goal atoms |", "|---|---|---|---|"]
+    lines += [f"| {k} | {'✓' if v['mujoco_success'] else '–'} | {'✓' if v['mujoco_goal_reached'] else '–'} | "
+              f"{'✓' if v['isaac_goal_reached'] else '–'} |" for k, v in either]
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mujoco")
     ap.add_argument("--isaac", default="")
     ap.add_argument("--out", default="")
+    ap.add_argument("--markdown", action="store_true", help="with --isaac: print the paired tables as markdown")
+    ap.add_argument("--invention", default=str(Path(__file__).resolve().parents[1] / "out/symskill_stats/invention.json"))
     a = ap.parse_args()
     rows = [json.loads(line) for line in open(a.mujoco)]
     tier = defaultdict(lambda: [0, 0])
@@ -93,6 +125,8 @@ def main():
     print(json.dumps({k: v for k, v in out.items() if not k.startswith(("per_", "first_"))}, indent=1))
     if a.out:
         Path(a.out).write_text(json.dumps(out, indent=1))
+    if a.markdown and a.isaac:
+        print(markdown(out, json.loads(Path(a.invention).read_text())))
 
 
 if __name__ == "__main__":

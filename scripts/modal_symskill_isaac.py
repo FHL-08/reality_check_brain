@@ -1,4 +1,4 @@
-"""Cross-validate the learned SymSkill library in the Isaac Sim 6.2 PhysX twin (Modal GPU).
+"""Cross-validate the learned SymSkill library in the Isaac Sim 6.2 PhysX twin (Modal GPU, or locally).
 
 Each scenario is the MuJoCo engine's reset of a task spec + seed (fixture pose, part poses,
 goal atoms from the nominal goal scene) -- written by scripts/modal_symskill_eval.py --scenarios.
@@ -7,6 +7,12 @@ The Isaac container places the same parts on the same fixture pose, then runs th
 
     uv run --with modal python -m modal run scripts/modal_symskill_isaac.py::main \
         --scenarios out/symskill_stats/isaac_scenarios.json --out out/symskill_stats/isaac_eval.jsonl
+
+Locally (same runner, same twin, one headless Isaac process at a time; Isaac Sim 6.2 pip install in
+its own venv, robot description repos under assets/robot as on the rcb-assets volume):
+
+    uv run --with modal python scripts/modal_symskill_isaac.py --python ~/isaacsim62/venv/bin/python \
+        --out out/symskill_stats/isaac_eval_local.jsonl [--only task_a,task_b] [--batch 20]
 """
 from __future__ import annotations
 
@@ -53,7 +59,8 @@ app = modal.App("symskill-isaac")
 
 RUNNER = r'''
 import json, sys, time, traceback
-sys.path.insert(0, "/workspace")
+ROOT, LIB, HOST = sys.argv[3], sys.argv[4], sys.argv[5]  # repo root, library.pkl, "modal" | "local"
+sys.path.insert(0, ROOT)
 from isaacsim import SimulationApp
 sim_app = SimulationApp({"headless": True})
 import numpy as np
@@ -63,12 +70,12 @@ from brain.symskill.executor import Executor
 from brain.symskill.isaac_cell import IsaacAdapter, setup_scenario
 from brain.symskill.cell import table_top_z_base
 scenarios = json.load(open(sys.argv[1]))
-lib = Library.load("/workspace/library.pkl")
+lib = Library.load(LIB)
 ienv = OfficialCellIsaacEnv(task_id="bolt_to_tray", seed=0)
 out = open(sys.argv[2], "w")
 for sc in scenarios:
     t0 = time.time()
-    rec = {"spec": sc["spec"], "seed": sc["seed"], "task_id": sc["task_id"]}
+    rec = {"spec": sc["spec"], "seed": sc["seed"], "task_id": sc["task_id"], "host": HOST}
     try:
         name_map = setup_scenario(ienv, sc)
         sim = IsaacAdapter(ienv, name_map, budget_s=sc["budget_s"], plane_z=table_top_z_base())
@@ -93,8 +100,8 @@ def run_batch(scenarios: list[dict]) -> list[dict]:
     Path("/tmp/r").mkdir(exist_ok=True)
     Path("/tmp/r/scen.json").write_text(json.dumps(scenarios))
     Path("/tmp/r/runner.py").write_text(RUNNER)
-    proc = subprocess.run(["/isaac-sim/python.sh", "/tmp/r/runner.py", "/tmp/r/scen.json", "/tmp/r/out.jsonl"],
-                          cwd="/workspace", capture_output=True, text=True)
+    proc = subprocess.run(["/isaac-sim/python.sh", "/tmp/r/runner.py", "/tmp/r/scen.json", "/tmp/r/out.jsonl",
+                           "/workspace", "/workspace/library.pkl", "modal"], cwd="/workspace", capture_output=True, text=True)
     cache_vol.commit()
     res = [json.loads(l) for l in Path("/tmp/r/out.jsonl").read_text().splitlines()] if Path("/tmp/r/out.jsonl").exists() else []
     if not res:
@@ -125,12 +132,11 @@ def main(scenarios: str = "out/symskill_stats/isaac_scenarios.json", out: str = 
 #   uv run --with modal python -m modal run scripts/modal_symskill_isaac.py::diag --tasks a,b
 DIAG = r'''
 import json, sys
-sys.path.insert(0, "/workspace")
+ROOT, LIB = sys.argv[4], sys.argv[5]
+sys.path.insert(0, ROOT)
 from isaacsim import SimulationApp
 sim_app = SimulationApp({"headless": True})
 import numpy as np
-from pxr import PhysxSchema, UsdPhysics
-from isaacsim.core.prims import SingleRigidPrim
 from sim.env.official_cell_env import OfficialCellIsaacEnv, HOME_Q
 from brain.symskill import ur_ik
 from brain.symskill.invention import Library
@@ -138,19 +144,16 @@ from brain.symskill.executor import Executor
 from brain.symskill.isaac_cell import IsaacAdapter, setup_scenario
 from brain.symskill.cell import table_top_z_base
 scenarios = json.load(open(sys.argv[1]))
-lib = Library.load("/workspace/library.pkl")
+lib = Library.load(LIB)
 ienv = OfficialCellIsaacEnv(task_id="bolt_to_tray", seed=0)
-links = [p for p in ienv.stage.Traverse() if str(p.GetPath()).startswith("/World/UR12e") and p.HasAPI(UsdPhysics.RigidBodyAPI)]
-w3 = SingleRigidPrim(prim_path=next(str(p.GetPath()) for p in links if p.GetName() == "wrist_3_link")); w3.initialize()
-out = {"links": [str(p.GetPath()) for p in links]}
+out = {}
 
 def arm_q():
     qa = ienv.robot.get_joint_positions()
     return np.array([qa[i] for i in ienv.arm_dof_indices], dtype=np.float64)
 
 def robot_gravity(on):
-    for p in links:
-        PhysxSchema.PhysxRigidBodyAPI.Apply(p).CreateDisableGravityAttr(not on)
+    ienv.robot.enable_gravity() if on else ienv.robot.disable_gravity()
 
 def hold_at(q_goal, ticks=60):
     ienv.q_target = np.array(q_goal, dtype=np.float64); ienv.gripper_target = 1.0
@@ -159,10 +162,9 @@ def hold_at(q_goal, ticks=60):
         ienv._apply_targets(teleport=False)
         for _ in range(ienv.substeps):
             ienv.world.step(render=False)
-    q = arm_q(); p, _ = w3.get_world_pose()
+    q = arm_q()
     return {"sag_rad": (q - q_goal).round(5).tolist(),
-            "tcp_offset_mm": (1000 * (ur_ik.fk_tcp(q)[:3, 3] - ur_ik.fk_tcp(q_goal)[:3, 3])).round(2).tolist(),
-            "fk_tool0_minus_wrist3_prim_mm": (1000 * (ur_ik.fk_tool0(q)[:3, 3] - (np.asarray(p, dtype=np.float64) - [0, 0, ienv.base_z]))).round(2).tolist()}
+            "tcp_offset_mm": (1000 * (ur_ik.fk_tcp(q)[:3, 3] - ur_ik.fk_tcp(q_goal)[:3, 3])).round(2).tolist()}
 
 T_low = np.eye(4); T_low[:3, :3] = np.diag([1.0, -1.0, -1.0]); T_low[:3, 3] = [0.6, -0.2, table_top_z_base() + 0.05]
 q_low = ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_low), HOME_Q)[0]
@@ -205,8 +207,8 @@ def run_diag(scenarios: list[dict], budget_s: float) -> dict:
     Path("/tmp/r").mkdir(exist_ok=True)
     Path("/tmp/r/scen.json").write_text(json.dumps(scenarios))
     Path("/tmp/r/diag.py").write_text(DIAG)
-    proc = subprocess.run(["/isaac-sim/python.sh", "/tmp/r/diag.py", "/tmp/r/scen.json", "/tmp/r/diag.json", str(budget_s)],
-                          cwd="/workspace", capture_output=True, text=True)
+    proc = subprocess.run(["/isaac-sim/python.sh", "/tmp/r/diag.py", "/tmp/r/scen.json", "/tmp/r/diag.json", str(budget_s),
+                           "/workspace", "/workspace/library.pkl"], cwd="/workspace", capture_output=True, text=True)
     cache_vol.commit()
     if not Path("/tmp/r/diag.json").exists():
         return {"failure": "diag produced nothing", "stderr": proc.stderr[-4000:], "stdout": proc.stdout[-3000:]}
@@ -225,3 +227,75 @@ def diag(tasks: str, scenarios: str = "out/symskill_stats/isaac_scenarios.json",
         if isinstance(v, dict) and "track_err_rad" in v:
             print(k, v["goal_reached"], v["failure"], [(a["op"], a.get("result"), a.get("effects_ok")) for a in v["actions"]],
                   v["track_err_rad"])
+
+
+def _local_env() -> dict:
+    return dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES", ACCEPT_EULA="Y", PRIVACY_CONSENT="N", PYTHONUNBUFFERED="1",
+                RC_PACK_DIR=str(PACK), RC_TASK_PACKS_DIR=str(REPO / "out" / "symskill_evals" / "evals" / "tasks" / "packs"))
+
+
+def diag_local(python: str, tasks: str, scenarios: str, out: str, budget_s: float = 30.0) -> None:
+    import subprocess
+    import tempfile
+
+    sc = [s for s in json.loads((REPO / scenarios).read_text()) if s["task_id"] in tasks.split(",")]
+    tmp = Path(tempfile.mkdtemp(prefix="symskill_isaac_diag_"))
+    (tmp / "scen.json").write_text(json.dumps(sc))
+    (tmp / "diag.py").write_text(DIAG)
+    proc = subprocess.run([python, str(tmp / "diag.py"), str(tmp / "scen.json"), str(REPO / out), str(budget_s), str(REPO),
+                           str(REPO / "out" / "symskill_library" / "library.pkl")], cwd=REPO, env=_local_env(),
+                          capture_output=True, text=True)
+    if not (REPO / out).exists():
+        raise RuntimeError(f"diag produced nothing:\n{proc.stderr[-3000:]}\n{proc.stdout[-3000:]}")
+    res = json.loads((REPO / out).read_text())
+    print(json.dumps({k: v for k, v in res.items() if k.startswith("hold")}, indent=1))
+    for k, v in res.items():
+        if isinstance(v, dict) and "track_err_rad" in v:
+            print(k, v["goal_reached"], v["failure"], [(a["op"], a.get("result"), a.get("effects_ok")) for a in v["actions"]],
+                  v["track_err_rad"])
+
+
+def run_local(python: str, scenarios: str, out: str, only: str = "", batch: int = 20) -> None:
+    """The same RUNNER on this machine: one headless Isaac process per batch, one at a time."""
+    import subprocess
+    import tempfile
+
+    sc = json.loads((REPO / scenarios).read_text())
+    if only:
+        sc = [s for s in sc if s["task_id"] in only.split(",")]
+    env = _local_env()
+    tmp = Path(tempfile.mkdtemp(prefix="symskill_isaac_"))
+    (tmp / "runner.py").write_text(RUNNER)
+    with open(REPO / out, "w") as f:
+        for i in range(0, len(sc), batch):
+            (tmp / "scen.json").write_text(json.dumps(sc[i:i + batch]))
+            t0 = time.time()
+            proc = subprocess.run([python, str(tmp / "runner.py"), str(tmp / "scen.json"), str(tmp / "out.jsonl"), str(REPO),
+                                   str(REPO / "out" / "symskill_library" / "library.pkl"), "local"],
+                                  cwd=REPO, env=env, capture_output=True, text=True)
+            res = [json.loads(line) for line in (tmp / "out.jsonl").read_text().splitlines()] if (tmp / "out.jsonl").exists() else []
+            if not res:
+                raise RuntimeError(f"isaac runner produced nothing:\n{proc.stderr[-3000:]}\n{proc.stdout[-3000:]}")
+            for r in res:
+                f.write(json.dumps(r, default=str) + "\n")
+                f.flush()
+                print(r.get("task_id"), r.get("goal_reached"), r.get("failure"), r.get("home_track_err_rad"), flush=True)
+            print(f"batch {i // batch}: {len(res)} runs in {time.time() - t0:.0f}s", flush=True)
+            (tmp / "out.jsonl").unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--python", required=True, help="Isaac Sim 6.2 python (pip venv)")
+    ap.add_argument("--scenarios", default="out/symskill_stats/isaac_scenarios.json")
+    ap.add_argument("--out", default="out/symskill_stats/isaac_eval_local.jsonl")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--batch", type=int, default=20)
+    ap.add_argument("--diag", default="", help="task ids: run the tracking diagnostic on them instead")
+    a = ap.parse_args()
+    if a.diag:
+        diag_local(a.python, a.diag, a.scenarios, "out/symskill_stats/isaac_diag.json")
+    else:
+        run_local(a.python, a.scenarios, a.out, a.only, a.batch)
