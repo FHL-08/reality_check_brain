@@ -318,7 +318,7 @@ def main():
                     solver_ms, wall_ms, refresh_ms, response_ms = [], [], [], []
                     timing = {name: [] for name in (
                         "observation", "wake_lateness", "arrival_lateness", "handoff", "plant_and_read", "metrics",
-                        "cycle_completion",
+                        "cycle_completion", "active_cpu", "active_off_cpu",
                     )}
                     filter_error = servo_position_error = servo_velocity_error = 0.0
                     counts = Counter()
@@ -340,7 +340,9 @@ def main():
                     first_release = None
                     plant_state = None if driver is None else driver.read()
                     for step in range(args.steps):
-                        observation_start = time.perf_counter()
+                        if args.pace_control:
+                            observation_start = time.perf_counter()
+                            observation_cpu_start = time.thread_time()
                         state = plant_state if driver is not None else RobotState(
                             obs.joint_pos,
                             obs.joint_vel,
@@ -358,7 +360,9 @@ def main():
                             group,
                         )
                         scene = estimator.estimate(env)
-                        observation_end = time.perf_counter()
+                        if args.pace_control:
+                            observation_end = time.perf_counter()
+                            observation_cpu = time.thread_time() - observation_cpu_start
                         try:
                             if args.refresh_ticks is not None and step == 0:
                                 startup_start = time.perf_counter()
@@ -376,6 +380,8 @@ def main():
                                     if pause > 0:
                                         time.sleep(pause)
                             start = time.perf_counter()
+                            if args.pace_control:
+                                command_cpu_start = time.thread_time()
                             cmd = controller.step(state, twist, scene=scene)
                         except (CommandKernelError, SceneSupportError) as exc:
                             admission = str(exc)
@@ -489,9 +495,13 @@ def main():
                         )
                         if args.pace_control:
                             cycle_end = time.perf_counter()
+                            active_cpu = observation_cpu + (time.thread_time() - command_cpu_start)
+                            active_wall = observation_end - observation_start + cycle_end - start
                             timing["plant_and_read"].append((plant_end - plant_start) * 1000)
                             timing["metrics"].append((cycle_end - plant_end) * 1000)
                             timing["cycle_completion"].append((cycle_end - release) * 1000)
+                            timing["active_cpu"].append(active_cpu * 1000)
+                            timing["active_off_cpu"].append(max(0.0, active_wall - active_cpu) * 1000)
                         if stop:
                             break
 
@@ -612,8 +622,16 @@ def main():
                 "paced_phase_ms_p50_p95_p99_max": {
                     phase: percentiles(data[phase]) for phase in (
                         "observation", "wake_lateness", "arrival_lateness", "handoff", "plant_and_read", "metrics",
-                        "cycle_completion",
+                        "cycle_completion", "active_cpu", "active_off_cpu",
                     ) if phase in data and data[phase]
+                },
+                "missed_cycle_ms_p50_p95_p99_max": {
+                    phase: percentiles(samples)
+                    for phase in ("active_cpu", "active_off_cpu", "arrival_lateness")
+                    if (samples := [
+                        ms for ms, cycle in zip(data.get(phase, ()), data.get("cycle_completion", ()), strict=True)
+                        if cycle > limits.dt * 1000
+                    ])
                 },
             }
         for label, key in (("qp", "qp_ms_p50_p95_p99_max"), ("wall", "controller_ms_p50_p95_p99_max")):

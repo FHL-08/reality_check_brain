@@ -823,6 +823,13 @@ the two-tick chart as a candidate. Four and eight ticks increased handoff
 rejections even though the active certificate admitted every live tick.
 [Two-tick replay](https://modal.com/apps/fhl-08/main/ap-ZbwdeFLTmsmt6mXll6ZjJu)
 
+The replay with Clarabel workspace reuse repeated all 18 episodes and
+216 hold snapshots without a stop, rejected handoff, admission error,
+tube miss or false-viable label. Live and hold flange peaks were
+0.04126 and 0.04006 m/s. All 126 chart handoffs completed within their
+refresh window. Both replays used the existing open-tool weights.
+[Replay with workspace reuse](https://modal.com/apps/fhl-08/main/ap-rYKeWjVgMKtvbp9pVkNR25)
+
 Paced timing uses the same scenarios without independent hold replays.
 The estimator batches synthetic observations and telemetry batches contact
 inspection. Each plant step still runs the official SafetyBox. The fast QP
@@ -847,6 +854,14 @@ The command deadline measures when the controller returns. Cycle completion
 also includes the current MuJoCo step, encoder read, and telemetry. These
 runs measure software on this host. The 2 ms end-to-end target remains open.
 
+A spin-run repeat with thread CPU timing had 5 command and 14 cycle
+misses in 2,160 ticks, with controller p99 of 0.719 ms. All cycle misses
+occurred during reaches and J3. Median active CPU time on the missed
+cycles was 2.37 and 2.09 ms respectively. Their maximum active time
+off CPU was 5.2 µs. In that repeat, spikes in computation and backlog
+accounted for the misses. The different run counts show why a single
+latency measurement gives limited evidence about this host's deadline.
+
 ```sh
 uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
   --servoj --plant-program --refresh-ticks 16 --reference-ticks 2 --pace-control --spin-release \
@@ -855,3 +870,12 @@ uv run --locked --extra modal modal run --detach -m scripts.eval_control_plant_m
   --servoj --refresh-ticks 16 --reference-ticks 2 --steps 120 --audit-stride 10 \
   --output /tmp/servoj-width-2-replay.json --record-run servoj-2ms-closed-loop-width-2-v1
 ```
+
+Scoring these held brake snapshots at the frozen pilot cuts rejected
+all 216 for Γ_env support. Its training scenes use yaw-only orientation
+means, which fix the vertical components of both encoded rotation
+columns at zero. Resampled roll and pitch in the observations leave this
+support even when the robot stays far from contact. SCA accepted all
+216 snapshots with no false-viable labels and no near-threshold sample.
+The replay with the existing open-tool scores establishes neither
+acceptance nor a near-threshold rate for the servoJ Γ_env candidate.
