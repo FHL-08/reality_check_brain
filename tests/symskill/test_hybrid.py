@@ -230,3 +230,22 @@ def test_swept_held_part_uses_world_up_grasp_yaw_offset():
         p, R, p, R, np.array([0.0, 0.0]), 0.0, 0.048,
         part_class="nut_m36", part_yaw_offset=offset)
     assert clearance > 0.0, (clearance, witness)
+
+
+def test_bolt_head_target_uses_measured_3d_axis_not_flat_projection():
+    h = object.__new__(HybridExecutor)
+    T = np.eye(4)
+    axis = np.array([0.2, -0.4, -math.sqrt(1.0 - 0.2**2 - 0.4**2)])
+    T[:3, 0] = axis
+    # Build a right-handed frame; only body +X matters for the target.
+    T[:3, 1] = np.cross([0.0, 0.0, 1.0], axis)
+    T[:3, 1] /= np.linalg.norm(T[:3, 1])
+    T[:3, 2] = np.cross(T[:3, 0], T[:3, 1])
+    T[:3, 3] = [0.5, -0.2, 0.03]
+    h.scene_parts = lambda: {"bolt": ("bolt_m16x50", T, None)}
+    head, _yaw, _width = h.flat_bolt_head_target("bolt")
+    true_head = T[:3, 3] + axis * 0.025
+    assert abs(head[0] - true_head[0]) < 1e-9
+    assert abs(head[1] - true_head[1]) < 1e-9
+    projected_wrong = T[:3, 3] + np.array([axis[0], axis[1], 0.0]) / np.linalg.norm(axis[:2]) * 0.025
+    assert np.linalg.norm(head[:2] - projected_wrong[:2]) > 0.005

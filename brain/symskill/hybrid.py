@@ -641,12 +641,14 @@ class HybridExecutor:
         mid, T, _cov = poses[part]
         spec = PARTS[mid]
         center = self._world_pos(T)
-        axis = T[:3, 0].copy()
-        axis[2] = 0.0
-        axis /= max(float(np.linalg.norm(axis)), 1e-9)
-        head = center + axis * (0.5 * float(spec["length"]))
+        axis3 = T[:3, 0].copy()
+        axis3 /= max(float(np.linalg.norm(axis3)), 1e-9)
+        # The head position uses the measured 3D shaft axis; a leaning bolt must not be projected
+        # into a false flat pose. Only the finger-opening yaw is horizontal.
+        head = center + axis3 * (0.5 * float(spec["length"]))
+        axis_xy = axis3[:2] / max(float(np.linalg.norm(axis3[:2])), 1e-9)
         head[2] = max(float(spec["head_height"]) + 0.010, 0.018)
-        shaft_yaw = math.atan2(float(axis[1]), float(axis[0]))
+        shaft_yaw = math.atan2(float(axis_xy[1]), float(axis_xy[0]))
         return head, shaft_yaw + math.pi / 2.0, float(spec["across_flats"])
 
     def pick_flat_bolt_head(self, part: str) -> dict:

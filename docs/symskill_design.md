@@ -448,31 +448,69 @@ Measured vertical slice, MuJoCo protective stops enforced:
   `seat_nut_pocket(small_nut,hex_m24)`; every action reported done. Safety peaks: TCP force
   1.58 N, momentum 1.87 kg m/s, power 14.32 W. Both final `InSeat` atoms were perceived
   geometrically, not merely assumed from action completion.
-* `jm_07_short_bolt_stand_tray` seed 1001 pick10-style regression case: the geometry-first bolt
-  approach converged in 10.70 s, no protective stop, minimum pinch height 21.5 mm above the table,
-  and low-altitude lateral travel below the regression bound. Re-injecting the high-corridor defect
-  (removing the 15 cm pre-alignment waypoint) makes the focused test fail: low-altitude xy travel
-  rises to 52.9 mm versus the 12 mm bound. The test passes again after restoration.
-* Focused held-out vertical evaluation, one seed each, hex-pocket nut tasks only
-  (`out/symskill_stats/hybrid_heldout_vertical.jsonl`): **5/6 engine success**, 5/6 symbolic
-  success, 0/6 protective stops. Passed `b3_two_nuts_to_pockets` (44.05 s),
-  `gp_04_mid_nut_pocket_2decoys` (27.30 s), `nc_f1_nut_m24_on_edge_pocket` (27.95 s),
-  `hv_05_nut_m36_pocket` (28.65 s), and `on_02_far_nut_to_pocket` (27.55 s). Negative evidence:
-  `w_07_n36_on_edge_pocket` failed at `topple_edge_nut` after 11.0 s; the nut did not move, so the
-  planner correctly had no follow-on plan. This is a real limitation of the current topple contact
-  model, not a hidden success.
-* Architectural regression tests: explicit fixture clearance rejection, uncertainty-margin
-  feasibility rejection, hand-schema validation, explicit part/seat fit, no mean-only contact-critical
-  grasp attractor, planner sequencing, the b3 smoke test, and the jm07 low-altitude corridor test.
-  Focused result: 11/11 tests pass in `test_hybrid.py`, `test_hybrid_mujoco.py`, and
-  `test_planner.py`.
+* `jm_07_short_bolt_stand_tray` seed 1000 bolt-head approach regression: **approach converged** in
+  9.45 s, no protective stop, minimum pinch height 21.4 mm, low-altitude lateral travel 12.7 mm,
+  final approach error 1.45 mm. This is a primitive regression, not a full standing-in-tray task
+  success; tray insertion and standing remain outside the implemented slice. Seed 1000 draws the
+  short bolt leaning, so the target now uses the measured 3D shaft axis rather than projecting it
+  into a false flat pose.
+* Waypoint mutation evidence correction: the earlier 52.9 mm low-altitude-travel claim did not
+  reproduce and is withdrawn. Re-measured on 2026-12-01 by deleting the high-alignment waypoint:
+  seed 1001 moved 13.9 mm laterally below 60 mm and failed to converge (42.6 mm final error), while
+  seed 1000 was rejected by swept-collision gating before motion and therefore recorded 0 mm travel.
+  The useful invariant is the combination of swept-path gating, high-before-low ordering, and no
+  descent after a failed high approach; the old 52.9 mm number must not be cited.
+
+Round-3 review hardening:
+
+* Clearance uses the correct tool frame: tool +Y is the wrist-camera side at `(sin yaw, -cos yaw)`.
+  Feasibility is checked along the swept translation/rotation path of the wrist camera, gripper
+  body, pads and held hex prism against an exact fixture-block SDF with subtracted CAD pockets and
+  bores. Regression tests cover the side flip, the real pocket void, and the world-up sign of the
+  held-nut yaw offset.
+* `InSeat` now mirrors the engine/CAD success test: upright tilt, floor height, centre tolerance
+  from pocket/part across-flats clearance plus engine slack, and hex flat alignment from
+  `hex_fit_yaw` plus engine yaw slack. `SeatEmpty` is blocked by decoys, wrong-size parts and parts
+  jammed in the pocket; `Holding` uses calibrated aperture plus contact or pad-relative pose.
+  Regression tests cover a nut resting on the pocket lip, decoy occupancy and an already-seated nut.
+* A failed high approach returns failure immediately; neither the bolt primitive nor the topple
+  primitive descends or pushes after it. Push/grasp direction selection uses total expected cost
+  (rotation time plus clearance risk), not a rule that trades millimetres of clearance for radians
+  of rotation. Motion timeouts are budgets derived from the first admissible joint-clamped control
+  step rather than the nominal Cartesian cap alone.
+* Ordered tasks carry order into the planner state through `OrderReady` facts. Later-part actions
+  remain present but are precondition-blocked until earlier goals are actually seated, so the old
+  static-filter failure (no route to later goals) is avoided. Execution checks the same ordering
+  precondition before each primitive.
+* Seating corrects wrist rotation using the measured held-nut hex yaw. Hex symmetry is modulo 60°,
+  but arbitrary grasp alignment is not equivalent; the swept collision model carries the measured
+  part-in-tool yaw offset through the path.
+* Evaluator hygiene: `RC_SAFETY_STOP` is restored after each run instead of being set process-wide
+  at import, and the environment closes in `finally` on exceptions.
+
+Required round-3 evaluation, all MuJoCo seed 1000 with protective stops enforced:
+
+| task | engine success | symbolic success | protective stop | time |
+|---|---:|---:|---:|---:|
+| `b3_two_nuts_to_pockets` | yes | yes | no | 44.05 s |
+| `jm_07_short_bolt_stand_tray` bolt approach | n/a (primitive only) | n/a (primitive only) | no | 9.45 s |
+| `w_07_n36_on_edge_pocket` | yes | yes | no | 28.35 s |
+| `nc_a2_large_nut_then_small_nut` | yes | yes | no | 44.55 s |
+| `w_26_ord_two_nuts_pockets` | yes | yes | no | 46.75 s |
+| `gp_04_mid_nut_pocket_2decoys` | yes | yes | no | 27.30 s |
+| `nc_f1_nut_m24_on_edge_pocket` | yes | yes | no | 27.95 s |
+| `hv_05_nut_m36_pocket` | yes | yes | no | 28.65 s |
+| `on_02_far_nut_to_pocket` | yes | yes | no | 27.55 s |
+
+The six required pocket cases are `b3`, `gp_04`, `nc_f1`, `hv_05`, `on_02` and `w_07`; all six
+passed with no stops. Both ordered specs seated the large nut first and the small nut second. The
+raw JSONL artifact is `out/symskill_stats/hybrid_required_round3.jsonl` (local ignored output).
 
 Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus the bolt pick
 approach only; tray insertion/standing, washers, bolt insertion, regrasping, blocker clearing, real
 perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The
-topple primitive needs contact feedback or a better mesh-contact model before claiming the on-edge
-class generally. The 5/6 result is therefore evidence for the architecture on the implemented
-vertical slice, not a full replacement result across the 381-scenario suite.
+required evaluation is a focused vertical-slice result, not a full replacement result across the
+381-scenario suite.
 
 ## 6. Reproduce
 
