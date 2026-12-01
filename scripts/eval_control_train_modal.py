@@ -23,30 +23,47 @@ app = modal.App("track-b-servoj-fit")
 @app.function(image=image, gpu="L4", cpu=4, memory=12288, timeout=3600, volumes={str(DATA): volume})
 def fit(
     kind: str, train: str, pilot_calibration: str, validation: str, pack: str, epochs: int, hidden: int, seed: int,
+    geometry: bool, held: bool,
 ):
     import numpy as np
+    import torch
+
+    from eval_control_env_labels import catalogue_geometry
 
     from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
-    def archive(run, output):
+    def archive(runs, output):
         arrays = ("q", "qdot", "path", "opening", "scene", "collision", "self_collision")
+        if held:
+            arrays += ("aperture_m", "payload_collision", "payload_pose", "payload_geometry")
         parts = {name: [] for name in arrays}
+        if geometry:
+            parts["scene_geometry"] = []
         seeds = set()
         orientation_protocols = set()
-        for pop in POPULATIONS:
-            files = sorted((DATA / run / pop).glob("*.npz"))
-            if not files:
-                raise ValueError(f"missing {run}/{pop} labels")
-            for path in files:
-                with np.load(path) as records:
-                    if str(records["pack"]) != pack or str(records["brake_policy"]) != SERVOJ_BRAKE_POLICY:
-                        raise ValueError(f"{path} uses a different geometry or brake protocol")
-                    seeds.add(int(records["seed"]))
-                    orientation_protocols.add(bool(records.get("posterior_orientations", False)))
-                    for name in arrays:
-                        parts[name].append(records[name])
+        for run in runs:
+            run_seeds = set()
+            for pop in POPULATIONS:
+                files = sorted((DATA / run / pop).glob("[0-9]*.npz"))
+                if not files or any(path.stem != f"{i:06d}" for i, path in enumerate(files)):
+                    raise ValueError(f"missing {run}/{pop} labels")
+                for path in files:
+                    with np.load(path) as records:
+                        if (str(records["pack"]) != pack or str(records["brake_policy"]) != SERVOJ_BRAKE_POLICY
+                                or ("payload_collision" in records) != held):
+                            raise ValueError(f"{path} uses a different payload, geometry or brake protocol")
+                        run_seeds.add(int(records["seed"]))
+                        orientation_protocols.add(bool(records.get("posterior_orientations", False)))
+                        for name in arrays:
+                            parts[name].append(records[name])
+                        if geometry:
+                            dims = catalogue_geometry(int(records["kit_rank"]), int(records["copies_per_type"]))
+                            parts["scene_geometry"].append(np.broadcast_to(dims, (len(parts["q"][-1]), *dims.shape)))
+            if run_seeds & seeds:
+                raise ValueError(f"{run} reuses a training seed")
+            seeds.update(run_seeds)
         if len(orientation_protocols) != 1:
-            raise ValueError(f"{run} mixes orientation-estimate protocols")
+            raise ValueError(f"{runs} mix orientation-estimate protocols")
         np.savez(
             output, **{name: np.concatenate(parts[name]) for name in arrays}, brake_policy=SERVOJ_BRAKE_POLICY,
             posterior_orientations=orientation_protocols.pop(),
@@ -57,9 +74,9 @@ def fit(
         root = Path(work)
         output = root / f"{kind}.pt"
         train_file, cal_file, val_file = (root / f"{name}.npz" for name in ("train", "cal", "val"))
-        train_seeds = archive(train, train_file)
-        cal_seeds = archive(pilot_calibration, cal_file)
-        val_seeds = archive(validation, val_file)
+        train_seeds = archive(train.split(","), train_file)
+        cal_seeds = archive([pilot_calibration], cal_file)
+        val_seeds = archive([validation], val_file)
         if train_seeds & cal_seeds or train_seeds & val_seeds or cal_seeds & val_seeds:
             raise ValueError("training, pilot calibration and validation seeds must be disjoint")
         proc = subprocess.run(
@@ -69,15 +86,19 @@ def fit(
              *(["--self-collision"] if kind == "sca" else [])],
             stdout=subprocess.PIPE, text=True, check=True,
         )
+        weights = torch.load(output, map_location="cpu", weights_only=True)
+        weights["fit_seeds"] = sorted(train_seeds)
+        torch.save(weights, output)
         return kind, output.read_bytes(), json.loads(proc.stdout)
 
 
 @app.local_entrypoint()
-def main(train: str, pilot_calibration: str, validation: str, output: str, epochs: int = 18, seed: int = 6302):
+def main(train: str, pilot_calibration: str, validation: str, output: str, epochs: int = 18, seed: int = 6302,
+         geometry: bool = False, held_part: bool = False):
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
-    jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed)
+    jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed, geometry, held_part)
             for kind, hidden in (("env", 96), ("sca", 80))]
     for kind, model, report in fit.starmap(jobs):
         (root / f"{kind}.pt").write_bytes(model)

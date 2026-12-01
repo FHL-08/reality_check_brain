@@ -40,13 +40,22 @@ def _geometry(part, density):
 
 
 @lru_cache
+def _catalogue_scale():
+    engine_limits()
+    from rc_engine.tasks.tabletop import KIT, PART_DENSITY
+
+    maxima = np.asarray([_geometry(p, PART_DENSITY) for p in KIT.values()], dtype=np.float32).max(axis=0)
+    return np.where(maxima > 0, maxima, 1)
+
+
+@lru_cache
 def catalogue_geometry(rank, copies):
     """Immutable cell catalogue dimensions for the object order in a label shard."""
     engine_limits()
     from rc_engine.tasks.tabletop import KIT, PART_DENSITY
 
     geometry = np.asarray([_geometry(p, PART_DENSITY) for p in _ranked_parts(KIT, rank, copies)], dtype=np.float32)
-    return np.pad(geometry, ((2, 0), (0, 0)))  # Table and fixture types identify their fixed geometry.
+    return np.pad(geometry / _catalogue_scale(), ((2, 0), (0, 0)))
 
 
 def environment_arrays(records, *, geometry=False):
@@ -60,7 +69,10 @@ def environment_arrays(records, *, geometry=False):
     if "payload_collision" in records:
         payload = records["payload_pose"]
         pose = np.column_stack((payload[:, :3, 3], payload[:, :3, :2].transpose(0, 2, 1).reshape(len(payload), 6)))
-        carried = np.column_stack((pose, records["payload_geometry"])).astype(scene.dtype)
+        payload_dims = records["payload_geometry"]
+        if dims is not None:
+            payload_dims = payload_dims / _catalogue_scale()
+        carried = np.column_stack((pose, payload_dims)).astype(scene.dtype)
         features.append(np.broadcast_to(carried[:, None], (*scene.shape[:2], carried.shape[-1])))
         hits = np.concatenate((hits, records["payload_collision"][..., None]), axis=-1)
     return np.concatenate(features, axis=-1) if len(features) > 1 else scene, hits
@@ -288,6 +300,7 @@ def label_scene_block(
     contact = np.zeros((count, objects, groups), dtype=bool)
     contact_depth = np.zeros(contact.shape, dtype=np.float32)
     payload_contact = np.zeros((count, objects), dtype=bool)
+    payload_depth = np.zeros(payload_contact.shape, dtype=np.float32)
     self_collision = np.zeros(count, dtype=bool)
     self_depth = np.zeros(count, dtype=np.float32)
 
@@ -382,6 +395,7 @@ def label_scene_block(
                 if robot[a] and object_ids[b] >= 0:
                     if payload_geom[a]:
                         payload_contact[i, object_ids[b]] = True
+                        payload_depth[i, object_ids[b]] = max(payload_depth[i, object_ids[b]], -c.dist)
                     else:
                         pair = (i, object_ids[b], group[a])
                         contact[pair] = True
@@ -467,6 +481,7 @@ def label_scene_block(
         result.update(
             aperture_m=aperture_m,
             payload_collision=payload_contact,
+            payload_depth_m=payload_depth,
             payload_pose=np.repeat(transform[None], count, axis=0),
             payload_geometry=np.tile(_geometry(carried, PART_DENSITY), (count, 1)),
             payload_type=np.repeat(carried.part_id, count),

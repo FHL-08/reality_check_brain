@@ -43,7 +43,7 @@ def load_data(path, device, *, self_collision=False):
             values, hits = environment_arrays(data)
             scene = torch.as_tensor(values, device=device)
         else:
-            scene, hits = None, data["self_collision"]
+            scene, hits = None, data["self_collision" if self_collision else "collision"]
         contact = torch.as_tensor(hits, device=device)
         plant = torch.as_tensor(data["path"], device=device) if "path" in data else None
         aperture_key = "aperture_m" if "aperture_m" in data else "opening"
