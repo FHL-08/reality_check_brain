@@ -3,6 +3,8 @@
     uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000-1002
     uv run --with modal python -m modal run scripts/modal_symskill_eval.py --split heldout --seeds 1000 --scenarios
 
+--resume appends to the output and runs only the (spec, seed) pairs not yet recorded there (after a
+preemption or a dropped client).
 --scenarios writes Isaac cross-validation scenarios (the engine's reset of each spec + seed: fixture
 pose, task part poses, goal atoms) to out/symskill_stats/isaac_scenarios.json instead of running.
 """
@@ -98,7 +100,7 @@ def _seeds(text):
 
 @app.local_entrypoint()
 def main(split: str = "heldout", seeds: str = "1000", scenarios: bool = False, out: str = "",
-         specs: str = ""):
+         specs: str = "", resume: bool = False):
     sys.path.insert(0, str(REPO))
     from brain.symskill.task_split import heldout_specs, train_specs
 
@@ -115,7 +117,13 @@ def main(split: str = "heldout", seeds: str = "1000", scenarios: bool = False, o
         return
     dst = REPO / (out or f"out/symskill_stats/eval_{split}.jsonl")
     n_ok = 0
-    with open(dst, "w") as f:
+    if resume and dst.exists():  # keep finished (spec, seed) results; run only the rest
+        done_rows = [json.loads(line) for line in dst.read_text().splitlines() if line.strip()]
+        done = {(r["spec"], r["seed"]) for r in done_rows}
+        n_ok = sum(bool(r.get("success")) for r in done_rows)
+        print(f"resume: {len(done)} of {len(jobs)} already recorded ({n_ok} success)", flush=True)
+        jobs = [j for j in jobs if j not in done]
+    with open(dst, "a" if resume else "w") as f:
         for i, r in enumerate(evaluate.starmap(jobs, order_outputs=False)):
             f.write(json.dumps(r, default=str) + "\n")
             f.flush()
