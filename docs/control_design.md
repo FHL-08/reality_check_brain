@@ -1283,6 +1283,26 @@ stress check.
 [Unladen development audit](https://modal.com/apps/fhl-08/main/ap-raZfLAxnR1xGl2xy7bJqUT)
 [Boundary check](https://modal.com/apps/fhl-08/main/ap-dI1roU2jiypgtjW8nEiKaM)
 
+The Modal volume `track-b-dynamic-labels` holds the frozen weights,
+cuts, checks and timing trace under `/development-r3-500hz`. To
+reproduce the unladen evaluation, point the model variables at the
+downloaded artifacts and set `RC_PACK_DIR` to a4979fc.
+
+```sh
+export TRACK_B_ENV_MODEL=/tmp/servoj-r3-unladen/env.pt
+export TRACK_B_SCA_MODEL=/tmp/servoj-r3-unladen/sca.pt
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::calibrate \
+  --run servoj-2ms-v3-cal --output /tmp/servoj-r3-unladen/cuts.json
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::run \
+  --calibration /tmp/servoj-r3-unladen/cuts.json --attempts 18432 --shard-size 128 --seed 404213 \
+  --output /tmp/servoj-r3-unladen/holdout.json
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::run \
+  --calibration /tmp/servoj-r3-unladen/cuts.json --boundary --attempts 1152 --shard-size 32 --seed 404313 \
+  --output /tmp/servoj-r3-unladen/near-threshold.json
+PYTHONPATH=. uv run --locked --extra policy --extra dev python -m pytest -q tests/control
+PYTHONPATH=. uv run --locked --extra policy --extra dev python scripts/eval_control_faults.py
+```
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
