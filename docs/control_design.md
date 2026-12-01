@@ -1017,3 +1017,118 @@ uv run --locked --extra policy python scripts/eval_control_closed_loop.py \
   --calibration /tmp/servoj-score.json --env "$TRACK_B_ENV_MODEL" --sca "$TRACK_B_SCA_MODEL" \
   /tmp/servoj-traces/servoj-2ms-closed-loop-width-2-v1/*.npz
 ```
+
+### Geometry-aware nut–forearm and held-part re-audit
+
+The remaining half-closure miss is trial 17 of shard 119 with seed
+925178. Replaying that original trial reproduced the saved arm path
+bit for bit. Keeping the same random draws and replacing the nut
+catalogue size and its corresponding rest height yielded the following
+forearm penetrations.
+
+| Nut | Across flats, mm | Peak penetration, mm |
+|---|---:|---:|
+| M36 | 55 | 0 |
+| M30 | 46 | 0 |
+| M24 | 36 | 0 |
+| M20 | 30 | 0 |
+| M16 | 24 | 0 |
+| M12 | 18 | 1.047 |
+
+The deterministic positive label and the size-dependent result point
+to a coverage problem. The old model shared its nut input across all
+six sizes. The revised training inputs include nine mass and dimension
+features from the exact catalogue, scaled by their catalogue maxima.
+Training adds independent nut–forearm contact-boundary trajectories
+across all aperture and size strata. The held model includes the part's
+hand-frame pose and catalogue dimensions, measured pad aperture, and a
+payload contact channel against each scene object. Its training samples
+contact boundaries for the payload and includes two objects per loose
+part type. The held audit assumes a rigid attachment with the sampled
+hand-frame pose and geometry supplied as model inputs.
+
+For repeated parts, a role counts a miss when **any** pair of that role
+passes its threshold with a collision. This event covers that pair
+remaining active under any planner exemption set. The global check uses
+all pairs. The posterior calculation can only lower a score, so auditing
+it over the full nominal miss set gives the exact count of missed trials
+under that lower bound. These models and label protocols are separate
+from the weights used by the paced plant experiment.
+
+The audit reports pointwise, Bonferroni, and common simultaneous role
+bounds. For the common bound choose the fixed cell whose true per-trial
+risk is largest. Its observed count is bounded by the maximum observed
+count across cells. Applying the same monotone 95% upper confidence
+function at this observed maximum covers the maximum population risk,
+and therefore every cell with one common bound. This argument uses
+equal population sizes and does not require independence between roles.
+
+| Dynamic dataset | Base seed | Trials per aperture |
+|---|---:|---:|
+| `servoj-2ms-v3-nut-train` | 393217 | 12,000 |
+| `servoj-2ms-v3-held-train` | 393323 | 12,000 |
+| `servoj-2ms-v3-held-pilot-cal` | 393421 | 3,328 |
+| `servoj-2ms-v3-held-pilot-hold` | 393521 | 3,328 |
+| `servoj-2ms-v3-cal` | 392701 | 300,000 |
+| `servoj-2ms-v3-hold` | 392807 | 300,000 |
+| `servoj-2ms-v3-held-cal` | 392911 | 300,000 |
+| `servoj-2ms-v3-held-hold` | 393007 | 300,000 |
+
+Unladen training also uses `servoj-2ms-orientation-train-v2`.
+Training, calibration and holdout check their brake, payload, aperture
+and orientation protocols. The audit checks heldout seeds against the
+frozen fit and the calibration split.
+[Unladen calibration](https://modal.com/apps/fhl-08/main/ap-81BdN2OjMeiTgXD1ZRxNOj)
+[Unladen holdout](https://modal.com/apps/fhl-08/main/ap-cKxiSkXslSOgu786E9vkD5)
+[Held calibration](https://modal.com/apps/fhl-08/main/ap-SfLlH0nv1Zae8fUeB0sVYg)
+[Held holdout](https://modal.com/apps/fhl-08/main/ap-dKB4XLwvSqnKxzVGGvxKh7)
+
+### 10,080-tick deadline test
+
+The worker now prepares the immutable tracking Hessian and twist map
+together with the learned derivatives and plant chart. The loop uses
+the same joint, box, torque, speed and whole-path hold inequalities. It
+checks the measured state and the projected scene pose against the
+cached certificate before using them. The planner pair selection and
+posterior radii are cached for that admitted scene support. Every pose
+estimate, including each new synthetic draw, still passes this check.
+For the tracking linearization, if each joint varies by at most
+`chart.joint_width`, the angular Jacobian column error is bounded by the
+sum of these widths. The linear column error is bounded by three times
+the chain length times that sum, by differentiating the joint axis and
+the lever arm. The constraints do not use this tracking approximation.
+
+Each paced run executed two seeds across 18 episodes and 10,080 ticks.
+Cycle completion includes the MuJoCo update, measured safety checks,
+state read and telemetry. The scene estimator batches independent
+synthetic noise draws at the episode boundary and applies the selected
+draw to the current simulated pose at each tick.
+
+| Local build and release configuration | Controller p50 / p99 / max, ms | Command misses | Cycle misses | Max cycle, ms |
+|---|---:|---:|---:|---:|
+| Cached objective | 0.321 / 0.592 / 1.720 | 0 | 18 | 2.754 |
+| Cached objective, batched noise, cores 5 and 1 | 0.329 / 0.762 / 3.403 | 31 | 33 | 12.701 |
+| Cached objective and scene selection, batched noise | 0.177 / 0.647 / 2.350 | 12 | 87 | 5.182 |
+
+All three completed with zero plant stops, rejected handoffs and
+admission errors. These measurements leave the end-to-end target open.
+The latest local reach trace included a 4.37 ms active compute tail.
+The pinned run also experienced roughly 3 ms off CPU while executing
+one tick. The host uses its normal Linux scheduler and has a zero
+real-time priority budget for this account.
+
+```sh
+uv run --locked --extra policy python scripts/eval_control_cell.py --pack-dir "$RC_PACK_DIR" \
+  --servoj --plant-program --refresh-ticks 16 --reference-ticks 2 --pace-control --spin-release \
+  --groups reach,fixture,J3,stretched-coherent,moving-part --seeds 631,937 --profiles public --steps 560
+uv run --locked --extra modal modal run --detach scripts/eval_control_modal.py::main \
+  --servoj --posterior-orientations --held-part --copies 2 --run servoj-2ms-v3-held-hold \
+  --samples-per-population 300000 --seed 393007
+uv run --locked --extra modal modal run --detach -m scripts.eval_control_train_modal \
+  --geometry --held-part --train servoj-2ms-v3-held-train --pilot-calibration servoj-2ms-v3-held-pilot-cal \
+  --validation servoj-2ms-v3-held-pilot-hold --output /tmp/servoj-held-model
+export TRACK_B_ENV_MODEL=/tmp/servoj-held-model/env.pt TRACK_B_SCA_MODEL=/tmp/servoj-held-model/sca.pt
+uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::score \
+  --servoj --held-part --copies 2 --calibration-run servoj-2ms-v3-held-cal --calibration-per-population 300000 \
+  --holdout-run servoj-2ms-v3-held-hold --holdout-per-population 300000 --output /tmp/servoj-held-scores.json
+```
