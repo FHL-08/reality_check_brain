@@ -85,7 +85,10 @@ joints there by one damped-least-squares step, clamped by the simulator's per-st
 (URDF link chain). `ServoAdapter.play` samples the teacher's timed joint trajectories
 (`teacher.time_parameterize`: seconds, rad/s, m/s) at the adapter period and dilates time where
 the per-step clamp would cut the path. `EngineAdapter` drives the a4979fc engine at its 20 Hz;
-`isaac_cell.IsaacAdapter` drives the Isaac twin with the twin's own period and clamp. Track B's
+`isaac_cell.IsaacAdapter` drives the Isaac twin with the twin's own period and clamp, with the
+robot's gravity compensation applied as in the engine (§5.4). The adapter re-anchors each servo
+target at the measured joint position, so it assumes a plant that holds its commanded pose; a
+steady tracking error is not integrated away but becomes drift (§5.4, §5.5 item 8). Track B's
 2 ms UR servo driver replaces the adapter by implementing the same interface (`advance`, `play`,
 `hold`, `q`, `gripper`, `time`, `scene`); nothing above it changes. All execution results below
 were produced through these adapters.
@@ -188,9 +191,138 @@ The previous measurement of the same library on Modal (planner with process-depe
 2026-12-01 03:40, `eval_{heldout,train}.jsonl`) gave 34/381 and 24/144; the 101-scenario subset of
 §5.4 gave 10 then and 9 now. The difference is which of several equal-cost plans was executed.
 
-### 5.4 Isaac PhysX cross-validation
+### 5.4 Isaac PhysX cross-validation (sim-to-sim gap, our sim-to-real proxy)
 
-ISAAC_PLACEHOLDER
+**Setup.** 101 held-out scenarios at seed 1000: every held-out spec whose parts the twin's kit has
+one free body for (`isaac_scenarios.json`, written by `modal_symskill_eval.py --scenarios`). A
+scenario is the a4979fc engine's reset of the spec: fixture pose, part poses in the robot base
+frame, goal atoms from the nominal goal scene. The Isaac Sim 6.2 twin (`sim/env/official_cell_env.py`)
+places the same parts on the same fixture pose and runs the same library, planner and executor
+through `isaac_cell.IsaacAdapter` (the twin's 20 Hz, 0.05 rad clamp). Checked identical: part and
+fixture mesh frames (bounds 0.000 mm apart, same OBJ/STL files), robot base and DH frames. What
+differs: the physics engine (PhysX TGS vs MuJoCo), contact and collision geometry (the twin's robot
+colliders are 16 convex hulls from the official URDF meshes; the engine has its own MJCF gripper
+geoms), the joint drives (twin PD 4000/900 N·m/rad, no velocity feedforward; engine 2000/500 with
+the servo's Kv/Kp·q̇_des feedforward), and the twin has no protective stops. The twin has no task
+checker for these placements, so Isaac task success = goal atoms reached; MuJoCo reports the
+engine's checker and the goal atoms. The MuJoCo side is `mujoco_paired.jsonl` (same 101 scenarios,
+local, deterministic planner).
+
+**First run: the twin's arm could not hold itself up** (`isaac_eval_no_gravcomp.jsonl`, Modal,
+2026-12-01 03:54). 0 of 823 pick approaches converged, no place was ever attempted, and the 4 goals
+"reached" were true before any action. Not contact or friction: the engine sets `gravcomp=1` on
+every arm and gripper body (the real UR controller carries its own weight), the twin's PD drives
+have no gravity term, and the adapter re-anchors the servo target at the measured joint position
+every period, so a steady sag becomes a drift. Measured in Isaac (`isaac_diag.json`, local):
+
+| twin | static error holding HOME | executor tracking error per period (median) | probe picks (gp_10 pick2, nc_b5 pick65) |
+|---|---|---|---|
+| as built (gravity on the arm) | shoulder 6, elbow 12, wrist 1 5 mrad; TCP 11.6 mm low | 0.028 / 0.070 rad | neither converges |
+| robot gravity compensated | 0 | 0.0019 / 0.00007 rad (MuJoCo: 0.0033) | both converge |
+
+The same factor reproduced in MuJoCo by giving the engine's robot the twin's drive
+(`symskill_eval_scenarios.py --isaac-actuation [--keep-gravcomp]`), 95 paired first actions:
+
+| actuation | first approach converged | first effect observed | engine task success | protective stops |
+|---|---|---|---|---|
+| engine (gravcomp, engine servo) | 73 / 95 | 32 | 9 / 101 | 12 |
+| twin gains, no feedforward, gravcomp kept | 59 / 95 | 21 | 2 / 101 | 13 |
+| twin gains, no feedforward, no gravcomp | **0 / 95** | 0 | 0 / 101 | 74 (73 TCP force > 150 N) |
+
+Fix: `isaac_cell.compensate_robot_gravity` disables gravity on the twin's articulation links
+through its PhysX view (`SingleArticulation.disable_gravity`), the same physics as `gravcomp=1`.
+Authoring the USD `disableGravity` attribute instead invalidates the twin's tensor views ("Simulation
+view object is invalidated") and crashed every run; the queued Modal batch with that version was
+cancelled before it ran. Every compensated record carries `home_track_err_rad` (≤ 3.7e-5 rad on all 101).
+
+**Compensated run** (`isaac_eval_local.jsonl`, 101/101 recorded, all on this machine: Isaac Sim
+6.2.0.0 pip in its own venv, RTX PRO 1000 Blackwell 8 GB, one headless instance, ~28 s per scenario,
+peak 4.3 GB VRAM / 6.1 GB RSS; Modal was saturated by Track B). Task level (seed 1000):
+
+| | MuJoCo | Isaac |
+|---|---|---|
+| goal atoms true before any action | 4 | 4 |
+| **task achieved by execution** (MuJoCo: engine checker or goal atoms after ≥ 1 action; Isaac: goal atoms after ≥ 1 action) | **10** | **6** |
+| both | b4_mixed_pocket_and_tray, hv_01_bolt_m16_tray, w_12_m24_standing_stand_tray, w_13_m24_leaning_stand_tray | |
+| only this simulator | jm_07, hv_07, hv_09, w_09, w_10, w_16 | hv_05_nut_m36_pocket, w_33_rank_largest_nut_pocket |
+| pick attempts / approach converged / part in hand (add effects) | 636 / 79 / 36 | 731 / 114 / 33 |
+| place attempts / transport converged / add effects | 95 / 19 / 12 | 99 / 19 / 8 |
+| converged pick, part not held, picked again | 0 | 45 |
+
+The two Isaac-only successes are a rule difference, not physics: in MuJoCo the place192 transport of
+the M36 nut pressed into the pocket past the engine's 150 N TCP-force stop; the twin has no stop.
+
+Per operator, on the 95 runs whose first action is the same grounded operator in both simulators
+(same start state, same skill, same target; the only paired comparison that does not depend on what
+happened earlier in the run):
+
+| operator (part class) | pairs | approach converged MuJoCo / Isaac | part in hand MuJoCo / Isaac |
+|---|---|---|---|
+| pick20 (nut_m24) | 9 | 9 / **3** | 0 / 0 |
+| pick3 (nut_m30) | 7 | 7 / 7 | 0 / 0 |
+| pick5 (washer_m33) | 7 | 7 / **1** | 1 / 0 |
+| pick16 (bolt_m24x70) | 6 | 6 / 6 | **0 / 4** |
+| pick25 (bolt_m16x50) | 6 | 6 / 6 | 6 / 6 |
+| pick30 (bolt_m30x100) | 6 | 5 / 6 | **0 / 6** |
+| pick36 (nut_m36) | 6 | 6 / 6 | 6 / 6 |
+| pick70 (nut_m30, real-only) | 6 | 0 / 0 | 0 / 0 |
+| pick21 (bolt_m16x50) | 5 | 5 / 5 | **5 / 0** |
+| pick4 (nut_m24, nut_m36) | 5 | 4 / 5 | **4 / 0** |
+| pick10 (bolt_m16x50) | 4 | 0 / 0 | 0 / 0 |
+| pick39 (bolts) | 4 | 0 / 0 | 0 / 0 |
+| pick0 (bolt_m30x100) | 3 | 3 / 3 | **3 / 0** |
+| pick2 (nut_m36) | 3 | 3 / 3 | **3 / 0** |
+| pick24 (bolt_m24x70) | 3 | 0 / 0 | 0 / 0 |
+| pick22, pick23, pick35, pick7 | 2 each | 6 / 7 | 2 / 3 |
+| 7 operators with 1 pair | 7 | 6 / 6 | 2 / 4 |
+| **all** | **95** | **73 / 64** | **32 / 29** |
+
+All attempts, including replans (which diverge between the simulators once an outcome differs), per
+operator: `python3 scripts/symskill_eval_summary.py out/symskill_stats/mujoco_paired.jsonl --isaac
+out/symskill_stats/isaac_eval_local.jsonl --markdown` (summary JSON: `mujoco_vs_isaac_summary.json`).
+
+**Where the gap comes from** (traces: `isaac_diag_gaps.json`, `isaac_diag_nut.json`,
+`mujoco_diag_gaps.json`, `mujoco_diag_nut.json`; every 5th period: TCP height over the table, gripper
+opening, part heights, and in MuJoCo the gripper's contacts):
+
+1. **Grasp outcome flips per operator: the largest skill-level gap, and a brittleness of the learned
+   grasps that contact physics exposes.** Within a simulator a pick operator's grasp is all or
+   nothing; between simulators it flips in both directions (MuJoCo-only: pick21, pick4, pick0, pick2,
+   pick23; Isaac-only: pick16, pick30, pick35). Of the 61 first actions that converged in both, the
+   part ended in hand in both 14, MuJoCo only 17, Isaac only 14, neither 16, which is what two
+   independent coin flips would give. Two mechanisms, both visible in the traces:
+   *the part is held in a different invented grasp mode*: gp_10 pick2 (nut_m36) lifts the nut 18 cm in
+   Isaac, but the gripper closes to an opening of 0.221 on it where MuJoCo's stops at 0.47 (follower
+   contacts on both sides), so the nut sits differently in the hand, is classified as H3 instead of
+   pick2's H2, and the planner continues with place110 (pre H3) instead of place109 (pre H2). The
+   one-flow loop absorbs this. *The part is missed*: gp_02 pick5 (washer_m33, 5 mm): at the same TCP
+   height (0.135 vs 0.138 m) MuJoCo's followers close on the washer (opening 0.447, washer lifted
+   5 mm), and Isaac's fingers close fully (0.0) above it, four times in a row. The washer stays on the
+   table. Isaac re-picks after 45 of 114 converged picks, MuJoCo after none. A skill whose attractor
+   is the mean of demonstrated grasps (pick10's end-pose spread is 10 cm / 1.87 rad) leaves no margin
+   for a few millimetres of finger geometry.
+2. **Approach convergence 73 → 64**, two different causes. *pick5 (washer, 7 → 1) is the drive*: the
+   same approaches also fail in MuJoCo with the twin's gains (counterfactual above), because the last
+   millimetres at table level need the engine servo's velocity feedforward. *pick20 (nut_m24, 9 → 3)
+   is contact geometry*: with the twin's gains MuJoCo still converges, but in Isaac the descent stops
+   2.7 cm higher (TCP 0.168 m over the table vs 0.141 m in MuJoCo, where the followers then close on
+   the nut). Nothing moves (nut 17.9 mm, washer and bolt unchanged), V freezes at 0.0031 while the
+   field still commands 2.9 cm/s, no limit rejections, and the servo error stays at the commanded
+   step (median 2.2 mrad vs 1.1 in MuJoCo): the hand rests on static geometry. The twin's convex-hull
+   finger and knuckle colliders (the curved 2F-140 links filled in) are the likely contact. Isaac
+   contact reports were not recorded, so the touching pair itself is not confirmed.
+3. **Skill brittleness common to both simulators dominates the failures.** pick10, pick70
+   (real-only), pick39, pick24 and the one-instance operators pick87/pick73 almost never converge in
+   either simulator (333 of 636 MuJoCo pick attempts, 347 of 731 Isaac): §5.5 item 5 (approaches that
+   descend before they are over the part) and item 6 (unsupported operators). These are not
+   sim-to-sim effects, and real hardware will not fix them.
+4. **Rule differences**: no protective stops in the twin (hv_05, w_33 above).
+
+Reading for sim-to-real: the skills are not robust to actuation (they assume a servo that holds the
+commanded pose) or to grasp-contact details (the learned grasp is a mean pose without margin).
+Both will matter on the real arm: Track B's driver must compensate gravity and payload, and the
+grasp attractors need to be conditioned on the part's measured pose, or come from a grasp
+distribution with margin, rather than a single mean.
 
 ### 5.5 Diagnosed problems
 

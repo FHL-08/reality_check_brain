@@ -298,8 +298,10 @@ if __name__ == "__main__":
     ap.add_argument("--only", default="")
     ap.add_argument("--batch", type=int, default=20)
     ap.add_argument("--diag", default="", help="task ids: run the tracking diagnostic on them instead")
+    ap.add_argument("--diag-out", default="out/symskill_stats/isaac_diag.json")
+    ap.add_argument("--diag-budget", type=float, default=30.0)
     a = ap.parse_args()
     if a.diag:
-        diag_local(a.python, a.diag, a.scenarios, "out/symskill_stats/isaac_diag.json")
+        diag_local(a.python, a.diag, a.scenarios, a.diag_out, a.diag_budget)
     else:
         run_local(a.python, a.scenarios, a.out, a.only, a.batch)
