@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import modal
 
-from scripts.eval_control_modal import DATA, PACK, POPULATIONS, ROOT, control_image, track_b_job, volume
+from scripts.eval_control_modal import DATA, FIT_CONTAINER_LIMIT, PACK, POPULATIONS, ROOT, control_image, track_b_job, volume
 
 TRAIN_SCRIPT = "scripts/eval_control_train_envelope.py"
 image = control_image("cu126")
@@ -20,7 +21,8 @@ if modal.is_local():
 app = modal.App("track-b-servoj-fit")
 
 
-@app.function(image=image, gpu="L4", cpu=4, memory=12288, max_containers=2, timeout=3600, volumes={str(DATA): volume})
+@app.function(image=image, gpu="L4", cpu=4, memory=12288, max_containers=FIT_CONTAINER_LIMIT, timeout=3600,
+              volumes={str(DATA): volume})
 def fit(
     kind: str, train: str, pilot_calibration: str, validation: str, pack: str, epochs: int, hidden: int, seed: int,
     geometry: bool, held: bool,
@@ -95,7 +97,7 @@ def fit(
 
 
 @app.local_entrypoint()
-@track_b_job
+@partial(track_b_job, pool="fit")
 def main(train: str, pilot_calibration: str, validation: str, output: str, epochs: int = 18, seed: int = 6302,
          geometry: bool = False, held_part: bool = False, environment_only: bool = False):
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()

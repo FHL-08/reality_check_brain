@@ -61,6 +61,14 @@ def catalogue_geometry(rank, copies):
     return np.pad(geometry / _catalogue_scale(), ((2, 0), (0, 0)))
 
 
+def payload_features(transform, dimensions, *, normalized):
+    pose = np.column_stack(
+        (transform[:, :3, 3], transform[:, :3, :2].transpose(0, 2, 1).reshape(len(transform), 6))
+    )
+    dims = dimensions / _catalogue_scale() if normalized else dimensions
+    return np.column_stack((pose, dims)).astype(np.float32)
+
+
 def environment_arrays(records, *, geometry=False):
     """Use the same input and contact-role order during fit and audit."""
     scene, hits = records["scene"], records["collision"]
@@ -70,12 +78,7 @@ def environment_arrays(records, *, geometry=False):
                                (*scene.shape[:2], 9))
     features = [scene] if dims is None else [scene, dims]
     if "payload_collision" in records:
-        payload = records["payload_pose"]
-        pose = np.column_stack((payload[:, :3, 3], payload[:, :3, :2].transpose(0, 2, 1).reshape(len(payload), 6)))
-        payload_dims = records["payload_geometry"]
-        if dims is not None:
-            payload_dims = payload_dims / _catalogue_scale()
-        carried = np.column_stack((pose, payload_dims)).astype(scene.dtype)
+        carried = payload_features(records["payload_pose"], records["payload_geometry"], normalized=dims is not None)
         features.append(np.broadcast_to(carried[:, None], (*scene.shape[:2], carried.shape[-1])))
         hits = np.concatenate((hits, records["payload_collision"][..., None]), axis=-1)
     return np.concatenate(features, axis=-1) if len(features) > 1 else scene, hits
@@ -214,11 +217,11 @@ def label_scene_block(
     nominal[:, 0, :2] = np.array([NOMINAL_POSE.x, NOMINAL_POSE.y]) + rng.uniform(-0.06, 0.06, (count, 2))
     nominal[:, 1:, :2] = rng.uniform([0.24, -0.42], [1.0, 0.42], (count, objects - 2, 2))
     nominal[:, :, 2] = table_height[:, None] + np.r_[0.0, part_center_z]
-    jitter = rng.uniform(0.002, 0.015, (count, objects - 1))
+    jitter = rng.uniform(0.002, 0.006 if visit is not None else 0.015, (count, objects - 1))
     translation_draw = rng.normal(size=nominal.shape)
     yaw = rng.uniform(-np.pi, np.pi, (count, objects - 1))
     yaw[:, 0] = NOMINAL_POSE.yaw + rng.uniform(-np.pi / 5, np.pi / 5, count)
-    angular_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(12), (count, objects - 1))
+    angular_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3 if visit is not None else 12), (count, objects - 1))
     observed_rot = Rotation.from_euler("z", yaw.reshape(-1, 1)).as_matrix().reshape(count, objects - 1, 3, 3)
     std = np.repeat(np.stack((jitter, angular_sigma), axis=-1), 3, axis=-1)
     if dynamic:
@@ -433,7 +436,7 @@ def label_scene_block(
         if dynamic:
             mujoco.mj_resetData(model, data)
             data.qpos[:6] = angles
-            data.qvel[:6] = rate
+            data.qvel[:6] = rate if visit is None else 0.
             data.qpos[6:part_qpos[0]] = gripper_qpos
             data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
             data.mocap_quat[mocap[0]] = table_quats[i]
@@ -444,14 +447,24 @@ def label_scene_block(
             data.qpos[adr : adr + 3] = actual[i, j + 1]
             data.qpos[adr + 3 : adr + 7] = actual_quat[i, j + 1]
         if dynamic:
+            boundary_target = None
             if hard_boundaries:
-                angles = locate_boundary(i, angles)
+                boundary_target = locate_boundary(i, angles)
+                if visit is None:
+                    angles = boundary_target
+                else:
+                    # Approach the contact surface from the cell's HOME, using
+                    # the same sampling distribution before opening any labels.
+                    angles = HOME_Q + rng.random() * (boundary_target - HOME_Q)
                 q[i] = data.qpos[:6] = angles
             for dof, velocity in zip(part_dof, moving[i], strict=True):
                 data.qvel[dof : dof + 2] = velocity
             reference = angles
             if visit is not None:
-                reference = visit.run(data, scene[i], rng.integers(1, visit.refresh_ticks + 1), closure, kit_rank, copies)
+                reference = visit.run(
+                    data, scene[i], rng.integers(1, visit.refresh_ticks + 1), closure, kit_rank, copies, rate,
+                    boundary_target,
+                )
                 if reference is None:
                     visited[i] = False
                     continue

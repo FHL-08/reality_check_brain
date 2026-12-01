@@ -1167,8 +1167,9 @@ stopped or completed. The volume retained 3,516 unladen calibration
 shards, 3,212 unladen holdout shards, 2,706 held calibration shards and
 3,487 held holdout shards. These remain available for reuse. The
 remaining full-scale stages were removed from the queue. On this host
-Track B entrypoints share a lock. Label, replay and audit functions cap
-their fan-out at 24 containers. A fit uses at most two.
+Track B entrypoints share host locks. One label, replay or audit
+fan-out can use up to 22 containers while one fit uses up to two.
+The total budget is 24 containers.
 
 The development target is a one-sided 95% upper false-viable rate of
 1e-3 for each aperture and contact role. The unit is one sampled powered

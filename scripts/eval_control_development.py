@@ -57,7 +57,7 @@ class ClosedLoopVisits:
         self.flange_peak = 0.
 
     def start(self, model, data, part_bodies, carried):
-        from eval_control_env_labels import _catalogue_scale, _geometry
+        from eval_control_env_labels import _geometry, payload_features
 
         from brain.control.mujoco_driver import MujocoURDriver
         from brain.control.payload_bounds import rigid_payload_bounds
@@ -68,8 +68,9 @@ class ClosedLoopVisits:
         self.carried_features = np.empty(0)
         if carried is not None:
             part, pose = carried
-            self.carried_features = np.r_[pose[:3, 3], pose[:3, :2].T.ravel(),
-                                          np.asarray(_geometry(part, PART_DENSITY)) / _catalogue_scale()]
+            self.carried_features = payload_features(
+                pose[None], np.asarray([_geometry(part, PART_DENSITY)]), normalized=True
+            )[0]
             obj = SimpleNamespace(id="payload", type_id=part.shape)
             item = SimpleNamespace(object_id=obj.id, T_hand_object=pose, pose_covariance=np.zeros((6, 6)), probability=1.)
             self.payload = rigid_payload_bounds(SimpleNamespace(objects=[obj], held_parts=[item]), self.control.kin.tcp_offset,
@@ -77,7 +78,7 @@ class ClosedLoopVisits:
             self.pads = tuple(model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
             self.pad_thickness = model.geom_size[list(self.pads), 2].sum()
 
-    def run(self, data, scene, ticks, closure, rank, copies):
+    def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target):
         import mujoco
         from eval_control_env_labels import SLIDE_MPS, catalogue_geometry
         from eval_control_plant import _NUMERIC_TOL, prepare_servoj_chart
@@ -151,13 +152,24 @@ class ClosedLoopVisits:
             ctl, encoder.q, encoder.q_dot, reference, ctl.reference_width, None, self.refresh_ticks,
             ctl._scale, ctl._ridge, learned, self.payload,
         )
-        if isinstance(proposed, CommandKernelError) or not ctl._admit(proposed, encoder, reference, frozenset()):
+        if isinstance(proposed, CommandKernelError):
+            self.admission["inertia_chart"] += 1
+            return None
+        if not ctl._admit(proposed, encoder, reference, frozenset()):
             self.admission["hold_witness"] += 1
+            _, sca_margin, env_margin, box_margin, _ = proposed
+            self.admission["negative_sca_at_centre"] += int(sca_margin < 0)
+            self.admission["negative_env_at_centre"] += int(env_margin < 0)
+            self.admission["negative_box_at_centre"] += int(box_margin < 0)
             return None
         self.driver.stop = None
         self.driver.reference = reference
-        # The measured joint velocity sets the initial velocity intent of the seeded stress episode.
-        twist = ctl.kin.jacobian(encoder.q) @ encoder.q_dot
+        # Boundary trials command toward a physical contact surface found
+        # before scoring the hold. Ordinary intents come from the scene seed.
+        if boundary_target is not None:
+            offset = boundary_target - encoder.q
+            rate = offset / max(ctl.limits.dt, np.max(np.abs(offset) / ctl.rate_cap))
+        twist = ctl.kin.jacobian(encoder.q) @ rate
         intent = TwistCommand(twist[:3], twist[3:], closure, "closed-loop audit")
         for _ in range(ticks):
             command = ctl._solve_chart(encoder, intent)

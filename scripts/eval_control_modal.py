@@ -19,21 +19,22 @@ REMOTE_PACK = "/opt/rc-pack"
 DATA = Path("/track-b")
 POPULATIONS = {"open": 0.0, "half": 0.5, "closed": 1.0}
 
-CONTAINER_LIMIT = 24
+FIT_CONTAINER_LIMIT = 2
+CONTAINER_LIMIT = 24 - FIT_CONTAINER_LIMIT
 
 
-def track_b_job(entrypoint):
-    """Run one Track B fan-out at a time across local checkouts."""
+def track_b_job(entrypoint, *, pool="replay"):
+    """Serialize Track B jobs in each partition of the shared container budget."""
     @wraps(entrypoint)
     def run(*args, **kwargs):
         from fcntl import LOCK_EX, LOCK_NB, flock
 
-        path = Path(gettempdir()) / f"track-b-modal-{os.getuid()}.lock"
+        path = Path(gettempdir()) / f"track-b-modal-{os.getuid()}-{pool}.lock"
         with path.open("a") as lock:
             try:
                 flock(lock, LOCK_EX | LOCK_NB)
             except BlockingIOError as exc:
-                raise RuntimeError("another Track B Modal job already holds the container budget") from exc
+                raise RuntimeError(f"another Track B Modal job already holds the {pool} container budget") from exc
             return entrypoint(*args, **kwargs)
 
     return run
