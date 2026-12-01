@@ -200,18 +200,19 @@ def rel_feature(cm: ClassModel, T_ref: np.ndarray | None, T_obj: np.ndarray, R0:
     return np.concatenate([p, cm.L * log_so3(R0.T @ Rc)])
 
 
-def feature_jacobian_cov(cov6: np.ndarray, feat_dim: int) -> np.ndarray:
+def feature_jacobian_cov(cov6: np.ndarray, feat_dim: int, length_scale: float = 1.0) -> np.ndarray:
     """Measurement covariance of a feature from a 6x6 pose covariance [dp, dtheta] (first-order:
     position block maps to the position/height entries; the rotation block is scaled into the
     orientation entries by their own magnitude). Zero for noiseless (sim) tracks."""
     out = np.zeros((feat_dim, feat_dim))
+    ls2 = float(length_scale) ** 2  # features carry L * rotation, so their covariance carries L^2
     if feat_dim == 6:
         out[:3, :3] = cov6[:3, :3]
-        out[3:, 3:] = cov6[3:, 3:]
+        out[3:, 3:] = cov6[3:, 3:] * ls2
     else:
         out[0, 0] = cov6[2, 2]
         rot_var = float(np.trace(cov6[3:, 3:])) / 3.0
-        out[1:, 1:] = rot_var * np.eye(feat_dim - 1)
+        out[1:, 1:] = rot_var * ls2 * np.eye(feat_dim - 1)
     return out
 
 
@@ -359,9 +360,16 @@ def mixture_clusters(X: np.ndarray, meas_covs: np.ndarray | None = None, seed: i
     silently discarded), so noisy tracks cannot masquerade as tight physical evidence.
     Components with fewer than MIN_SUPPORT members are not predicates (label -1)."""
     X = np.asarray(X, dtype=np.float64)
+    noiseless = meas_covs is None or not np.any(np.asarray(meas_covs) != 0.0)
     best, best_bic, rises, prev = None, np.inf, 0, np.inf
     for k in range(1, min(BIC_MAX_K, len(X)) + 1):
-        lab, b, _model = _het_gmm(X, meas_covs, k, seed)
+        if noiseless:
+            from sklearn.mixture import GaussianMixture  # noqa: PLC0415
+
+            g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(X)
+            lab, b = g.predict(X), g.bic(X)
+        else:
+            lab, b, _model = _het_gmm(X, meas_covs, k, seed)
         if b < best_bic:
             best, best_bic = lab, b
         rises = rises + 1 if b > prev else 0

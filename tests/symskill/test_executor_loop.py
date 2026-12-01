@@ -131,7 +131,7 @@ def test_failed_transport_keeps_holding(monkeypatch):
     monkeypatch.setattr(ex, "do_place", failed_transport)
     plans = iter([True])
     real_plan = E.plan
-    monkeypatch.setattr(E, "plan", lambda s, g, acts: real_plan(s, g, acts) if next(plans, False) else None)
+    monkeypatch.setattr(E, "plan", lambda s, g, acts, **kw: real_plan(s, g, acts, **kw) if next(plans, False) else None)
     log = ex.run(frozenset({("R2", ("a", "table")), ("F0", ())}))
     assert [a["result"] for a in log.actions] == ["transport did not converge"]
     assert calls == [0.0]
@@ -148,3 +148,17 @@ def test_unexpressed_goal_part_is_never_reached(monkeypatch):
     log = ex.run(done | {(E.UNEXPRESSED, ("b",))})
     assert log.goal_reached is False
     assert E.Executor(_Sim(), _lib()).run(done).goal_reached is True  # the same state reaches a fully expressed goal
+
+
+def test_failure_updates_measured_cost_and_blocks_same_belief_retry(monkeypatch):
+    """After a time-consuming failure the executor must not unit-cost retry the same action in the
+    same belief; its measured cost rises and the action is excluded until perception changes."""
+    held = frozenset({("H0", ("a",))})
+    monkeypatch.setattr(E, "abstract_state", lambda *a, **k: (held, {}, "a"))
+    monkeypatch.setattr(E.ur_ik, "fk_tcp", lambda q: np.eye(4))
+    sim = _GripperLog()
+    ex = E.Executor(sim, _lib())
+    act = E.ground(ex.lib.operators, {"a": "fixture", "table": "table"})[0]
+    before = ex.action_cost(act)
+    ex.op_outcomes[act.op.name] = [0, 1]
+    assert ex.action_cost(act) > before

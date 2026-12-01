@@ -136,8 +136,10 @@ def _ff_delete_relaxation_heuristic_bits(
     return total_cost
 
 
-def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_expansions: int = 20000):
-    """Cheapest action sequence (unit costs) from state to a superset of goal, or None."""
+def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_expansions: int = 20000,
+         cost_of=None):
+    """Cheapest action sequence from state to a superset of goal, or None. `cost_of(action)` is
+    measured negative-log reliability when the executor supplies it; absent evidence is uniform."""
     atoms = set(state) | set(goal)
     for a in actions:
         atoms |= a.pre | a.add | a.delete
@@ -146,7 +148,7 @@ def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_e
     pre = [mask(a.pre) for a in actions]
     add = [mask(a.add) for a in actions]
     dele = [mask(a.delete) for a in actions]
-    cost = [1.0] * len(actions)
+    cost = [float(cost_of(a)) if cost_of is not None else 1.0 for a in actions]
     g_mask = mask(goal)
     # sorted: relaxed-plan extraction must not depend on set iteration order (string hashing differs
     # per process), or equal-cost plans are broken differently run to run
@@ -173,14 +175,15 @@ def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_e
             if (s & pre[i]) != pre[i]:
                 continue
             s2 = (s & ~dele[i]) | add[i]
-            if s2 in g_cost and g_cost[s2] <= g + 1:
+            ac = cost[i]
+            if s2 in g_cost and g_cost[s2] <= g + ac:
                 continue
             h = _ff_delete_relaxation_heuristic_bits(s2, g_mask, pre, add, cost, g_bits, pre_bits)
             if h == float("inf"):
                 continue
-            g_cost[s2] = g + 1
+            g_cost[s2] = g + ac
             parent[s2] = (s, i)
-            heapq.heappush(frontier, (g + 1 + h, g + 1, next(_tie), s2))
+            heapq.heappush(frontier, (g + ac + h, g + ac, next(_tie), s2))
     return None
 
 

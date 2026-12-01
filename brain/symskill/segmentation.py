@@ -402,6 +402,14 @@ def _posed_samples(mesh_id: str, pos: np.ndarray, quat_xyzw: np.ndarray) -> np.n
     return _mesh_samples(mesh_id) @ quat_xyzw_to_mat(quat_xyzw).T + pos
 
 
+@lru_cache(maxsize=None)
+def surface_sample_resolution(mesh_id: str) -> float:
+    """Mean surface sampling spacing sqrt(area/N): the geometric resolution of _posed_samples."""
+    from brain.symskill.cell import load_mesh  # noqa: PLC0415
+
+    return float(np.sqrt(float(load_mesh(mesh_id).area) / SUPPORT_SAMPLE_N))
+
+
 def support(ep, o_int: str, t: int) -> str | None:
     """The nearest supporting surface for object o_int at frame t of an episode (see
     support_poses). None only when the track is invalid."""

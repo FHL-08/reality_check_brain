@@ -33,8 +33,7 @@ import numpy as np
 from brain.symskill.invention import chordal_mean, exp_so3, log_so3
 
 EPS = 1e-3  # strict negative-definiteness margin of the Lyapunov inequalities
-CONVERGED_POS = 0.002  # m: servo tracking resolution, lower bound of a skill's convergence radius
-CONVERGED_ANG = 0.02  # rad
+END_COVARIANCE_FLOOR = 1e-12  # numerical PSD floor only; physical spread comes from demonstrations
 ROLLOUT_DEMOS = 10  # demonstrations rolled out to learn the time scale
 ROLLOUT_HORIZON = 20.0  # x demo duration: rollouts that have not converged by then count as that slow
 CHI2_3 = 11.344866730144373  # 99% quantile of chi-square with 3 dof
@@ -153,17 +152,15 @@ class SE3LPVDS:
         return v, om
 
     def at_attractor(self, x, R) -> bool:
-        """At the attractor within the servo resolution."""
-        if float(np.linalg.norm(np.asarray(x) - self.x_att)) >= CONVERGED_POS:
-            return False
-        return not self.orientation or float(np.linalg.norm(log_so3(R @ self.R_att.T))) < CONVERGED_ANG
+        """Inside the demonstrated terminal distribution (the skill has no separate servo constant)."""
+        return self.converged(x, R)
 
     def converged(self, x, R) -> bool:
         """Inside the demonstrated end-pose distribution: squared Mahalanobis distance of position
         and rotation error within the 99% chi-square quantile, under the end-pose covariance plus
-        the servo resolution (anisotropic: grasps spread along a shank but not across it)."""
-        Sp = self.end_cov[0] + CONVERGED_POS ** 2 * np.eye(3)
-        Sr = self.end_cov[1] + CONVERGED_ANG ** 2 * np.eye(3)
+        a numerical positive-definite floor (anisotropic: grasps spread along a shank but not across it)."""
+        Sp = self.end_cov[0] + END_COVARIANCE_FLOOR * np.eye(3)
+        Sr = self.end_cov[1] + END_COVARIANCE_FLOOR * np.eye(3)
         dp = np.asarray(x) - self.x_att
         if float(dp @ np.linalg.solve(Sp, dp)) >= CHI2_3:
             return False
@@ -284,8 +281,8 @@ class SE3LPVDS:
         Continuous time: adaptive ODE integration with a terminal event, no step size."""
         from scipy.integrate import solve_ivp  # noqa: PLC0415
 
-        Sp = np.linalg.inv(self.end_cov[0] + CONVERGED_POS ** 2 * np.eye(3))
-        Sr = np.linalg.inv(self.end_cov[1] + CONVERGED_ANG ** 2 * np.eye(3))
+        Sp = np.linalg.inv(self.end_cov[0] + END_COVARIANCE_FLOOR * np.eye(3))
+        Sr = np.linalg.inv(self.end_cov[1] + END_COVARIANCE_FLOOR * np.eye(3))
 
         def inside(_t, y):
             dp = y[:3] - self.x_att

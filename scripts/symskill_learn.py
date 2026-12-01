@@ -15,6 +15,7 @@ import math
 import pickle
 import sys
 import time
+import copy
 from collections import Counter
 from multiprocessing import Pool, get_context
 from pathlib import Path
@@ -32,7 +33,7 @@ sys.path.insert(0, str(REPO))
 from brain.symskill import learn as L  # noqa: E402
 from brain.symskill.cell import table_top_z_base  # noqa: E402
 from brain.symskill.episode import load_episode  # noqa: E402
-from brain.symskill.invention import Library, chordal_mean, class_model, inv, rel_feature, rot_axis  # noqa: E402
+from brain.symskill.invention import Library, chordal_mean, class_model, inv, mixture_clusters, rel_feature, rot_axis  # noqa: E402
 from brain.symskill.lpv_ds import SE3LPVDS  # noqa: E402
 from brain.symskill.segmentation import GripperModel  # noqa: E402
 
@@ -146,6 +147,33 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
     return main, aux, cmds, axes
 
 
+def _endpoint_mode_labels(op, group, main_t, xs_by_id):
+    """BIC density modes of final skill-frame poses. Positions are metres; rotation matrices are
+    scaled by the part's reach so both blocks have the same physical units. Modes smaller than the
+    predicate support are folded into their nearest accepted mode; they cannot certify a field."""
+    if len(group) < 2 * L.MIN_SUPPORT:
+        return np.zeros(len(group), dtype=int)
+    Z = []
+    for ins, (_ts, poses) in zip(group, main_t):
+        x = xs_by_id[ins.episode_id]
+        cm = class_model(x["classes"][ins.ev.o_int])
+        Z.append(np.r_[poses[-1][:3, 3], cm.L * poses[-1][:3, :3].ravel()])
+    Z = np.asarray(Z)
+    lab = mixture_clusters(Z)
+    valid = sorted(set(lab) - {-1})
+    if len(valid) <= 1:
+        return np.zeros(len(group), dtype=int)
+    means = {k: Z[lab == k].mean(axis=0) for k in valid}
+    remap = {k: i for i, k in enumerate(valid)}
+    out = np.empty(len(group), dtype=int)
+    for i, z in enumerate(Z):
+        k = int(lab[i])
+        if k == -1:
+            k = min(valid, key=lambda q: float(np.linalg.norm(z - means[q])))
+        out[i] = remap[k]
+    return out
+
+
 def _fit_skills(job):
     name, main_t, aux_t = job
     main_t = [d for d in main_t if len(d[0]) >= 3]
@@ -222,16 +250,34 @@ def main():
     xs_by_id = {x["episode_id"]: x for x in xs}
     by_key: dict = {}
     for ins in insts:
-        by_key.setdefault((ins.kind, ins.after - ins.before, ins.before - ins.after), []).append(ins)
-    jobs = []
+        by_key.setdefault((ins.kind, ins.after - ins.before), []).append(ins)
+    expanded = []
     for op in ops:
         group = by_key[op.key]
-        if len(group) > MAX_SKILL_DEMOS:
-            group = [group[i] for i in np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)]
         main_t, aux_t, cmds, axes = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z, gm.settle_frames)
+        modes = _endpoint_mode_labels(op, group, main_t, xs_by_id)
+        for mode in sorted(set(modes)):
+            idx = np.flatnonzero(modes == mode)
+            sub = copy.copy(op)
+            sub.n = len(idx)
+            sub.sources = dict(Counter(group[i].source for i in idx))
+            expanded.append((sub, [group[i] for i in idx], [main_t[i] for i in idx], [aux_t[i] for i in idx],
+                             [cmds[i] for i in idx], [axes[i] for i in idx]))
+    ops = []
+    jobs = []
+    for j, (op, group, main_t, aux_t, cmds, axes) in enumerate(expanded):
+        op.name = f"{'pick' if op.kind == 'pick' else 'place'}{j}"
+        if len(group) > MAX_SKILL_DEMOS:
+            keep = np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)
+            group = [group[i] for i in keep]
+            main_t = [main_t[i] for i in keep]
+            aux_t = [aux_t[i] for i in keep]
+            cmds = [cmds[i] for i in keep]
+            axes = [axes[i] for i in keep]
         op.gripper = {k: float(np.nanmedian([c[k] for c in cmds])) for k in cmds[0]}
         a = np.mean(axes, axis=0)
         op.approach = a / np.linalg.norm(a)
+        ops.append(op)
         jobs.append((op.name, main_t, aux_t))
     # spawn, not fork: the parent has BLAS/OpenMP threads by now and forked children can deadlock
     with get_context("spawn").Pool(args.workers) as pool:

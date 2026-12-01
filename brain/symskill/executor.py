@@ -25,13 +25,13 @@ import numpy as np
 
 from brain.symskill import ur_ik
 from brain.symskill.invention import TABLE, class_model, inv, log_so3, rot_axis
-from brain.symskill.lpv_ds import CONVERGED_ANG, CONVERGED_POS
 from brain.symskill.planner import ground, plan
 from brain.symskill.scene import abstract_state, object_poses, plane_height, sim_scene
 from brain.symskill.sim_interface import SkillTick, robot_limits_ok
 from brain.symskill.skills import FRAME_ARGS, approach_frame, displacement, from_displacement, plane_frame, sym_T
 
 SO2_CANDIDATES = 24  # discretisation of a continuous symmetry when choosing a grasp equivalent
+STALL_PROGRESS_RATIO = 0.1  # numerical detector ratio: actual motion / field-commanded motion
 # Goal atom for a goal part whose goal relation no invented predicate expresses: it is never true in
 # any state and no operator adds it, so such a goal is unachievable -- never "satisfied" by omission.
 UNEXPRESSED = "unexpressed"
@@ -63,6 +63,7 @@ class Executor:
         # The gripper command actually sent last (owned here, never the plan's intention): holds and
         # transports continue it. Initially the measured opening, i.e. leave the gripper as it is.
         self.g_sent = float(sim.gripper())
+        self.op_outcomes: dict[str, list[int]] = {}  # op name -> [observed successes, failures]
 
     # ---- state
     def now(self) -> float:
@@ -108,7 +109,9 @@ class Executor:
         stops moving (blocked, or the field's tail is below what the servo resolves) -- the latter
         counts as done only inside the demonstrated end-pose distribution. kind: 'rigid' (TCP in
         frame), 'disp' (TCP displacement from anchor frame), 'object' (held part in frame)."""
-        window = deque()  # (time, X)
+        window = deque()  # (time, X, commanded linear travel, commanded angular travel)
+        cmd_lin = cmd_ang = 0.0
+        last_t = last_v = last_w = None
         while not self.out_of_time():
             T_tcp = ur_ik.fk_tcp(self.q())
             if kind == "object":
@@ -125,25 +128,40 @@ class Executor:
             if ds.at_attractor(X[:3, 3], X[:3, :3]):
                 return True
             t = self.now()
-            window.append((t, X.copy()))
+            v, w = ds.velocity(X[:3, 3], X[:3, :3])
+            if last_t is not None and t > last_t:
+                # The motion the continuous field commanded over the elapsed interface time. Stalling
+                # is measured as missing progress relative to this command, never as fixed mm/rad.
+                cmd_lin += float(np.linalg.norm(last_v)) * (t - last_t)
+                if ds.orientation:
+                    cmd_ang += float(np.linalg.norm(last_w)) * (t - last_t)
+            window.append((t, X.copy(), cmd_lin, cmd_ang))
             while window and window[0][0] < t - 2 * self.settle_s:
                 window.popleft()
             if t - window[0][0] >= 2 * self.settle_s * 0.999:
-                X0 = window[0][1]
-                moved = (float(np.linalg.norm(X[:3, 3] - X0[:3, 3])) >= CONVERGED_POS
-                         or (ds.orientation and float(np.linalg.norm(log_so3(X[:3, :3] @ X0[:3, :3].T))) >= CONVERGED_ANG))
+                t0, X0, c0l, c0a = window[0]
+                dp = float(np.linalg.norm(X[:3, 3] - X0[:3, 3]))
+                da = float(np.linalg.norm(log_so3(X[:3, :3] @ X0[:3, :3].T))) if ds.orientation else 0.0
+                moved = (dp >= STALL_PROGRESS_RATIO * max(cmd_lin - c0l, 1e-12)
+                         or (ds.orientation and da >= STALL_PROGRESS_RATIO * max(cmd_ang - c0a, 1e-12)))
                 if not moved:
                     return bool(ds.converged(X[:3, 3], X[:3, :3]))
             if self.trace is not None:
-                v, w = ds.velocity(X[:3, 3], X[:3, :3])
                 self.trace.append((round(t, 3), kind, ds.lyapunov(X[:3, 3]), float(np.linalg.norm(v)),
                                    float(np.linalg.norm(w))))
+            last_t, last_v, last_w = t, v.copy(), w.copy()
             moved = self.sim.advance(SkillTick(X, ds, to_tcp, g))
             self.g_sent = float(g)
             if self.trace is not None and not moved:
                 self.trace.append((round(t, 3), "limits", 0.0, 0.0, 0.0))
             self._record_gripper(g)
         return False
+
+    def action_cost(self, act) -> float:
+        """Measured negative-log reliability of this operator, beta(1,1) prior. Duplicate skill
+        modes are therefore ranked by what execution has observed, not by unit cost."""
+        s, f = self.op_outcomes.get(act.op.name, [0, 0])
+        return -math.log((s + 1.0) / (s + f + 2.0))
 
     # ---- operators
     def do_pick(self, act, scene) -> str:
@@ -222,6 +240,8 @@ class Executor:
             atoms, _sup, _held = abstract_state(scene, self.lib, self.holding(), ur_ik.fk_tcp(self.q()))
             if pending is not None:  # did the last operator produce its add effects?
                 pending["effects_ok"] = bool(pending.pop("_add") <= atoms)
+                st = self.op_outcomes.setdefault(pending["op"], [0, 0])
+                st[0 if pending["effects_ok"] else 1] += 1
                 pending = None
             if atoms != cannot_start_in:
                 cannot_start, cannot_start_in = set(), atoms
@@ -233,7 +253,8 @@ class Executor:
             objects[TABLE] = TABLE
             # plan for what the vocabulary expresses; an unexpressed goal part keeps the goal unreached
             expressible = frozenset(a for a in goal if a[0] != UNEXPRESSED)
-            p = plan(atoms, expressible, [a for a in ground(self.lib.operators, objects) if str(a) not in cannot_start])
+            actions = [a for a in ground(self.lib.operators, objects) if str(a) not in cannot_start]
+            p = plan(atoms, expressible, actions, cost_of=self.action_cost)
             if not p:
                 self.log.failure = "no plan from the current belief"
                 self.log.events.append({"t": round(self.now(), 2), "state": sorted(map(str, atoms)),
@@ -249,7 +270,10 @@ class Executor:
             # holding; only a completed place sends its release) -- effects are read from perception
             res = self.do_pick(act, scene) if act.op.kind == "pick" else self.do_place(act, scene, self.g_sent)
             pending["result"] = res
-            if self.sim.time() == t_start:  # the action could not start; the robot did not move
+            if res != "done":
+                # Feasibility is updated after every failure, including time-consuming ones. The
+                # same unchanged belief must not reselect an action whose observed outcome failed;
+                # a changed abstract state clears the set above and allows evidence-based retry.
                 cannot_start.add(str(act))
         if pending is not None:
             pending.pop("_add", None)

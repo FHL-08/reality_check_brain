@@ -15,6 +15,7 @@ import numpy as np
 from brain.symskill.cell import table_top_z_base
 from brain.symskill.invention import (
     CONSENSUS,
+    MIN_SUPPORT,
     active_dims,
     TABLE,
     GraspPredicate,
@@ -69,13 +70,17 @@ def _gap(ep, o_int: str, ref: str, t: int) -> float:
 
 def _lift_off(ep, o_int: str, t_g: int, t_r: int) -> int:
     """First frame after the grasp at which the part has left its start support by more than the
-    servo resolution (the pick's effect has happened); the transport apex if it never does."""
-    from brain.symskill.lpv_ds import CONVERGED_POS  # noqa: PLC0415
+    geometric resolution of the surface sampling that measured the gap; the transport apex if it
+    never does. The resolution is derived from mesh area and sample count, not a servo constant."""
+    from brain.symskill.segmentation import surface_sample_resolution  # noqa: PLC0415
 
     ref = support(ep, o_int, max(t_g - 1, 0))
     g0 = _gap(ep, o_int, ref, max(t_g - 1, 0))
+    res = surface_sample_resolution(ep.objects[o_int].mesh_id)
+    if ref != TABLE:
+        res += surface_sample_resolution(ep.objects[ref].mesh_id)
     for t in range(t_g, t_r + 1):
-        if _gap(ep, o_int, ref, t) - g0 > CONVERGED_POS:
+        if _gap(ep, o_int, ref, t) - g0 > res:
             return t
     return _apex(ep.tcp[0][:, 2], t_g, t_r)
 
@@ -165,7 +170,7 @@ def canonical_frames(records: list[RelRecord]) -> dict:
 def featurize(r: RelRecord, R0: dict, plane_z: float) -> tuple[np.ndarray, np.ndarray]:
     cm = class_model(r.mesh_id)
     f = rel_feature(cm, r.T_ref, r.T_obj, R0.get((r.family, r.ref_class)), plane_z)
-    return f, feature_jacobian_cov(r.cov, len(f))
+    return f, feature_jacobian_cov(r.cov, len(f), cm.L)
 
 
 def _clusters_to_predicates(groups_X: dict, make) -> list:
@@ -179,11 +184,11 @@ def _clusters_to_predicates(groups_X: dict, make) -> list:
         dims = active_dims(X)
         if len(X) < len(dims) + 2:
             continue  # too few observations for a covariance: no predicate
-        mdim = np.asarray(MC)[:, np.ix_(dims, dims)] if MC is not None else None
+        mdim = np.asarray(MC)[:, dims][:, :, dims] if MC is not None else None
         lab = mixture_clusters(X[:, dims], mdim)
         for k in sorted(set(lab) - {-1}):
             found.append((key, dims, np.flatnonzero(lab == k)))
-    var = [np.var(groups_X[key][np.ix_(idx, dims)], axis=0) for key, dims, idx in found]
+    var = [np.var(groups_X[key][0][np.ix_(idx, dims)], axis=0) for key, dims, idx in found]
     pos = np.concatenate(var + [np.zeros(0)])
     pos = pos[pos > NUMERICAL_ZERO_VAR]
     floor = float(np.median(pos)) if len(pos) else NUMERICAL_ZERO_VAR
@@ -258,7 +263,7 @@ def invent_grasps(grecs: list, R0g: dict) -> list[GraspPredicate]:
     for g in grecs:
         groups.setdefault(class_model(g[1]).family, []).append(g)
     feats = {f: (np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp]),
-                 np.array([feature_jacobian_cov(g[3], 6) if len(g) > 3 else np.zeros((6, 6)) for g in grp]))
+                 np.array([feature_jacobian_cov(g[3], 6, class_model(g[1]).L) if len(g) > 3 else np.zeros((6, 6)) for g in grp]))
              for f, grp in groups.items()}
 
     def make(fam, idx, mean, cov, dims):
@@ -279,7 +284,7 @@ def classify_grasp(grasps, mesh_id, T_tcp_obj, meas_cov=None) -> str | None:
     if not cands:
         return None
     f = rel_feature(cm, np.eye(4), T_tcp_obj, cands[0].R0)
-    mc = np.zeros((6, 6)) if meas_cov is None else feature_jacobian_cov(meas_cov, 6)
+    mc = np.zeros((6, 6)) if meas_cov is None else feature_jacobian_cov(meas_cov, 6, cm.L)
     return _nearest_unambiguous(cands, f, mc)
 
 
@@ -371,21 +376,26 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
     groups: dict[tuple, list[Instance]] = {}
     for ins in instances:
         add = ins.after - ins.before
-        dele = ins.before - ins.after
         if not add:
             continue  # nothing changed symbolically: not an operator instance
-        groups.setdefault((ins.kind, add, dele), []).append(ins)
+        # Equivalent transitions are pooled by what they achieve. Incidental context and its
+        # complement enter preconditions/deletions only when they are consensus observations;
+        # exact before/after-set equality otherwise fragments one demonstrated transition into
+        # dozens of one- or two-instance operators.
+        groups.setdefault((ins.kind, add), []).append(ins)
     ops = []
-    for (kind, add, dele), group in sorted(groups.items(), key=lambda kv: (kv[0][0], -len(kv[1]))):
+    for (kind, add), group in sorted(groups.items(), key=lambda kv: (kv[0][0], -len(kv[1]))):
         n = len(group)
         cnt = Counter(a for g in group for a in g.before)
+        cntdel = Counter(a for g in group for a in g.before - g.after)
+        dele = frozenset(a for a, c in cntdel.items() if c / n > CONSENSUS)
         pre = frozenset(a for a, c in cnt.items() if c / n > CONSENSUS) | dele
         # parameters: every variable of the atoms, plus the skill frame's arguments (skills.FRAME_ARGS)
         params = tuple(sorted({v for a in pre | add | dele for v in a[1]} | set(FRAME_ARGS[kind])))
         pclasses = {v: frozenset(g.classes[v] for g in group if v in g.classes) for v in params}
         ops.append(Operator(name="", kind=kind, params=params, param_classes=pclasses, pre=pre, add=add,
                             delete=dele, n=n, sources=dict(Counter(g.source for g in group)),
-                            key=(kind, add, dele)))
+                            key=(kind, add)))
     for i, op in enumerate(ops):
         op.name = f"{'pick' if op.kind == 'pick' else 'place'}{i}"
     return ops
