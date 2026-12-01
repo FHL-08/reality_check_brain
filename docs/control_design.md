@@ -1303,6 +1303,43 @@ PYTHONPATH=. uv run --locked --extra policy --extra dev python -m pytest -q test
 PYTHONPATH=. uv run --locked --extra policy --extra dev python scripts/eval_control_faults.py
 ```
 
+### Held-part plant and calibration
+
+The held fit reused 36,000 saved dynamic training trajectories and
+included both loose copies of each part type. A shape-only payload
+bound treated the largest catalogue member of each type as a possible
+inertia disturbance. The first pilot admitted just 6 of 576 starts.
+An exact catalogue ID bounds the load of that part. The nominal
+inertia model now puts that mass and its inertia tensor at the rigid
+hand pose supplied to the experiment and bounds gravity as external
+torque. The local mass and derivative bounds therefore include the
+identified payload. A test checks the mass contribution against the
+hand Jacobian. The synthetic rigid pose is exact for this experiment.
+An uncertain grasp still needs an inertia residual bound.
+
+Held calibration uses the highest unsafe score seen for each role
+over 3,072 saved dynamic trials per aperture. A role with no observed
+contact uses the highest cut across the calibrated roles. Thresholds
+are fixed before the independent replay. The audit counts contacts
+with either loose instance against the same role.
+
+A diagnostic replay reproduced a first-tick 163.1 N reading at half
+closure with the measured state still inside the tube. The only
+contact involving the hand was between its left follower and the
+rigidly attached payload. The simulated force meter now encloses the
+whole rigid hand assembly. Its internal forces cancel and contacts
+between the payload and any external body enter the reading. The
+plant, raw dynamic labels, stock force limit and protective latch are
+the same.
+
+The repaired pilot admitted 171, 184 and 176 holds for open, half
+and closed. Each aperture covered all 13 held part identities and
+six loose catalogue ranks. There were no live or powered-hold
+contacts, protective stops or tube departures in those admitted
+episodes.
+[Held fit](https://modal.com/apps/fhl-08/main/ap-zx7pORQHoaDZXJM6Lrthyx)
+[Held pilot](https://modal.com/apps/fhl-08/main/ap-l0ZHdWOT0Q6NXQm9v76fKN)
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
