@@ -458,7 +458,7 @@ def label_scene_block(
                 q[i], v[i] = data.qpos[:6], data.qvel[:6]
             sample = 0
 
-            def observe(_, qpos, _terminal, i=i):
+            def observe(plant, qpos, _terminal, i=i):
                 nonlocal sample
                 paths[i, sample] = qpos[:6]
                 openings[i, sample] = np.clip((qpos[grip_joint.qposadr[0]] - closed_q) / (open_q - closed_q), 0, 1)
@@ -468,6 +468,8 @@ def label_scene_block(
                     aperture_m[i, sample] = max(0.0, separation - pad_thickness)
                 sample += 1
                 label_contacts(i)
+                if visit is not None:
+                    visit.observe_hold_tick(plant)
 
             if servoj:
                 replay.replay(data, reference, observe)

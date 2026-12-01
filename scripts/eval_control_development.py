@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from hashlib import file_digest
 from pathlib import Path
@@ -13,7 +14,8 @@ import numpy as np
 import torch
 
 from scripts.eval_control_modal import (
-    CONTAINER_LIMIT, DATA, PACK, POPULATIONS, REMOTE_PACK, ROOT, _saved_scene, app, image, score_shard, track_b_job, volume,
+    CONTAINER_LIMIT, DATA, PACK, POPULATIONS, REMOTE_PACK, ROOT, _saved_scene, app, image, score_shard,
+    track_b_job, volume,
 )
 
 if modal.is_local():
@@ -52,6 +54,7 @@ class ClosedLoopVisits:
         self.cuts = cuts
         self.admission = Counter()
         self.band = Counter()
+        self.flange_peak = 0.
 
     def start(self, model, data, part_bodies, carried):
         from eval_control_env_labels import _catalogue_scale, _geometry
@@ -163,6 +166,7 @@ class ClosedLoopVisits:
                 raise RuntimeError("admitted closed-loop trajectory exceeded the plant certificate")
             if not self.aperture_min <= self._aperture(data, encoder) <= self.aperture_max:
                 raise RuntimeError("admitted closed-loop aperture left its calibrated interval")
+            self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
         return self.driver.reference
 
     def _aperture(self, data, encoder):
@@ -199,6 +203,11 @@ class ClosedLoopVisits:
             self.band["joint_band"] += 1
             self.band["joint_band_contacts"] += int(env_hit.any() or sca_hit)
 
+    def observe_hold_tick(self, data):
+        self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
+        if hit := self.driver.box.check(data):
+            raise RuntimeError(f"admitted servoJ hold tripped {hit[0]} at {hit[1]:g}")
+
 
 @app.function(image=image, max_containers=CONTAINER_LIMIT, cpu=1, memory=2048, timeout=900, volumes={str(DATA): volume})
 def episode_shard(population: str, index: int, count: int, base_seed: int, cuts: dict, held: bool, boundary: bool):
@@ -233,8 +242,11 @@ def episode_shard(population: str, index: int, count: int, base_seed: int, cuts:
         f"{kind}/{role}": int(contacts[:, np.asarray(kinds) == i, j].any(axis=1).sum())
         for i, kind in enumerate(SCENE_TYPES) for j, role in enumerate(roles)
     }
-    return population, {"attempts": count, "visits": len(contacts), "environment": int(contacts.any(axis=(1, 2)).sum()),
+    environment = contacts.any(axis=(1, 2))
+    return population, {"attempts": count, "visits": len(contacts), "environment": int(environment.sum()),
                         "sca": int(data["self_collision"].sum()), "roles": role_counts,
+                        "any_contact": int((environment | data["self_collision"]).sum()),
+                        "flange_peak_mps": visits.flange_peak,
                         "band": dict(visits.band), "admission": dict(visits.admission)}
 
 
@@ -246,26 +258,41 @@ def calibrate(run: str, output: str, held_part: bool = False, shards: int = 12):
 
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
     rows = [(run, pop, index, None, pack, SERVOJ_BRAKE_POLICY) for pop in POPULATIONS for index in range(shards)]
-    role, sca, counts = None, -np.inf, Counter()
+    role, sca, counts, calibration_seeds = None, -np.inf, Counter(), set()
     for population, count, item in score_shard.starmap(rows, order_outputs=False):
         if item["held"] != held_part or item["copies"] != (2 if held_part else 1):
             raise ValueError("calibration data do not match the payload and repeat-object configuration")
         role = np.asarray(item["role"]) if role is None else np.maximum(role, item["role"])
         sca = max(sca, item["sca"])
         counts[population] += count
+        calibration_seeds.add(item["seed"])
     hashes = _weight_hashes()
     Path(output).write_text(json.dumps({"cuts": {"role": role.tolist(), "sca": sca}, "pack": pack,
-                                       "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part}, indent=2))
+                                       "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part,
+                                       "calibration_seeds": sorted(calibration_seeds)}, indent=2))
 
 
 def _weight_hashes():
-    import os
-
     hashes = {}
     for kind in ("env", "sca"):
         with Path(os.environ[f"TRACK_B_{kind.upper()}_MODEL"]).open("rb") as weight:
             hashes[kind] = file_digest(weight, "sha256").hexdigest()
     return hashes
+
+
+def _upper(misses, n, alpha=.05):
+    """Upper confidence bound for independent episodes with possibly unequal risks."""
+    from scipy.optimize import brentq
+    from scipy.special import rel_entr
+
+    if n == 0:
+        return None
+    if misses == n:
+        return 1.
+    if misses == 0:
+        return float(-np.expm1(np.log(alpha) / n))
+    rate = misses / n
+    return float(brentq(lambda p: rel_entr(rate, p) + rel_entr(1 - rate, 1 - p) + np.log(alpha) / n, rate, 1.))
 
 
 @app.local_entrypoint()
@@ -275,38 +302,41 @@ def run(calibration: str, output: str, seed: int, held_part: bool = False, attem
     calibration = json.loads(Path(calibration).read_text())
     if calibration["model_sha256"] != _weight_hashes() or calibration["held_part"] != held_part:
         raise ValueError("closed-loop run requires the frozen calibrated weights")
+    if calibration["pack"] != (PACK / "PUBLISHED_FROM").read_text().strip():
+        raise ValueError("closed-loop run requires the calibrated cell revision")
+    forbidden = set(calibration["calibration_seeds"])
+    for kind in ("ENV", "SCA"):
+        weight = torch.load(os.environ[f"TRACK_B_{kind}_MODEL"], weights_only=True, map_location="cpu")
+        forbidden.update(weight["fit_seeds"])
+    visit_seeds = {seed + i for i in range(len(POPULATIONS))}
+    if visit_seeds & forbidden:
+        raise ValueError("closed-loop run reuses calibration or training seeds")
     if not 0 < attempts <= 30_000 or not 0 < shard_size <= attempts:
         raise ValueError("set a bounded development sample size")
-    stats = {pop: dict(counts=Counter(), roles=Counter(), band=Counter(), admission=Counter()) for pop in POPULATIONS}
+    stats = {pop: dict(counts=Counter(), roles=Counter(), band=Counter(), admission=Counter(),
+                       flange_peak_mps=0.) for pop in POPULATIONS}
     work = [(pop, index, min(shard_size, attempts - offset), seed, calibration["cuts"], held_part, boundary)
             for index, offset in enumerate(range(0, attempts, shard_size)) for pop in POPULATIONS]
     for done, (pop, shard) in enumerate(episode_shard.starmap(work, order_outputs=False), 1):
         table = stats[pop]
         for key in ("roles", "band", "admission"):
             table[key].update(shard.pop(key))
+        table["flange_peak_mps"] = max(table["flange_peak_mps"], shard.pop("flange_peak_mps"))
         table["counts"].update(shard)
         if done % CONTAINER_LIMIT == 0:
             print(f"{done}/{len(work)} episode shards", flush=True)
-    from scipy.optimize import brentq
-    from scipy.special import rel_entr
-
-    def upper(misses, n):
-        if n == 0:
-            return None
-        if misses == n:
-            return 1.
-        if misses == 0:
-            return float(-np.expm1(np.log(.05) / n))
-        # The catalogue strata can have different risks even within one aperture.
-        rate = misses / n
-        return float(brentq(lambda p: rel_entr(rate, p) + rel_entr(1 - rate, 1 - p) + np.log(.05) / n, rate, 1.))
-
-    worst = 0.0
+    simultaneous = []
     for table in stats.values():
         n = table["counts"]["visits"]
-        table["upper_95"] = {role: upper(misses, n) for role, misses in table["roles"].items()}
-        table["upper_95"]["global_environment"] = upper(table["counts"]["environment"], n)
-        table["upper_95"]["sca"] = upper(table["counts"]["sca"], n)
-        worst = max(worst, *(x if x is not None else 1. for x in table["upper_95"].values()))
+        table["upper_95"] = {role: _upper(misses, n) for role, misses in table["roles"].items()}
+        table["upper_95"].update({key: _upper(table["counts"][key], n)
+                                  for key in ("environment", "sca", "any_contact")})
+        table["band_upper_95"] = {key: _upper(table["band"][f"{key}_contacts"], table["band"][key])
+                                  for key in ("env", "sca", "joint_band")}
+        # A role collision is a subset of this union event. A correction across
+        # aperture populations is sufficient, irrespective of the role count.
+        simultaneous.append(_upper(table["counts"]["any_contact"], n, alpha=.05 / len(stats)))
     Path(output).write_text(json.dumps({"seed": seed, "held_part": held_part, "boundary": boundary, "populations": stats,
-                                       "common_simultaneous_upper_95": worst}, indent=2))
+                                       "pack": calibration["pack"], "model_sha256": calibration["model_sha256"],
+                                       "common_simultaneous_upper_95": max(simultaneous)
+                                       if None not in simultaneous else None}, indent=2))
