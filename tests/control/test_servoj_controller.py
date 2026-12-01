@@ -151,7 +151,7 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     ctl._previous_rate = np.zeros(6)
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "grouped hold"))
-    assert command.safety.solver_status.endswith("Solved")
+    assert command.safety.solver_status.startswith("Solved;alpha=")
     assert np.max(np.abs(command.q_dot_cmd)) < 1e-9
     assert command.max_constraint_residual <= vpp._NUMERIC_TOL
 
@@ -200,9 +200,9 @@ def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
     monkeypatch.setattr(ctl, "_solver", lambda *args, **kwargs: Solver())
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "residual gate"))
-    np.testing.assert_array_equal(command.q_dot_cmd, np.zeros(6))
-    np.testing.assert_array_equal(command.q_cmd, q)
-    assert command.safety.solver_status.startswith("certified-hold-after-")
+    assert np.max(np.abs(command.q_dot_cmd)) <= vpp._NUMERIC_TOL
+    assert np.max(np.abs(command.q_cmd - q)) <= vpp._NUMERIC_TOL * UR_SERVO_DT
+    assert command.safety.slack < 1e-8
 
 
 def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeypatch):
@@ -229,7 +229,8 @@ def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeyp
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "solver crash"))
     np.testing.assert_array_equal(command.q_dot_cmd, np.zeros(6))
     np.testing.assert_array_equal(command.q_cmd, q)
-    assert command.safety.solver_status == "certified-hold-after-RuntimeError"
+    assert command.safety.solver_status.startswith("RuntimeError;alpha=")
+    assert command.safety.slack == 0.0
 
 
 def test_refresh_dispatch_keeps_identified_nominal_payload(controller, monkeypatch):

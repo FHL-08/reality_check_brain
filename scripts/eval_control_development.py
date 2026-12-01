@@ -261,18 +261,47 @@ class ProductionVisits:
         data.ctrl[self.driver.actuators] = encoder.q
         state = self.driver.read()
         dt = self.control.limits.dt
-        lead_reference = state.q.copy()
-        for _ in range(lead_ticks):
-            desired = self._desired_rate(state.q, rate, boundary_target)
-            lead_reference = lead_reference + dt * desired
-            state = self.driver.servoj(lead_reference, gripper_closure=closure)
-            if self.driver.stop:
-                break
         initial_q = state.q.copy()
+        cmd = self._intent(state.q, rate, boundary_target, closure)
+        try:
+            self.control.refresh(state, audit_scene, twist_cmd=cmd)
+            lead_alpha = []
+            lead_rate = []
+            lead_goal = boundary_target
+            if lead_goal is None:
+                lead_goal = state.q.copy()
+                sign = np.sign(state.q[0]) or 1.0
+                lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
+            lead_release = time.perf_counter()
+            for lead_tick in range(lead_ticks):
+                target_time = lead_release + lead_tick * dt
+                while time.perf_counter() < target_time:
+                    pass
+                cmd = self._intent(state.q, rate, lead_goal, closure)
+                lead_command = self.control.step(state, cmd, scene=audit_scene)
+                lead_alpha.append(lead_command.safety.slack)
+                lead_rate.append(float(np.max(np.abs(lead_command.q_dot_cmd))))
+                state = self.driver.servoj(
+                    lead_command.q_cmd, gripper_closure=lead_command.gripper_norm,
+                )
+                if self.driver.stop:
+                    break
+        except (CommandKernelError, SceneSupportError) as exc:
+            reason = "lead-in " + str(exc).split("\n", 1)[0]
+            self.admission[reason] += 1
+            self.control.reset()
+            return None
         self.control.reset()
         record["entry_speed_radps"] = float(np.max(np.abs(state.q_dot)))
+        record["lead_alpha_min_mean_max"] = [float(np.min(lead_alpha)), float(np.mean(lead_alpha)), float(np.max(lead_alpha))]
+        record["lead_command_rate_max"] = float(np.max(lead_rate))
+        record["lead_command_rate_mean"] = float(np.mean(lead_rate))
+        record["lead_command_rate_tail"] = lead_rate[-10:]
+        record["entry_desired_radps"] = float(np.max(np.abs(self._desired_rate(state.q, rate, boundary_target))))
         record["entry_target_lag_rad"] = float(np.max(np.abs(state.servo_reference - state.q)))
-        cmd = self._intent(state.q, rate, boundary_target, closure)
+        from brain.types import TwistCommand
+
+        cmd = TwistCommand(np.zeros(3), np.zeros(3), closure, "powered hold after skill lead-in")
         mujoco.mj_kinematics(self.driver.model, data)
         mujoco.mj_comPos(self.driver.model, data)
         mujoco.mj_collision(self.driver.model, data)

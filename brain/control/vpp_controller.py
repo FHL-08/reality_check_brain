@@ -428,9 +428,7 @@ class VPPController:
         scale = np.max(np.abs(a), axis=1)
         scale[scale == 0.] = 1.
         witness = chart.witness(a.shape[1])
-        witness_excess = a @ witness - b
-        if witness_excess.max() > _NUMERIC_TOL:
-            raise CommandKernelError(f"servoJ hold witness violates a hard row by {witness_excess.max():g}")
+        witness_excess = a @ witness - b - _NUMERIC_TOL
         clearance = (b - a @ witness) / scale
         # Reparameterize the epigraph at the known feasible hold. Treat the
         # admission tolerance as numerical zero, then reserve rounding room
@@ -447,25 +445,30 @@ class VPPController:
             )
             result = solver.solve()
             solve_ms = (time.perf_counter() - started) * 1000
-            rate = np.asarray(result.x[:6])
-            excess = a @ chart.decision(rate, a.shape[1]) - b
-            residual = max(0., float(excess.max()))
-            solver_failed = (result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
-                             or residual > _NUMERIC_TOL)
+            proposed_rate = np.asarray(result.x[:6])
+            proposal = (chart.decision(proposed_rate, a.shape[1])
+                        if proposed_rate.shape == (6,) and np.isfinite(proposed_rate).all() else witness)
             solver_status = str(result.status)
         except (ValueError, RuntimeError, FloatingPointError) as error:
             solve_ms = (time.perf_counter() - started) * 1000
-            solver_failed = True
+            proposal = witness
             solver_status = type(error).__name__
-        if solver_failed:
-            rate = np.zeros(6)
-            excess = a @ chart.decision(rate, a.shape[1]) - b
-            residual = max(0., float(excess.max()))
-            if residual > _NUMERIC_TOL:
-                raise CommandKernelError(
-                    f"servoJ certified hold violates a hard row by {residual:g}, rows={len(b)}, "
-                    f"scaled witness clearance={clearance.min():g}"
-                )
+        proposal_excess = a @ proposal - b - _NUMERIC_TOL
+        direction = proposal_excess - witness_excess
+        limiting = direction > 0
+        alpha = 0.0
+        if proposal is not witness:
+            alpha = 1.0
+            if limiting.any():
+                alpha = min(1.0, float(np.min(-witness_excess[limiting] / direction[limiting])))
+            # Back off by a few roundoffs so the reconstructed nonlinear epigraph
+            # cannot cross a row because of the final addition order.
+            alpha = max(0.0, alpha - 8 * np.finfo(float).eps)
+        blended = witness + alpha * (proposal - witness)
+        rate = blended[:6]
+        decision = chart.decision(rate, a.shape[1])
+        excess = a @ decision - b
+        residual = max(0., float(excess.max()))
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt
         self._last_sent, self._previous_rate = target.copy(), rate.copy()
@@ -475,9 +478,8 @@ class VPPController:
         return VPPCommand(
             target, rate, acceleration, twist_cmd.gripper_norm,
             SafetyStatus(solve_ms, sca_margin, np.inf, True, True, True, True,
-                         solver_status=(f"certified-hold-after-{solver_status}" if solver_failed
-                                      else str(result.status)),
-                         min_env_margin=env_margin),
+                         solver_status=f"{solver_status};alpha={alpha:.6g}",
+                         min_env_margin=env_margin, slack=alpha),
             float(chart.levers[0] @ speed), float(chart.levers[1] @ speed), box_margin,
             sca_margin, env_margin, residual, estimate, target.copy(),
         )

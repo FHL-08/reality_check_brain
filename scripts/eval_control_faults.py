@@ -104,9 +104,16 @@ inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarr
         (r'inject(servoj, "VPPController", "self.chart.advance((reference - self.chart.applied_reference) / dt)", '
          r'"self.chart.advance((reference - self.chart.applied_reference) / dt)\n                if dropped:\n                    self.chart.x[6:] = 0.")'),
     ),
-    "QP result bypasses physical residual": (
+    "QP result bypasses witness ratio test": (
         f"{CONTROLLER_TESTS}::test_qp_residual_failure_returns_certified_hold",
-        'inject(servoj, "VPPController", "or residual > _NUMERIC_TOL)", "or False)")',
+        ('inject(servoj, "VPPController", "alpha = min(1.0, float(np.min(-witness_excess[limiting] / direction[limiting])))", '
+         '"alpha = 1.0")'),
+    ),
+    "phase admission drops nominal payload": (
+        f"{CONTROLLER_TESTS}::test_refresh_dispatch_keeps_identified_nominal_payload",
+        ("source = dedent(inspect.getsource(servoj.VPPController))\n"
+         "assert source.count(\"submit(_bind_worker, scene, nominal)\") == 2\n"
+         "exec(source.replace(\"submit(_bind_worker, scene, nominal)\", \"submit(_bind_worker, scene, None)\"), servoj.__dict__)"),
     ),
 }
 
