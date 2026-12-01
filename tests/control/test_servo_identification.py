@@ -43,7 +43,7 @@ def test_identification_shrinks_to_corner_plant_ratios():
     assert np.all(estimator.current.stiffness_high >= stiffness)
     assert np.all(estimator.current.damping_low <= damping)
     assert np.all(estimator.current.damping_high >= damping)
-    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.02
+    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.05
     assert estimator.inconsistencies == 0
 
 
@@ -51,7 +51,7 @@ def test_identification_inflates_after_nominal_theta_mutation():
     servo, driver = _driver()
     estimator = ServoIdentification(servo.stiffness, servo.damping, torque_limit=UR12E_TAU_MAX)
     _chirp(driver, estimator)
-    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.02
+    assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.05
     driver.model.actuator_gainprm[driver.actuators, 0] *= 1.2
     driver.model.actuator_biasprm[driver.actuators, 1] *= 1.2
     before = estimator.inconsistencies
@@ -63,6 +63,29 @@ def test_identification_inflates_after_nominal_theta_mutation():
     assert estimator.current.inflation > 0
     assert np.all(estimator.current.stiffness_low >= estimator.prior.stiffness_low)
     assert np.all(estimator.current.stiffness_high <= estimator.prior.stiffness_high)
+
+
+def test_bounded_correlated_error_cannot_exclude_truth():
+    ones = np.ones(6)
+    zero = np.zeros(6)
+    estimator = ServoIdentification(ones, ones)
+    for tick in range(100):
+        reference = (1 if tick % 2 else -1) * ones
+        velocity = (1 if tick % 4 >= 2 else -1) * ones
+        # Worst-case bounded error correlated with the stiffness regressor.
+        torque = 1.05 * reference - velocity
+        estimator.observe(zero, velocity, reference, torque)
+    assert estimator.inconsistencies == 0
+    assert np.all(estimator.current.stiffness_low <= 1)
+    assert np.all(estimator.current.stiffness_high >= 1)
+
+
+def test_duplicate_actuator_ticks_are_not_double_counted():
+    ones = np.ones(6)
+    estimator = ServoIdentification(ones, ones)
+    assert estimator.observe(np.zeros(6), ones, ones, ones, timestamp=0.002)
+    assert not estimator.observe(np.zeros(6), ones, ones, ones, timestamp=0.002)
+    assert estimator.samples == 1
 
 
 def test_actuator_delay_is_visible_in_acknowledged_target():

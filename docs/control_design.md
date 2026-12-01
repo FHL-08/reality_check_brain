@@ -1672,8 +1672,11 @@ The servoJ rate solve no longer has a solver-status control path. The certified
 witness is the zero-rate continuation of the receiver's acknowledged target.
 Every tick forms the same affine line between that witness and the solver
 proposal, then applies the largest alpha whose linear hard-row excess stays
-inside the admitted tolerance. A solver exception, nonfinite result, timeout or
-infeasible proposal is therefore alpha zero by construction rather than a
+inside the admitted tolerance. A solver exception or nonfinite result falls back
+to the witness and therefore has alpha zero. A timeout or infeasible solver
+status does not force alpha zero: the returned finite proposal is still tested
+against the same witness ratio, so a finite MaxTime proposal can receive a
+positive certified alpha. Solver status is telemetry, not the certificate flow.
 separate fallback branch. The command remains certified only because admission
 proves the witness itself feasible; a witness violation is a certificate bug,
 not a control branch.

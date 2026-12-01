@@ -106,7 +106,9 @@ class ServoJChart:
         self.q = np.asarray(q, dtype=float).copy()
         self.reference = np.asarray(reference, dtype=float).copy()
         self.reference_width = np.asarray(reference_width, dtype=float).copy()
-        self.kp, self.kv = servo.stiffness, servo.damping
+        self.servo_uncertainty = servo_uncertainty
+        self.nominal_kp, self.nominal_kv = servo.stiffness, servo.damping
+        self.kp, self.kv = self.nominal_kp.copy(), self.nominal_kv.copy()
         if servo_uncertainty is not None:
             # The adaptive nominal is the centre of the current certified set.
             # Only the remaining half-width is unknown torque mismatch.
@@ -181,7 +183,7 @@ class ServoJChart:
             if servo_uncertainty is not None:
                 tracking_width = equilibrium_offset + joint_width + self.reference_width
                 additive_torque = external_torque + servo_uncertainty.torque_error_width(
-                    self.kp, self.kv, tracking_width, velocity, rate_width,
+                    self.nominal_kp, self.nominal_kv, tracking_width, velocity, rate_width,
                 )
             needed = inertia.torque_error(
                 self.lti, joint_width, np.zeros(6), velocity, nominal_acceleration,
@@ -192,6 +194,10 @@ class ServoJChart:
             force += 2 * np.maximum(needed - force, 0)
         else:
             raise ValueError("servoJ refresh interval has no certified inertia tube")
+        self.servo_torque_width = np.zeros(6) if servo_uncertainty is None else servo_uncertainty.torque_error_width(
+            self.nominal_kp, self.nominal_kv,
+            equilibrium_offset + joint_width + self.reference_width, velocity, rate_width,
+        )
         self.state_width = reachable[:12]
         self.joint_width = joint_width
         self.force = force
@@ -384,7 +390,7 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
         np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
         np.tile(UR12E_Q_DOT_MAX, 2),
         speed_bounds,
-        np.r_[force_high, -force_low],
+        np.r_[force_high - chart.servo_torque_width, -force_low - chart.servo_torque_width],
     ]
 
     def add_margin(value, gradient, remainder):

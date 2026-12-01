@@ -10,7 +10,7 @@ import torch
 
 import brain.control.vpp_controller as vpp
 from brain.control.dq_kinematics import CELL_HOME_Q
-from brain.control.learned_envelope import MarginEnvelope, MarginNet, joint_score_band
+from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet, joint_score_band
 from brain.control.servo_chart import ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import RobotState, TwistCommand
@@ -144,6 +144,7 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     witness = chart.witness(a.shape[1])
     assert np.max(a @ witness - b) <= vpp._NUMERIC_TOL
 
+    chart.servo_uncertainty = ctl.identification.prior
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
@@ -183,6 +184,7 @@ def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
     chart.reference_rate = np.full(6, .4)
     chart.levers = np.ones((3, 6))
     chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    chart.servo_uncertainty = ctl.identification.prior
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
@@ -215,6 +217,7 @@ def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeyp
     chart.reference_rate = np.full(6, .4)
     chart.levers = np.ones((3, 6))
     chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    chart.servo_uncertainty = ctl.identification.prior
     ctl.chart = chart
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
@@ -231,6 +234,18 @@ def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeyp
     np.testing.assert_array_equal(command.q_cmd, q)
     assert command.safety.solver_status.startswith("RuntimeError;alpha=")
     assert command.safety.slack == 0.0
+
+
+def test_uncertainty_inflation_invalidates_old_narrow_chart(controller):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    chart = SimpleNamespace(servo_uncertainty=SimpleNamespace(covers=lambda _reachable: False))
+    ctl.chart = chart
+    ctl._reference = q.copy()
+    ctl._previous_rate = np.zeros(6)
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    with pytest.raises(vpp.CommandKernelError, match="reachable parameter"):
+        ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "invalidated chart"))
 
 
 def test_refresh_dispatch_keeps_identified_nominal_payload(controller, monkeypatch):
@@ -288,3 +303,86 @@ def test_analytic_servo_jets_match_autograd_with_posterior_shift():
     jets = envelope.jets(q.detach().numpy(), context.numpy(), np.zeros((8, 6)), radius.numpy())
     np.testing.assert_allclose(jets.values, robust.detach().numpy() - .5, atol=1e-13)
     np.testing.assert_allclose(jets.gradients, gradient.numpy(), atol=1e-13)
+
+
+def test_chart_mismatch_width_uses_original_gains():
+    from types import SimpleNamespace
+
+    from brain.control.servo_chart import ServoJChart
+    from brain.control.servo_uncertainty import ServoUncertaintySet
+
+    ones = np.ones(6)
+    zero = np.zeros(6)
+    sampled = []
+
+    def capture(_lti, q_width, _v0, v_width, _acceleration, _state_error, additive, _payload):
+        sampled.append((q_width.copy(), v_width.copy(), additive.copy()))
+        return additive
+
+    servo = SimpleNamespace(stiffness=100 * ones, damping=4 * ones, lookahead_s=0.1)
+    belief = ServoUncertaintySet(0.99 * ones, 1.01 * ones, 0.99 * ones, 1.01 * ones, 2)
+    ServoJChart(
+        SimpleNamespace(mass=np.eye(6), torque_error=capture), servo,
+        zero, zero, 0.001 * ones, zero, zero, 4, servo_uncertainty=belief,
+    )
+    q_width, v_width, chart_bound = sampled[-1]
+    actual_bound = belief.torque_error_width(servo.stiffness, servo.damping, 0.001 + q_width, v_width, zero)
+    np.testing.assert_allclose(chart_bound, actual_bound, rtol=1e-12, atol=1e-12)
+
+
+def test_receiver_accepts_older_fifo_target_while_newer_is_outstanding(controller):
+    ctl = controller
+    zero = np.zeros(6)
+    ctl.limits = SimpleNamespace(dt=UR_SERVO_DT)
+    ctl._reference = zero.copy()
+    ctl._outstanding = deque([(1, np.full(6, .0002)), (2, np.full(6, .0004))])
+    ctl._stamp = .004
+    ctl.chart = SimpleNamespace(
+        elapsed=0, horizon=10, applied_reference=zero.copy(),
+        advance=lambda _rate: None,
+        contains_measurement=lambda *_args: True,
+    )
+    ctl._receive(RobotState(zero, zero, ctl.kin.fk_ee(zero), 0., .006, servo_reference=np.full(6, .0002)))
+    np.testing.assert_array_equal(ctl._reference, np.full(6, .0002))
+    assert len(ctl._outstanding) == 1
+
+
+def test_receiver_rejects_application_beyond_assumed_delay_bound(controller):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    ctl._reference = q.copy()
+    ctl._last_sent = q + .001
+    ctl._outstanding = deque([(1, q + .001)])
+    ctl._stamp = .008
+    ctl._tick = 4
+    ctl.chart = SimpleNamespace(
+        elapsed=0, horizon=10, applied_reference=q.copy(),
+        advance=lambda _rate: None,
+        contains_measurement=lambda *_args: True,
+    )
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., .010, servo_reference=q)
+    with pytest.raises(vpp.CommandKernelError, match="delay bound"):
+        ctl._receive(state)
+
+
+def test_effort_rows_include_preclipping_parameter_error_width(controller):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    servo = ServoJ.cell_model()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), servo, q, np.zeros(6), q,
+        np.full(6, .002), np.zeros(6), 4,
+        servo_uncertainty=__import__("brain.control.servo_uncertainty", fromlist=["ServoUncertaintySet"]).ServoUncertaintySet(
+            .99 * np.ones(6), 1.01 * np.ones(6), .99 * np.ones(6), 1.01 * np.ones(6), 2,
+        ),
+    )
+    chart.reference_rate = np.full(6, .4)
+    empty = MarginJets(np.array([10.]), np.zeros((1, 6)), np.zeros((1, 6, 6)))
+    rows = vpp.servo_chart_rows(
+        chart, ctl.kin, ctl.limits, -vpp.UR12E_TAU_MAX, vpp.UR12E_TAU_MAX,
+        np.zeros((1, 6)), np.zeros(1), empty, empty,
+    )
+    width = chart.servo_torque_width
+    torque_start = 37
+    np.testing.assert_allclose(rows.limits[torque_start:torque_start + 6], vpp.UR12E_TAU_MAX - width)
+    np.testing.assert_allclose(rows.limits[torque_start + 6:torque_start + 12], vpp.UR12E_TAU_MAX - width)

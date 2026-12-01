@@ -230,10 +230,12 @@ class VPPController:
     def observe(self, state):
         """Feed one applied-target actuator measurement to slow servo identification."""
         if state.servo_reference is not None and state.tau is not None:
-            q = state.actuator_q if state.actuator_q is not None else state.q
-            velocity = state.actuator_q_dot if state.actuator_q_dot is not None else state.q_dot
-            reference = state.actuator_reference if state.actuator_reference is not None else state.servo_reference
-            self.identification.observe(q, velocity, reference, state.tau)
+            if state.actuator_q is None or state.actuator_q_dot is None or state.actuator_reference is None:
+                raise CommandKernelError("servo identification requires synchronized pre-step actuator state")
+            self.identification.observe(
+                state.actuator_q, state.actuator_q_dot, state.actuator_reference, state.tau,
+                timestamp=state.timestamp,
+            )
 
     def reset(self, q_reference=None):
         if self._pending is not None:
@@ -245,6 +247,7 @@ class VPPController:
         self.refresh_times, self.reference_widths = [], []
         self.refresh_rejections = Counter()
         self._latency = deque()
+        self._outstanding = deque()
         self._previous_rate = np.zeros(6)
         self.handoff_ms = 0.
 
@@ -285,10 +288,12 @@ class VPPController:
         in_worker = self._worker.submit(_bind_worker, scene, nominal).result()
         self._ipc_s = max(0., time.perf_counter() - sent - in_worker)
         self._reference = self._last_sent = reference.copy()
+        self._outstanding.clear()
         self._stamp = state.timestamp
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
-                                        self._twist(twist_cmd), self._scene.context, None, self.identification.current).result()
+                                        self._twist(twist_cmd), self._scene.context, None,
+                                        self.identification.current_at(state.timestamp + bootstrap_ticks * self.limits.dt)).result()
         if isinstance(bootstrap, CommandKernelError):
             raise bootstrap
         if not self._admit(bootstrap, state, reference):
@@ -322,23 +327,45 @@ class VPPController:
         reference = state.servo_reference
         if reference is None:
             raise CommandKernelError("servoJ requires the receiver's applied target feedback")
+        self.observe(state)
         dt = self.limits.dt
         elapsed = state.timestamp - self._stamp
         ticks = round(elapsed / dt)
         if ticks < 0 or abs(ticks * dt - elapsed) > _NUMERIC_TOL * max(1., abs(state.timestamp)):
             raise CommandKernelError("servoJ encoder samples must align with the actuator clock")
-        dropped = np.array_equal(reference, self._reference)
-        if not dropped and not np.array_equal(reference, self._last_sent):
-            raise CommandKernelError("receiver acknowledged an uncertified target")
+        unchanged = np.array_equal(reference, self._reference)
+        if not unchanged:
+            match = None
+            for index, (_send_tick, target) in enumerate(self._outstanding):
+                if np.array_equal(reference, target):
+                    match = index
+                    break
+            if match is None:
+                raise CommandKernelError("receiver acknowledged an uncertified target")
+            # The servo receiver is a FIFO command stream. If this target is
+            # applied, every older outstanding target must already have been
+            # applied, possibly inside an unobserved sample gap.
+            for _ in range(match + 1):
+                self._outstanding.popleft()
+        while self._outstanding and np.array_equal(self._outstanding[0][1], reference):
+            self._outstanding.popleft()
         if ticks:
+            ambiguous_gap = ticks > 1 and any(
+                not np.array_equal(target, reference) for _send_tick, target in self._outstanding
+            )
+            if ambiguous_gap:
+                raise CommandKernelError("servoJ sample gap hides which outstanding target was applied")
             for _ in range(ticks):
                 if self.chart.elapsed >= self.chart.horizon:
                     raise CommandKernelError("servoJ exhausted the admitted plant prefix")
                 self.chart.advance((reference - self.chart.applied_reference) / dt)
-            self.dropped_ticks += int(dropped and not np.array_equal(self._last_sent, reference)) + ticks - 1
+            self.dropped_ticks += int(unchanged and not np.array_equal(self._last_sent, reference)) + ticks - 1
             self._tick += ticks
             self._stamp = state.timestamp
             self._reference = reference.copy()
+            delay = self.identification.current.delay_ticks
+            if self._outstanding and self._tick > self._outstanding[0][0] + delay + 1:
+                raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
         if not self.chart.contains_measurement(state.q, state.q_dot, _NUMERIC_TOL * dt):
             raise CommandKernelError("encoder state left the certified servoJ refresh tube")
 
@@ -386,7 +413,8 @@ class VPPController:
             self._deadline_wall = now + ticks * self.limits.dt
             self._pending = self._worker.submit(
                 _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
-                ref + midpoint, radius, ticks, twist, self._scene.context, landing, self.identification.current,
+                ref + midpoint, radius, ticks, twist, self._scene.context, landing,
+                self.identification.current_at(state.timestamp + ticks * self.limits.dt),
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):
@@ -441,6 +469,9 @@ class VPPController:
     def _solve_chart(self, state, twist_cmd):
         chart = self.chart
         dt, reference = self.limits.dt, self._reference
+        reachable = self.identification.current_at(state.timestamp + dt)
+        if chart.servo_uncertainty is None or not chart.servo_uncertainty.covers(reachable):
+            raise CommandKernelError("active servoJ chart does not cover the reachable parameter set")
         estimate = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         boxes = (self._landing,) if self._pending is not None and self._tick < self._refresh_deadline else ()
         a, b = chart.matrices(chart.reference_rate, boxes, rate_tolerance=_NUMERIC_TOL)
@@ -492,6 +523,8 @@ class VPPController:
         residual = max(0., float(excess.max()))
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt
+        if not np.array_equal(target, self._reference):
+            self._outstanding.append((self._tick + 1, target.copy()))
         self._last_sent, self._previous_rate = target.copy(), rate.copy()
         predicted = chart.transition @ chart.x + chart.position_input @ (target - chart.reference)
         speed = (np.abs(predicted[6:]) + chart.error[chart.elapsed + 1, 6:]) / dt

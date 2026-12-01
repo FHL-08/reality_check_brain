@@ -77,6 +77,16 @@ class ServoUncertaintySet:
             fraction,
         )
 
+    def covers(self, other: ServoUncertaintySet) -> bool:
+        """Return whether this parameter box contains another reachable box."""
+        return bool(
+            np.all(self.stiffness_low <= other.stiffness_low)
+            and np.all(self.stiffness_high >= other.stiffness_high)
+            and np.all(self.damping_low <= other.damping_low)
+            and np.all(self.damping_high >= other.damping_high)
+            and self.delay_ticks >= other.delay_ticks
+        )
+
     def torque_error_width(
         self,
         nominal_stiffness: np.ndarray,
