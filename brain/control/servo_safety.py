@@ -238,23 +238,41 @@ class ServoSafety:
         )
         compiled = []
         aperture = []
+        measured_center = None if measured_aperture is None else float(measured_aperture)
         for kind, context, radius, cut in scalars:
             lo, hi = (float(v.item()) for v in self.support[kind]["aperture"])
             aperture.append((lo, hi))
             w = self.models[kind].net.first.weight.detach().numpy()[:, -1]
-            center = (lo + hi) / 2 if measured_aperture is None else float(measured_aperture)
+            center = (lo + hi) / 2 if measured_center is None else measured_center
             if not lo <= center <= hi:
                 raise SceneSupportError("measured aperture outside the frozen model support")
             uncertainty = (hi - lo) / 2 if measured_aperture is None else float(aperture_radius)
-            if uncertainty < 0 or center - uncertainty < lo or center + uncertainty > hi:
+            if uncertainty < 0:
+                raise SceneSupportError("aperture uncertainty must be nonnegative")
+            # Aperture is physically bounded. Intersect the requested
+            # measurement interval with the frozen support and re-centre the
+            # resulting possibly asymmetric interval. This keeps every
+            # physically possible aperture inside the model domain instead of
+            # rejecting exactly at an open/closed boundary.
+            supported_low = max(lo, center - uncertainty)
+            supported_high = min(hi, center + uncertainty)
+            if supported_low > supported_high:
                 raise SceneSupportError("aperture uncertainty leaves the frozen model support")
+            center = (supported_low + supported_high) / 2
+            uncertainty = (supported_high - supported_low) / 2
             context = np.column_stack((context, np.full(len(context), center)))
             compiled.append((kind, context, radius + np.abs(w) * uncertainty, cut))
         raw_features = features[:, :39]
         keys = tuple("fixture" if obj.type_id == "fixture" else catalogue_id(obj) for obj in objects)
         covariances = (np.array(scene.table.covariance), *(np.array(obj.pose_covariance) for obj in objects))
-        aperture_center = (lo + hi) / 2 if measured_aperture is None else float(measured_aperture)
-        aperture_width = (hi - lo) / 2 if measured_aperture is None else float(aperture_radius)
+        if measured_aperture is None:
+            aperture_center = (lo + hi) / 2
+            aperture_width = (hi - lo) / 2
+        else:
+            aperture_low = max(max(lo for lo, _ in aperture), float(measured_aperture) - float(aperture_radius))
+            aperture_high = min(min(hi for _, hi in aperture), float(measured_aperture) + float(aperture_radius))
+            aperture_center = (aperture_low + aperture_high) / 2
+            aperture_width = (aperture_high - aperture_low) / 2
         return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, radii, keys, covariances, fingerprint,
                                (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)),
                                (aperture_center, aperture_width), tuple(compiled))
