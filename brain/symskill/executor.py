@@ -32,6 +32,9 @@ from brain.symskill.sim_interface import SkillTick, robot_limits_ok
 from brain.symskill.skills import FRAME_ARGS, approach_frame, displacement, from_displacement, plane_frame, sym_T
 
 SO2_CANDIDATES = 24  # discretisation of a continuous symmetry when choosing a grasp equivalent
+# Goal atom for a goal part whose goal relation no invented predicate expresses: it is never true in
+# any state and no operator adds it, so such a goal is unachievable -- never "satisfied" by omission.
+UNEXPRESSED = "unexpressed"
 
 
 @dataclass
@@ -69,7 +72,9 @@ class Executor:
         self.log.seconds = self.now()
         self.log.success = self.sim.success
         self.log.protective_stop = self.sim.stop
-        return self.now() >= self.budget_s or self.sim.done() or self.sim.success
+        # only the budget or the simulator ending the episode (a protective stop) stops the loop; the
+        # engine's success verdict is recorded, never read to decide anything
+        return self.now() >= self.budget_s or self.sim.done()
 
     def _record_gripper(self, g_cmd: float):
         t = self.now()
@@ -221,12 +226,14 @@ class Executor:
             if atoms != cannot_start_in:
                 cannot_start, cannot_start_in = set(), atoms
             self.log.goal_reached = bool(goal <= atoms)
-            if goal <= atoms:
+            if {a for a in goal if a[0] != UNEXPRESSED} <= atoms:  # nothing left the vocabulary can do
                 self.hold(self.g_sent, self.settle_s)
                 continue
             objects = {o.id: o.type_id for o in scene.objects}
             objects[TABLE] = TABLE
-            p = plan(atoms, goal, [a for a in ground(self.lib.operators, objects) if str(a) not in cannot_start])
+            # plan for what the vocabulary expresses; an unexpressed goal part keeps the goal unreached
+            expressible = frozenset(a for a in goal if a[0] != UNEXPRESSED)
+            p = plan(atoms, expressible, [a for a in ground(self.lib.operators, objects) if str(a) not in cannot_start])
             if not p:
                 self.log.failure = "no plan from the current belief"
                 self.log.events.append({"t": round(self.now(), 2), "state": sorted(map(str, atoms)),
@@ -263,7 +270,8 @@ def _symmetry_candidates(cm) -> list[np.ndarray]:
 def goal_atoms(task, seed: int, lib):
     """(goal atoms, unmapped goal parts): seat the goal parts in a nominal goal scene (the task
     definition, built in its own env) and classify every goal part's relation there with the
-    same code as learning. Unclassifiable goal relations make the goal unreachable (reported)."""
+    same code as learning. A goal part whose relation is unclassifiable enters the goal as an
+    explicit (UNEXPRESSED, (part,)) atom: the goal is then unachievable, never satisfied."""
     import mujoco  # noqa: PLC0415
     from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
@@ -281,6 +289,6 @@ def goal_atoms(task, seed: int, lib):
     atoms, _sup, _held = abstract_state(scene, lib, False, np.eye(4))
     parts = {g.part for g in genv.task.goals}
     goal = frozenset(a for a in atoms if a[1] and a[1][0] in parts) | {("F0", ())}
-    missing = parts - {a[1][0] for a in goal if a[1]}
+    missing = sorted(parts - {a[1][0] for a in goal if a[1]})
     genv.close()
-    return goal, sorted(missing)
+    return goal | {(UNEXPRESSED, (m,)) for m in missing}, missing

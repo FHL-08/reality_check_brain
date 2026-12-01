@@ -81,6 +81,11 @@ class IsaacAdapter(ServoAdapter):
         self.g_meas = self._gripper()
 
     def scene(self) -> Scene:
+        """What the runtime perceives (scene contract): the perception stand-in over the truth."""
+        return self.truth()
+
+    def truth(self) -> Scene:
+        """The twin's true object poses (PhysX rigid prims; evaluation, and the stand-in's input)."""
         objs = []
         for name, bid in self.name_map.items():
             p, q = self.e.part_rps[bid].get_world_pose()

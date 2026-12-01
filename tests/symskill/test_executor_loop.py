@@ -136,3 +136,15 @@ def test_failed_transport_keeps_holding(monkeypatch):
     assert [a["result"] for a in log.actions] == ["transport did not converge"]
     assert calls == [0.0]
     assert sim.sent and set(sim.sent) == {0.0}, f"release sent after a failed transport: {sorted(set(sim.sent))}"
+
+
+def test_unexpressed_goal_part_is_never_reached(monkeypatch):
+    """A goal part the vocabulary cannot express keeps the goal unreached even when every
+    expressible goal atom holds (it must not count as satisfied by omission)."""
+    done = frozenset({("F0", ()), ("R2", ("a", "table"))})
+    monkeypatch.setattr(E, "abstract_state", lambda *a, **k: (done, {}, None))
+    monkeypatch.setattr(E.ur_ik, "fk_tcp", lambda q: np.eye(4))
+    ex = E.Executor(_Sim(), _lib())
+    log = ex.run(done | {(E.UNEXPRESSED, ("b",))})
+    assert log.goal_reached is False
+    assert E.Executor(_Sim(), _lib()).run(done).goal_reached is True  # the same state reaches a fully expressed goal

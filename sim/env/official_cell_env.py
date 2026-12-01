@@ -876,6 +876,11 @@ class OfficialCellIsaacEnv:
             ("washer_m33_0", "washer_m33"),
             ("washer_m16_0", "washer_m16"),
             ("nut_m16_0", "nut_m16"),
+            # the rest of the kit (engine clutter draws from it): one body per class
+            ("nut_m12_0", "nut_m12"),
+            ("nut_m20_0", "nut_m20"),
+            ("washer_m12_0", "washer_m12"),
+            ("washer_m20_0", "washer_m20"),
         ]
         for bid, pid in pool:
             if pid in self.part_catalog:

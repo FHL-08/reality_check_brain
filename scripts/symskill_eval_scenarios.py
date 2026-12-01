@@ -24,11 +24,46 @@ TASKS = REPO / "out" / "symskill_evals" / "evals" / "tasks"
 
 
 def local_spec(remote: str) -> Path:
-    """Inverse of modal_symskill_eval._remote_spec."""
+    """Inverse of modal_symskill_eval._remote_spec (local paths pass through)."""
     for prefix, root in (("/work/pack/", PACK), ("/work/tasks/", TASKS)):
         if remote.startswith(prefix):
             return root / remote[len(prefix):]
-    raise ValueError(remote)
+    return Path(remote)
+
+
+def make_scenario(spec: Path, seed: int, lib) -> dict:
+    """The engine's reset of (spec, seed) as a cross-simulator scenario: fixture pose, every part on
+    the table -- task parts AND clutter -- in the robot base frame, the goal atoms. Skipped when a
+    part class appears twice (the Isaac twin has one body per kit class)."""
+    import numpy as np  # noqa: PLC0415
+
+    from brain.symskill import cell  # noqa: PLC0415
+
+    cell.import_engine()
+    from rc_engine.cell import BASE_Z  # noqa: PLC0415
+    from rc_engine.tasks.tabletop import CONTROL_DT, TabletopEnv  # noqa: PLC0415
+
+    from brain.symskill.executor import goal_atoms  # noqa: PLC0415
+
+    env = TabletopEnv(cell.load_task_spec(spec))
+    env.render = False
+    env.reset(seed, {"profile": "public"})
+    try:
+        parts = {}
+        for name in [tp.name for tp in env.task.parts] + list(env.active_clutter):
+            mid = env._parts[name].part.part_id
+            if mid in {m for m, _, _ in parts.values()}:
+                return {"spec": str(spec), "seed": seed, "skip": f"two {mid} parts (one twin body per class)"}
+            b = env.part_body[name]
+            parts[name] = (mid, (np.array(env.data.xpos[b]) - [0, 0, BASE_Z]).tolist(), np.array(env.data.xquat[b]).tolist())
+        goal, missing = goal_atoms(env.task_def.scenes[env.variant], seed, lib)
+        fp = env.fixture_pose
+        return {"spec": str(spec), "seed": seed, "task_id": env.task.task_id,
+                "budget_s": float(env.spec.episode_length) * float(CONTROL_DT),
+                "fixture_xy_yaw": [fp.x, fp.y, fp.yaw], "parts": parts,
+                "goal": [[a[0], list(a[1])] for a in sorted(goal)], "goal_unmapped_parts": missing}
+    finally:
+        env.close()
 
 
 # The Isaac twin's arm drives (sim/env/official_cell_env.py: _spawn_robot/_configure_robot_drives):
@@ -74,7 +109,23 @@ if __name__ == "__main__":
     ap.add_argument("--lib", default=str(REPO / "out/symskill_library/library.pkl"))
     ap.add_argument("--isaac-actuation", action="store_true", help="counterfactual: the twin's drives, no gravcomp")
     ap.add_argument("--keep-gravcomp", action="store_true", help="with --isaac-actuation: keep the engine's gravcomp")
+    ap.add_argument("--safety", default="enforce", choices=("enforce", "measure"),
+                    help="engine protective stops: enforce (held-out) or measure (matched to the Isaac twin)")
+    ap.add_argument("--make-scenarios", default="", help="seeds, e.g. 1000-1002: write held-out scenarios to --out")
     a = ap.parse_args()
+    if a.make_scenarios:
+        from brain.symskill.invention import Library  # noqa: PLC0415
+        from brain.symskill.task_split import heldout_specs  # noqa: PLC0415
+
+        lib = Library.load(a.lib)
+        lo, _, hi = a.make_scenarios.partition("-")
+        k, n = map(int, a.shard.split("/"))
+        jobs = [(sp, sd) for sp in heldout_specs() for sd in range(int(lo), int(hi or lo) + 1)][k::n]
+        res = [make_scenario(sp, sd, lib) for sp, sd in jobs]
+        ok = [r for r in res if "skip" not in r]
+        Path(a.out).write_text(json.dumps(ok, indent=0))
+        print(f"{len(ok)} scenarios ({len(res) - len(ok)} skipped) -> {a.out}")
+        raise SystemExit(0)
     if a.split:
         from brain.symskill.task_split import heldout_specs, train_specs  # noqa: PLC0415
 
@@ -87,7 +138,7 @@ if __name__ == "__main__":
     hook = (lambda env: isaac_actuation(env, a.keep_gravcomp)) if a.isaac_actuation else None
     with open(a.out, "w") as f:
         for spec, seed, spec_id in jobs[k::n]:
-            r = run_one(spec, seed, a.lib, hook)
+            r = run_one(spec, seed, a.lib, hook, a.safety)
             r["spec"] = spec_id  # the scenario's spec id, for pairing
             f.write(json.dumps(r, default=str) + "\n")
             f.flush()

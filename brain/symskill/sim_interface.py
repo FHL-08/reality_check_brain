@@ -197,6 +197,7 @@ class EngineAdapter(ServoAdapter):
         self.q_meas = np.array(env.data.qpos[:6], dtype=np.float64)
         self.g_meas = 1.0
         self.g_cmd = 1.0
+        self.peaks: dict = {}
 
     def _send(self, delta, g):
         from rc_engine.schema import JointDelta  # noqa: PLC0415
@@ -208,6 +209,7 @@ class EngineAdapter(ServoAdapter):
         lim = res.limits or {}
         if lim.get("protective_stop") and self.stop is None:
             self.stop = lim["protective_stop"]
+        self.peaks = dict(lim.get("safety_peaks") or self.peaks)  # measured even when stops are not enforced
         self.success = bool(res.success) or self.success
         if self.on_step is not None:
             self.on_step(res, float(g))
@@ -218,7 +220,12 @@ class EngineAdapter(ServoAdapter):
     def time(self) -> float:
         return self.env.step_count * self.PERIOD
 
-    def scene(self):
+    def truth(self):
+        """The simulator's true object poses (evaluation, and the perception stand-in's input)."""
         from brain.symskill.scene import sim_scene  # noqa: PLC0415
 
         return sim_scene(self.env)
+
+    def scene(self):
+        """What the runtime perceives (scene contract): the perception stand-in over the truth."""
+        return self.truth()

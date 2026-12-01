@@ -17,13 +17,17 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 
-def run_one(spec: str, seed: int, lib_path: str, env_hook=None) -> dict:
-    """env_hook(env), if given, is applied after reset (counterfactual physics experiments)."""
+def run_one(spec: str, seed: int, lib_path: str, env_hook=None, safety: str = "enforce") -> dict:
+    """env_hook(env), if given, is applied after reset (counterfactual physics experiments).
+    safety: the engine's protective-stop mode, "enforce" (a stop ends the episode: held-out
+    evaluation) or "measure" (stops are measured, never end the episode: the stop rule matched to
+    the Isaac twin, which has none). Records true-state snapshots for the geometric criterion."""
     from brain.symskill import cell  # noqa: PLC0415
 
     cell.import_engine()
     from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
+    from brain.symskill.evaluation import record_snapshots, snapshot  # noqa: PLC0415
     from brain.symskill.executor import Executor, goal_atoms  # noqa: PLC0415
     from brain.symskill.sim_interface import EngineAdapter  # noqa: PLC0415
     from brain.symskill.invention import Library  # noqa: PLC0415
@@ -31,7 +35,8 @@ def run_one(spec: str, seed: int, lib_path: str, env_hook=None) -> dict:
     t0 = time.time()
     lib = Library.load(lib_path)
     task = cell.load_task_spec(Path(spec))
-    out = {"spec": spec, "task_id": task.task_id, "seed": seed}
+    out = {"spec": spec, "task_id": task.task_id, "seed": seed, "safety_stop_mode": safety}
+    os.environ["RC_SAFETY_STOP"] = safety  # read by the engine when the env is built
     try:
         env = TabletopEnv(task)
         env.render = False
@@ -41,10 +46,13 @@ def run_one(spec: str, seed: int, lib_path: str, env_hook=None) -> dict:
         goal, missing = goal_atoms(env.task_def.scenes[env.variant], seed, lib)
         out["goal"] = sorted(map(str, goal))
         out["goal_unmapped_parts"] = missing
-        ex = Executor(EngineAdapter(env), lib)
+        sim = EngineAdapter(env)
+        ex = Executor(sim, lib)
+        snaps = record_snapshots(sim, ex)
         log = ex.run(frozenset(goal))
+        snaps.append(snapshot(sim, ex))
         out.update(success=log.success, goal_reached=log.goal_reached, seconds=round(log.seconds, 2),
-                   protective_stop=log.protective_stop,
+                   protective_stop=log.protective_stop, safety_peaks=sim.peaks, snapshots=snaps,
                    failure=None if log.success else (log.failure or ("protective stop" if log.protective_stop
                                                                      else "budget")),
                    actions=log.actions, events=log.events[-3:])

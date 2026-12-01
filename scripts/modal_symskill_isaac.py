@@ -69,6 +69,7 @@ from brain.symskill.invention import Library
 from brain.symskill.executor import Executor
 from brain.symskill.isaac_cell import IsaacAdapter, setup_scenario
 from brain.symskill.cell import table_top_z_base
+from brain.symskill.evaluation import record_snapshots, snapshot
 scenarios = json.load(open(sys.argv[1]))
 lib = Library.load(LIB)
 ienv = OfficialCellIsaacEnv(task_id="bolt_to_tray", seed=0)
@@ -81,9 +82,12 @@ for sc in scenarios:
         sim = IsaacAdapter(ienv, name_map, budget_s=sc["budget_s"], plane_z=table_top_z_base())
         rec["home_track_err_rad"] = float(np.abs(sim.q_meas - sim.target()).max())  # after setup: the arm holds its target
         ex = Executor(sim, lib)
+        snaps = record_snapshots(sim, ex)
         goal = frozenset((a[0], tuple(a[1])) for a in sc["goal"])
         log = ex.run(goal)
-        rec.update(goal_reached=log.goal_reached, seconds=log.seconds, actions=log.actions, failure=log.failure)
+        snaps.append(snapshot(sim, ex))
+        rec.update(goal_reached=log.goal_reached, seconds=log.seconds, actions=log.actions, failure=log.failure,
+                   goal_unmapped_parts=sc.get("goal_unmapped_parts", []), snapshots=snaps)
     except Exception as exc:
         rec.update(goal_reached=False, failure=f"crash: {type(exc).__name__}: {exc}", tb=traceback.format_exc()[-800:])
     rec["wall_s"] = round(time.time() - t0, 1)
@@ -143,6 +147,7 @@ from brain.symskill.invention import Library
 from brain.symskill.executor import Executor
 from brain.symskill.isaac_cell import IsaacAdapter, setup_scenario
 from brain.symskill.cell import table_top_z_base
+from brain.symskill.evaluation import record_snapshots, snapshot
 scenarios = json.load(open(sys.argv[1]))
 lib = Library.load(LIB)
 ienv = OfficialCellIsaacEnv(task_id="bolt_to_tray", seed=0)
