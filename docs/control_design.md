@@ -1666,6 +1666,80 @@ the pinned production compute environment. The Modal deadline evidence cannot be
 Round 4 pinned local timings because the safety episodes and timing evidence must come from the same
 configuration. Hardware identification and a pinned pre-deployment timing run remain required.
 
+### Round 5 moving holds and one-flow commands
+
+The servoJ rate solve no longer has a solver-status control path. The certified
+witness is the zero-rate continuation of the receiver's acknowledged target.
+Every tick forms the same affine line between that witness and the solver
+proposal, then applies the largest alpha whose linear hard-row excess stays
+inside the admitted tolerance. A solver exception, nonfinite result, timeout or
+infeasible proposal is therefore alpha zero by construction rather than a
+separate fallback branch. The command remains certified only because admission
+proves the witness itself feasible; a witness violation is a certificate bug,
+not a control branch.
+
+The production visit protocol now generates a powered-hold state by running a
+J1 joint-center skill lead-in, stopping at an independently sampled actuator
+tick, resetting phase admission, and re-admitting the hold at the measured
+position, velocity and acknowledged receiver target. After admission the intent
+is zero twist. The lead-in is trajectory generation only; deadline evidence is
+measured in the hold. Lead-in protective stops are counted as failed lead-ins,
+not admitted episodes. The independent cut range is 40-600 actuator ticks
+because the earlier 40-80 tick window ended during initial acceleration and
+could not represent task-speed motion.
+
+A 30-episode unladen serial local pilot at seed 917341 admitted two episodes.
+Their entry speeds were 1.33 and 0.696 rad/s. Both re-admitted at the moving
+state, injected a solver crash at the first post-admission control tick,
+continued through the receiver and live labels, and completed with no
+environment or self-collision labels. Final speeds were 3.6e-4 and 5.7e-4
+rad/s. This is positive moving-hold evidence at ordinary task speed, but it is
+not acceptance-complete: only two episodes admitted, neither populated the
+positive near-threshold band, and four additional repeats in one run produced
+rare lead-in protective stops that did not reproduce in a second identical
+scan. Those stops remain an open certificate or audit-clock defect and forbid
+treating the pilot as certification evidence.
+
+Most initial stationary admissions still reject hard hold rows. True-plant
+replays show many rejected random postures trip the J3 protective limit or make
+contact immediately, while two clean probes show learned-margin conservatism.
+The remaining rejections are therefore mixed legitimate exclusions and model
+conservatism at random off-manifold starts. They are not evidence of a moving
+entry-state defect.
+
+Grasp perception labels now store a noisy rigid-grasp estimate and covariance
+while the MuJoCo plant keeps the true synthetic transform. Pilot-scale training
+adds stratified draws on the certified posterior ellipsoid boundary because
+finite central samples do not cover Gaussian tails. A hybrid pilot artifact
+using the new grasp-pose support passed the frozen support gate for ten held
+episodes. This artifact is local support evidence only, not a deployable model.
+Posterior support probability is now an explicit episode-wide budget: 1e-4 per
+episode divided equally across nine comparison slots (table, up to seven loose
+objects, and one rigid grasp), or 1.111e-5 per comparison. Changing that radius
+requires retraining the posterior-boundary support before any frozen-stack
+certification.
+
+The audit now records actuator-receipt latency separately from controller
+compute and full simulation cycle time. A command deadline miss remains defined
+by the actuator tick on which the receiver can apply the command. This is only
+instrumentation. The pinned production architecture, preallocated fast path
+and separate physics/perception processes are not yet implemented in this
+audit.
+
+Robust-adaptive servo certification remains open for a structural reason. The
+URScript documentation gives commandable gain and lookahead ranges, but not the
+mapping from those dimensionless settings to joint stiffness, damping, tracking
+error or cabinet delay, nor tolerances on that mapping. Treating K, D and delay
+as spanning the whole commandable range would confuse user-selected settings
+with plant uncertainty. Treating the actuator as an unknown torque source
+bounded only by effort limits makes the hold uncertifiable against adversarial
+torque. A mathematically meaningful outer uncertainty set therefore requires a
+manufacturer servo performance specification or hardware identification; the
+present worktree has neither. No certainty-equivalence substitution has been
+made.
+
+No Modal development holdout is proposed from this evidence.
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
