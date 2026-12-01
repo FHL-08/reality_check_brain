@@ -148,8 +148,10 @@ def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_e
     dele = [mask(a.delete) for a in actions]
     cost = [1.0] * len(actions)
     g_mask = mask(goal)
-    g_bits = [bit[x] for x in goal]
-    pre_bits = [[bit[x] for x in a.pre] for a in actions]
+    # sorted: relaxed-plan extraction must not depend on set iteration order (string hashing differs
+    # per process), or equal-cost plans are broken differently run to run
+    g_bits = sorted(bit[x] for x in goal)
+    pre_bits = [sorted(bit[x] for x in a.pre) for a in actions]
     s0 = mask(state)
     h0 = _ff_delete_relaxation_heuristic_bits(s0, g_mask, pre, add, cost, g_bits, pre_bits)
     if h0 == float("inf"):
