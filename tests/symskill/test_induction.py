@@ -59,3 +59,25 @@ def test_validation_rejects_an_operator_without_its_frame():
     place.params = ("?o",)  # the pre-fix induction: parameters from atoms only
     place.skill, place.gripper = SimpleNamespace(P=np.eye(3), A=[-np.eye(3)], B=[-np.eye(3)]), {"release": 1.0}
     assert any("?r" in p for p in L.validate_operators([place]))
+
+
+def test_pooling_ignores_incid_context_but_keeps_core_support():
+    """Equivalent transitions pool across unrelated context, but a different manipulated-part
+    support deletion is a different physical transition, not noise."""
+    cls = {"?o": "fixture", "?r": "table"}
+    insts = []
+    for k in range(4):
+        before = {("F0", ()), ("R1", ("?o", "?r"))}
+        if k % 2:
+            before.add(("R9", ("?r", "?r")))  # unchanged incidental context: never part of the key
+        after = (before - {("F0", ()), ("R1", ("?o", "?r"))}) | {("H0", ("?o",))}
+        insts.append(_inst("pick", before, after, cls))
+    assert len([o for o in L.induce_operators(insts) if o.kind == "pick"]) == 1
+    insts2 = []
+    for rel in ("R1", "R2"):
+        before = {("F0", ()), (rel, ("?o", "?r"))}
+        after = {("H0", ("?o",))}
+        insts2 += [_inst("pick", before, after, cls) for _ in range(3)]
+    picks = [o for o in L.induce_operators(insts2) if o.kind == "pick"]
+    assert len(picks) == 2
+    assert all(any(a[0] in {"R1", "R2"} and a[1] == ("?o", "?r") for a in o.pre) for o in picks)

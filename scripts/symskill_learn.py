@@ -250,7 +250,9 @@ def main():
     xs_by_id = {x["episode_id"]: x for x in xs}
     by_key: dict = {}
     for ins in insts:
-        by_key.setdefault((ins.kind, ins.after - ins.before), []).append(ins)
+        dele = ins.before - ins.after
+        core_dele = frozenset(a for a in dele if "?o" in a[1] or "?r" in a[1])
+        by_key.setdefault((ins.kind, ins.after - ins.before, core_dele), []).append(ins)
     expanded = []
     for op in ops:
         group = by_key[op.key]

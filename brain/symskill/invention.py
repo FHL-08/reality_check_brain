@@ -292,15 +292,13 @@ class GraspPredicate:
 def _gaussian_logpdf_noise(X, mu, cov, S):
     """log N(x_i; mu, cov + S_i): the likelihood of noisy observations of one latent component."""
     d = X.shape[1]
-    out = np.empty(len(X))
-    for i, x in enumerate(X):
-        C = cov + (S[i] if S is not None else 0.0)
-        sign, ld = np.linalg.slogdet(C)
-        if sign <= 0:
-            return np.full(len(X), -np.inf)
-        z = x - mu
-        out[i] = -0.5 * (z @ np.linalg.solve(C, z) + ld + d * math.log(2 * math.pi))
-    return out
+    C = cov + (S if S is not None else 0.0)
+    sign, ld = np.linalg.slogdet(C)
+    if np.any(sign <= 0):
+        return np.full(len(X), -np.inf)
+    z = X - mu
+    q = np.einsum("ni,ni->n", z, np.linalg.solve(C, z[..., None])[..., 0])
+    return -0.5 * (q + ld + d * math.log(2 * math.pi))
 
 
 def _het_gmm(X, S, k: int, seed: int = 0):

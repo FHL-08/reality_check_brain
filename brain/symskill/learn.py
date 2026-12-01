@@ -378,13 +378,16 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
         add = ins.after - ins.before
         if not add:
             continue  # nothing changed symbolically: not an operator instance
-        # Equivalent transitions are pooled by what they achieve. Incidental context and its
-        # complement enter preconditions/deletions only when they are consensus observations;
-        # exact before/after-set equality otherwise fragments one demonstrated transition into
-        # dozens of one- or two-instance operators.
-        groups.setdefault((ins.kind, add), []).append(ins)
+        # Equivalent transitions are pooled by what they achieve plus their core object/reference
+        # deletion. Context involving other objects is incidental; the manipulated part's support
+        # and grasp are not -- without them the operator would lose the physical situation its
+        # skill was demonstrated in. Exact whole-state equality otherwise fragments one transition
+        # into dozens of one- or two-instance operators.
+        dele = ins.before - ins.after
+        core_dele = frozenset(a for a in dele if "?o" in a[1] or "?r" in a[1])
+        groups.setdefault((ins.kind, add, core_dele), []).append(ins)
     ops = []
-    for (kind, add), group in sorted(groups.items(), key=lambda kv: (kv[0][0], -len(kv[1]))):
+    for (kind, add, _core), group in sorted(groups.items(), key=lambda kv: (kv[0][0], -len(kv[1]))):
         n = len(group)
         cnt = Counter(a for g in group for a in g.before)
         cntdel = Counter(a for g in group for a in g.before - g.after)
@@ -395,7 +398,7 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
         pclasses = {v: frozenset(g.classes[v] for g in group if v in g.classes) for v in params}
         ops.append(Operator(name="", kind=kind, params=params, param_classes=pclasses, pre=pre, add=add,
                             delete=dele, n=n, sources=dict(Counter(g.source for g in group)),
-                            key=(kind, add)))
+                            key=(kind, add, _core)))
     for i, op in enumerate(ops):
         op.name = f"{'pick' if op.kind == 'pick' else 'place'}{i}"
     return ops

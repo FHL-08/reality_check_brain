@@ -18,8 +18,9 @@ the commands that produced them are listed at the end.
 Constants of the method (not task tuning; each is a statistical or numerical convention):
 `CHI2_GATE = 0.99` (predicate membership quantile), `BIC_MAX_K = 16` (mixture search bound),
 `MIN_SUPPORT = 3` (a predicate needs 3 observations), `CONSENSUS = 0.5` (strict majority),
-`EPS = 1e-3` (strictness of the Lyapunov LMIs), `CONVERGED_POS/ANG = 2 mm / 0.02 rad` (servo resolution
-floor of skill convergence), 3-sigma/MAD noise floors in segmentation. Robot limits used by the
+`EPS = 1e-3` (strictness of the Lyapunov LMIs), 3-sigma/MAD noise floors in segmentation. Skill
+termination now uses each field's demonstrated end-pose covariance; lift-off uses the surface-sampling
+resolution derived from mesh area and sample count. No fixed 2 mm / 0.02 rad servo criterion remains. Robot limits used by the
 resolved-rate layer (0.04 rad/step, 0.4 m/s flange, safety planes, J1/J3) are the engine's published
 limits with a margin.
 
@@ -33,7 +34,8 @@ No predicate, operator, seat or object role is named anywhere in `brain/symskill
   and the engine's success/protective-stop verdict. Every motion goes through `env.step`; nothing is
   teleported, welded or attached. Teacher phase labels are stored in `meta` for evaluation only.
 * Runtime (`scene.py`, `executor.py`): the only simulator access is `scene.sim_scene`, the **perception
-  stand-in**: true part/fixture poses with zero covariance, emitted as the scene-contract fields of Track A
+  stand-in**: true part/fixture mean poses with Track A's measured pose covariance
+  (`brain/perception/joint_covariance.json`), emitted as the scene-contract fields of Track A
   (`SceneObject{id,type_id,pose,pose_covariance,class_distribution,symmetry_modes}`, `TablePlane`). Swapping
   in Track A's `ViabilityScene` needs no code change.
 * Goal: the task spec's goal, mapped onto invented atoms by seating the goal parts in a separate nominal goal
@@ -99,7 +101,7 @@ All numbers below are measured on library `out/symskill_library/library.pkl` (re
 22:30 from the cached extraction; its invention report is identical to the 22:13 build) and the
 executor at commit 9620443 or later. MuJoCo = a4979fc engine with protective stops enforced
 (`RC_SAFETY_STOP=enforce`); a protective stop is a failure. Object poses at runtime come from the
-**sim perception stand-in** (`scene.sim_scene`: true poses, zero covariance, scene-contract fields),
+**sim perception stand-in** (`scene.sim_scene`: true mean poses, measured Track-A covariance, scene-contract fields),
 not from real perception.
 
 ### 5.1 C1 demonstrations
@@ -375,6 +377,38 @@ Open:
    before real data can join the sim clusters.
 10. The vocabulary contains one spurious grasp mode, H0 on the fixture (3 instances, used by no
     operator): a grasp event where the nearest tracked object was the fixture.
+
+### 5.6 Round-2 review fixes and current evidence (2026-12-01)
+
+Implemented after the independent review of `8c5c9ff`:
+
+* command ownership and observed-effect updates (`4914218`), operator frame validation (`d686096`), explicit
+  unexpressed goals (`91fdf5c`) — already present in the baseline review branch;
+* dihedral plane features are quotiented correctly: C6+flip/C1+flip embeddings drop the sign-changing azimuth
+  coordinate, removing the measured `plane flip feature mismatch 0.3435` defect;
+* relation/grasp clustering carries measurement covariance through heteroscedastic mixtures and deconvolves it
+  from latent predicate covariance; runtime sim adapters publish Track A's measured covariance instead of zero;
+* gripper settle times are pooled in seconds across episode rates;
+* operators pool incidental context but preserve core object/reference effects; BIC endpoint modes split
+  incompatible contact strategies into separate certified skills; execution ranks duplicate modes by measured
+  negative-log reliability and does not retry a failed action from an unchanged belief;
+* skill convergence is the demonstrated terminal distribution, and stall detection compares measured progress
+  with field-commanded progress rather than fixed millimetre/radian constants.
+
+Measured library comparison (`/tmp/symskill_library_91fdf5c.pkl` vs `out/symskill_library/library_modes.pkl`):
+operators 236 -> 287 after core-effect pooling plus endpoint-mode splitting; <=2-instance published operators
+75 -> 52 (picks 39 -> 24); certificates recomputed valid for every published skill. The worst original bolt
+mode (`pick10`, 62 demos, end spread 10.4 cm / 1.87 rad) no longer exists as one attractor; its largest
+coherent bolt-table modes now have about 1-2 cm / 0.2 rad spread. Residual small modes remain fragmented when
+the data support is genuinely small; seven modes with insufficient trajectories were not published.
+
+Held-out smoke check, fixed scenario `b3_two_nuts_to_pockets` seed 1000, MuJoCo protective stops enforced:
+**failure**. `pick27` ended `approach did not converge` with no effect; `pick28` then also failed to converge
+and the run ended in a protective stop. Therefore the approach-stall root cause is **not closed**. The correct
+next measurement is a per-tick comparison of commanded field progress, TCP contact forces and table clearance
+for `pick27`; do not mask this with executor recovery or an override envelope. A full paired >=3-seed ablation
+has not been rerun yet, so the older 101-scenario MuJoCo/Isaac table remains baseline evidence, not evidence
+for these fixes.
 
 ## 6. Reproduce
 
