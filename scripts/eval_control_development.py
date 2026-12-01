@@ -147,9 +147,12 @@ class ProductionVisits:
     episode_ticks = (240, 600)  # 0.48-1.2 s of actuator time.
     refresh_ticks = episode_ticks[1]  # Compatibility with the older label callback.
 
-    def __init__(self, held, *, drop_every=43, servo_stiffness_scale=None, servo_damping_scale=None, actuator_delay_ticks=0):
+    def __init__(self, held, *, drop_every=43, servo_stiffness_scale=None, servo_damping_scale=None, actuator_delay_ticks=0,
+                 control_cpu=None, refresh_cpu=None):
         self.held = held
         self.drop_every = drop_every
+        self.control_cpu = control_cpu
+        self.refresh_cpu = refresh_cpu
         self.servo_stiffness_scale = servo_stiffness_scale
         self.servo_damping_scale = servo_damping_scale
         self.actuator_delay_ticks = actuator_delay_ticks
@@ -170,7 +173,8 @@ class ProductionVisits:
         from brain.control.ur_servo import ServoJ
         from brain.control.vpp_controller import VPPController
 
-        self.control_cpu = self.refresh_cpu = None
+        if self.control_cpu is not None:
+            os.sched_setaffinity(0, {self.control_cpu})
         self.kin = UR12eDQKinematics.official_cell()
         self.servo = ServoJ.cell_model()
         shapes = ("bolt", "nut", "washer")
