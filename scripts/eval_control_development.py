@@ -272,6 +272,7 @@ class ProductionVisits:
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
             "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed), "solver_failures": 0,
+            "repeat_burst": 0, "max_repeat_burst": 0,
             "lead_failure_tick": None, "initial_q": None, "initial_reference": None,
             "lead_q_tail": [], "lead_rate_tail": [], "lead_reference_tail": [],
             "solver_statuses": [], "command_alpha": [],
@@ -419,7 +420,10 @@ class ProductionVisits:
             record["moving_reject_reason"] = reason
             record["moving_witness_excess_max"] = getattr(self.control, "entry_witness_excess_max", None)
             record["moving_witness_violations"] = getattr(self.control, "entry_witness_violations", None)
-            record["moving_margins"] = np.asarray(self.control.margins_at(state.q), dtype=float).tolist()
+            record["moving_margins"] = (
+                np.asarray(self.control.margins_at(state.q), dtype=float).tolist()
+                if getattr(self.control, "_scene", None) is not None else None
+            )
             if self.probe_rejected_hold and isinstance(exc, CommandKernelError):
                 self._probe_rejected_hold(record, state, closure, label_live, ticks)
             self.control.reset()
@@ -443,6 +447,8 @@ class ProductionVisits:
                         sim_tick += 1
                         record["ticks"] += 1
                         record["catchup_repeats"] += 1
+                        record["repeat_burst"] += 1
+                        record["max_repeat_burst"] = max(record["max_repeat_burst"], record["repeat_burst"])
                         self._observe_tick(record, state, label_live)
                         if self.driver.stop:
                             record["protective_stop"] = self.driver.stop.limit
@@ -454,6 +460,8 @@ class ProductionVisits:
                     state = self.driver.servoj(self.driver.reference, drop=True)
                     sim_tick += 1
                     record["ticks"] += 1
+                    record["repeat_burst"] += 1
+                    record["max_repeat_burst"] = max(record["max_repeat_burst"], record["repeat_burst"])
                     self._observe_tick(record, state, label_live)
                     if self.driver.stop:
                         record["protective_stop"] = self.driver.stop.limit
@@ -492,6 +500,8 @@ class ProductionVisits:
                     command.q_cmd, gripper_closure=command.gripper_norm, drop=not apply,
                 )
                 finished = time.perf_counter()
+                record["repeat_burst"] = 0 if apply else record["repeat_burst"] + 1
+                record["max_repeat_burst"] = max(record["max_repeat_burst"], record["repeat_burst"])
                 record["control_attempts"] = control_index
                 record["late_commands"] += int(deadline_miss)
                 record["injected_drops"] += int(injected)

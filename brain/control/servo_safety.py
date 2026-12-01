@@ -213,7 +213,8 @@ class ServoSafety:
 
         low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
         encoded = features.astype(np.float32)
-        if np.any(encoded < low) or np.any(encoded > high):
+        quantization = 32 * np.finfo(np.float32).eps * np.maximum(1.0, np.maximum(np.abs(low), np.abs(high)))
+        if np.any(encoded < low - quantization) or np.any(encoded > high + quantization):
             below = low - encoded
             above = encoded - high
             violation = np.maximum(below, above)
@@ -224,6 +225,7 @@ class ServoSafety:
                 f"value={encoded[type_index, feature]:.6g} interval=({low[type_index, feature]:.6g},"
                 f"{high[type_index, feature]:.6g})"
             )
+        encoded = np.minimum(np.maximum(encoded, low), high)
         links = np.tile(np.eye(groups), (len(names), 1))
         kinds_one_hot = np.repeat(np.eye(kinds)[types], groups, axis=0)
         env_features = np.column_stack((links, kinds_one_hot, np.repeat(features, groups, axis=0)))
