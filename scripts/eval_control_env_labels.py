@@ -488,17 +488,27 @@ def label_scene_block(
                 data.qvel[dof : dof + 2] = velocity
             reference = angles
             if visit is not None:
+                episode_ticks = getattr(visit, "episode_ticks", (1, visit.refresh_ticks))
                 reference = visit.run(
-                    data, scene[i], rng.integers(1, visit.refresh_ticks + 1), closure, kit_rank, copies, rate,
-                    boundary_target, lambda i=i: label_contacts(i),
+                    data, scene[i], rng.integers(episode_ticks[0], episode_ticks[1] + 1), closure, kit_rank,
+                    copies, rate, boundary_target, lambda i=i: label_contacts(i),
                 )
                 if reference is None:
                     visited[i] = False
                     continue
                 live_contact[i] = contact[i].any() or payload_contact[i].any(), self_collision[i]
+                q[i], v[i] = data.qpos[:6], data.qvel[:6]
+                if not getattr(visit, "powered_hold", True):
+                    paths[i, :] = q[i]
+                    opening = np.clip((data.qpos[grip_joint.qposadr[0]] - closed_q) / (open_q - closed_q), 0, 1)
+                    openings[i, :] = opening
+                    if held:
+                        normal = -data.geom_xmat[pad_l].reshape(3, 3)[:, 2]
+                        separation = normal @ (data.geom_xpos[pad_r] - data.geom_xpos[pad_l])
+                        aperture_m[i, :] = max(0.0, separation - pad_thickness)
+                    continue
                 contact[i] = payload_contact[i] = self_collision[i] = False
                 contact_depth[i] = payload_depth[i] = self_depth[i] = 0.
-                q[i], v[i] = data.qpos[:6], data.qvel[:6]
             sample = 0
 
             def observe(plant, qpos, _terminal, i=i):

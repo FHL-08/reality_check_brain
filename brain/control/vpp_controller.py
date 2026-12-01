@@ -270,8 +270,11 @@ class VPPController:
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
                                         self._twist(twist_cmd), self._scene.context).result()
-        if isinstance(bootstrap, CommandKernelError) or not self._admit(bootstrap, state, reference):
-            raise CommandKernelError("initial servoJ chart cannot certify the held reference")
+        if isinstance(bootstrap, CommandKernelError):
+            raise bootstrap
+        if not self._admit(bootstrap, state, reference):
+            reasons = "+".join(sorted(self.refresh_rejections)) or "unspecified admission failure"
+            raise CommandKernelError(f"initial servoJ chart cannot certify the held reference: {reasons}")
         self._latency.clear()
         self._latency.append((time.perf_counter(), bootstrap.seconds + self._ipc_s))
         self.refresh_times.append(bootstrap.seconds * 1000)

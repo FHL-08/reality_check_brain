@@ -1502,12 +1502,169 @@ frozen cut produced zero nominal false-viable labels. The high positive
 cut is therefore conservative calibration separation, not weak SCA
 discrimination.
 
-The genuine closed-loop certification in Round 4 item 6 remains gated.
-It must be run on long unified-runtime episodes with posterior grasp
-draws, calibration-matched scene uncertainty, injected drops and signed
-boundary distances. Modal use requires a separate estimate and approval.
-Hardware identification of the servo stiffness, damping and delay remains
-a pre-deployment item for the real arm.
+### Round 4 unified production certification
+
+The unified audit now drives the production `brain.control.vpp_controller.VPPController` in
+closed loop. It no longer uses `CachedPlantRateExperiment`. Every episode uses the production
+servoJ chart admission, adaptive refresh worker, actuator receiver model and grouped hard rows.
+The controller, physics and refresh worker share one Modal `cpu=2` container with no CPU affinity.
+This is not the pinned local timing configuration.
+
+The frozen inputs are pack commit `a4979fcf6edbb147c6e76ac9f7c1f22112e00589`, protocol
+`production-vpp-live-v3`, base seed 917341 and episode lengths of 240 to 600 actuator ticks,
+0.48 to 1.2 s. The receiver drop injector removes every 43rd control attempt. A missed 2 ms
+deadline also repeats the previous receiver target. Population seeds are the base seed plus the
+aperture index, plus 10 for held payloads and plus 100000 for boundary episodes. The shard seed
+sequence includes the shard index, so fill shards are independent episodes rather than replays.
+The payload is the exact synthetic rigid catalogue transform. Posterior grasp uncertainty is not
+certified. Posterior scene covariance uses the saved signed-square-root encoding. The decoder
+symmetrizes it and adds only a few float32 ulps when reconstruction makes the matrix negative by
+rounding.
+
+The model and cut inputs are frozen at these SHA-256 values:
+
+| artifact | SHA-256 |
+| --- | --- |
+| `brain/control/models/unladen/cuts.json` | `04a2d10088cbb07058f8766498f5b3790514f8b24abaa68ce04d999bbda8ccc8` |
+| `brain/control/models/unladen/env.pt` | `62f0b744ae772e7f622b2e77529a48f30af5d8771551fb65364b4ad9a0435a9e` |
+| `brain/control/models/unladen/sca.pt` | `1d8d04dcc094e741065f79cbf86a6330e21dd737c1099275abe18b22675781ab` |
+| `brain/control/models/held/cuts.json` | `f73a1fe53264907372bb5a3e1a6669c0b731bc9a8395ea558026ab6ac1ebd75d` |
+| `brain/control/models/held/env.pt` | `cf082ad2178f4d5b3ca2191408bec3dd9d9bdb878118aa10f42ca11324d597c5` |
+| `brain/control/models/held/sca.pt` | `8471bf6c5cb2391b9a57c7c3c569a7738a98a2758f372ddbf9fe8a013c22a168` |
+
+The scalar SCA cuts are 4.131706060317086 unladen and 1.8346482515335083 held. The exact role
+vectors live in the hashed `cuts.json` files.
+
+Ordinary certification ran 81096 sampled attempts and admitted 18406 episodes, an admission rate
+of 22.70%. Rejection is part of the result. Most rejections, 58829, failed the hard hold rows.
+Another 3861 were outside frozen scene-support features. The evidence below is conditional on
+admission. It does not cover rejected initial states. All six ordinary populations now have more
+than 3000 admitted and more than 3000 completed episodes. There were zero environment contacts,
+zero self-collisions, zero protective stops and zero nonpositive certified margins.
+
+| population | attempts | admitted | completed | QP exits | admission | contact upper, admitted | contact upper, completed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unladen/open | 15896 | 3070 | 3012 | 58 | 19.31% | 0.00097533 | 0.00099410 |
+| unladen/half | 15384 | 3074 | 3028 | 46 | 19.98% | 0.00097406 | 0.00098885 |
+| unladen/closed | 15256 | 3049 | 3017 | 32 | 19.99% | 0.00098205 | 0.00099246 |
+| held/open | 11520 | 3019 | 3013 | 6 | 26.21% | 0.00099180 | 0.00099377 |
+| held/half | 11520 | 3091 | 3082 | 9 | 26.83% | 0.00096871 | 0.00097154 |
+| held/closed | 11520 | 3103 | 3093 | 10 | 26.94% | 0.00096497 | 0.00096808 |
+
+The upper bounds are one-sided 95% marginal bounds for zero events. On the marginal per-population
+criterion, the production episodes support the 1e-3 contact-rate claim. They do not support a
+simultaneous familywise claim at that level. The Bonferroni upper bounds across the six populations
+are 0.001542 to 0.001590. A familywise 1e-3 claim needs a larger zero-event sample even with no
+contacts.
+
+The 161 QP exits are availability failures, not contact events. Most are `AlmostSolved` results
+within about 1e-7 residual of the numerical tolerance. One is an `InsufficientProgress` result
+with residual 1.1036e-05. The episodes stop at the kernel error, so the completed-column bound is
+the strict full-horizon evidence. Completed episodes total 18245 of 18406 admitted episodes.
+
+Positive near-threshold episodes remain too few for a band claim. Counts are 176, 158, 159, 61,
+64 and 71 in the table order above. None contacted, but the zero-event upper bounds inside that
+band are only 1.7% to 4.8%. Catalogue coverage is otherwise broad. Every ordinary loose-object
+rank has at least 398 episodes. Every held population covers all 12 payload types, with at least
+194 episodes per type.
+
+Travel is real but limited. Unladen median travel is 0.036 to 0.051 rad, with population means
+0.047 to 0.057 rad. Held median travel is 0.0054 to 0.0074 rad, with means 0.015 to 0.019 rad.
+Low-travel counts below 0.01 rad are 632, 414, 662, 1697, 1712 and 1895 in the table order. These
+are still closed-loop episodes because intent, state feedback, adaptive refreshes, injected drops
+and repeated receiver ticks remain active. They are not proof of large-range tracking.
+
+Deadline evidence is negative for the shared Modal deployment. Across ordinary populations,
+2192559 of 2824107 control attempts missed the 2 ms deadline, 77.64%. The run injected 56598
+additional command drops. It recorded 3981167 catch-up receiver repeats and 7017369 total repeated
+receiver ticks. Episode totals cover 7701075 actuator ticks. These repeated ticks are the modeled
+real receiver behavior and are part of the safety evidence. They are not a real-time pass.
+
+Ordinary timing percentiles are p50/p95/p99/max milliseconds. QP values of 0.0 mean the lower 0.1
+ms histogram bin, not exact zero.
+
+| population | compute | QP solve | command cycle | refresh preparation |
+| --- | --- | --- | --- | --- |
+| unladen/open | 1.3/3.5/4.7/45.2 | 0.0/0.2/0.6/7.1 | 3.5/8.5/14.6/149.1 | 14.1/54.6/69.5/207.9 |
+| unladen/half | 1.3/3.4/4.7/86.2 | 0.0/0.2/0.6/11.9 | 3.4/7.9/12.8/220.8 | 14.0/53.6/65.9/174.3 |
+| unladen/closed | 1.3/3.5/4.7/83.4 | 0.0/0.2/0.6/12.5 | 3.6/8.6/14.4/145.6 | 14.0/54.5/69.6/207.3 |
+| held/open | 1.4/3.7/5.0/147.5 | 0.0/0.2/0.5/7.4 | 4.7/13.7/32.6/348.0 | 13.7/56.8/71.5/332.6 |
+| held/half | 1.5/3.6/4.7/31.7 | 0.0/0.2/0.5/6.2 | 4.8/12.5/25.3/214.7 | 13.7/57.1/70.1/193.6 |
+| held/closed | 1.5/3.7/5.2/26.5 | 0.0/0.2/0.5/8.1 | 5.0/15.1/35.4/346.1 | 13.7/57.3/72.4/213.9 |
+
+Across ordinary episodes there were 344360 recorded refresh preparations, 239208 accepted chart
+handoffs, 69672 late refreshes and 288740 rejected refreshes. These counts include the initial
+admission bootstrap in the refresh preparation count.
+
+The boundary-targeted phase completed 2045 admitted episodes with zero contacts and zero protective
+stops. It is not valid moving-boundary certification. Nearly every boundary episode stayed below
+0.01 rad of travel. Unladen closed-loop boundary travel median was below 1e-9 rad, and held medians
+were below 2.5e-5 rad. The controller mostly refused the boundary motion. Held boundary coverage is
+also incomplete. Loose rank 3 has zero admitted episodes and only five payload types appear. Treat
+the boundary phase as negative evidence about audit coverage, not as a certified boundary claim.
+
+The certification volume is `track-b-dynamic-labels:/vppcert3`. It contains 690 gzip shard records.
+A local cross-check found identical protocol strings, matching metadata, matching episode and
+termination counts in every shard, and aggregate episode, attempt and contact counts matching the
+final report. The merged local report is `out/control/vppcert3_certification_final.json`; the
+compact episode summary is `out/control/vppcert3_episode_summary.txt`.
+
+The internal budget meter was conservative. It counted function time plus 15 s boot allowance per
+shard and multiplied by two CPU cores. That meter consumed 19.77145193465219 CPU-core-hours for
+the certification and fill shards, equal to 9.8857 container-hours at two cores per container. The
+Modal billing report read at 2026-12-01 17:42 UTC showed 24.0259 billed CPU-core-hours for the
+certification app and two fill apps, equal to 12.0130 container-hour equivalents. Validation smoke
+and failed diagnosis apps added 2.0201 billed CPU-core-hours, or 1.0101 container-hour equivalents.
+Total observed project spend was 26.0460 CPU-core-hours, or 13.0230 container-hour equivalents, and
+$1.5088 for CPU plus memory. The 24 container-hour cap was not exceeded. The billing meter includes
+application load and idle keepalive time, so it is larger than the internal shard meter.
+
+Reproduction on a fresh run name, not the cached `vppcert3` shards:
+
+```bash
+export RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice
+RUN=fresh-run
+uv run --locked --extra modal --extra policy modal run \
+  -m scripts.eval_control_development::certify \
+  --run "$RUN" --output /tmp/vpp_certification.json \
+  --budget-container-hours 21.5
+```
+
+If a population reaches the 15000-attempt cap before 3000 episodes, continue from the next unused
+shard indexes with `fill_unladen`. The two fills used for `vppcert3` were:
+
+```bash
+uv run --locked --extra modal --extra policy modal run \
+  -m scripts.eval_control_development::fill_unladen \
+  --run vppcert3 --output /tmp/vpp_fill.json \
+  --open-episodes 2891 --half-episodes 2979 --closed-episodes 2999 \
+  --budget-container-hours 1.0
+uv run --locked --extra modal --extra policy modal run \
+  -m scripts.eval_control_development::fill_unladen \
+  --run vppcert3 --output /tmp/vpp_fill_completed.json \
+  --open-episodes 2958 --half-episodes 2963 --closed-episodes 2988 \
+  --start-index 123 --budget-container-hours 0.5 --count-completed-only
+```
+
+The first fill uses admitted episodes. The second uses completed episodes and starts at index 123
+because the first fill had advanced open to shard 123. A fresh audit should count completed episodes
+from the start rather than repeating this two-step repair.
+
+To roll back the controller and audit port to the pre-port commit:
+
+```bash
+git checkout 14d36408df53efda52b40c8dc941a50b5a7936f3 -- \
+  brain/control/vpp_controller.py \
+  scripts/eval_control_development.py \
+  scripts/eval_control_env_labels.py \
+  docs/control_design.md
+```
+
+Uncovered states remain explicit. The audit does not cover posterior grasp draws, states rejected
+before admission, moving boundary encounters, real hardware servo stiffness, damping or delay, or
+the pinned production compute environment. The Modal deadline evidence cannot be replaced with the
+Round 4 pinned local timings because the safety episodes and timing evidence must come from the same
+configuration. Hardware identification and a pinned pre-deployment timing run remain required.
 
 ### Pre-deployment gate for unattended real-arm operation
 

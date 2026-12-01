@@ -1,9 +1,11 @@
-"""Sample one powered-hold replay from each independent servoJ episode."""
+"""Closed-loop production-controller certification episodes in Modal CPU containers."""
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import time
 from collections import Counter
 from hashlib import file_digest
 from pathlib import Path
@@ -14,265 +16,426 @@ import numpy as np
 import torch
 
 from scripts.eval_control_modal import (
-    CONTAINER_LIMIT, DATA, PACK, POPULATIONS, REMOTE_PACK, ROOT, _saved_scene, app, image, score_shard,
-    track_b_job, volume,
+    CONTAINER_LIMIT,
+    DATA,
+    PACK,
+    POPULATIONS,
+    REMOTE_PACK,
+    ROOT,
+    app,
+    image,
+    score_shard,
+    track_b_job,
+    volume,
 )
 
 if modal.is_local():
     image = image.add_local_file(PACK / "PUBLISHED_FROM", f"{REMOTE_PACK}/PUBLISHED_FROM")
-    for name in ("scripts/eval_control_modal.py", "scripts/eval_control_plant.py", "assets/models/ur12e_sca_envelope.pt",
-                 "assets/models/ur12e_env_envelope.pt"):
+    for name in ("scripts/eval_control_modal.py", "scripts/eval_control_development.py"):
         image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
 
-class ClosedLoopVisits:
-    """Use the paced solver and its hard hold rows for one certified refresh interval."""
+PROTOCOL = "production-vpp-live-v3"
+CPU_PER_CONTAINER = 2
+TIMING_BINS = 1001  # 0.1 ms bins, with the last bin collecting >=100 ms.
+NEAR_THRESHOLD_LOGIT = 0.20067
 
-    refresh_ticks = 16
 
-    def __init__(self, cuts, held):
-        from eval_control_plant import CachedPlantRateExperiment
+def _hash_file(path):
+    with Path(path).open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
 
-        from brain.control.learned_envelope import MarginEnvelope, MarginNet
-        from brain.control.ur_servo import SERVOJ_BRAKE_POLICY, ServoJ
 
-        self.servo = ServoJ.cell_model()
-        self.control = CachedPlantRateExperiment(None, servoj=self.servo, refresh_ticks=self.refresh_ticks, reference_ticks=2)
+def _production_artifacts():
+    from brain.control.servo_safety import MODEL_DIR
+
+    result = {}
+    for held in (False, True):
+        directory = MODEL_DIR / ("held" if held else "unladen")
+        cuts = json.loads((directory / "cuts.json").read_text())
+        result[held] = {
+            "cuts": cuts,
+            "hashes": {kind: _hash_file(directory / f"{kind}.pt") for kind in ("env", "sca")},
+            "fit_seeds": set().union(*(torch.load(directory / f"{kind}.pt", weights_only=True, map_location="cpu")["fit_seeds"]
+                                       for kind in ("env", "sca"))),
+        }
+    return result
+
+
+def _decode_covariance(encoded, size):
+    row, col = np.triu_indices(size)
+    cov = np.zeros((size, size))
+    cov[row, col] = cov[col, row] = encoded * np.abs(encoded)
+    cov = (cov + cov.T) / 2
+    # The audit distribution stores signed square roots in float32. Squaring
+    # them can lose positive semidefiniteness by a few ulps when the sampled
+    # covariance is nearly singular. Pad below that quantization scale; the
+    # added posterior uncertainty is orders of magnitude below the millimetre
+    # and degree scale variances being certified.
+    scale = max(float(np.max(np.abs(cov))), np.finfo(np.float32).tiny)
+    padding = 4 * np.finfo(np.float32).eps * scale
+    minimum = float(np.linalg.eigvalsh(cov)[0])
+    if minimum < 0:
+        cov += np.eye(size) * (padding - minimum)
+    return cov
+
+
+def _audit_scene(scene_features, rank, copies, drift, carried):
+    """Rebuild the production scene contract with exact catalogue identities."""
+    from eval_control_env_labels import _ranked_parts
+    from rc_engine.tasks.tabletop import KIT
+    from scipy.spatial.transform import Rotation
+
+    from brain.control.env_viability import SCENE_TYPES, SceneObject, TablePlane, ViabilityScene
+    from brain.types import PoseSE3
+
+    table, fixture, *part_rows = scene_features
+    sign = np.array([1, 1, 1, -1])
+    plane = TablePlane(table[:3], -table[3], _decode_covariance(table[9:19], 4) * np.outer(sign, sign))
+
+    def decode(row, name, kind, catalogue_id=None, object_drift=0.):
+        x, y = row[3:9].reshape(2, 3)
+        rotation = Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y))))
+        return SceneObject(
+            name, kind, PoseSE3(row[:3], rotation.as_quat()), _decode_covariance(row[9:30], 6),
+            object_drift, catalogue_id,
+        )
+
+    objects = [decode(fixture, "fixture", "fixture")]
+    parts = _ranked_parts(KIT, rank, copies)
+    families = len(SCENE_TYPES) - 2
+    for index, (part, row) in enumerate(zip(parts, part_rows, strict=True)):
+        copy = index // families
+        name = part.shape if copies == 1 else f"{part.shape}_{copy}"
+        objects.append(decode(row, name, part.shape, part.part_id, drift))
+    held_parts = ()
+    if carried is not None:
+        part, transform, _ = carried
+        payload = SceneObject(
+            "payload", part.shape, PoseSE3(np.zeros(3), np.array([0., 0., 0., 1.])), np.zeros((6, 6)),
+            catalogue_id=part.part_id,
+        )
+        objects.append(payload)
+        held_parts = (SimpleNamespace(
+            object_id="payload", T_hand_object=np.asarray(transform).copy(),
+            pose_covariance=np.zeros((6, 6)), probability=1.,
+        ),)
+    return ViabilityScene(tuple(objects), plane, held_parts=held_parts)
+
+
+def _histogram_add(hist, values):
+    values = np.asarray(values, dtype=float)
+    if not values.size:
+        return
+    indices = np.clip((values * 10).astype(int), 0, TIMING_BINS - 1)
+    np.add.at(hist, indices, 1)
+
+
+def _histogram_stats(hist, maximum):
+    total = int(hist.sum())
+    if not total:
+        return []
+    cumulative = np.cumsum(hist)
+    return [float(np.searchsorted(cumulative, max(1, int(np.ceil(total * q / 100)))) / 10)
+            for q in (50, 95, 99)] + [float(maximum)]
+
+
+class ProductionVisits:
+    """Drive one independent episode with the production controller and receiver model."""
+
+    powered_hold = False
+    episode_ticks = (240, 600)  # 0.48-1.2 s of actuator time.
+    refresh_ticks = episode_ticks[1]  # Compatibility with the older label callback.
+
+    def __init__(self, held, *, drop_every=43):
         self.held = held
-        self.models = {}
-        self.artifacts = {}
-        weights_dir = Path("/opt/track-b")
-        for kind in ("env", "sca"):
-            artifact = torch.load(weights_dir / f"{kind}.pt", weights_only=True, map_location="cpu")
-            if artifact.get("brake_policy") != SERVOJ_BRAKE_POLICY or artifact.get("held_part", False) != held:
-                raise ValueError("closed-loop audit uses a different brake or payload schema from the weights")
-            if kind == "env" and not artifact["scene_geometry"]:
-                raise ValueError("closed-loop audit requires catalogue-conditioned environment weights")
-            state = artifact["state"]
-            hidden, width = state["first.weight"].shape
-            model = MarginNet(width - 12, hidden)
-            model.load_state_dict(state)
-            self.models[kind] = MarginEnvelope(model, 0.)
-            self.artifacts[kind] = artifact["training_support"]
-        self.cuts = cuts
+        self.drop_every = drop_every
         self.admission = Counter()
-        self.band = Counter()
-        self.flange_peak = 0.
+        self.terminations = Counter()
+        self.records = []
+        self.histograms = {name: np.zeros(TIMING_BINS, dtype=np.int64)
+                           for name in ("compute", "qp", "cycle", "refresh")}
+        self.maxima = Counter()
         self.attempts = 0
 
     def start(self, model, data, part_bodies, carried):
-        from eval_control_env_labels import _geometry, payload_features
-
+        from brain.control.dq_kinematics import UR12eDQKinematics
         from brain.control.mujoco_driver import MujocoURDriver
         from brain.control.payload_bounds import rigid_payload_bounds
-        from brain.control.rigid_dynamics import RigidToolInertia
-        from rc_engine.tasks.tabletop import PART_DENSITY
+        from brain.control.ur_servo import ServoJ
+        from brain.control.vpp_controller import VPPController
 
+        self.control_cpu = self.refresh_cpu = None
+        self.kin = UR12eDQKinematics.official_cell()
+        self.servo = ServoJ.cell_model()
+        shapes = ("bolt", "nut", "washer")
+        hypotheses = [SimpleNamespace(object_id=shape, T_hand_object=np.eye(4), pose_covariance=np.zeros((6, 6)),
+                                      probability=1.) for shape in shapes]
+        parts = [SimpleNamespace(id=shape, type_id=shape) for shape in shapes]
+        disturbance = rigid_payload_bounds(
+            SimpleNamespace(objects=parts, held_parts=hypotheses), self.kin.tcp_offset,
+            np.linalg.norm(model.opt.gravity),
+        ).gravity
+        # This is the Round 4 production rollout configuration: adaptive refresh,
+        # receiver target feedback, catalogue-payload disturbance reserve, without CPU pinning inside Modal.
+        self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu,
+                                     disturbance_torque=disturbance)
         self.driver = MujocoURDriver(
-            model, data, part_bodies, self.servo, kinematics=self.control.kin,
+            model, data, part_bodies, self.servo, kinematics=self.kin,
             rigid_payload_body=None if carried is None else carried[2],
         )
-        self.carried_features = np.empty(0)
-        if carried is not None:
-            part, pose, _ = carried
-            self.carried_features = payload_features(
-                pose[None], np.asarray([_geometry(part, PART_DENSITY)]), normalized=True
-            )[0]
-            obj = SimpleNamespace(id="payload", type_id=part.part_id)
-            item = SimpleNamespace(object_id=obj.id, T_hand_object=pose, pose_covariance=np.zeros((6, 6)), probability=1.)
-            # The synthetic payload has an exact catalogue ID and rigid hand
-            # pose. Use its nominal mass in A and bound its gravity as torque.
-            # This model is compiled from the scene input, not from plant state.
-            self.control.predictor.tool = RigidToolInertia(rigid_payload=(obj.type_id, pose))
-            self.control.test_torque += rigid_payload_bounds(
-                SimpleNamespace(objects=[obj], held_parts=[item]), self.control.kin.tcp_offset,
-                np.linalg.norm(model.opt.gravity),
-            ).gravity
-            self.pads = tuple(model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
-            self.pad_thickness = model.geom_size[list(self.pads), 2].sum()
+
+    def _intent(self, q, rate, boundary_target, closure):
+        from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
+        from brain.types import TwistCommand
+
+        if boundary_target is None:
+            desired = np.clip(rate, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
+        else:
+            desired = np.clip((boundary_target - q) / self.servo.lookahead_s, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
+        twist = self.kin.jacobian(q) @ desired
+        return TwistCommand(twist[:3], twist[3:], closure, "production certification episode")
+
+    def _append_margin(self, record):
+        # These are the production chart's certified margins: SCA, environment,
+        # then SafetyBox. They are not another model or a separate audit controller.
+        margins = np.asarray(self.control._margins, dtype=float)
+        record["min_margin"] = min(record["min_margin"], float(margins[:2].min(initial=np.inf)))
+        positive = margins[:2] > 0
+        if positive.all() and margins[:2].min() <= NEAR_THRESHOLD_LOGIT:
+            record["positive_band"] = True
+        if (margins[:2] <= 0).any():
+            record["nonpositive_margin"] = True
+
+    def _observe_tick(self, record, state, label_live):
+        label_live()
+        record["flange_peak_mps"] = max(record["flange_peak_mps"], self.driver.box.speed(self.driver.data))
+        record["torque_peak_ratio"] = max(
+            record["torque_peak_ratio"], float(np.max(np.abs(state.tau) / self.driver.model.actuator_forcerange[:6, 1]))
+        )
 
     def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target, label_live):
         import mujoco
-        from eval_control_env_labels import SLIDE_MPS, catalogue_geometry
-        from eval_control_plant import _NUMERIC_TOL, prepare_servoj_chart
 
-        from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES, _pose_radius
-        from brain.control.learned_envelope import MarginJets, interval_margin
+        from brain.control.env_viability import SceneSupportError
         from brain.control.vpp_controller import CommandKernelError
-        from brain.types import TwistCommand
 
         self.attempts += 1
-        groups = len(ARM_CONTACT_GROUPS) + int(self.held)
-        kinds = len(SCENE_TYPES)
-        object_types = [0, 1] + list(range(2, kinds)) * copies
-        scene = np.column_stack((scene, catalogue_geometry(rank, copies),
-                                 np.broadcast_to(self.carried_features, (len(scene), self.carried_features.size))))
-        lower, upper = self.artifacts["env"]["scene"]
-        if (interval_margin(torch.from_numpy(scene), lower[object_types], upper[object_types]) < 0).any():
-            self.admission["scene_support"] += 1
+        record = {
+            "admitted": False, "ticks": 0, "control_attempts": 0, "late_commands": 0,
+            "injected_drops": 0, "deadline_drops": 0, "catchup_repeats": 0, "receiver_repeats": 0,
+            "protective_stop": "", "termination": "completed", "positive_band": False,
+            "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
+            "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
+            "refresh_ms": [], "compute_ms": [], "qp_ms": [], "cycle_ms": [],
+        }
+        self.records.append(record)
+        audit_scene = _audit_scene(scene, rank, copies, self._drift(data), None if not self.held else self._carried)
+
+        encoder = self.driver.read()
+        # Resetting MuJoCo does not model a receiver target by itself. The audited
+        # receiver starts powered with its current posture as the acknowledged target.
+        self.driver.reference = encoder.q.copy()
+        data.ctrl[self.driver.actuators] = encoder.q
+        state = self.driver.read()
+        initial_q = state.q.copy()
+        self.control.reset()
+        cmd = self._intent(state.q, rate, boundary_target, closure)
+        mujoco.mj_kinematics(self.driver.model, data)
+        mujoco.mj_comPos(self.driver.model, data)
+        mujoco.mj_collision(self.driver.model, data)
+        label_live()
+        try:
+            self.control.refresh(state, audit_scene, twist_cmd=cmd)
+        except (CommandKernelError, SceneSupportError) as exc:
+            reason = str(exc).split("\n", 1)[0]
+            self.admission[reason] += 1
+            self.control.reset()
             return None
-        model = self.driver.model
-        # In this synthetic population a passive slide starts within the labeller's velocity support.
-        # Bound displacement on the most tilted sampled tabletop using its sliding friction.
+        record["admitted"] = True
+        self._append_margin(record)
+
+        dt = self.control.limits.dt
+        release = time.perf_counter()
+        sim_tick = 0
+        next_control_tick = 0
+        try:
+            while sim_tick < ticks:
+                now = time.perf_counter()
+                wall_tick = int(np.floor((now - release) / dt + 1e-9))
+                if wall_tick > sim_tick:
+                    # While the control thread is occupied or late, the receiver
+                    # repeats its last acknowledged target on real actuator ticks.
+                    missing = min(wall_tick, ticks) - sim_tick
+                    for _ in range(missing):
+                        state = self.driver.servoj(self.driver.reference, drop=True)
+                        sim_tick += 1
+                        record["ticks"] += 1
+                        record["catchup_repeats"] += 1
+                        self._observe_tick(record, state, label_live)
+                        if self.driver.stop:
+                            record["protective_stop"] = self.driver.stop.limit
+                            record["termination"] = "protective_stop"
+                            break
+                    if self.driver.stop or sim_tick >= ticks:
+                        break
+                if sim_tick < next_control_tick:
+                    state = self.driver.servoj(self.driver.reference, drop=True)
+                    sim_tick += 1
+                    record["ticks"] += 1
+                    self._observe_tick(record, state, label_live)
+                    if self.driver.stop:
+                        record["protective_stop"] = self.driver.stop.limit
+                        record["termination"] = "protective_stop"
+                    continue
+
+                target_time = release + sim_tick * dt
+                while time.perf_counter() < target_time:
+                    pass
+                started = time.perf_counter()
+                cmd = self._intent(state.q, rate, boundary_target, closure)
+                try:
+                    command = self.control.step(state, cmd, scene=audit_scene)
+                except (CommandKernelError, SceneSupportError) as exc:
+                    record["termination"] = f"{type(exc).__name__}:{str(exc).splitlines()[0]}"
+                    break
+                command_time = time.perf_counter()
+                compute_ms = (command_time - started) * 1000
+                finish_tick = int(np.floor((command_time - release) / dt + 1e-9))
+                control_index = record["control_attempts"] + 1
+                injected = bool(self.drop_every and control_index % self.drop_every == 0)
+                deadline_miss = finish_tick != sim_tick
+                apply = not injected and not deadline_miss
+                state = self.driver.servoj(
+                    command.q_cmd, gripper_closure=command.gripper_norm, drop=not apply,
+                )
+                finished = time.perf_counter()
+                record["control_attempts"] = control_index
+                record["late_commands"] += int(deadline_miss)
+                record["injected_drops"] += int(injected)
+                record["deadline_drops"] += int(deadline_miss)
+                record["compute_ms"].append(compute_ms)
+                record["qp_ms"].append(command.safety.qp_ms)
+                record["cycle_ms"].append((finished - target_time) * 1000)
+                sim_tick += 1
+                record["ticks"] += 1
+                next_control_tick = finish_tick + 1
+                self._observe_tick(record, state, label_live)
+                self._append_margin(record)
+                if self.driver.stop:
+                    record["protective_stop"] = self.driver.stop.limit
+                    record["termination"] = "protective_stop"
+                    break
+        finally:
+            record["travel_rad"] = float(np.max(np.abs(state.q - initial_q)))
+            self.terminations[record["termination"]] += 1
+            record["receiver_repeats"] = self.control.dropped_ticks
+            record["refreshes"] = len(self.control.refresh_times)
+            record["late_refreshes"] = self.control.late_refreshes
+            record["rejected_refreshes"] = self.control.rejected_refreshes
+            record["handoffs"] = self.control.handoffs
+            record["refresh_ms"] = list(self.control.refresh_times)
+            for name in ("compute", "qp", "cycle", "refresh"):
+                values = record[f"{name}_ms"]
+                _histogram_add(self.histograms[name], values)
+                if values:
+                    self.maxima[name] = max(self.maxima[name], max(values))
+            self.control.reset()
+        return self.driver.reference.copy()
+
+    def _drift(self, data):
+        # Moving loose objects use the same passive-slide displacement support as
+        # the development audit. It is a declared input to the production scene contract.
+        from eval_control_env_labels import SLIDE_MPS
         from rc_engine import cell
 
-        gravity = np.linalg.norm(model.opt.gravity)
+        gravity = np.linalg.norm(self.driver.model.opt.gravity)
         slope = np.arctan(np.sqrt(2) * 0.02 / np.linalg.norm(np.asarray(cell.TABLE["size"]) / 2))
-        friction = model.geom("table").friction[0]
-        drift = SLIDE_MPS**2 / (gravity * (friction * np.cos(slope) - np.sin(slope)))
-        support = _saved_scene(scene, object_types, drift=drift)
-        pose_start = 12 + groups + kinds
-        pose_weights = self.models["env"].net.first.weight.detach().numpy()[:, pose_start:pose_start + 9]
-        radii = np.repeat(_pose_radius(pose_weights, support), groups, axis=0)
-        features = np.column_stack((np.tile(np.eye(groups), (len(scene), 1)),
-                                     np.repeat(np.eye(kinds)[object_types], groups, axis=0),
-                                     np.repeat(scene, groups, axis=0)))
-        roles = np.repeat(object_types, groups) * groups + np.tile(np.arange(groups), len(scene))
-        self.compiled = {}
-        aperture_bounds = []
-        for name, context, radius, thresholds in (
-            ("env", features, radii, np.asarray(self.cuts["role"])[roles]),
-            ("sca", np.empty((1, 0)), 0., np.asarray(self.cuts["sca"])),
-        ):
-            minimum, maximum = (float(x.item()) for x in self.artifacts[name]["aperture"])
-            aperture_bounds.append((minimum, maximum))
-            weights = self.models[name].net.first.weight.detach().numpy()[:, -1]
-            context = np.column_stack((context, np.full(len(context), (minimum + maximum) / 2)))
-            self.compiled[name] = (context, radius + np.abs(weights) * (maximum - minimum) / 2, thresholds)
-        self.aperture_min = max(bounds[0] for bounds in aperture_bounds)
-        self.aperture_max = min(bounds[1] for bounds in aperture_bounds)
+        friction = self.driver.model.geom("table").friction[0]
+        return SLIDE_MPS**2 / (gravity * (friction * np.cos(slope) - np.sin(slope)))
 
-        def learned(q, width):
-            jets = []
-            for kind in ("sca", "env"):
-                context, radius, thresholds = self.compiled[kind]
-                values = self.models[kind].jets(np.repeat(q, len(context), 0), context,
-                                                np.repeat(width, len(context), 0), radius)
-                jets.append(MarginJets(values.values - thresholds, values.gradients, values.hessians))
-            return jets
+    @property
+    def _carried(self):
+        return self._carried_value
 
-        mujoco.mj_forward(model, data)
-        if self.driver.box.check(data):
-            self.admission["initial_box"] += 1
-            return None
-        ctl = self.control
-        encoder = self.driver.read()
-        if not self.aperture_min <= self._aperture(data, encoder) <= self.aperture_max:
-            self.admission["aperture_support"] += 1
-            return None
-        reference = encoder.q.copy()
-        ctl.reset(reference)
-        proposed, _ = prepare_servoj_chart(
-            ctl, encoder.q, encoder.q_dot, reference, ctl.reference_width, None, self.refresh_ticks,
-            ctl._scale, ctl._ridge, learned,
-        )
-        if isinstance(proposed, CommandKernelError):
-            self.admission["inertia_chart"] += 1
-            return None
-        if not ctl._admit(proposed, encoder, reference, frozenset()):
-            self.admission["hold_witness"] += 1
-            _, sca_margin, env_margin, box_margin, _ = proposed
-            self.admission["negative_sca_at_centre"] += int(sca_margin < 0)
-            self.admission["negative_env_at_centre"] += int(env_margin < 0)
-            self.admission["negative_box_at_centre"] += int(box_margin < 0)
-            return None
-        self.driver.stop = None
-        self.driver.reference = reference
-        # Boundary trials command toward a physical contact surface found
-        # before scoring the hold. Ordinary intents come from the scene seed.
-        if boundary_target is not None:
-            offset = boundary_target - encoder.q
-            rate = offset / max(ctl.limits.dt, np.max(np.abs(offset) / ctl.rate_cap))
-        twist = ctl.kin.jacobian(encoder.q) @ rate
-        intent = TwistCommand(twist[:3], twist[3:], closure, "closed-loop audit")
-        label_live()
-        for _ in range(ticks):
-            command = ctl._solve_chart(encoder, intent)
-            encoder = self.driver.servoj(command.q_cmd, gripper_closure=closure)
-            if self.driver.stop or not ctl.chart.contains_measurement(encoder.q, encoder.q_dot, _NUMERIC_TOL * ctl.limits.dt):
-                chart = ctl.chart
-                error = np.abs(np.r_[encoder.q - chart.reference, ctl.limits.dt * encoder.q_dot] - chart.x)
-                excess = (error - chart.error[chart.elapsed]).tolist()
-                contacts = {}
-                for c in data.contact:
-                    if c.dist < 0:
-                        pair = tuple(self.driver.model.body(self.driver.model.geom_bodyid[g]).name for g in c.geom)
-                        contacts[pair] = max(contacts.get(pair, 0.), -float(c.dist))
-                raise RuntimeError(
-                    f"visit {self.attempts}, tick {chart.elapsed}, stop={self.driver.stop}, "
-                    f"tube excess={excess}, contact depths={contacts}, starting q={reference.tolist()}"
-                )
-            if not self.aperture_min <= self._aperture(data, encoder) <= self.aperture_max:
-                raise RuntimeError("admitted closed-loop aperture left its calibrated interval")
-            self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
-            label_live()
-        return self.driver.reference
+    @_carried.setter
+    def _carried(self, value):
+        self._carried_value = value
 
-    def _aperture(self, data, encoder):
-        if self.held:
-            left, right = self.pads
-            normal = -data.geom_xmat[left].reshape(3, 3)[:, 2]
-            return max(0., normal @ (data.geom_xpos[right] - data.geom_xpos[left]) - self.pad_thickness)
-        return float(np.clip(1 - encoder.gripper_norm, 0., 1.))
-
-    def observe(self, path, aperture, env_hit, sca_hit):
-        from eval_control_dynamic import NEAR_THRESHOLD_LOGIT
-        from brain.control.learned_envelope import joint_score_band
-
-        # Saved arrays use float32. Account only for its representation error.
-        tolerance = np.finfo(path.dtype).eps
-        if ((aperture < self.aperture_min - tolerance) | (aperture > self.aperture_max + tolerance)).any():
-            raise RuntimeError("dynamic hold aperture left its calibrated interval")
-        if ((path < self.control.q_min - tolerance) | (path > self.control.q_max + tolerance)).any():
-            raise RuntimeError("dynamic hold crossed a protective joint limit")
-        joints = np.column_stack((np.sin(path), np.cos(path)))
-        margins = []
-        for kind, hit in (("env", env_hit.any()), ("sca", sca_hit)):
-            context, radius, thresholds = self.compiled[kind]
-            first, last = self.models[kind].net.first, self.models[kind].net.last
-            w = first.weight.detach().numpy()
-            out = last.weight.detach().numpy()[0]
-            base = joints @ w[:, :12].T + first.bias.detach().numpy()
-            bias = context @ w[:, 12:].T - np.sign(out) * radius
-            margin = float((np.tanh(base[:, None] + bias) @ out + last.bias.item() - thresholds).min())
-            margins.append(margin)
-            if 0 < margin <= NEAR_THRESHOLD_LOGIT:
-                self.band[kind] += 1
-                self.band[f"{kind}_contacts"] += int(hit)
-        if joint_score_band(*margins, NEAR_THRESHOLD_LOGIT) == "positive":
-            self.band["joint_band"] += 1
-            self.band["joint_band_contacts"] += int(env_hit.any() or sca_hit)
-
-    def observe_hold_tick(self, data):
-        from rc_engine.arm_limits import SAFETY_LIMITS, over_limit
-
-        from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
-
-        self.flange_peak = max(self.flange_peak, self.driver.box.speed(data))
-        hit = self.driver.box.check(data) or over_limit(
-            dict(zip(SAFETY_LIMITS, self.driver.meter.measure(data), strict=True))
-        )
-        if hit:
-            raise RuntimeError(f"admitted servoJ hold tripped {hit[0]} at {hit[1]:g}")
-        if np.any(np.abs(data.qvel[self.driver.dofs]) > UR12E_Q_DOT_MAX):
-            raise RuntimeError("admitted servoJ hold exceeded an encoder joint-speed limit")
+    def close(self):
+        if hasattr(self, "control"):
+            self.control.close()
 
 
-@app.function(image=image, max_containers=CONTAINER_LIMIT, cpu=1, memory=2048, timeout=900, volumes={str(DATA): volume})
-def episode_shard(population: str, index: int, count: int, base_seed: int, cuts: dict, held: bool, boundary: bool):
+# The label callback passes the carried tuple only to start(). Keep it there without
+# leaking it into the scene decoder for unladen populations.
+_original_start = ProductionVisits.start
+
+
+def _start_with_carried(self, model, data, part_bodies, carried):
+    self._carried = carried
+    _original_start(self, model, data, part_bodies, carried)
+
+
+ProductionVisits.start = _start_with_carried
+
+
+def _population_name(population, held):
+    return f"{'held' if held else 'unladen'}/{population}"
+
+
+def _shard_path(run, population, held, boundary, index):
+    prefix = "boundary" if boundary else "ordinary"
+    return DATA / run / prefix / _population_name(population, held) / f"{index:06d}.json.gz"
+
+
+def _write_shard(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_bytes(gzip.compress(json.dumps(payload).encode()))
+    partial.replace(path)
+
+
+def _read_shard(path, expected):
+    try:
+        payload = json.loads(gzip.decompress(path.read_bytes()).decode())
+    except (OSError, EOFError, json.JSONDecodeError):
+        return None
+    if payload.get("protocol") != PROTOCOL or payload.get("metadata") != expected:
+        raise ValueError(f"{path} was produced under a different certification protocol")
+    return payload
+
+
+@app.function(image=image, max_containers=CONTAINER_LIMIT, cpu=CPU_PER_CONTAINER, memory=3072, timeout=300,
+              volumes={str(DATA): volume})
+def episode_shard(run: str, population: str, index: int, count: int, seed: int, held: bool, boundary: bool,
+                  min_ticks: int, max_ticks: int, drop_every: int):
+    import sys
+
+    sys.path.insert(0, "/opt/track-b/scripts")
     from eval_control_env_labels import label_scene_block
 
     from brain.control.engine_limits import engine_limits
     from brain.control.env_viability import ARM_CONTACT_GROUPS, SCENE_TYPES
 
     engine_limits()
-    seed = base_seed + list(POPULATIONS).index(population)
+    expected = {
+        "run": run, "population": population, "index": index, "count": count, "seed": seed, "held": held,
+        "boundary": boundary, "ticks": [min_ticks, max_ticks], "drop_every": drop_every,
+    }
+    path = _shard_path(run, population, held, boundary, index)
+    cached = _read_shard(path, expected) if path.exists() else None
+    if cached is not None:
+        return cached["summary"]
+
+    ProductionVisits.episode_ticks = (min_ticks, max_ticks)
+    visits = ProductionVisits(held, drop_every=drop_every)
     copies = 2 if held else 1
-    visits = ClosedLoopVisits(cuts, held)
     rank = index % 6
     if held:
         from rc_engine.tasks.tabletop import KIT
         held_variant = len(KIT)
         rank = (index // held_variant + index) % 6
+    started = time.perf_counter()
     try:
         data = label_scene_block(
             (index, count, seed, None, True, POPULATIONS[population], rank, True, copies, held),
@@ -282,10 +445,18 @@ def episode_shard(population: str, index: int, count: int, base_seed: int, cuts:
     except RuntimeError as exc:
         raise RuntimeError(f"{population}/{index}, count={count}, seed={seed}: {exc}") from exc
     finally:
-        visits.control.close()
+        visits.close()
+    container_seconds = time.perf_counter() - started
+
+    admitted = [record for record in visits.records if record["admitted"]]
+    if len(admitted) != len(data["q"]):
+        raise RuntimeError(f"admitted episode records do not align with labels: {len(admitted)} != {len(data['q'])}")
     contacts = data["collision"]
     if held:
         contacts = np.concatenate((contacts, data["payload_collision"][..., None]), axis=-1)
+    catalogue = Counter({f"loose-rank-{rank}": len(admitted)})
+    if held:
+        catalogue.update(data["payload_type"].tolist())
     roles = (*ARM_CONTACT_GROUPS, "payload") if held else ARM_CONTACT_GROUPS
     kinds = [0, 1] + list(range(2, len(SCENE_TYPES))) * copies
     role_counts = {
@@ -293,16 +464,319 @@ def episode_shard(population: str, index: int, count: int, base_seed: int, cuts:
         for i, kind in enumerate(SCENE_TYPES) for j, role in enumerate(roles)
     }
     environment = contacts.any(axis=(1, 2))
-    live_environment, live_sca = data["live_contact"].sum(axis=0)
-    catalogue = Counter({f"loose-rank-{rank}": len(contacts)})
-    if held:
-        catalogue.update(data["payload_type"].tolist())
-    return population, {"attempts": count, "visits": len(contacts), "environment": int(environment.sum()),
-                        "sca": int(data["self_collision"].sum()), "roles": role_counts,
-                        "any_contact": int((environment | data["self_collision"]).sum()),
-                        "live_environment": int(live_environment), "live_sca": int(live_sca),
-                        "flange_peak_mps": visits.flange_peak,
-                        "band": dict(visits.band), "admission": dict(visits.admission), "catalogue": dict(catalogue)}
+    sca = data["self_collision"]
+    any_contact = environment | sca
+    for record, env_hit, sca_hit, any_hit in zip(admitted, environment, sca, any_contact, strict=True):
+        record["environment_contact"] = bool(env_hit)
+        record["sca_contact"] = bool(sca_hit)
+        record["any_contact"] = bool(any_hit)
+    positive_band = np.array([record["positive_band"] for record in admitted], dtype=bool)
+    band_contacts = int((positive_band & any_contact).sum()) if len(admitted) else 0
+    summary = {
+        "population": _population_name(population, held), "index": index, "attempts": count,
+        "episodes": len(admitted), "admission": dict(visits.admission), "terminations": dict(visits.terminations),
+        "environment": int(environment.sum()), "sca": int(sca.sum()), "any_contact": int(any_contact.sum()),
+        "roles": role_counts, "catalogue": dict(catalogue),
+        "positive_band": int(positive_band.sum()), "positive_band_contacts": band_contacts,
+        "nonpositive_margin": sum(record["nonpositive_margin"] for record in admitted),
+        "min_margin": min((record["min_margin"] for record in admitted), default=None),
+        "ticks": sum(record["ticks"] for record in admitted),
+        "control_attempts": sum(record["control_attempts"] for record in admitted),
+        "late_commands": sum(record["late_commands"] for record in admitted),
+        "injected_drops": sum(record["injected_drops"] for record in admitted),
+        "deadline_drops": sum(record["deadline_drops"] for record in admitted),
+        "catchup_repeats": sum(record["catchup_repeats"] for record in admitted),
+        "receiver_repeats": sum(record["receiver_repeats"] for record in admitted),
+        "protective_stops": sum(bool(record["protective_stop"]) for record in admitted),
+        "flange_peak_mps": max((record["flange_peak_mps"] for record in admitted), default=0.),
+        "torque_peak_ratio": max((record["torque_peak_ratio"] for record in admitted), default=0.),
+        "travel_rad_min_mean_max": [
+            min((record["travel_rad"] for record in admitted), default=0.),
+            float(np.mean([record["travel_rad"] for record in admitted])) if admitted else 0.,
+            max((record["travel_rad"] for record in admitted), default=0.),
+        ],
+        "low_travel_episodes": sum(record["travel_rad"] < 0.01 for record in admitted),
+        "histograms": {name: hist.tolist() for name, hist in visits.histograms.items()},
+        "timing_maxima_ms": dict(visits.maxima),
+        "container_seconds": container_seconds, "cpu_per_container": CPU_PER_CONTAINER,
+    }
+    # Per-tick timing remains in the fixed-resolution histograms. Do not ship or
+    # persist hundreds of redundant scalars for every episode.
+    for episode in admitted:
+        for name in ("compute_ms", "qp_ms", "cycle_ms", "refresh_ms"):
+            episode.pop(name, None)
+    payload = {"protocol": PROTOCOL, "metadata": expected, "summary": summary, "episodes": admitted}
+    _write_shard(path, payload)
+    return summary
+
+
+def _upper(misses, n, alpha=.05):
+    """Upper confidence bound for independent episodes with possibly unequal risks."""
+    from scipy.optimize import brentq
+    from scipy.special import rel_entr
+
+    if n == 0:
+        return None
+    if misses == n:
+        return 1.
+    if misses == 0:
+        return float(-np.expm1(np.log(alpha) / n))
+    rate = misses / n
+    return float(brentq(lambda p: rel_entr(rate, p) + rel_entr(1 - rate, 1 - p) + np.log(alpha) / n, rate, 1.))
+
+
+def _validate_certification_inputs(seed, boundary_seed_offset=100_000):
+    artifacts = _production_artifacts()
+    pack = (PACK / "PUBLISHED_FROM").read_text().strip()
+    forbidden = set()
+    for held, item in artifacts.items():
+        if item["cuts"]["pack"] != pack or item["cuts"]["held_part"] != held:
+            raise ValueError("production model cuts do not match the installed pack and payload schema")
+        if item["cuts"]["model_sha256"] != item["hashes"]:
+            raise ValueError("production weights differ from their frozen calibration hashes")
+        forbidden.update(item["cuts"]["calibration_seeds"])
+        forbidden.update(item["fit_seeds"])
+    seeds = {
+        seed + aperture + 10 * int(held) + boundary_seed_offset * int(boundary)
+        for boundary in (False, True) for held in (False, True) for aperture in range(len(POPULATIONS))
+    }
+    if seeds & forbidden:
+        raise ValueError("certification seeds overlap training or calibration seeds")
+    return artifacts
+
+
+def _merge_summary(stats, summary):
+    counters = {"admission", "terminations", "roles", "catalogue"}
+    additive = {
+        "attempts", "environment", "sca", "any_contact", "positive_band",
+        "positive_band_contacts", "nonpositive_margin", "ticks", "control_attempts", "late_commands",
+        "injected_drops", "deadline_drops", "catchup_repeats", "receiver_repeats", "protective_stops",
+        "container_seconds",
+    }
+    maxima = {"flange_peak_mps", "torque_peak_ratio"}
+    stats["episodes"] += summary["episodes"]
+    for key in additive:
+        stats[key] += summary[key]
+    for key in maxima:
+        stats[key] = max(stats[key], summary[key])
+    if summary["min_margin"] is not None:
+        stats["min_margin"] = summary["min_margin"] if stats["min_margin"] == np.inf else min(
+            stats["min_margin"], summary["min_margin"]
+        )
+    for key in counters:
+        stats[key].update(summary[key])
+    stats["low_travel_episodes"] += summary["low_travel_episodes"]
+    if summary["episodes"]:
+        shard_travel = summary["travel_rad_min_mean_max"]
+        if not stats.get("travel_extrema"):
+            stats["travel_extrema"] = [shard_travel[0], shard_travel[2]]
+        else:
+            stats["travel_extrema"] = [min(stats["travel_extrema"][0], shard_travel[0]),
+                                       max(stats["travel_extrema"][1], shard_travel[2])]
+    for name, value in summary["timing_maxima_ms"].items():
+        stats["timing_maxima_ms"][name] = max(stats["timing_maxima_ms"][name], value)
+    for name, hist in summary["histograms"].items():
+        stats["histograms"][name] += np.asarray(hist, dtype=np.int64)
+
+
+def _new_stats():
+    return Counter(
+        episodes=0, attempts=0, environment=0, sca=0, any_contact=0, positive_band=0,
+        positive_band_contacts=0, nonpositive_margin=0, ticks=0, control_attempts=0, late_commands=0,
+        injected_drops=0, deadline_drops=0, catchup_repeats=0, receiver_repeats=0, protective_stops=0,
+        container_seconds=0., flange_peak_mps=0., torque_peak_ratio=0., min_margin=np.inf,
+    ) | {
+        "roles": Counter(), "catalogue": Counter(), "admission": Counter(), "terminations": Counter(),
+        "timing_maxima_ms": Counter(), "low_travel_episodes": 0, "travel_extrema": [],
+        "histograms": {name: np.zeros(TIMING_BINS, dtype=np.int64) for name in ("compute", "qp", "cycle", "refresh")},
+    }
+
+
+def _execute_phase(run, seed, boundary, target_episodes, max_attempts, shard_size, min_ticks, max_ticks,
+                   drop_every, budget_hours, cost_state, wave_shards=3):
+    """Run bounded waves until every load/aperture population reaches its target or a cap."""
+    populations = [(pop, held) for held in (False, True) for pop in POPULATIONS]
+    stats = {_population_name(pop, held): _new_stats() for pop, held in populations}
+    next_index = {(pop, held): 0 for pop, held in populations}
+    attempts = Counter()
+    episodes = Counter()
+    seeds = {}
+    for pop, held in populations:
+        seeds[_population_name(pop, held)] = seed + list(POPULATIONS).index(pop) + 10 * int(held) + 100_000 * int(boundary)
+
+    done_cache = {(pop, held): set() for pop, held in populations}
+    while True:
+        work = []
+        for pop, held in populations:
+            key = _population_name(pop, held)
+            if episodes[key] >= target_episodes or attempts[key] >= max_attempts:
+                continue
+            for _ in range(wave_shards):
+                index = next_index[(pop, held)]
+                while index in done_cache[(pop, held)]:
+                    index += 1
+                count = min(shard_size, max_attempts - attempts[key])
+                if count <= 0:
+                    break
+                work.append((run, pop, index, count, seeds[key], held, boundary, min_ticks, max_ticks, drop_every))
+                next_index[(pop, held)] = index + 1
+                attempts[key] += count
+        if not work:
+            break
+        worst_hours = len(work) * 300 * CPU_PER_CONTAINER / 3600
+        if cost_state["hours"] + worst_hours > budget_hours:
+            cost_state["stopped_for_budget"] = True
+            break
+        for summary in episode_shard.starmap(work, order_outputs=False):
+            key = summary["population"]
+            _merge_summary(stats[key], summary)
+            episodes[key] += summary["episodes"]
+            boot_allowance_seconds = 15.0
+            cost_state["hours"] += (summary["container_seconds"] + boot_allowance_seconds) * summary["cpu_per_container"] / 3600
+            cost_state["container_seconds"] += summary["container_seconds"]
+            cost_state["function_cpu_seconds"] = cost_state.get("function_cpu_seconds", 0.) + (
+                summary["container_seconds"] * summary["cpu_per_container"]
+            )
+            cost_state["boot_allowance_cpu_seconds"] = cost_state.get("boot_allowance_cpu_seconds", 0.) + (
+                boot_allowance_seconds * summary["cpu_per_container"]
+            )
+            cost_state["cpu_hours_measured"] = cost_state["hours"]
+            print(f"{key}: {episodes[key]}/{target_episodes} episodes, "
+                  f"{cost_state['hours']:.3f} cpu-hours", flush=True)
+            if cost_state["hours"] >= budget_hours:
+                cost_state["stopped_for_budget"] = True
+                break
+        if cost_state["stopped_for_budget"]:
+            break
+
+    report = {}
+    for key, table in stats.items():
+        n = table["episodes"]
+        roles = table["roles"]
+        upper_roles = {role: _upper(misses, n) for role, misses in roles.items()}
+        positive_n = table["positive_band"]
+        report[key] = {
+            **{k: v for k, v in table.items() if k not in {"roles", "catalogue", "admission", "terminations",
+                                                           "histograms", "timing_maxima_ms", "travel_extrema"}},
+            "travel_rad_min_max": table["travel_extrema"], "catalogue": dict(table["catalogue"]),
+            "roles": dict(roles), "role_upper_95": upper_roles,
+            "environment_upper_95": _upper(table["environment"], n),
+            "sca_upper_95": _upper(table["sca"], n),
+            "any_contact_upper_95": _upper(table["any_contact"], n),
+            "any_contact_upper_bonferroni95": _upper(table["any_contact"], n, alpha=0.05 / len(stats)),
+            "positive_band_upper_95": _upper(table["positive_band_contacts"], positive_n),
+            "admission": dict(table["admission"]), "terminations": dict(table["terminations"]),
+            "histograms": {name: hist.tolist() for name, hist in table["histograms"].items()},
+            "timing_ms_p50_p95_p99_max": {
+                name: _histogram_stats(table["histograms"][name], table["timing_maxima_ms"][name])
+                for name in ("compute", "qp", "cycle", "refresh")
+            },
+        }
+        if report[key]["min_margin"] == np.inf:
+            report[key]["min_margin"] = None
+    marginal_uppers = [table["any_contact_upper_95"] for table in report.values()]
+    bonferroni_uppers = [table["any_contact_upper_bonferroni95"] for table in report.values()]
+    incomplete = {
+        key: {"episodes": table["episodes"], "target": target_episodes, "attempts": table["attempts"]}
+        for key, table in stats.items() if table["episodes"] < target_episodes
+    }
+    return {"populations": report, "incomplete": incomplete, "boundary": boundary,
+            "common_marginal_upper_95": max(marginal_uppers) if None not in marginal_uppers else None,
+            "common_bonferroni_upper_95": max(bonferroni_uppers) if None not in bonferroni_uppers else None,
+            "target_episodes_per_population": target_episodes, "max_attempts_per_population": max_attempts,
+            "seeds": seeds}
+
+
+@app.local_entrypoint()
+@track_b_job
+def certify(run: str, output: str, seed: int = 917341, target_episodes: int = 3000,
+            max_attempts: int = 15000, shard_size: int = 128, boundary_target_episodes: int = 300,
+            boundary_max_attempts: int = 2000, min_ticks: int = 240, max_ticks: int = 600,
+            drop_every: int = 43, budget_container_hours: float = 24.0):
+    """Run the unified ordinary and boundary production-controller certification."""
+    artifacts = _validate_certification_inputs(seed)
+    if not run.replace("-", "").isalnum() or min(shard_size, target_episodes, max_attempts, min_ticks) <= 0:
+        raise ValueError("use an alphanumeric run name and positive episode bounds")
+    if min_ticks > max_ticks or max_ticks > 1000:
+        raise ValueError("episode tick bounds must be ordered and bounded")
+    cost = {"hours": 0., "container_seconds": 0., "cpu_hours_measured": 0., "stopped_for_budget": False}
+    ordinary = _execute_phase(run, seed, False, target_episodes, max_attempts, shard_size, min_ticks, max_ticks,
+                              drop_every, budget_container_hours, cost)
+    boundary = _execute_phase(run, seed, True, boundary_target_episodes, boundary_max_attempts, shard_size,
+                              min_ticks, max_ticks, drop_every, budget_container_hours, cost)
+    result = {
+        "protocol": PROTOCOL, "run": run, "seed": seed, "pack": (PACK / "PUBLISHED_FROM").read_text().strip(),
+        "model_sha256": {str(held): item["hashes"] for held, item in artifacts.items()},
+        "configuration": {
+            "controller": "brain.control.vpp_controller.VPPController",
+            "receiver": "MuJoCoURDriver servoJ target feedback with repeated-target drops",
+            "cpu_per_container": CPU_PER_CONTAINER, "max_containers": CONTAINER_LIMIT,
+            "episode_ticks": [min_ticks, max_ticks], "drop_every_control_attempts": drop_every,
+            "disturbance_torque": "round4 catalogue payload gravity envelope",
+            "cpu_affinity": "none; Modal cpu=2 quota shared by control, physics and refresh worker",
+            "payload_grasp": "exact synthetic rigid catalogue transform; uncertain grasp is not certified",
+        },
+        "cost": cost, "ordinary": ordinary, "boundary": boundary,
+    }
+    Path(output).write_text(json.dumps(result, indent=2) + "\n")
+    print(output)
+
+
+@app.local_entrypoint()
+@track_b_job
+def fill_unladen(run: str, output: str, seed: int = 917341, target_episodes: int = 3000,
+                 open_episodes: int = 0, half_episodes: int = 0, closed_episodes: int = 0,
+                 start_index: int = 118, shard_size: int = 128, max_new_attempts: int = 1024,
+                 min_ticks: int = 240, max_ticks: int = 600, drop_every: int = 43,
+                 budget_container_hours: float = 1.0, count_completed_only: bool = False):
+    """Add independent ordinary unladen shards after an attempt-capped certification run."""
+    _validate_certification_inputs(seed)
+    current = {"open": open_episodes, "half": half_episodes, "closed": closed_episodes}
+    if set(current) != set(POPULATIONS) or min(current.values()) < 0 or start_index < 0:
+        raise ValueError("current episode counts must cover the ordinary aperture populations")
+    cost = {"hours": 0., "container_seconds": 0., "cpu_hours_measured": 0., "stopped_for_budget": False,
+            "function_cpu_seconds": 0., "boot_allowance_cpu_seconds": 0.}
+    admitted = Counter()
+    attempts = Counter()
+    next_index = {pop: start_index for pop in POPULATIONS}
+    summaries = []
+    while True:
+        work = []
+        for pop in POPULATIONS:
+            if current[pop] + admitted[pop] >= target_episodes or attempts[pop] >= max_new_attempts:
+                continue
+            count = min(shard_size, max_new_attempts - attempts[pop])
+            index = next_index[pop]
+            work.append((run, pop, index, count, seed + list(POPULATIONS).index(pop), False, False,
+                         min_ticks, max_ticks, drop_every))
+            next_index[pop] += 1
+            attempts[pop] += count
+        if not work:
+            break
+        worst_hours = len(work) * 300 * CPU_PER_CONTAINER / 3600
+        if cost["hours"] + worst_hours > budget_container_hours:
+            cost["stopped_for_budget"] = True
+            break
+        for summary in episode_shard.starmap(work, order_outputs=False):
+            summaries.append(summary)
+            completed = summary["terminations"].get("completed", 0) if count_completed_only else summary["episodes"]
+            admitted[summary["population"].split("/", 1)[1]] += completed
+            boot_allowance_seconds = 15.0
+            cost["hours"] += (summary["container_seconds"] + boot_allowance_seconds) * summary["cpu_per_container"] / 3600
+            cost["container_seconds"] += summary["container_seconds"]
+            cost["function_cpu_seconds"] += summary["container_seconds"] * summary["cpu_per_container"]
+            cost["boot_allowance_cpu_seconds"] += boot_allowance_seconds * summary["cpu_per_container"]
+            cost["cpu_hours_measured"] = cost["hours"]
+            print(f"{summary['population']}: +{admitted[summary['population'].split('/', 1)[1]]} fill episodes, "
+                  f"{cost['hours']:.3f} cpu-hours", flush=True)
+
+    result = {"protocol": PROTOCOL, "run": run, "purpose": "ordinary unladen attempt-cap fill",
+              "seed": seed, "target_episodes": target_episodes, "start_index": start_index,
+              "prior_episodes": current, "new_episodes": dict(admitted), "new_attempts": dict(attempts),
+              "count_completed_only": count_completed_only,
+              "next_index": next_index, "cost": cost, "summaries": summaries}
+    Path(output).write_text(json.dumps(result, indent=2) + "\n")
+    print(output)
 
 
 @app.local_entrypoint()
@@ -324,84 +798,14 @@ def calibrate(run: str, output: str, held_part: bool = False, shards: int = 12):
         counts[population] += count
         calibration_seeds.add(item["seed"])
     if held_part:
-        # A role without an observed contact uses the pooled contact cut.
-        # The frozen holdout still measures that role individually.
         pooled_contact_cut = contact_role.max()
         if not np.isfinite(pooled_contact_cut):
             raise ValueError("held calibration requires at least one contact")
         role = np.where(np.isfinite(contact_role), contact_role, pooled_contact_cut)
-    hashes = _weight_hashes()
-    Path(output).write_text(json.dumps({"cuts": {"role": role.tolist(), "sca": sca}, "pack": pack,
-                                       "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part,
-                                       "calibration_seeds": sorted(calibration_seeds)}, indent=2))
-
-
-def _weight_hashes():
     hashes = {}
     for kind in ("env", "sca"):
         with Path(os.environ[f"TRACK_B_{kind.upper()}_MODEL"]).open("rb") as weight:
             hashes[kind] = file_digest(weight, "sha256").hexdigest()
-    return hashes
-
-
-def _upper(misses, n, alpha=.05):
-    """Upper confidence bound for independent episodes with possibly unequal risks."""
-    from scipy.optimize import brentq
-    from scipy.special import rel_entr
-
-    if n == 0:
-        return None
-    if misses == n:
-        return 1.
-    if misses == 0:
-        return float(-np.expm1(np.log(alpha) / n))
-    rate = misses / n
-    return float(brentq(lambda p: rel_entr(rate, p) + rel_entr(1 - rate, 1 - p) + np.log(alpha) / n, rate, 1.))
-
-
-@app.local_entrypoint()
-@track_b_job
-def run(calibration: str, output: str, seed: int, held_part: bool = False, attempts: int = 3000,
-        shard_size: int = 64, boundary: bool = False):
-    calibration = json.loads(Path(calibration).read_text())
-    if calibration["model_sha256"] != _weight_hashes() or calibration["held_part"] != held_part:
-        raise ValueError("closed-loop run requires the frozen calibrated weights")
-    if calibration["pack"] != (PACK / "PUBLISHED_FROM").read_text().strip():
-        raise ValueError("closed-loop run requires the calibrated cell revision")
-    forbidden = set(calibration["calibration_seeds"])
-    for kind in ("ENV", "SCA"):
-        weight = torch.load(os.environ[f"TRACK_B_{kind}_MODEL"], weights_only=True, map_location="cpu")
-        forbidden.update(weight["fit_seeds"])
-    visit_seeds = {seed + i for i in range(len(POPULATIONS))}
-    if visit_seeds & forbidden:
-        raise ValueError("closed-loop run reuses calibration or training seeds")
-    if not 0 < attempts <= 30_000 or not 0 < shard_size <= attempts:
-        raise ValueError("set a bounded development sample size")
-    stats = {pop: dict(counts=Counter(), roles=Counter(), band=Counter(), admission=Counter(), catalogue=Counter(),
-                       flange_peak_mps=0.) for pop in POPULATIONS}
-    work = [(pop, index, min(shard_size, attempts - offset), seed, calibration["cuts"], held_part, boundary)
-            for index, offset in enumerate(range(0, attempts, shard_size)) for pop in POPULATIONS]
-    for done, (pop, shard) in enumerate(episode_shard.starmap(work, order_outputs=False), 1):
-        table = stats[pop]
-        for key in ("roles", "band", "admission", "catalogue"):
-            table[key].update(shard.pop(key))
-        table["flange_peak_mps"] = max(table["flange_peak_mps"], shard.pop("flange_peak_mps"))
-        table["counts"].update(shard)
-        if done % CONTAINER_LIMIT == 0:
-            print(f"{done}/{len(work)} episode shards", flush=True)
-    simultaneous = []
-    for table in stats.values():
-        n = table["counts"]["visits"]
-        table["upper_95"] = {role: _upper(misses, n) for role, misses in table["roles"].items()}
-        table["upper_95"].update({key: _upper(table["counts"][key], n)
-                                  for key in ("environment", "sca", "any_contact")})
-        table["band_upper_95"] = {key: _upper(table["band"][f"{key}_contacts"], table["band"][key])
-                                  for key in ("env", "sca", "joint_band")}
-        # The maximum of the pointwise upper bounds covers the largest true
-        # population risk at 95%. Within each population every role collision
-        # is a subset of the observed union event.
-        simultaneous.append(table["upper_95"]["any_contact"])
-    Path(output).write_text(json.dumps({"seed": seed, "held_part": held_part, "boundary": boundary, "populations": stats,
-                                       "pack": calibration["pack"], "model_sha256": calibration["model_sha256"],
-                                       "common_simultaneous_upper_95": max(simultaneous)
-                                       if None not in simultaneous else None}, indent=2))
+    Path(output).write_text(json.dumps({"cuts": {"role": role.tolist(), "sca": sca}, "pack": pack,
+                                       "model_sha256": hashes, "calibration": dict(counts), "held_part": held_part,
+                                       "calibration_seeds": sorted(calibration_seeds)}, indent=2))
