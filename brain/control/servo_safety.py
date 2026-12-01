@@ -130,7 +130,10 @@ class ServoSceneBound:
         if aperture is None:
             aperture = getattr(scene, "gripper_aperture_m", None)
         if aperture is None or not self.aperture[0] <= np.float32(aperture) <= self.aperture[1]:
-            raise SceneSupportError("measured aperture outside the frozen model support")
+            raise SceneSupportError(
+                "measured aperture outside the frozen model support: "
+                f"value={aperture} interval=({self.aperture[0]}, {self.aperture[1]})"
+            )
         objects = tuple(obj for obj in scene.objects if (not held or obj.id != held[1].object_id)
                         and getattr(obj, "existence_probability", 1.) != 0)
         if tuple(obj.id for obj in objects) != self.names[1:]:
@@ -207,7 +210,16 @@ class ServoSafety:
         low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
         encoded = features.astype(np.float32)
         if np.any(encoded < low) or np.any(encoded > high):
-            raise SceneSupportError("scene features outside the frozen training support")
+            below = low - encoded
+            above = encoded - high
+            violation = np.maximum(below, above)
+            type_index, feature = np.unravel_index(np.argmax(violation), violation.shape)
+            raise SceneSupportError(
+                "scene features outside the frozen training support: "
+                f"type={type_index} feature={feature} excess={violation[type_index, feature]:.6g} "
+                f"value={encoded[type_index, feature]:.6g} interval=({low[type_index, feature]:.6g},"
+                f"{high[type_index, feature]:.6g})"
+            )
         links = np.tile(np.eye(groups), (len(names), 1))
         kinds_one_hot = np.repeat(np.eye(kinds)[types], groups, axis=0)
         env_features = np.column_stack((links, kinds_one_hot, np.repeat(features, groups, axis=0)))

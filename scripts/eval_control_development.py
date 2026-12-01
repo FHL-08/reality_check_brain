@@ -202,16 +202,9 @@ class ProductionVisits:
 
     @staticmethod
     def _draw_grasp(rng, transform):
-        """Draw one noisy grasp estimate and its posterior covariance."""
-        translation_sigma = rng.uniform(0.002, 0.006, 3)
-        rotation_sigma = np.deg2rad(rng.uniform(1.0, 3.0, 3))
-        covariance = np.diag(np.r_[translation_sigma, rotation_sigma] ** 2)
-        error = np.eye(4)
-        error[:3, 3] = rng.normal(0, translation_sigma)
-        from scipy.spatial.transform import Rotation
+        from eval_control_env_labels import draw_grasp_posterior
 
-        error[:3, :3] = Rotation.from_rotvec(rng.normal(0, rotation_sigma)).as_matrix()
-        return error @ np.asarray(transform), covariance
+        return draw_grasp_posterior(rng, transform)
 
     def _append_margin(self, record, q):
         # These are the production chart's certified margins: SCA, environment,

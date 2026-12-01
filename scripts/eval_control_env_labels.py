@@ -60,6 +60,40 @@ def catalogue_geometry(rank, copies):
     return np.pad(geometry / _catalogue_scale(), ((2, 0), (0, 0)))
 
 
+def draw_grasp_posterior(rng, transform):
+    """Draw one noisy rigid-grasp estimate and its posterior covariance."""
+    translation_sigma = rng.uniform(0.002, 0.006, 3)
+    rotation_sigma = np.deg2rad(rng.uniform(1.0, 3.0, 3))
+    covariance = np.diag(np.r_[translation_sigma, rotation_sigma] ** 2)
+    error = np.eye(4)
+    error[:3, 3] = rng.normal(0, translation_sigma)
+    error[:3, :3] = Rotation.from_rotvec(rng.normal(0, rotation_sigma)).as_matrix()
+    return error @ np.asarray(transform), covariance
+
+
+def draw_grasp_training_posterior(rng, transform):
+    """Draw posterior samples, stratified to the certified ellipsoid boundary.
+
+    Most draws use the perception posterior directly. A deterministic minority
+    visits axis-aligned points of the posterior ellipsoid whose complement has
+    POSTERIOR_TRANSITION_TAIL mass. Those boundary labels keep the frozen box
+    support from being only a finite-sample central quantile.
+    """
+    estimate, covariance = draw_grasp_posterior(rng, transform)
+    if rng.uniform() >= 0.3:
+        return estimate, covariance
+    from brain.control.env_viability import posterior_radius
+
+    sigma = np.sqrt(np.diag(covariance))
+    direction = np.zeros(6)
+    direction[rng.integers(6)] = rng.choice([-1.0, 1.0])
+    noise = direction * sigma * posterior_radius(6)
+    error = np.eye(4)
+    error[:3, 3] = noise[:3]
+    error[:3, :3] = Rotation.from_rotvec(noise[3:]).as_matrix()
+    return error @ np.asarray(transform), covariance
+
+
 def payload_features(transform, dimensions, *, normalized):
     pose = np.column_stack(
         (transform[:, :3, 3], transform[:, :3, :2].transpose(0, 2, 1).reshape(len(transform), 6))
@@ -559,7 +593,8 @@ def label_scene_block(
             aperture_m=aperture_m,
             payload_collision=payload_contact,
             payload_depth_m=payload_depth,
-            payload_pose=np.repeat(transform[None], count, axis=0),
+            payload_pose=(np.stack([draw_grasp_training_posterior(rng, transform)[0] for _ in range(count)])
+                          if posterior_orientations else np.repeat(transform[None], count, axis=0)),
             payload_geometry=np.tile(_geometry(carried, PART_DENSITY), (count, 1)),
             payload_type=np.repeat(carried.part_id, count),
         )
