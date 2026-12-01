@@ -63,10 +63,10 @@ class ClosedLoopVisits:
 
         from brain.control.mujoco_driver import MujocoURDriver
         from brain.control.payload_bounds import rigid_payload_bounds
+        from brain.control.rigid_dynamics import RigidToolInertia
         from rc_engine.tasks.tabletop import PART_DENSITY
 
         self.driver = MujocoURDriver(model, data, part_bodies, self.servo, kinematics=self.control.kin)
-        self.payload = None
         self.carried_features = np.empty(0)
         if carried is not None:
             part, pose = carried
@@ -75,8 +75,14 @@ class ClosedLoopVisits:
             )[0]
             obj = SimpleNamespace(id="payload", type_id=part.part_id)
             item = SimpleNamespace(object_id=obj.id, T_hand_object=pose, pose_covariance=np.zeros((6, 6)), probability=1.)
-            self.payload = rigid_payload_bounds(SimpleNamespace(objects=[obj], held_parts=[item]), self.control.kin.tcp_offset,
-                                                np.linalg.norm(model.opt.gravity))
+            # The synthetic payload has an exact catalogue ID and rigid hand
+            # pose. Use its nominal mass in A and bound its gravity as torque.
+            # This model is compiled from the scene input, not from plant state.
+            self.control.predictor.tool = RigidToolInertia(rigid_payload=(obj.type_id, pose))
+            self.control.test_torque += rigid_payload_bounds(
+                SimpleNamespace(objects=[obj], held_parts=[item]), self.control.kin.tcp_offset,
+                np.linalg.norm(model.opt.gravity),
+            ).gravity
             self.pads = tuple(model.geom(f"gripper/{side}_pad1").id for side in ("left", "right"))
             self.pad_thickness = model.geom_size[list(self.pads), 2].sum()
 
@@ -152,7 +158,7 @@ class ClosedLoopVisits:
         ctl.reset(reference)
         proposed, _ = prepare_servoj_chart(
             ctl, encoder.q, encoder.q_dot, reference, ctl.reference_width, None, self.refresh_ticks,
-            ctl._scale, ctl._ridge, learned, self.payload,
+            ctl._scale, ctl._ridge, learned,
         )
         if isinstance(proposed, CommandKernelError):
             self.admission["inertia_chart"] += 1

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from brain.control.engine_limits import engine_limits
 from brain.control.payload_bounds import PayloadBounds
@@ -248,11 +249,28 @@ class LocalInertia:
 class RigidToolInertia:
     """Mass matrix for the official links at one fixed gripper configuration."""
 
-    def __init__(self, gripper_q: np.ndarray | None = None) -> None:
+    def __init__(
+        self, gripper_q: np.ndarray | None = None, *, rigid_payload: tuple[str, np.ndarray] | None = None,
+    ) -> None:
         engine_limits()
         from rc_engine.embodiment import robot_spec
 
-        self.model = robot_spec().compile()
+        spec = robot_spec()
+        if rigid_payload is not None:
+            from rc_engine.embodiment import GRIPPERFRAME_POS, GRIPPERFRAME_QUAT
+            from rc_engine.tasks.tabletop import KIT, PART_DENSITY
+
+            part_id, hand_object = rigid_payload
+            mount_hand = Rotation.from_quat(np.roll(GRIPPERFRAME_QUAT, -1))
+            mount_object = mount_hand * Rotation.from_matrix(hand_object[:3, :3])
+            part = spec.body("gripper/base_mount").add_body(
+                name="inertial_payload",
+                pos=GRIPPERFRAME_POS + mount_hand.apply(hand_object[:3, 3]),
+                quat=np.roll(mount_object.as_quat(), 1),
+            )
+            part.explicitinertial = 1
+            part.mass, part.ipos, part.fullinertia = KIT[part_id].mass_properties(PART_DENSITY)
+        self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
         self.matrix = np.empty((self.model.nv, self.model.nv))
         if gripper_q is not None:

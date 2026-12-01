@@ -212,6 +212,30 @@ def test_held_pose_hypothesis_changes_gravity_and_inertial_bounds():
     assert np.all(identified.connection < one.connection)
 
 
+def test_identified_payload_inertia_matches_the_hand_frame_jacobian(rigid_tool):
+    from scipy.spatial.transform import Rotation
+
+    from rc_engine.tasks.tabletop import KIT, PART_DENSITY
+
+    part_id = "bolt_m16x50"
+    transform = np.eye(4)
+    transform[:3, :3] = Rotation.from_rotvec([0.4, -0.2, 0.7]).as_matrix()
+    transform[:3, 3] = [0.003, -0.006, 0.04]
+    loaded = RigidToolInertia(rigid_payload=(part_id, transform))
+    kin = UR12eDQKinematics.official_cell()
+    q = CELL_HOME_Q.copy()
+    hand_rotation = kin.fk_ee(q).rot_matrix()
+    part_rotation = hand_rotation @ transform[:3, :3]
+    mass, com, inertia = KIT[part_id].mass_properties(PART_DENSITY)
+    xx, yy, zz, xy, xz, yz = inertia
+    tensor = np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]])
+    offset = hand_rotation @ transform[:3, 3] + part_rotation @ com
+    linear, angular = np.split(kin.jacobian(q), 2)
+    jacobian_com = linear + np.cross(angular.T, offset).T
+    expected = mass * jacobian_com.T @ jacobian_com + angular.T @ part_rotation @ tensor @ part_rotation.T @ angular
+    np.testing.assert_allclose(loaded.mass_at(q) - rigid_tool.mass_at(q), expected, atol=1e-9)
+
+
 def test_training_support_margin_includes_closed_faces_and_rejects_outliers():
     lower = torch.tensor([0.0, 0.0, -2.0])
     upper = torch.tensor([1.0, 0.0, 2.0])
