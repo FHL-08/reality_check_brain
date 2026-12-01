@@ -1343,6 +1343,67 @@ episodes.
 [Held fit](https://modal.com/apps/fhl-08/main/ap-zx7pORQHoaDZXJM6Lrthyx)
 [Held pilot](https://modal.com/apps/fhl-08/main/ap-l0ZHdWOT0Q6NXQm9v76fKN)
 
+### Held-part development result
+
+The independent audit used base seed 404713 and 11,520 starts per
+aperture. It counted one powered hold per admitted episode. Each
+aperture included every held catalogue identity, all six loose size
+ranks, and two loose instances of each part type.
+
+| Aperture | Eligible visits | Environment / SCA false viable | Common role and SCA upper, 95% | Peak flange, m/s |
+|---|---:|---:|---:|---:|
+| Open | 3,442 | 0 / 0 | 8.70e-4 | 0.01009 |
+| Half | 3,311 | 0 / 0 | 9.04e-4 | 0.00955 |
+| Closed | 3,351 | 0 / 0 | 8.94e-4 | 0.01008 |
+
+All 30 contact roles recorded zero false-viable holds in each
+aperture. There were zero live contacts, protective stops and live
+tube violations. The common one-sided 95% bound across both load
+configurations, their roles and SCA is 9.04e-4. The reported
+populations use fixed permissions with all pairs guarded. The held
+holdout checks the force, momentum and power limits throughout the
+braking prefix, alongside SafetyBox and encoder speed.
+
+The ordinary held audit's environment band had 47, 41 and 38
+visits. The SCA band had 14, 19 and 20. Their union had 61, 60 and
+58 visits with zero contacts. The independent boundary run used
+1,152 starts per aperture with base seed 404813 and targeted
+payload contact surfaces.
+
+| Aperture | Eligible targeted visits | Environment band | SCA band | Union band | 95% upper in union band |
+|---|---:|---:|---:|---:|---:|
+| Open | 606 | 15 | 5 | 20 | 0.139 |
+| Half | 657 | 19 | 1 | 20 | 0.139 |
+| Closed | 610 | 16 | 3 | 19 | 0.146 |
+
+Every band and every complete targeted episode recorded zero
+guarded contacts. The band upper bounds reflect their smaller
+sample sizes. The control suite passed 43 tests and caught all
+13 injected faults.
+[Held development audit](https://modal.com/apps/fhl-08/main/ap-5kbbfymMOkcrYrVe0CDS88)
+[Held boundary check](https://modal.com/apps/fhl-08/main/ap-53a8MmgcEtCxeCoVxPLUm8)
+
+The final Modal billing snapshot at 14:02 UTC on 2026-12-01
+accounts for 954.81 Track B container-hours since November 29,
+including 9.58 hours since the 10:00 report. CPU charges use the
+CPU allocation per worker. Fit time uses billed L4 and T4 hours,
+where the CPU is in the same container. The peak during the
+development work was 24 containers. All Track B jobs had stopped
+when the report was taken.
+
+```sh
+export TRACK_B_ENV_MODEL=/tmp/servoj-r3-held/env.pt
+export TRACK_B_SCA_MODEL=/tmp/servoj-r3-held/sca.pt
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::calibrate \
+  --held-part --run servoj-2ms-v3-held-cal --output /tmp/servoj-r3-held/cuts.json
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::run \
+  --held-part --calibration /tmp/servoj-r3-held/cuts.json --attempts 11520 --shard-size 128 --seed 404713 \
+  --output /tmp/servoj-r3-held/holdout.json
+uv run --locked --extra modal --extra policy modal run -m scripts.eval_control_development::run \
+  --held-part --calibration /tmp/servoj-r3-held/cuts.json --boundary --attempts 1152 --shard-size 32 --seed 404813 \
+  --output /tmp/servoj-r3-held/near-threshold.json
+```
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
