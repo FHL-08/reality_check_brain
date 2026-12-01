@@ -891,3 +891,129 @@ new protocol. A separate pilot uses 12,000 boundary-focused training
 trials and 1,536 trials in each calibration and validation split per
 aperture, with base seeds 736019, 736109 and 736211 respectively.
 [Orientation pilot training labels](https://modal.com/apps/fhl-08/main/ap-IQMTYLtJcFrq8Dm4zhg33w)
+
+### Full 500 Hz holdout
+
+The yaw-only candidate was frozen before score calibration. Both data
+splits completed 300,000 powered-hold trials at each aperture on the
+a4979fc pack and MuJoCo 4.0.1. The independent base seeds were 948311
+for calibration and 925177 for holdout. Rates are per trial unless a
+denominator is explicitly identified as accepted trials. The score band
+includes accepted margins up to 0.20067 logit above the threshold.
+
+| Aperture | Γ_env false viable / accepted | Γ_env upper 95% | SCA false viable / accepted | SCA upper 95% | Γ_env band misses / accepted | SCA band misses / accepted |
+|---|---:|---:|---:|---:|---:|---:|
+| Open | 1 / 171,064 | 1.915e-5 | 0 / 178,638 | 9.986e-6 | 0 / 5,125 | 0 / 3,343 |
+| Half | 1 / 177,062 | 1.915e-5 | 0 / 181,491 | 9.986e-6 | 0 / 4,973 | 0 / 3,276 |
+| Closed | 0 / 180,738 | 9.986e-6 | 0 / 184,402 | 9.986e-6 | 0 / 4,447 | 0 / 3,233 |
+
+The observed global Γ_env miss rates were 3.333e-6, 3.333e-6 and 0.
+The open and half Γ_env bounds exceed 1e-5. SCA meets the pointwise
+per-trial target in all three apertures. Its bounds given acceptance
+were 1.677e-5, 1.651e-5 and 1.625e-5. In the near-threshold band, the
+95% bounds for Γ_env were 5.844e-4, 6.022e-4 and 6.734e-4. The SCA
+band bounds were 8.957e-4, 9.140e-4 and 9.262e-4.
+[Full scoring run](https://modal.com/apps/fhl-08/main/ap-cSpW78JY0Q04RD2dSbIw6K)
+
+Each contact role entry counts false-viable trials out of 300,000.
+The role check applies its own score and threshold, so it measures
+that role's error even if another role rejects the same trial. This
+matters when the planner exempts other pairs.
+
+| Contact role | Open | Half | Closed |
+|---|---:|---:|---:|
+| Table/shoulder | 0 | 0 | 0 |
+| Table/upper arm | 0 | 0 | 0 |
+| Table/forearm | 0 | 0 | 0 |
+| Table/wrist | 0 | 0 | 0 |
+| Table/gripper | 0 | 0 | 0 |
+| Fixture/shoulder | 0 | 0 | 0 |
+| Fixture/upper arm | 0 | 0 | 0 |
+| Fixture/forearm | 0 | 0 | 0 |
+| Fixture/wrist | 0 | 0 | 0 |
+| Fixture/gripper | 0 | 1 | 0 |
+| Bolt/shoulder | 1 | 0 | 0 |
+| Bolt/upper arm | 0 | 1 | 0 |
+| Bolt/forearm | 0 | 0 | 0 |
+| Bolt/wrist | 0 | 0 | 0 |
+| Bolt/gripper | 1 | 0 | 1 |
+| Nut/shoulder | 1 | 0 | 1 |
+| Nut/upper arm | 0 | 1 | 0 |
+| Nut/forearm | 0 | 3 | 0 |
+| Nut/wrist | 0 | 0 | 1 |
+| Nut/gripper | 0 | 0 | 0 |
+| Washer/shoulder | 1 | 0 | 0 |
+| Washer/upper arm | 0 | 1 | 0 |
+| Washer/forearm | 0 | 2 | 1 |
+| Washer/wrist | 1 | 0 | 0 |
+| Washer/gripper | 0 | 1 | 0 |
+
+| False viable | Observed rate | Pointwise 95% upper | Simultaneous 95% upper across 75 cells |
+|---|---:|---:|---:|
+| 0 | 0 | 9.986e-6 | 2.438e-5 |
+| 1 | 3.333e-6 | 1.915e-5 | 3.561e-5 |
+| 2 | 6.667e-6 | 2.563e-5 | 4.356e-5 |
+| 3 | 1.000e-5 | 3.144e-5 | 5.059e-5 |
+
+The half-closure table/gripper threshold increased from 3.102 to
+5.027 logits and now admits 197,079 trials with zero observed misses.
+Its per-trial pointwise bound meets 1e-5. Its pointwise bound given
+acceptance is 1.520e-5. The worst remaining role is nut/forearm at
+half closure, with three misses. The pointwise criterion is met in
+59 of 75 role and aperture combinations. The Bonferroni bound for
+a simultaneous claim at 1e-5 requires at least 731,319 holdout
+samples per aperture even at zero events in each role.
+
+Targeted replay reproduced the contact labels in all 18 flagged
+shards. The two global misses reached 3.85 mm penetration for an
+open washer/shoulder contact and 8.21 mm for a half-closed
+bolt/upper-arm contact. The deepest isolated miss was 12.28 mm.
+Those depths and the positive margins support treating these as
+model errors.
+
+The diagnostic also applied the existing posterior bound to each
+nominally false-viable score. This bound lowers every score, so a
+new miss cannot appear outside the original miss set. It excluded
+both global misses and 18 of 19 isolated role misses. The sole
+remaining isolated miss was a half-closed nut/forearm contact at
+1.05 mm penetration and +0.789 logit after the correction. This
+gives a 9.986e-6 pointwise global upper bound per aperture for the
+posterior-lowered score, and 1.915e-5 pointwise for the remaining
+role. The acceptance counts in the table apply to the nominal scores.
+[Miss replay](https://modal.com/apps/fhl-08/main/ap-idHHM8LuJsEiiFFdSemsRs)
+
+### Revised orientation pilot
+
+The posterior-orientation candidate admitted all 216 closed-loop
+snapshots for both models. All had margins above the near-threshold
+band and there were zero false-viable labels. The closed-loop
+near-threshold rate still has no observations. This check uses
+serially correlated snapshots from 18 episodes.
+
+| Aperture | Γ_env false viable / accepted | SCA false viable / accepted | Γ_env band misses / accepted | SCA band misses / accepted | Isolated role misses |
+|---|---:|---:|---:|---:|---:|
+| Open | 0 / 1,129 | 0 / 1,172 | 0 / 16 | 0 / 7 | 0 |
+| Half | 0 / 1,134 | 0 / 1,201 | 0 / 14 | 0 / 18 | 0 |
+| Closed | 0 / 1,128 | 0 / 1,222 | 0 / 13 | 0 / 10 | 0 |
+
+The pointwise 95% per-trial upper bound is 1.948e-3 from 1,536
+independent trials per aperture. The revised candidate still needs
+full-scale validation. The two candidates use the unladen arm
+schema. A fitted held-part envelope, its own calibration and
+physical UR tracking and timing evidence remain open.
+[Revised fit](https://modal.com/apps/fhl-08/main/ap-C2W6Es1Lo28BnbYNUgIKMO)
+[Revised pilot score](https://modal.com/apps/fhl-08/main/ap-w8UZhr6SU8nBK6dYo0fSo8)
+
+```sh
+export TRACK_B_ENV_MODEL=/path/to/frozen/env.pt TRACK_B_SCA_MODEL=/path/to/frozen/sca.pt
+uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::score \
+  --servoj --calibration-run servoj-2ms-calibration-v1 --calibration-per-population 300000 \
+  --holdout-run servoj-2ms-holdout-v1 --holdout-per-population 300000 --output /tmp/servoj-score.json
+uv run --locked --extra modal --extra policy modal run --detach scripts/eval_control_modal.py::diagnose \
+  --run servoj-2ms-holdout-v1 --score-report /tmp/servoj-score.json --output /tmp/servoj-misses.json
+uv run --locked --extra modal modal volume get track-b-dynamic-labels \
+  /cell-traces/servoj-2ms-closed-loop-width-2-v1 /tmp/servoj-traces
+uv run --locked --extra policy python scripts/eval_control_closed_loop.py \
+  --calibration /tmp/servoj-score.json --env "$TRACK_B_ENV_MODEL" --sca "$TRACK_B_SCA_MODEL" \
+  /tmp/servoj-traces/servoj-2ms-closed-loop-width-2-v1/*.npz
+```

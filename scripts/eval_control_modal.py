@@ -313,9 +313,57 @@ def score_shard(
     return population, n, {**measured, "seed": seed, "copies": copies, "shard": index}
 
 
+def _posterior_trial_margins(path, opening, scene_features, state, cuts):
+    """Apply the runtime hidden-layer pose-support bound to a saved trajectory."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from scipy.spatial.transform import Rotation
+
+    from brain.control.env_viability import (
+        ARM_CONTACT_GROUPS, SCENE_TYPES, SceneObject, TablePlane, ViabilityScene, _pose_radius,
+    )
+    from brain.types import PoseSE3
+
+    def covariance(encoded, size):
+        row, col = np.triu_indices(size)
+        cov = np.zeros((size, size))
+        cov[row, col] = cov[col, row] = encoded * np.abs(encoded)
+        return cov
+
+    groups, kinds = len(ARM_CONTACT_GROUPS), len(SCENE_TYPES)
+    table, *objects = scene_features
+    # Undo the sign conversion from survey offset to signed plane height.
+    sign = np.array([1, 1, 1, -1])
+    plane = TablePlane(table[:3], -table[3], covariance(table[9:19], 4) * np.outer(sign, sign))
+    estimates = []
+    for kind, obj in zip(SCENE_TYPES[1:], objects, strict=True):
+        x, y = obj[3:9].reshape(2, 3)
+        rotation = Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y))))
+        estimates.append(SceneObject(kind, kind, PoseSE3(obj[:3], rotation.as_quat()), covariance(obj[9:], 6)))
+
+    w = state["first.weight"]
+    pose_start = 12 + groups + kinds
+    pose_weights = w[:, pose_start : pose_start + 9].numpy()
+    radii = _pose_radius(pose_weights, ViabilityScene(tuple(estimates), plane))
+    radius = torch.from_numpy(np.repeat(radii, groups, axis=0))
+    context = torch.from_numpy(np.column_stack((
+        np.tile(np.eye(groups), (kinds, 1)), np.repeat(np.eye(kinds), groups, axis=0),
+        np.repeat(scene_features, groups, axis=0),
+    )))
+    q, aperture = torch.tensor(path, dtype=w.dtype), torch.tensor(opening, dtype=w.dtype)
+    base = F.linear(torch.cat((q.sin(), q.cos()), dim=-1), w[:, :12], state["first.bias"])
+    base += aperture[:, None] * w[:, -1]
+    hidden = base[:, None] + F.linear(context, w[:, 12:-1])[None]
+    hidden -= state["last.weight"][0].sign() * radius
+    scores = F.linear(hidden.tanh(), state["last.weight"], state["last.bias"]).squeeze(-1).amin(dim=0)
+    return scores.numpy() - cuts
+
+
 @app.function(image=image, cpu=1, memory=2048, max_containers=48, timeout=900, volumes={str(DATA): volume})
 def diagnose_shard(run: str, population: str, index: int, thresholds: dict, protocol: str):
     import numpy as np
+    import torch
     from eval_control_env_labels import label_scene_block
 
     from brain.control.engine_limits import engine_limits
@@ -338,6 +386,21 @@ def diagnose_shard(run: str, population: str, index: int, thresholds: dict, prot
             source["self_collision"], records["self_collision"]
         ):
             raise ValueError(f"diagnostic replay differs from labelled shard {population}/{index}")
+        trials = {case[0] for case in details["roles"] + details["global_environment"]}
+        if trials:
+            weights = torch.load("/opt/track-b/env.pt", map_location="cpu", weights_only=True)
+            state = {key: value.double() for key, value in weights["state"].items()}
+            path, opening, scene = (source[key] for key in ("path", "opening", "scene"))
+            margins = {
+                i: _posterior_trial_margins(path[i], opening[i], scene[i], state, np.asarray(thresholds["role"]))
+                for i in trials
+            }
+            details["posterior_role_margins"] = [
+                [i, j, float(margins[i][j])] for i, j, _ in details["roles"]
+            ]
+            details["posterior_global_margins"] = [
+                [i, float(margins[i].min())] for i, _ in details["global_environment"]
+            ]
     for item in details["roles"]:
         trial, role, _ = item
         item.append(float(records["contact_depth_m"][trial].ravel()[role]))
