@@ -34,7 +34,7 @@ if modal.is_local():
     for name in ("scripts/eval_control_modal.py", "scripts/eval_control_development.py"):
         image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
 
-PROTOCOL = "production-vpp-live-v3"
+PROTOCOL = "production-vpp-live-v4"
 CPU_PER_CONTAINER = 2
 TIMING_BINS = 1001  # 0.1 ms bins, with the last bin collecting >=100 ms.
 NEAR_THRESHOLD_LOGIT = 0.20067
@@ -115,9 +115,10 @@ def _audit_scene(scene_features, rank, copies, drift, carried):
             catalogue_id=part.part_id,
         )
         objects.append(payload)
+        grasp_pose, grasp_covariance = transform
         held_parts = (SimpleNamespace(
-            object_id="payload", T_hand_object=np.asarray(transform).copy(),
-            pose_covariance=np.zeros((6, 6)), probability=1.,
+            object_id="payload", T_hand_object=np.asarray(grasp_pose).copy(),
+            pose_covariance=np.asarray(grasp_covariance).copy(), probability=1.,
         ),)
     return ViabilityScene(tuple(objects), plane, held_parts=held_parts)
 
@@ -184,21 +185,37 @@ class ProductionVisits:
             rigid_payload_body=None if carried is None else carried[2],
         )
 
-    def _intent(self, q, rate, boundary_target, closure):
+    def _desired_rate(self, q, rate, boundary_target):
         from brain.control.dq_kinematics import UR12E_Q_DOT_MAX
-        from brain.types import TwistCommand
 
         if boundary_target is None:
-            desired = np.clip(rate, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
-        else:
-            desired = np.clip((boundary_target - q) / self.servo.lookahead_s, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
+            return np.clip(rate, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
+        return np.clip((boundary_target - q) / self.servo.lookahead_s, -UR12E_Q_DOT_MAX, UR12E_Q_DOT_MAX)
+
+    def _intent(self, q, rate, boundary_target, closure):
+        from brain.types import TwistCommand
+
+        desired = self._desired_rate(q, rate, boundary_target)
         twist = self.kin.jacobian(q) @ desired
         return TwistCommand(twist[:3], twist[3:], closure, "production certification episode")
 
-    def _append_margin(self, record):
+    @staticmethod
+    def _draw_grasp(rng, transform):
+        """Draw one noisy grasp estimate and its posterior covariance."""
+        translation_sigma = rng.uniform(0.002, 0.006, 3)
+        rotation_sigma = np.deg2rad(rng.uniform(1.0, 3.0, 3))
+        covariance = np.diag(np.r_[translation_sigma, rotation_sigma] ** 2)
+        error = np.eye(4)
+        error[:3, 3] = rng.normal(0, translation_sigma)
+        from scipy.spatial.transform import Rotation
+
+        error[:3, :3] = Rotation.from_rotvec(rng.normal(0, rotation_sigma)).as_matrix()
+        return error @ np.asarray(transform), covariance
+
+    def _append_margin(self, record, q):
         # These are the production chart's certified margins: SCA, environment,
         # then SafetyBox. They are not another model or a separate audit controller.
-        margins = np.asarray(self.control._margins, dtype=float)
+        margins = np.asarray(self.control.margins_at(q), dtype=float)
         record["min_margin"] = min(record["min_margin"], float(margins[:2].min(initial=np.inf)))
         positive = margins[:2] > 0
         if positive.all() and margins[:2].min() <= NEAR_THRESHOLD_LOGIT:
@@ -213,7 +230,7 @@ class ProductionVisits:
             record["torque_peak_ratio"], float(np.max(np.abs(state.tau) / self.driver.model.actuator_forcerange[:6, 1]))
         )
 
-    def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target, label_live):
+    def run(self, data, scene, ticks, closure, rank, copies, rate, boundary_target, label_live, lead_ticks, episode_seed):
         import mujoco
 
         from brain.control.env_viability import SceneSupportError
@@ -226,10 +243,16 @@ class ProductionVisits:
             "protective_stop": "", "termination": "completed", "positive_band": False,
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
+            "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed),
             "refresh_ms": [], "compute_ms": [], "qp_ms": [], "cycle_ms": [],
         }
         self.records.append(record)
-        audit_scene = _audit_scene(scene, rank, copies, self._drift(data), None if not self.held else self._carried)
+        episode_rng = np.random.default_rng(episode_seed)
+        carried = None
+        if self.held:
+            part, transform, body = self._carried
+            carried = part, self._draw_grasp(episode_rng, transform), body
+        audit_scene = _audit_scene(scene, rank, copies, self._drift(data), carried)
 
         encoder = self.driver.read()
         # Resetting MuJoCo does not model a receiver target by itself. The audited
@@ -237,8 +260,18 @@ class ProductionVisits:
         self.driver.reference = encoder.q.copy()
         data.ctrl[self.driver.actuators] = encoder.q
         state = self.driver.read()
+        dt = self.control.limits.dt
+        lead_reference = state.q.copy()
+        for _ in range(lead_ticks):
+            desired = self._desired_rate(state.q, rate, boundary_target)
+            lead_reference = lead_reference + dt * desired
+            state = self.driver.servoj(lead_reference, gripper_closure=closure)
+            if self.driver.stop:
+                break
         initial_q = state.q.copy()
         self.control.reset()
+        record["entry_speed_radps"] = float(np.max(np.abs(state.q_dot)))
+        record["entry_target_lag_rad"] = float(np.max(np.abs(state.servo_reference - state.q)))
         cmd = self._intent(state.q, rate, boundary_target, closure)
         mujoco.mj_kinematics(self.driver.model, data)
         mujoco.mj_comPos(self.driver.model, data)
@@ -252,9 +285,8 @@ class ProductionVisits:
             self.control.reset()
             return None
         record["admitted"] = True
-        self._append_margin(record)
+        self._append_margin(record, state.q)
 
-        dt = self.control.limits.dt
         release = time.perf_counter()
         sim_tick = 0
         next_control_tick = 0
@@ -320,13 +352,14 @@ class ProductionVisits:
                 record["ticks"] += 1
                 next_control_tick = finish_tick + 1
                 self._observe_tick(record, state, label_live)
-                self._append_margin(record)
+                self._append_margin(record, state.q)
                 if self.driver.stop:
                     record["protective_stop"] = self.driver.stop.limit
                     record["termination"] = "protective_stop"
                     break
         finally:
             record["travel_rad"] = float(np.max(np.abs(state.q - initial_q)))
+            record["final_speed_radps"] = float(np.max(np.abs(state.q_dot)))
             self.terminations[record["termination"]] += 1
             record["receiver_repeats"] = self.control.dropped_ticks
             record["refreshes"] = len(self.control.refresh_times)
@@ -714,7 +747,7 @@ def certify(run: str, output: str, seed: int = 917341, target_episodes: int = 30
             "episode_ticks": [min_ticks, max_ticks], "drop_every_control_attempts": drop_every,
             "disturbance_torque": "round4 catalogue payload gravity envelope",
             "cpu_affinity": "none; Modal cpu=2 quota shared by control, physics and refresh worker",
-            "payload_grasp": "exact synthetic rigid catalogue transform; uncertain grasp is not certified",
+            "payload_grasp": "noisy rigid grasp estimate with posterior covariance; true plant uses the synthetic transform",
         },
         "cost": cost, "ordinary": ordinary, "boundary": boundary,
     }

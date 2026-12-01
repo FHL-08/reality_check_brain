@@ -408,6 +408,15 @@ class VPPController:
         self.handoff_ms = (time.perf_counter() - start) * 1000
         return self._solve_chart(state, twist_cmd)
 
+
+    def margins_at(self, q):
+        """Evaluate the frozen scene margins at one measured encoder posture."""
+        if self._scene is None:
+            raise CommandKernelError("servoJ margins require an admitted scene")
+        law = self.laws[self._scene.held is not None]
+        jets = law.jets(self._scene.context, np.asarray(q)[None], np.zeros((1, 6)))
+        return np.array([jet.values.min(initial=np.inf) for jet in jets])
+
     def _solve_chart(self, state, twist_cmd):
         chart = self.chart
         dt, reference = self.limits.dt, self._reference
