@@ -238,15 +238,12 @@ class ServoJChart:
         self.tail_bounds = limit - np.abs(c) @ self.infinite_error
         self.tail_rows = np.linalg.norm(c @ self.metric_inverse, axis=1)
         self.epigraph_scale = max(1.0, float(self.tail_rows.max(initial=0)))
+        powers = matrix_powers(self.transition, self.horizon)
+        self._tail_gradients = self.epigraph_scale * np.einsum("ij,njk->nik", self.metric, powers)
         del self.powers
-        self._tail_elapsed = None
 
     def _tail_gradient(self) -> np.ndarray:
-        if self._tail_elapsed != self.elapsed:
-            self._tail_elapsed = self.elapsed
-            remaining = self.horizon - self.elapsed
-            self._gradient = self.epigraph_scale * self.metric @ np.linalg.matrix_power(self.transition, remaining)
-        return self._gradient
+        return self._tail_gradients[self.horizon - self.elapsed]
 
     def matrices(self, rate_cap: np.ndarray, boxes=(), *, rate_tolerance: float = 0.0, predecessor=None) -> tuple[np.ndarray, np.ndarray]:
         """Return the hard inequalities over [rate, tail norm epigraph].

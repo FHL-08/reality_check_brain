@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 from collections import Counter, deque
@@ -193,6 +194,11 @@ class VPPController:
     def __init__(self, kinematics=None, *, servoj=None, refresh_cpu=None,
                  disturbance_torque=None,
                  sca_model_path=DEFAULT_SCA_ENVELOPE_PATH, env_model_path=DEFAULT_ENV_ENVELOPE_PATH):
+        # The control process allocates no cyclic objects in its steady-state
+        # receipt/QP path. Freeze import-time objects and stop cyclic GC there;
+        # refresh compilation happens in the separate worker process.
+        gc.freeze()
+        gc.disable()
         self.kin = kinematics if kinematics is not None else UR12eDQKinematics.official_cell()
         self.servo = servoj or ServoJ.cell_model()
         self.limits = _limits(self.servo)

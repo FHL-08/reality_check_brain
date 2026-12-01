@@ -11,6 +11,7 @@ import torch
 import brain.control.vpp_controller as vpp
 from brain.control.dq_kinematics import CELL_HOME_Q
 from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet, joint_score_band
+from brain.control.plant_servo import matrix_powers
 from brain.control.servo_chart import ServoChartRows, ServoJChart
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import RobotState, TwistCommand
@@ -132,7 +133,7 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     chart.tail_bounds = np.full(2, -1e-9)
     chart.tail_rows = np.ones(2)
     chart.epigraph_scale = 1.
-    chart._tail_elapsed = None
+    chart._tail_gradients = chart.epigraph_scale * np.einsum("ij,njk->nik", chart.metric, matrix_powers(chart.transition, chart.horizon))
     offset = np.zeros(6)
     offset[0] = width[0] / 100
     chart.applied_reference = chart.reference + offset
