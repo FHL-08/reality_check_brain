@@ -45,6 +45,7 @@ def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ti
                 "entry_speed_radps", "travel_rad", "torque_peak_ratio", "receiver_repeats",
                 "catchup_repeats", "deadline_drops", "late_commands", "handoffs",
                 "rejected_refreshes", "late_refreshes", "servo_uncertainty", "rejection_probe",
+                "initial_q", "initial_reference", "lead_ticks", "identification_ticks", "lead_failure_tick",
             )
         })
     return {
