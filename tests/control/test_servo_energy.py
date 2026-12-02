@@ -72,3 +72,13 @@ def test_exact_energy_schur_factorization_for_dense_mass_matrix():
         assert np.linalg.eigvalsh(decrease)[0] > 0
         return
     raise AssertionError("random gain draw did not enter the certified positive cone")
+
+
+def test_delay_input_bound_scales_with_every_queued_tick():
+    certificate, _mass, servo = _certify()
+    rate = np.full(6, 0.01)
+    stiffness = servo.stiffness * ServoUncertaintySet.wide_assumption().stiffness_high
+    one_tick = float(np.sqrt((0.002 * rate) @ np.diag(stiffness) @ (0.002 * rate)))
+    assert certificate.delay_ticks == 2
+    assert certificate.delay_input_energy_bound == np.float64(3 * one_tick)
+    assert certificate.delay_input_energy_bound > 2 * one_tick

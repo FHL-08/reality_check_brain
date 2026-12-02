@@ -141,7 +141,10 @@ def _expminus_quadratic(theta: float) -> float:
     return float(np.expm1(theta) - theta - theta**2 / 2)
 
 
-def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0, posterior_dimension=6, lever_vector=None):
+def pose_feature_covariance(
+    weights, rotation, covariance, *, draw_scale=2.0, posterior_dimension=6,
+    lever_vector=None, symmetry_axis=None,
+):
     """Propagate the correlated SE(3) posterior into first-layer preactivations.
 
     The linearized rotation map preserves cross-hidden covariance. The
@@ -149,6 +152,21 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0, po
     interval radius because it is a deterministic nonlinear bound, not a
     Gaussian covariance term.
     """
+    covariance = np.asarray(covariance, dtype=float).copy()
+    rotation = np.asarray(rotation, dtype=float)
+    if symmetry_axis is not None:
+        # For a left-multiplied error exp([omega])R, the component of omega
+        # parallel to the world symmetry axis a=Rz is exactly a local axial
+        # spin: exp([theta a])R = R exp([theta z]). Axisymmetric collision
+        # geometry is invariant to that quotient direction.
+        axis = rotation @ np.asarray(symmetry_axis, dtype=float)
+        norm = np.linalg.norm(axis)
+        if norm <= 0:
+            raise ValueError("symmetry axis must be nonzero")
+        axis = axis / norm
+        projector = np.eye(3) - np.outer(axis, axis)
+        covariance[3:, :] = projector @ covariance[3:, :]
+        covariance[:, 3:] = covariance[:, 3:] @ projector
     rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
     vectors = rotation[:, :2].T
     vector_weights = rotation_weights.copy()
@@ -210,9 +228,13 @@ def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene, *, draw_scale=
         drift = getattr(obj, "translation_drift_m", 0.0)
         if not np.isfinite(drift) or drift < 0:
             raise ValueError("object translation drift must be finite and nonnegative")
+        from brain.perception.part_catalog import part_symmetry
+
+        symmetry = part_symmetry(getattr(obj, "catalogue_id", None) or obj.type_id)
         covariance, remainder = pose_feature_covariance(
             weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance),
             draw_scale=draw_scale, posterior_dimension=posterior_dimension,
+            symmetry_axis=symmetry.axis if symmetry.kind == "SO2" else None,
         )
         remainder = remainder + drift * np.linalg.norm(weights[:, :3], axis=1)
         radii.append(np.sqrt(np.maximum(0, np.diag(covariance))) + remainder)

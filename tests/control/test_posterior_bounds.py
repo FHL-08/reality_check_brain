@@ -274,3 +274,25 @@ def test_held_rotation_bound_degrades_monotonically_without_exception():
         widths.append(float(np.sqrt(max(0.0, hidden[0, 0])) + remainder[0]))
     assert np.all(np.diff(widths) > 0)
     assert np.isfinite(widths).all()
+
+
+def test_axisymmetric_part_quotient_removes_only_axial_spin():
+    from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene, _pose_uncertainty
+    from brain.types import PoseSE3
+
+    rng = np.random.default_rng(812)
+    weights = rng.normal(size=(8, 9)) * 0.2
+    covariance = np.zeros((6, 6))
+    covariance[5, 5] = 0.04
+    table = TablePlane(np.array([0., 0., 1.]), 0., np.zeros((4, 4)))
+
+    def radius(kind):
+        obj = SceneObject("part", kind, PoseSE3(np.zeros(3), np.array([0., 0., 0., 1.])), covariance)
+        return _pose_uncertainty(weights, ViabilityScene((obj,), table), draw_scale=1.0)
+
+    washer_covariance, washer_remainder = radius("washer")[1][1], radius("washer")[2][1]
+    nut_covariance, nut_remainder = radius("nut")[1][1], radius("nut")[2][1]
+    np.testing.assert_allclose(washer_covariance, 0.0, atol=1e-14)
+    np.testing.assert_allclose(washer_remainder, 0.0, atol=1e-14)
+    assert np.max(np.diag(nut_covariance)) > 0
+    assert np.max(nut_remainder) > 0
