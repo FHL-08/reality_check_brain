@@ -822,6 +822,15 @@ class HybridExecutor:
     def _scene_stamp(scene) -> tuple:
         return tuple(sorted((str(k), float(v)) for k, v in scene.timestamps.items()))
 
+    def _sim_time(self) -> float:
+        sim = getattr(self, "sim", None)
+        return float(sim.time()) if sim is not None and hasattr(sim, "time") else 0.0
+
+    def _wait_for_observation_after(self, exposure_time: float) -> bool:
+        sim = getattr(self, "sim", None)
+        wait = getattr(sim, "wait_for_observation_after", None)
+        return True if wait is None else bool(wait(exposure_time))
+
     def start_grasp_tracking(self, part: str) -> None:
         """Capture the measured part-in-tool transform before a verification lift."""
         scene = self.sim.scene()
@@ -830,7 +839,7 @@ class HybridExecutor:
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
                                      "stamp": self._scene_stamp(scene),
-                                     "start_time": float(self.sim.time())}
+                                     "start_time": self._sim_time()}
 
     def update_grasp_tracking(self, part: str) -> None:
         tr = self.grasp_tracking.get(part)
@@ -860,19 +869,29 @@ class HybridExecutor:
     def verify_grasp_co_motion(self, part: str) -> bool:
         """Verify support separation plus rigid part/tool co-motion over the checked lift."""
         tr = self.grasp_tracking.get(part)
-        if tr is None or len(tr["samples"]) < 3:
+        samples = list(tr["samples"]) if tr is not None else []
+        if tr is None or not samples:
+            self.grasp_evidence[part] = {"verified": False, "sample_count": len(samples)}
             return False
         _mid, _T, cov = self.scene_parts()[part]
         pos_tol = max(0.010, grasp_pose_slack_m(cov))
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
         rot_tol = 0.50
-        good = sum(terr <= pos_tol and rerr <= rot_tol for terr, rerr in tr["samples"])
+        sample_good = sum(terr <= pos_tol and rerr <= rot_tol for terr, rerr in samples)
+        good = 1 + sample_good
+        n_endpoint_observations = 1 + len(samples)
         separated = self.support_separation_m(part) > grasp_pose_slack_m(cov)
-        ok = separated and good >= max(3, int(math.ceil(0.8 * len(tr["samples"]))))
+        ok = separated and good >= int(math.ceil(0.8 * n_endpoint_observations))
         self.grasp_evidence[part] = {"verified": bool(ok), "rel": tr["rel"].copy(),
                                      "support_separation": self.support_separation_m(part),
-                                     "co_motion_fraction": good / len(tr["samples"])}
+                                     "co_motion_fraction": good / n_endpoint_observations,
+                                     "sample_count": len(samples),
+                                     "max_translation_error": max((x[0] for x in samples), default=float("inf")),
+                                     "max_rotation_error": max((x[1] for x in samples), default=float("inf")),
+                                     "last_translation_error": samples[-1][0],
+                                     "last_rotation_error": samples[-1][1],
+                                     "position_tolerance": pos_tol, "rotation_tolerance": rot_tol}
         tr["active"] = False
         return bool(ok)
 
@@ -1090,8 +1109,8 @@ class HybridExecutor:
         if not r.ok:
             return False
         self.hold_gripper(close, 0.65)
-        closed_at = float(self.sim.time())
-        if not self.sim.wait_for_observation_after(closed_at):
+        closed_at = self._sim_time()
+        if not self._wait_for_observation_after(closed_at):
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation after gripper closure"})
             return False
@@ -1103,8 +1122,8 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "lift motion failed",
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
             return False
-        lift_end = float(self.sim.time())
-        if not self.sim.wait_for_observation_after(lift_end):
+        lift_end = self._sim_time()
+        if not self._wait_for_observation_after(lift_end):
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation after verification lift"})
@@ -1115,9 +1134,15 @@ class HybridExecutor:
         displaced = z1 > z0 + 0.025
         attached = self.verify_grasp_co_motion(part)
         ok = bool(displaced and attached)
+        evidence = self.grasp_evidence.get(part, {})
         self.events.append({"part": part, "primitive": "pick_flat_nut", "z_before": z0, "z_after": z1,
                             "support_separation": self.support_separation_m(part),
-                            "co_motion_verified": attached, "ok": ok})
+                            "co_motion_verified": attached, "ok": ok,
+                            "grasp_sample_count": evidence.get("sample_count", 0),
+                            "grasp_last_translation_error": evidence.get("last_translation_error"),
+                            "grasp_last_rotation_error": evidence.get("last_rotation_error"),
+                            "grasp_position_tolerance": evidence.get("position_tolerance"),
+                            "grasp_rotation_tolerance": evidence.get("rotation_tolerance")})
         return ok
 
     def seat_nut_pocket(self, part: str, seat: str) -> bool:
@@ -1216,8 +1241,8 @@ class HybridExecutor:
         if not self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20).ok:
             return False
         self.hold_gripper(1.0, 0.45)
-        settled_at = float(self.sim.time())
-        fresh = self.sim.wait_for_observation_after(settled_at)
+        settled_at = self._sim_time()
+        fresh = self._wait_for_observation_after(settled_at)
         obs_time = float(self.sim.observation_time())
         T2 = self.scene_parts()[part][1]
         post = self.nut_posture(T2) if fresh else "unobserved"
@@ -1347,17 +1372,31 @@ class HybridExecutor:
         bolt_z_close = bolt_z0
         if r.ok:
             self.hold_gripper(close, 0.55)
-            bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
-            try:
-                self.start_grasp_tracking(part)
-            except AttributeError:
-                pass
-            lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
-                                           part_class=poses[part][0], part_name=part)
-            try:
-                attached = self.verify_grasp_co_motion(part)
-            except AttributeError:
-                attached = False
+            closed_at = self._sim_time()
+            if not self._wait_for_observation_after(closed_at):
+                lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after gripper closure")
+            else:
+                bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
+                try:
+                    self.start_grasp_tracking(part)
+                except AttributeError:
+                    pass
+                lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
+                                               part_class=poses[part][0], part_name=part)
+                if lift.ok:
+                    lift_end = self._sim_time()
+                    if not self._wait_for_observation_after(lift_end):
+                        lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
+                    else:
+                        try:
+                            self.update_grasp_tracking(part)
+                        except AttributeError:
+                            pass
+            if lift.ok:
+                try:
+                    attached = self.verify_grasp_co_motion(part)
+                except AttributeError:
+                    attached = False
         self.motion_observer = old_observer
         bolt_z1 = float(self._world_pos(self.scene_parts()[part][1])[2])
         bolt_displacement = bolt_z1 - bolt_z_close

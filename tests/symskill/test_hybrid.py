@@ -900,3 +900,20 @@ def test_grasp_tracking_counts_only_distinct_post_reference_observations():
     assert len(h.grasp_tracking["nut"]["samples"]) == 1
     h.update_grasp_tracking("nut")
     assert len(h.grasp_tracking["nut"]["samples"]) == 1
+
+
+def test_grasp_co_motion_uses_post_reference_endpoint_not_sample_repetition():
+    h = object.__new__(HybridExecutor)
+    rel = np.eye(4)
+    h.grasp_tracking = {"nut": {"rel": rel, "samples": [(0.001, 0.01)], "active": True}}
+    h.grasp_evidence = {}
+    T = np.eye(4)
+    T[2, 3] = 0.20
+    cov = np.zeros((6, 6))
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, cov)}
+    h.support_separation_m = lambda _part: 0.05
+    assert h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["sample_count"] == 1
+
+    h.grasp_tracking = {"nut": {"rel": rel, "samples": [(0.02, 0.01)], "active": True}}
+    assert not h.verify_grasp_co_motion("nut")
