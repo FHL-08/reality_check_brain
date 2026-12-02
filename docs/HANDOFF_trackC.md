@@ -333,3 +333,15 @@ Validation before commit:
 These three had failed or regressed in the stopped 8e59c32 table. The exact successful runs used transport-sample fusion from `transport_start`; the committed code tightens that filter to `transport_end`, which is the intended stationary-exposure invariant and is covered by the same feedback path.
 
 Parallel seed fitting was tried and rejected with measurement: exact same poses/covariances, but serial analytic fit 0.655 s versus threaded 1.010 s. Python solver callbacks hold the GIL, so threads add overhead without parallelizing the fit. Source was reverted to serial analytic fitting.
+
+## 018990e validation and rejected latency probes
+
+Commit `018990e Fuse post-transport grasp feedback before seating` contains the validated asynchronous-holding and post-transport-feedback fixes. Focused camera-fed successes before commit: hv05 40.40 s, on02 40.10 s, w07 51.45 s (`/tmp/transrot_val`). Focused tests: 71/71.
+
+A frozen 14-case table at 018990e was started in `/tmp/camera_lean_018990e` and `/tmp/oracle_lean_018990e`, then stopped when the pre-closure freshness gate was diagnosed as a latency candidate. Partial camera results before stopping: w07, gp04 and nc_f1 succeeded; b3, nc_a2 and w26 seated at least one nut but hit the 60 s budget; w46 failed before closure from stale freshness. Oracle remained 11/11 in completed cases. Treat table as partial, not final.
+
+Two substantively different latency approaches measured shortfalls:
+- Threading seed fits: exact same pose/covariance, but slower (serial analytic 0.655 s versus threaded 1.010 s) because Python solver callbacks hold the GIL. Fully reverted.
+- Removing the pre-closure fresh-observation wait: hv05, w07 and w46 all degraded to repeated grasp verification failures, with consistent translation errors near 40 mm (`/tmp/freshgate_val`). The wait is not merely unused camera latency; it also provides post-descent settling before closure. Fully reverted. A shorter explicit mechanical settle may be tested, but must beat the same focused episodes before integration.
+
+Remaining top blocker is latency/verification robustness in multi-part episodes. Even oracle b3/nc_a2/w26 consume 46.75-49.45 s of the 60 s budget, so camera-fed success requires cutting real perception/control time rather than only marginal scheduling.
