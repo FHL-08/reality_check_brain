@@ -1112,6 +1112,8 @@ class HybridExecutor:
                             if "tool_pose" in x and "part_pose" in x]
             if rel_samples and "rel" in tr:
                 tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
+                tr["rel_translation_spread"] = np.cov(np.array([x[:3, 3] for x in rel_samples]).T).tolist()
+                tr["rel_translation_sample_count"] = len(rel_samples)
         else:
             mean_terr = float(np.median([x[0] for x in samples]))
             mean_rerr = float(np.median([x[1] for x in samples]))
@@ -1133,6 +1135,8 @@ class HybridExecutor:
                                      "max_rotation_error": max((x["rerr"] if isinstance(x, dict) else x[1] for x in samples), default=float("inf")),
                                      "fused_translation_error": mean_terr,
                                      "fused_rotation_error": mean_rerr,
+                                     "rel_translation_spread": tr.get("rel_translation_spread"),
+                                     "rel_translation_sample_count": tr.get("rel_translation_sample_count", 0),
                                      "last_translation_error": samples[-1]["terr"] if isinstance(samples[-1], dict) else samples[-1][0],
                                      "last_rotation_error": samples[-1]["rerr"] if isinstance(samples[-1], dict) else samples[-1][1],
                                      "position_tolerance": pos_tol, "rotation_tolerance": rot_tol}
@@ -1559,7 +1563,8 @@ class HybridExecutor:
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "yaw": yaw,
                             "predicted_centre_error": centre_err,
-                            "predicted_centre": predicted_centre.tolist(), "seat_centre": seat_p.tolist()})
+                            "predicted_centre": predicted_centre.tolist(), "seat_centre": seat_p.tolist(),
+                            "relative_covariance_diag": (None if rel_cov is None else np.diag(rel_cov).tolist())})
         if not r.ok:
             return False
         # The pocket walls and the retreating fingers can make the seated nut invisible to the
@@ -1587,27 +1592,30 @@ class HybridExecutor:
         # Success is the observed post-release state, never the fact that every commanded motion
         # converged. The exposure must also postdate the retreat: fingers inside or just above the
         # pocket can occlude the seated part even though the release itself is already visible.
+        spec = PARTS[poses[part][0]]
+        seat_spec = FIXTURE_SEATS_LOCAL[seat]
+        zmin = float(seat_spec["floor_z"]) + 0.5 * float(spec["thickness"]) - FACE_HEIGHT_TOL_M
+        zmax = float(seat_spec["top_z"]) + 0.030
+        capture = (release_diag is not None and release_diag["valid_target"]
+                   and release_diag["centre_error"] <= release_diag["centre_limit"]
+                   and release_diag["tilt"] <= release_diag["tilt_limit"]
+                   and release_diag["yaw_error"] <= release_diag["yaw_limit"]
+                   and zmin <= release_diag["z"] <= zmax)
+        # Occlusion capture is geometric evidence at the measured release instant plus measured jaw
+        # opening after retreat. It exists precisely because the pocket can hide the part for the
+        # remainder of the episode; do not make it depend on a fresh camera posterior arriving first.
+        if capture and float(self.sim.gripper()) >= 0.8:
+            self.inferred_seats[(part, seat)] = dict(release_diag)
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "post_release_in_seat": True, "seat_inference": "occluded_release_capture",
+                                **{f"seat_{k}": v for k, v in release_diag.items()}})
+            return True
         if not self._wait_for_observation_after(retreat_end):
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "no fresh post-retreat observation", "released_at": released_at})
             return False
         poses2 = self.scene_parts()
         if part not in poses2:
-            spec = PARTS[poses[part][0]]
-            seat_spec = FIXTURE_SEATS_LOCAL[seat]
-            zmin = float(seat_spec["floor_z"]) + 0.5 * float(spec["thickness"]) - FACE_HEIGHT_TOL_M
-            zmax = float(seat_spec["top_z"]) + 0.030
-            capture = (release_diag is not None and release_diag["valid_target"]
-                       and release_diag["centre_error"] <= release_diag["centre_limit"]
-                       and release_diag["tilt"] <= release_diag["tilt_limit"]
-                       and release_diag["yaw_error"] <= release_diag["yaw_limit"]
-                       and zmin <= release_diag["z"] <= zmax)
-            if capture and float(self.sim.gripper()) >= 0.8:
-                self.inferred_seats[(part, seat)] = dict(release_diag)
-                self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                                    "post_release_in_seat": True, "seat_inference": "occluded_release_capture",
-                                    **{f"seat_{k}": v for k, v in release_diag.items()}})
-                return True
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "part unobserved after release",
                                 "release_capture": bool(capture),

@@ -225,3 +225,9 @@ Do not commit until those two are read. Then commit CUDA/prune/yaw/release infer
 `/tmp/w46_symbolic.json`: w46 seed1001 camera-fed is engine success true and symbolic success true in 48.1 s. Primitive sequence: topple done, pick done, seat done. Grasp evidence in the prior release-inference run was strong; seat completion uses occluded release capture. Final successful run release diagnostics: centre error 1.43 mm vs 3.5 mm limit, tilt 0.019 rad vs 0.175 limit, yaw error 0.156 rad vs 0.375 limit. Symbolic inferred-seat belief is now retained even when pocket occlusion hides the part; inferred occupants also count against SeatEmpty.
 
 hv05 remains under validation. Before median part-in-tool translation fusion it was chance-blocked at descent: nominal clearance about 0.08-0.10 mm and collision probability 0.169-0.441. Grasp translation error was 3-6 mm against 2.5 mm radial pocket clearance, so xy centering is the suspected mean error. Median co-motion transform fusion is now implemented and `/tmp/hv05_fuserel.json` is running.
+
+## fd71960 post-table findings
+
+Focused hv05 `/tmp/hv05_fuserel.json` is full success: engine true, symbolic true, 54.65 s. Median co-motion part-in-tool translation fusion fixed the prior chance-blocked centering error. w46 `/tmp/w46_symbolic.json` is also full success: engine true, symbolic true, 48.1 s.
+
+Baseline 14-case table `/tmp/camera_lean_fd71960` is running at fd71960 plus diagnostics. Partial pattern: single-part cases often physically succeed, but several symbolic failures ended at `no fresh post-retreat observation` because the occlusion release inference was incorrectly placed after a fresh-camera wait. That ordering has been fixed: high-confidence measured release capture plus measured jaw opening now accepts immediately; camera wait remains fallback when capture geometry is not valid. Tests 63 passed. `jac="3-point"` was tested and rejected: same 5700 residual evaluations and no latency reduction.
