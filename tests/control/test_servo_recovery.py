@@ -55,3 +55,20 @@ def test_class_k_rate_uses_braking_authority_when_depth_is_small():
     )
     assert certificate.class_k_rate == pytest.approx(np.sqrt(0.06))
     assert certificate.recovered
+
+
+def test_every_servo_vertex_is_certified_not_only_latest_clearing():
+    kwargs = dict(
+        acceleration_authority=28.60958970094909,
+        rate_cap=.7,
+        delay_ticks=3,
+        horizon_ticks=230,
+    )
+    with pytest.raises(ValueError, match=r"servo vertex \(1, 0, 0\) does not recover monotonically"):
+        certify_relative_degree_two_recovery(
+            -.04545043552465823,
+            stiffness_box=(163.3801400714197, 5079.298737744079),
+            damping_box=(.1356791348828176, 1.7606200400324559),
+            mass_box=(.03266762174475081, .05013225083172003),
+            **kwargs,
+        )

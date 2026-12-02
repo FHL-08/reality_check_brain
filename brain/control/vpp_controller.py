@@ -305,7 +305,7 @@ class _ChartCompiler:
             chosen = max(0, probe - 1)
             best = candidate(chosen)
             if best is None:
-                lo, hi = 0, chosen
+                lo, hi = (1 if initial_negative else 0), chosen
                 best = candidate(lo)
                 if best is None:
                     return CommandKernelError(f"no chart certifies the current held reference: {reason}")
@@ -682,18 +682,21 @@ class VPPController:
             )
             result = solver.solve()
             solve_ms = (time.perf_counter() - started) * 1000
-            proposed_rate = np.asarray(result.x[:6])
-            proposal = (chart.decision(proposed_rate, a.shape[1])
-                        if proposed_rate.shape == (6,) and np.isfinite(proposed_rate).all() else witness)
             solver_status = str(result.status)
+            if solver_status not in ("Solved", "AlmostSolved"):
+                raise CommandKernelError(f"servoJ admission solver status {solver_status}")
+            proposed_rate = np.asarray(result.x[:6])
+            if proposed_rate.shape != (6,) or not np.isfinite(proposed_rate).all():
+                raise CommandKernelError("servoJ admission solver returned a malformed rate")
+            proposal = chart.decision(proposed_rate, a.shape[1])
         except (ValueError, RuntimeError, FloatingPointError, CommandKernelError) as error:
             raise CommandKernelError(f"servoJ admission solve failed: {error}") from error
+        if getattr(self, "receiver_fault", None) is not None:
+            raise CommandKernelError(f"servoJ receiver fault: {self.receiver_fault}")
         proposal_excess = a @ proposal - b - _NUMERIC_TOL
         direction = proposal_excess - witness_excess
         limiting = direction > 0
         alpha = 0.0
-        if getattr(self, "receiver_fault", None) is not None:
-            proposal = witness
         if proposal is not witness:
             alpha = 1.0
             if limiting.any():
@@ -706,6 +709,8 @@ class VPPController:
         decision = chart.decision(rate, a.shape[1])
         excess = a @ decision - b
         residual = max(0., float(excess.max()))
+        if residual > _NUMERIC_TOL:
+            raise CommandKernelError(f"servoJ hard-row residual {residual:.6g} before target issue")
         target = reference + dt * rate
         acceleration = (rate - self._previous_rate) / dt
         self._command_seq = getattr(self, "_command_seq", 0) + 1

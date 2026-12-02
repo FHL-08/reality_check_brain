@@ -110,10 +110,10 @@ def certify_relative_degree_two_recovery(
         clearance = None
         for tick in range(horizon_ticks):
             queue_trace[tick, :len(queue)] = queue if queue else 0.0
-            stopping_distance = v * v / (2.0 * braking)
-            recovering = h0 + x + stopping_distance < 0.0
-            queue.append((class_k_rate if recovering else 0.0) * dt)
-            target_step = queue.pop(0) if queue else (class_k_rate if recovering else 0.0) * dt
+            depth_remaining = max(0.0, -(h0 + x))
+            command_rate = min(rate_cap, np.sqrt(braking * depth_remaining)) if depth_remaining > 0.0 else 0.0
+            queue.append(command_rate * dt)
+            target_step = queue.pop(0) if queue else command_rate * dt
             r += target_step
             # Semi-implicit servo vertex in the recovered normal coordinate.
             acceleration = (stiffness * (r - x) - damping * v) / (mass + dt * damping)
@@ -125,21 +125,21 @@ def certify_relative_degree_two_recovery(
             if clearance is None and h[tick + 1] >= 0:
                 clearance = tick + 1
         queue_trace[horizon_ticks, :len(queue)] = queue if queue else 0.0
-        candidate = (clearance is None, horizon_ticks + 1 if clearance is None else clearance, bits,
-                     h, velocity, target, queue_trace)
-        if best is None or candidate[:2] > best[:2]:
-            best = candidate
-    _missing, clearance, bits, h, velocity, target, queue_trace = best
-    certificate = RecoveryCertificate(
-        h, velocity, target, queue_trace, class_k_rate, float(acceleration_authority), braking,
-        int(clearance), tuple(bits), int(delay_ticks),
-    )
-    if not certificate.monotone:
-        raise ValueError("worst servo vertex does not recover monotonically from rest")
-    if not certificate.recovered:
-        raise ValueError(
-            "worst servo vertex does not reach the margin boundary inside the horizon: "
-            f"final_h {h[-1]:.6g} rate {class_k_rate:.6g} vertex {bits} "
-            f"target {target[-1]:.6g} velocity {velocity[-1]:.6g}"
+        candidate_clearance = horizon_ticks + 1 if clearance is None else clearance
+        candidate = RecoveryCertificate(
+            h, velocity, target, queue_trace, class_k_rate, float(acceleration_authority), braking,
+            int(candidate_clearance), tuple(bits), int(delay_ticks),
         )
-    return certificate
+        if not candidate.monotone:
+            raise ValueError(f"servo vertex {bits} does not recover monotonically from rest")
+        if not candidate.recovered:
+            raise ValueError(
+                f"servo vertex {bits} does not reach the margin boundary inside the horizon: "
+                f"final_h {h[-1]:.6g} rate {class_k_rate:.6g} "
+                f"target {target[-1]:.6g} velocity {velocity[-1]:.6g}"
+            )
+        if best is None or (clearance is None, candidate.clearance_tick) > best[0]:
+            best = ((clearance is None, candidate.clearance_tick), candidate)
+    if best is None:
+        raise ValueError("recovery certificate has no servo vertices")
+    return best[1]

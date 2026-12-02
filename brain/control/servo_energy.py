@@ -126,6 +126,51 @@ def certify_servo_energy(mass, nominal_stiffness, nominal_damping, uncertainty, 
     )
 
 
+def certified_inverse_interval(center_mass, mass_variation, damping_low, damping_high, dt=UR_SERVO_DT):
+    """Entrywise Neumann remainder enclosure of ``(M + dt D)^-1``.
+
+    Damping is divided once per joint. On each strict subbox the symmetric
+    perturbation satisfies ``|ΔC| <= E`` entrywise and
+    ``||ΔC||₂ <= ||E||₂``. When ``||E||₂ < λmin(C0)``, the absolutely
+    convergent Neumann series gives the first-order affine term plus a uniform
+    spectral remainder; projecting that spectral remainder entrywise is sound.
+    The union of the 64 subbox intervals encloses the nonlinear dense inverse,
+    including interior coupled payload inertia rather than only endpoint mass
+    matrices.
+    """
+    center_mass = np.asarray(center_mass, dtype=float)
+    variation = np.asarray(mass_variation, dtype=float)
+    damping_low = np.asarray(damping_low, dtype=float)
+    damping_high = np.asarray(damping_high, dtype=float)
+    edges = [np.linspace(damping_low[j], damping_high[j], 3) for j in range(6)]
+    low = np.full((6, 6), np.inf)
+    high = np.full((6, 6), -np.inf)
+    worst_contraction = 0.0
+    for bits in itertools.product((0, 1), repeat=6):
+        box_low = np.array([edges[j][bits[j]] for j in range(6)])
+        box_high = np.array([edges[j][bits[j] + 1] for j in range(6)])
+        centre = (box_low + box_high) / 2
+        radius = (box_high - box_low) / 2
+        c0 = center_mass + dt * np.diag(centre)
+        error = variation + dt * np.diag(radius)
+        eigenvalues = np.linalg.eigvalsh((c0 + c0.T) / 2)
+        lambda_min = float(eigenvalues[0])
+        error_norm = float(np.linalg.norm(error, ord=2))
+        contraction = error_norm / lambda_min
+        worst_contraction = max(worst_contraction, contraction)
+        if not contraction < 1.0:
+            raise ValueError("dense servo inverse Neumann remainder does not contract on a damping subbox")
+        inverse = np.linalg.inv(c0)
+        first_order = np.abs(inverse) @ error @ np.abs(inverse)
+        remainder = (1.0 / lambda_min) ** 2 * error_norm**2 / (1.0 - contraction)
+        radius_inverse = first_order + remainder
+        low = np.minimum(low, inverse - radius_inverse)
+        high = np.maximum(high, inverse + radius_inverse)
+    if not np.isfinite(low).all() or not np.isfinite(high).all():
+        raise ValueError("dense servo inverse interval is not finite")
+    return (low + high) / 2, (high - low) / 2, worst_contraction
+
+
 @dataclass(frozen=True)
 class LiftedEnergyTube:
     """Finite-horizon energy tube for the servo plant and delayed target queue.
@@ -322,6 +367,12 @@ def certify_lifted_impulse_tube(
     # per worker and avoids a hand-tuned geometric tail constant.
     impulse_horizon = max(horizon + 120, 240)
     variation = max(0.0, mass_radius) * np.eye(6) if mass_variation_matrix is None else np.asarray(mass_variation_matrix, dtype=float)
+    center_d = (uncertainty.damping_low + uncertainty.damping_high) / 2
+    actual_damping_low = damping * uncertainty.damping_low / center_d
+    actual_damping_high = damping * uncertainty.damping_high / center_d
+    inverse_mid, inverse_radius, inverse_contraction = certified_inverse_interval(
+        mass, variation, actual_damping_low, actual_damping_high, dt,
+    )
     positive = mass + variation
     negative = mass - variation
     lowest = float(np.linalg.eigvalsh(negative)[0])
@@ -354,6 +405,14 @@ def certify_lifted_impulse_tube(
     jump_inflation = 1.0 + min(0.25, jump_ratio / 0.5)
     inflation = roundoff_inflation * direction_inflation * dwell_inflation * jump_inflation
 
+    # The first dense inverse impulse is nonlinear in interior coupled mass.
+    # Use the certified Neumann interval entrywise before convolution; the
+    # endpoint impulse coefficients remain as additional timing evidence.
+    inverse_impulse = dt**2 * (np.abs(inverse_mid) + inverse_radius)
+    torque_series[0] = np.maximum(torque_series[0], np.vstack((inverse_impulse, inverse_impulse)))
+    stiffness_high = stiffness * uncertainty.stiffness_high
+    dense_target = inverse_impulse * stiffness_high[None, :]
+    target_series[0] = np.maximum(target_series[0], np.vstack((dense_target, dense_target)))
     parameter_series = target_series @ input_width
     queue_series = nominal_series @ queue_width
     disturbance_series = torque_series @ np.asarray(disturbance_torque, dtype=float)
@@ -370,6 +429,29 @@ def certify_lifted_impulse_tube(
         power = transition @ power
         entry_series[step] = np.abs(power) @ entry_series[0]
     entry_series *= dwell_inflation * jump_inflation
+
+    # Homogeneous entry error is not propagated only through the nominal
+    # transition. The affine energy certificate applies to every positive
+    # mass/gain realisation, so project the contracting robust energy ball
+    # back onto each position and velocity component. This is conservative
+    # exactly where dense coupled inertia can exchange energy across joints.
+    initial_position = entry_series[0, :6]
+    initial_velocity_state = entry_series[0, 6:]
+    stiffness_low = stiffness * uncertainty.stiffness_low
+    stiffness_high = stiffness * uncertainty.stiffness_high
+    entry_energy = float(np.sqrt(
+        np.max(stiffness_high) * np.sum(initial_position * initial_position)
+        + (mass_ceiling / dt**2) * np.sum(initial_velocity_state * initial_velocity_state)
+    ))
+    if entry_energy > 0:
+        ratio = float(np.sqrt(certificate.worst_vertex_energy_ratio))
+        steps = np.arange(impulse_horizon + 1)
+        decay = ratio ** steps
+        dwell_jump = dwell_inflation * jump_inflation
+        position_projection = entry_energy * decay * dwell_jump / np.sqrt(np.min(stiffness_low))
+        velocity_projection = entry_energy * decay * dwell_jump * dt / np.sqrt(mass_floor)
+        entry_series[:, :6] = np.maximum(entry_series[:, :6], position_projection[:, None])
+        entry_series[:, 6:] = np.maximum(entry_series[:, 6:], velocity_projection[:, None])
 
     total_series = impulse_state + entry_series[1:]
     position = np.zeros((horizon + 1, 6))

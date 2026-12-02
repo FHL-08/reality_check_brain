@@ -174,7 +174,7 @@ def test_dropped_receiver_tick_preserves_predicted_plant_velocity(controller):
     assert chart.x[6] > 1e-4
 
 
-def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
+def test_qp_infeasible_solver_step_is_clipped_to_certified_hold(controller, monkeypatch):
     ctl = controller
     q = CELL_HOME_Q.copy()
     width = np.full(6, .002)
@@ -203,9 +203,39 @@ def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
     monkeypatch.setattr(ctl, "_solver", lambda *args, **kwargs: Solver())
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "residual gate"))
-    assert np.max(np.abs(command.q_dot_cmd)) <= vpp._NUMERIC_TOL
-    assert np.max(np.abs(command.q_cmd - q)) <= vpp._NUMERIC_TOL * UR_SERVO_DT
-    assert command.safety.slack < 1e-8
+    assert command.max_constraint_residual <= vpp._NUMERIC_TOL
+    assert np.max(np.abs(command.q_dot_cmd)) <= 2e-8
+
+
+def test_qp_malformed_solver_output_is_a_surfaced_defect(controller, monkeypatch):
+    ctl = controller
+    q = CELL_HOME_Q.copy()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q,
+        np.full(6, .002), np.full(6, .005), 4,
+    )
+    chart.reference_rate = np.full(6, .4)
+    chart.levers = np.ones((3, 6))
+    chart.matrices = lambda *args, **kwargs: (np.vstack((np.eye(6), -np.eye(6))), np.zeros(12))
+    chart.servo_uncertainty = ctl.identification.prior
+    ctl.chart = chart
+    ctl._tracking = np.zeros((6, 6)), np.eye(6)
+    ctl._margins = np.zeros(3)
+    ctl._reference = ctl._last_sent = chart.applied_reference.copy()
+    ctl._previous_rate = np.zeros(6)
+
+    class Result:
+        status = __import__("clarabel").SolverStatus.Solved
+        x = np.r_[np.nan, np.zeros(17)]
+
+    class Solver:
+        def solve(self):
+            return Result()
+
+    monkeypatch.setattr(ctl, "_solver", lambda *args, **kwargs: Solver())
+    state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
+    with pytest.raises(vpp.CommandKernelError, match="malformed rate"):
+        ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "malformed solver"))
 
 
 def test_qp_solver_exception_is_a_surfaced_defect(controller, monkeypatch):

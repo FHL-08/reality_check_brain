@@ -307,99 +307,22 @@ class ProductionVisits:
         record["initial_reference"] = state.servo_reference.tolist()
         dt = self.control.limits.dt
         initial_q = state.q.copy()
-        lead_failure_tick = -1
-        try:
-            lead_alpha = []
-            lead_rate = []
-            lead_goal = boundary_target
-            if lead_goal is None:
-                lead_goal = state.q.copy()
-                sign = np.sign(state.q[0]) or 1.0
-                lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
-            # Per-joint identification is a deliberate pre-certification
-            # calibration segment. It is small, slow and documented as an
-            # ASSUMED-safe maintenance motion; it is not certified evidence.
-            # The certificate starts only after the moving-state admission below.
-            identification_q = state.q.copy()
-            record["identification_ticks"] = 0
-            for joint in range(6):
-                centre_sign = -1.0 if identification_q[joint] > (self.control.q_min[joint] + self.control.q_max[joint]) / 2 else 1.0
-                amplitude = 0.02 * centre_sign
-                frequency = 0.35 + 0.05 * joint
-                for identification_tick in range(500):
-                    target = identification_q.copy()
-                    phase = 2 * np.pi * frequency * identification_tick * dt
-                    target[joint] += amplitude * np.sin(phase)
-                    state = self.driver.servoj(target, gripper_closure=closure)
-                    self.control.observe(state)
-                    record["identification_ticks"] += 1
-                    if self.driver.stop:
-                        break
-                if self.driver.stop:
-                    break
-            if not self.driver.stop:
-                for _ in range(100):
-                    state = self.driver.servoj(identification_q, gripper_closure=closure)
-                    self.control.observe(state)
-                    if self.driver.stop:
-                        break
-            # The lead-in generates a representative servoJ skill trajectory.
-            # It is not controller evidence and not deadline evidence: the
-            # audited certificate begins when the independently selected cut
-            # re-admits the measured moving state below. Command the receiver's
-            # target directly at the task rate so the sampled speed distribution
-            # does not depend on this host's refresh timing.
-            for lead_tick in range(lead_ticks):
-                desired = self._desired_rate(state.q, rate, lead_goal)
-                from brain.control.servo_chart import speed_enclosure
-
-                _, _, levers = speed_enclosure(self.kin, self.control.limits, state.q, np.zeros(6))
-                cap = np.minimum(np.abs(rate), np.min(np.divide(
-                    np.array([
-                        self.control.limits.flange_mps,
-                        self.control.limits.elbow_mps,
-                        self.control.limits.tcp_mps,
-                    ])[:, None],
-                    levers, out=np.full_like(levers, np.inf), where=levers > 0,
-                ), axis=0))
-                desired = np.clip(desired, -cap, cap)
-                lead_failure_tick = lead_tick
-                target = state.servo_reference + dt * desired
-                lead_alpha.append(1.0)
-                lead_rate.append(float(np.max(np.abs(desired))))
-                state = self.driver.servoj(target, gripper_closure=closure)
-                # The direct skill lead-in is also the local servo excitation
-                # segment. Adaptation observes the applied target and actuator
-                # force but issues no command before certificate admission.
-                self.control.observe(state)
-                lead_q_tail = record["lead_q_tail"]
-                lead_q_tail.append(state.q.tolist())
-                del lead_q_tail[:-4]
-                lead_rate_tail = record["lead_rate_tail"]
-                lead_rate_tail.append(state.q_dot.tolist())
-                del lead_rate_tail[:-4]
-                lead_reference_tail = record["lead_reference_tail"]
-                lead_reference_tail.append(state.servo_reference.tolist())
-                del lead_reference_tail[:-4]
-                if self.driver.stop:
-                    break
-            if self.driver.stop:
-                raise CommandKernelError(f"protective stop: {self.driver.stop.limit}")
-        except (CommandKernelError, SceneSupportError) as exc:
-            record["lead_failure_tick"] = lead_failure_tick
-            reason = "lead-in " + str(exc).split("\n", 1)[0]
-            self.admission[reason] += 1
-            if self.probe_rejected_hold and isinstance(exc, CommandKernelError):
-                self._probe_rejected_hold(record, state, closure, label_live, ticks)
-            self.control.reset()
-            return None
-        self.control.reset()
+        lead_goal = boundary_target
+        if lead_goal is None:
+            lead_goal = state.q.copy()
+            sign = np.sign(state.q[0]) or 1.0
+            lead_goal[0] -= sign * min(np.pi / 2, abs(state.q[0]) + 0.05)
+        # Certification starts in the powered rest state. There is no direct
+        # receiver excitation or lead-in: the receiver queue is exactly the
+        # acknowledged rest target above, the servo parameter set is the wide
+        # prior, and the controller owns every target from tick zero.
+        record["identification_ticks"] = 0
         record["entry_speed_radps"] = float(np.max(np.abs(state.q_dot)))
-        record["lead_alpha_min_mean_max"] = [float(np.min(lead_alpha)), float(np.mean(lead_alpha)), float(np.max(lead_alpha))]
-        record["lead_command_rate_max"] = float(np.max(lead_rate))
-        record["lead_command_rate_mean"] = float(np.mean(lead_rate))
-        record["lead_command_rate_tail"] = lead_rate[-10:]
-        record["entry_desired_radps"] = 0.0
+        record["lead_alpha_min_mean_max"] = [1.0, 1.0, 1.0]
+        record["lead_command_rate_max"] = 0.0
+        record["lead_command_rate_mean"] = 0.0
+        record["lead_command_rate_tail"] = []
+        record["entry_desired_radps"] = float(np.max(np.abs(self._desired_rate(state.q, rate, lead_goal))))
         record["entry_target_lag_rad"] = float(np.max(np.abs(state.servo_reference - state.q)))
         uncertainty = self.control.identification.current
         record["servo_uncertainty"] = {
@@ -412,9 +335,7 @@ class ProductionVisits:
             "updates": self.control.identification.updates,
             "inconsistencies": self.control.identification.inconsistencies,
         }
-        from brain.types import TwistCommand
-
-        cmd = TwistCommand(np.zeros(3), np.zeros(3), closure, "powered hold after skill lead-in")
+        cmd = self._intent(state.q, rate, lead_goal, closure)
         mujoco.mj_kinematics(self.driver.model, data)
         mujoco.mj_comPos(self.driver.model, data)
         mujoco.mj_collision(self.driver.model, data)
@@ -486,6 +407,7 @@ class ProductionVisits:
                     def crashed_solver(*args, **kwargs):
                         raise RuntimeError("injected solver crash")
                     self.control._solver = crashed_solver
+                cmd = self._intent(state.q, rate, lead_goal, closure)
                 try:
                     command = self.control.step(state, cmd, scene=audit_scene)
                 except (CommandKernelError, SceneSupportError) as exc:
