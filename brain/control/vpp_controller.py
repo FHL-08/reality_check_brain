@@ -305,7 +305,7 @@ class VPPController:
             accel,
         )
 
-    def _solve_qp(self, state, twist, *, commit=True):
+    def _solve_qp(self, state, twist, *, commit=True, gripper_norm=0.0):
         dt = self.limits.dt
         q_reference = self._last_sent if self._last_sent is not None else state.servo_reference
         if q_reference is None:
@@ -466,7 +466,7 @@ class VPPController:
             rates[-1].copy(), state.q - positions[-1], state.q_dot - rates[-1],
         )
         command = VPPCommand(
-            target, u, (u - previous) / dt, 0.0,
+            target, u, (u - previous) / dt, float(gripper_norm),
             SafetyStatus(
                 qp_ms, sca_margin, float("inf"), bool(np.any(np.isclose(u, vmin) | np.isclose(u, vmax))),
                 bool(len(sca_b)), bool(len(env_b)), True, solver_status=f"daqp:{exitflag}",
@@ -497,7 +497,8 @@ class VPPController:
             self.receiver_fault = str(exc)
             raise
         start = time.perf_counter()
-        _qp_ms, command = self._solve_qp(state, self._twist(twist_cmd), commit=True)
+        closure = float(getattr(twist_cmd, "gripper_norm", 0.0) or 0.0) if twist_cmd is not None else 0.0
+        _qp_ms, command = self._solve_qp(state, self._twist(twist_cmd), commit=True, gripper_norm=closure)
         self.handoff_ms = (time.perf_counter() - start) * 1000
         return command
 
