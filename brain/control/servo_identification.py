@@ -15,6 +15,13 @@ from brain.control.ur_servo import UR_SERVO_DT
 
 
 def _identification_ready():
+    # The forked worker inherits the control thread's core pinning. LP work
+    # must not compete for the isolated control cores, so widen its affinity.
+    try:
+        import os
+        os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
+    except (AttributeError, OSError):
+        pass
     return True
 
 

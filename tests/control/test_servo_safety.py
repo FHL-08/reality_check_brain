@@ -37,3 +37,22 @@ def test_measured_aperture_outside_physical_support_still_rejects():
     law = ServoSafety(MODEL_DIR / "unladen" / "env.pt", MODEL_DIR / "unladen" / "sca.pt")
     with pytest.raises(SceneSupportError, match="aperture"):
         law.bind(_scene(), frozenset(), None, 1.02, 0.01)
+
+
+def test_aperture_drift_beyond_admitted_radius_rejects():
+    # Regression: an actively closing gripper can move the measured aperture
+    # past the admitted interval within two ticks (pilot chain ep10: grasp not
+    # seated at admission, aperture 0.132 m, closure moved it 1.2 mm in 2
+    # ticks). The support check must reject as soon as the measurement leaves
+    # the admitted interval.
+    from types import SimpleNamespace
+
+    law = ServoSafety(MODEL_DIR / "unladen" / "env.pt", MODEL_DIR / "unladen" / "sca.pt")
+    scene = _scene()
+    bound = law.bind(scene, frozenset(), None, 0.8, 0.002)
+    center, radius = bound.aperture_center_radius
+    settled = SimpleNamespace(gripper_norm=1 - center, gripper_aperture_m=None)
+    bound.check(scene, settled)
+    drifted = SimpleNamespace(gripper_norm=1 - (center - radius - 0.001), gripper_aperture_m=None)
+    with pytest.raises(SceneSupportError, match="gripper aperture left the admitted support"):
+        bound.check(scene, drifted)

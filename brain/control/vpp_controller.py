@@ -369,8 +369,11 @@ class VPPController:
         held = payload_hypothesis(self._active_scene)
         law = self.laws[held is not None]
         jets = law.jets(self._scene.context, chart.q, position_profile)
-        sca_a, sca_b = learned_rows(jets[1], chart, witness)
-        env_a, env_b = learned_rows(jets[0], chart, witness)
+        kinds = [entry[0] for entry in self._scene.context]
+        sca_jets = jets[kinds.index("sca")]
+        env_jets = jets[kinds.index("env")]
+        sca_a, sca_b = learned_rows(sca_jets, chart, witness)
+        env_a, env_b = learned_rows(env_jets, chart, witness)
 
         eye = np.eye(6)
         speed_maximum = np.maximum(self.speed_rows @ vmax, self.speed_rows @ vmin)
@@ -459,8 +462,8 @@ class VPPController:
         positions, rates = filtered_substeps(
             q_reference if self._filtered_target is None else self._filtered_target, target, self.limits,
         )
-        sca_margin = float(jets[1].values.min())
-        env_margin = float(jets[0].values.min(initial=np.inf))
+        sca_margin = float(sca_jets.values.min())
+        env_margin = float(env_jets.values.min(initial=np.inf))
         servo = ServoEstimate(
             positions[-2].copy() if len(positions) > 1 else positions[-1].copy(),
             rates[-1].copy(), state.q - positions[-1], state.q_dot - rates[-1],

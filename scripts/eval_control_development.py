@@ -244,6 +244,8 @@ class ProductionVisits:
             record["nonpositive_margin"] = True
 
     def _observe_tick(self, record, state, label_live):
+        if len(record["aperture_trace"]) < 40:
+            record["aperture_trace"].append(None if state.gripper_aperture_m is None else float(state.gripper_aperture_m))
         from brain.control.vpp_controller import CommandKernelError
 
         if self.control.chart is not None:
@@ -294,7 +296,7 @@ class ProductionVisits:
             "nonpositive_margin": False, "min_margin": np.inf, "flange_peak_mps": 0., "torque_peak_ratio": 0.,
             "refreshes": 0, "late_refreshes": 0, "rejected_refreshes": 0, "handoffs": 0,
             "lead_ticks": int(lead_ticks), "episode_seed": int(episode_seed), "solver_failures": 0,
-            "repeat_burst": 0, "max_repeat_burst": 0,
+            "repeat_burst": 0, "max_repeat_burst": 0, "aperture_trace": [],
             "lead_failure_tick": None, "initial_q": None, "initial_reference": None,
             "lead_q_tail": [], "lead_rate_tail": [], "lead_reference_tail": [],
             "solver_statuses": [], "command_alpha": [],
@@ -355,7 +357,49 @@ class ProductionVisits:
         mujoco.mj_collision(self.driver.model, data)
         label_live()
         try:
-            self.control.refresh(state, audit_scene, twist_cmd=cmd)
+            import brain.control.vpp_controller as _vpc
+            from brain.control.learned_envelope import MarginEnvelope as _ME
+            _nominals = []
+            _orig_me_jets = _ME.jets
+            def _me_spy(self, q, context, q_width, context_radius=None, context_uncertainty=None, _o=_orig_me_jets):
+                out = _o(self, q, context, q_width, context_radius, context_uncertainty)
+                nominal = _o(self, q, context, np.zeros_like(q_width))
+                raw = _o(self, q, context, np.zeros_like(q_width), context_uncertainty=None)
+                _nominals.append({
+                    "cert": out.values.copy(), "nominal_nowidth": nominal.values.copy(),
+                    "raw": raw.values.copy(),
+                    "q": q.copy(), "width": q_width.copy(),
+                })
+                return out
+            _ME.jets = _me_spy
+            _captured = []
+            _orig_vpc_lr = _vpc.learned_rows
+            def _spy(jets, chart, anchor, fixed_error=None, _o=_orig_vpc_lr):
+                _captured.append({
+                    "values": jets.values.copy(), "chart_q": chart.q.copy(),
+                    "anchor": anchor.copy(),
+                    "fixed": None if fixed_error is None else np.asarray(fixed_error).copy(),
+                })
+                return _o(jets, chart, anchor, fixed_error)
+            _vpc.learned_rows = _spy
+            try:
+                self.control.refresh(state, audit_scene, twist_cmd=cmd)
+            finally:
+                _vpc.learned_rows = _orig_vpc_lr
+                _ME.jets = _orig_me_jets
+                record["jets_decomposition"] = [
+                    {"cert": c["cert"].tolist(), "nominal_nowidth": c["nominal_nowidth"].tolist(),
+                     "raw": c["raw"].tolist(),
+                     "width_max": c["width"].max(axis=-1).tolist() if c["width"].ndim == 2 else []}
+                    for c in _nominals
+                ]
+                record["admission_rows"] = [
+                    {"values": c["values"].tolist(), "chart_q": c["chart_q"].tolist(),
+                     "anchor": c["anchor"].tolist(),
+                     "fixed": None if c["fixed"] is None else c["fixed"].tolist()}
+                    for c in _captured
+                ] if _captured else None
+            record["aperture_admitted"] = list(self.control._scene.aperture_center_radius) if getattr(self.control, "_scene", None) is not None else None
         except (CommandKernelError, SceneSupportError, RuntimeError) as exc:
             reason = str(exc).split("\n", 1)[0]
             self.admission[reason] += 1
