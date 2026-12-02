@@ -92,7 +92,8 @@ class MarginEnvelope:
             extremum = np.clip(1 / np.sqrt(3), tangent_low, tangent_high)
             tanh_first = 1 - tangent_low**2
             tanh_second = 2 * extremum * (1 - extremum**2)
-            h = np.einsum("nh,hi,hj->nij", tanh_second * self.out_abs, self.amplitude, self.amplitude)
+            weighted = (tanh_second * self.out_abs)[:, None, :] * self.amplitude.T[None, :, :]
+            h = weighted @ self.amplitude
             h[:, np.arange(6), np.arange(6)] += (tanh_first * self.out_abs) @ self.amplitude
             return h
 
@@ -151,7 +152,8 @@ class MarginEnvelope:
             intercept = np.where(output >= 0, low_b, high_b)
             linear = output * slope
             constant = (linear * hidden + output * intercept).sum(axis=1) + bias
-            correlated = np.sqrt(np.maximum(0, np.einsum("nh,nhk,nk->n", linear, covariance, linear)))
+            lc = (covariance @ linear[:, :, None]).squeeze(-1)
+            correlated = np.sqrt(np.maximum(0, np.einsum("nh,nh->n", linear, lc)))
             independent = (np.abs(linear) * remainder).sum(axis=1)
             affine_values = constant - correlated - independent
             affine_gradients = trig_gradient(linear)

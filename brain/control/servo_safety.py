@@ -309,7 +309,19 @@ class ServoSafety:
             cache = self._batch_cache = {}
         for kind, context, radius, uncertainty, cut in compiled:
             count = len(context)
-            key = (id(compiled), len(q), kind)
+            # Braking tails repeat identical stopped configurations bitwise.
+            # Evaluating each unique (pose, width) pair once is exact.
+            if np.ndim(width) == 2:
+                pair = np.column_stack((q, width))
+                unique, inverse = np.unique(pair, axis=0, return_inverse=True)
+                q_eval, width_eval = unique[:, : q.shape[1]], unique[:, q.shape[1] :]
+            else:
+                unique, inverse = np.unique(q, axis=0, return_inverse=True)
+                q_eval, width_eval = unique, width
+            expand = None
+            if len(q_eval) < len(q):
+                expand = (inverse[:, None] * count + np.arange(count)).ravel()
+            key = (id(compiled), len(q_eval), kind)
             expanded = cache.get(key)
             if expanded is None:
                 tiled_context = np.tile(context, (len(q), 1))
@@ -331,9 +343,11 @@ class ServoSafety:
                     cache.clear()
                 cache[key] = expanded
             tiled_context, tiled_radius, tiled_uncertainty, tiled_cut = expanded
-            repeated_q = np.repeat(q, count, 0)
-            repeated_width = np.repeat(width, count, 0)
+            repeated_q = np.repeat(q_eval, count, 0)
+            repeated_width = np.repeat(width_eval, count, 0)
             jets = self.models[kind].jets(repeated_q, tiled_context, repeated_width, tiled_radius,
                                          context_uncertainty=tiled_uncertainty)
+            if expand is not None:
+                jets = MarginJets(jets.values[expand], jets.gradients[expand], jets.hessians[expand])
             result.append(MarginJets(jets.values - tiled_cut, jets.gradients, jets.hessians))
         return tuple(result)

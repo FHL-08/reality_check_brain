@@ -64,7 +64,9 @@ def box_rows(
     fixed_error: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Hard kernel rows over [u, t] with t >= |u - anchor|, in <= form."""
-    g, grad, joint_count = box_geometry_fast(kin, limits, chart.q)
+    unique_q, inverse_q = np.unique(chart.q, axis=0, return_inverse=True)
+    g_u, grad_u, joint_count = box_geometry_fast(kin, limits, unique_q)
+    g, grad = g_u[inverse_q], grad_u[inverse_q]
     fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
     scale = chart.q_slope[:, None, None, :]
     radius = chart.q_radius[:, None, None, :]
