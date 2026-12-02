@@ -64,6 +64,64 @@ def test_correlated_posterior_bound_contains_random_ellipsoid_samples():
         assert actual >= bound - 1e-10
 
 
+def test_joint_posterior_posture_bound_prevents_sign_flip_certification():
+    weights = np.zeros((1, 13))
+    weights[0, [0, 12]] = 1.0
+    envelope = _envelope(weights, np.ones(1))
+    q_width = np.zeros((1, 6))
+    q_width[0, 0] = 0.1
+    jets = envelope.jets(
+        np.zeros((1, 6)), np.ones((1, 1)), q_width,
+        context_uncertainty=(np.zeros((1, 1, 1)), np.ones((1, 1))),
+    )
+    delta = -q_width[0]
+    chart = jets.values[0] + jets.gradients[0] @ delta - 0.5 * delta @ jets.hessians[0] @ delta
+    supported = np.tanh(1.0 + np.sin(-0.1) - 1.0)
+    assert chart <= supported
+    # This bias made the old centre-deduction certificate positive even though
+    # the supported margin at the chart edge is negative.
+    assert chart + 0.075 < 0
+    assert supported + 0.075 < 0
+
+
+def test_joint_affine_bound_contains_random_posture_posterior_samples():
+    rng = np.random.default_rng(19)
+    hidden, context_dim = 5, 3
+    weights = rng.normal(scale=0.25, size=(hidden, 12 + context_dim))
+    output = rng.normal(size=hidden)
+    envelope = _envelope(weights, output)
+    q0 = rng.normal(scale=0.2, size=6)
+    width = np.full(6, 0.04)
+    context = rng.normal(scale=0.1, size=context_dim)
+    gram = rng.normal(size=(context_dim, context_dim))
+    feature_covariance = gram @ gram.T * 2e-4
+    feature_weights = weights[:, 12:]
+    covariance = feature_weights @ feature_covariance @ feature_weights.T
+    remainder = np.full(hidden, 2e-4)
+    jets = envelope.jets(
+        q0[None], context[None], width[None], None,
+        context_uncertainty=(covariance[None], remainder[None]),
+    )
+    feature_chol = np.linalg.cholesky(feature_covariance + 1e-12 * np.eye(context_dim))
+    for _ in range(200):
+        q = q0 + rng.uniform(-width, width)
+        direction = rng.normal(size=context_dim)
+        direction /= np.linalg.norm(direction)
+        delta_feature = feature_chol @ direction
+        delta_hidden = feature_weights @ delta_feature + rng.uniform(-remainder, remainder)
+        nominal_hidden = (
+            np.sin(q) @ weights[:, :6].T + np.cos(q) @ weights[:, 6:12].T
+            + context @ feature_weights.T
+        )
+        actual = output @ np.tanh(nominal_hidden + delta_hidden)
+        displacement = q - q0
+        affine = (
+            jets.values[0] + jets.gradients[0] @ displacement
+            - 0.5 * np.einsum("i,ij,j", np.abs(displacement), jets.hessians[0], np.abs(displacement))
+        )
+        assert actual >= affine - 2e-9
+
+
 def test_truth_estimate_deduction_is_half_estimate_to_estimate_support():
     from brain.control.env_viability import pose_feature_covariance, posterior_radius
 

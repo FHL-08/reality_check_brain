@@ -78,58 +78,95 @@ class MarginEnvelope:
         sine, cosine = np.sin(q), np.cos(q)
         hidden = np.column_stack((sine, cosine, context)) @ weights.T + first.bias.detach().numpy()
         output = last.weight.detach().numpy().ravel()
-        deduction = np.zeros(len(hidden))
+        bias = last.bias.item()
+        radius = q_width @ self.amplitude.T
+
+        def trig_gradient(derivative):
+            return cosine * (derivative @ weights[:, :6]) - sine * (derivative @ weights[:, 6:12])
+
+        def trig_hessian(base_hidden):
+            z_min, z_max = base_hidden - radius, base_hidden + radius
+            closest = np.maximum.reduce((z_min, -z_max, np.zeros_like(base_hidden)))
+            farthest = np.maximum(np.abs(z_min), np.abs(z_max))
+            tangent_low, tangent_high = np.tanh(closest), np.tanh(farthest)
+            extremum = np.clip(1 / np.sqrt(3), tangent_low, tangent_high)
+            tanh_first = 1 - tangent_low**2
+            tanh_second = 2 * extremum * (1 - extremum**2)
+            h = np.einsum("nh,hi,hj->nij", tanh_second * self.out_abs, self.amplitude, self.amplitude)
+            h[:, np.arange(6), np.arange(6)] += (tanh_first * self.out_abs) @ self.amplitude
+            return h
+
+        posterior_marginal = None
+        covariance = None
+        remainder = None
         if context_uncertainty is not None:
             covariance, remainder = context_uncertainty
-            activated_nominal = np.tanh(hidden)
-            marginal = np.sqrt(np.maximum(0, np.diagonal(covariance, axis1=1, axis2=2))) + remainder
-            lower_z, upper_z = hidden - marginal, hidden + marginal
+            posterior_marginal = np.sqrt(np.maximum(0, np.diagonal(covariance, axis1=1, axis2=2))) + remainder
+        elif context_radius is not None:
+            remainder = np.asarray(context_radius, dtype=float)
+            posterior_marginal = remainder
+
+        if posterior_marginal is None:
+            activated = np.tanh(hidden)
+            derivative = output * (1 - activated**2)
+            values = activated @ output + bias
+            gradients = trig_gradient(derivative)
+            H = trig_hessian(hidden)
+            return MarginJets(values - self.threshold, gradients, H)
+
+        # Independent-strip certificate. The adverse endpoint of each hidden
+        # coordinate is fixed by the output sign, so this shifted network is
+        # the exact independent lower envelope. Its q derivatives are therefore
+        # the derivatives of that shifted network, not of the nominal network.
+        independent_hidden = hidden - np.sign(output) * posterior_marginal
+        independent_activated = np.tanh(independent_hidden)
+        independent_derivative = output * (1 - independent_activated**2)
+        independent_values = independent_activated @ output + bias
+        independent_gradients = trig_gradient(independent_derivative)
+        independent_H = trig_hessian(independent_hidden)
+
+        values, gradients, H = independent_values, independent_gradients, independent_H
+        if covariance is not None:
+            # Joint affine certificate. Each tanh input must cover both the
+            # posture chart and the posterior domain before choosing its affine
+            # envelope. The resulting lower bound is affine in preactivations
+            # and trigonometric in q, so its gradient below belongs to the same
+            # certified lower bound. Using the nominal network gradient here is
+            # unsound: posterior uncertainty can flip that gradient's sign.
+            affine_radius = radius + posterior_marginal
+            lower_z, upper_z = hidden - affine_radius, hidden + affine_radius
             span = upper_z - lower_z
+            activated_nominal = np.tanh(hidden)
             slope = np.where(
                 span > 0,
                 (np.tanh(upper_z) - np.tanh(lower_z)) / np.maximum(span, np.finfo(float).tiny),
                 1 - activated_nominal**2,
             )
-            # For any fixed slope, all extrema of tanh(x)-slope*x occur at
-            # interval endpoints or where sech^2(x)=slope. Evaluating those
-            # points gives exact linear lower/upper envelopes on the interval.
             slope = np.clip(slope, np.finfo(float).tiny, 1.0)
             critical = np.arccosh(1 / np.sqrt(slope))
             points = np.stack((lower_z, upper_z, np.clip(critical, lower_z, upper_z),
                                np.clip(-critical, lower_z, upper_z)), axis=2)
             error = np.tanh(points) - slope[:, :, None] * points
             low_b, high_b = error.min(axis=2), error.max(axis=2)
-            use_lower = output >= 0
-            intercept = np.where(use_lower, low_b, high_b)
+            intercept = np.where(output >= 0, low_b, high_b)
             linear = output * slope
-            constant = (output * (slope * hidden + intercept)).sum(axis=1) + last.bias.item()
+            constant = (linear * hidden + output * intercept).sum(axis=1) + bias
             correlated = np.sqrt(np.maximum(0, np.einsum("nh,nhk,nk->n", linear, covariance, linear)))
             independent = (np.abs(linear) * remainder).sum(axis=1)
-            deduction = activated_nominal @ output + last.bias.item() - constant + correlated + independent
-        elif context_radius is not None:
-            # The pose support bounds every hidden preactivation independently.
-            # Tanh is monotone, so this is a lower envelope of all supported scores.
-            hidden -= np.sign(output) * context_radius
-        activated = np.tanh(hidden)
-        values = activated @ output + last.bias.item() - deduction
-        if context_uncertainty is not None:
-            marginal_radius = np.sqrt(np.maximum(0, np.diagonal(covariance, axis1=1, axis2=2))) + remainder
-            independent_hidden = hidden - np.sign(output) * marginal_radius
-            independent_values = np.tanh(independent_hidden) @ output + last.bias.item()
-            values = np.maximum(values, independent_values)
-        derivative = output * (1 - activated**2)
-        gradients = cosine * (derivative @ weights[:, :6]) - sine * (derivative @ weights[:, 6:12])
-        radius = q_width @ self.amplitude.T
-        z_min, z_max = hidden - radius, hidden + radius
-        closest = np.maximum.reduce((z_min, -z_max, np.zeros_like(hidden)))
-        farthest = np.maximum(np.abs(z_min), np.abs(z_max))
-        tangent_low, tangent_high = np.tanh(closest), np.tanh(farthest)
-        # |tanh''| is maximized at |tanh|=1/sqrt(3), or at an interval endpoint.
-        extremum = np.clip(1 / np.sqrt(3), tangent_low, tangent_high)
-        tanh_first = 1 - tangent_low**2
-        tanh_second = 2 * extremum * (1 - extremum**2)
-        H = np.einsum("nh,hi,hj->nij", tanh_second * self.out_abs, self.amplitude, self.amplitude)
-        H[:, np.arange(6), np.arange(6)] += (tanh_first * self.out_abs) @ self.amplitude
+            affine_values = constant - correlated - independent
+            affine_gradients = trig_gradient(linear)
+            # The affine-in-preactivation bound has no mixed joint Hessian.
+            # In each coordinate its second derivative is a one-frequency
+            # sinusoid, so its global amplitude is a sound elementwise bound.
+            sine_coeff = linear @ weights[:, :6]
+            cosine_coeff = linear @ weights[:, 6:12]
+            affine_H = np.zeros_like(H)
+            diagonal = np.hypot(sine_coeff, cosine_coeff)
+            affine_H[:, np.arange(6), np.arange(6)] = diagonal
+            use_affine = affine_values > independent_values
+            values = np.where(use_affine, affine_values, independent_values)
+            gradients = np.where(use_affine[:, None], affine_gradients, independent_gradients)
+            H = np.where(use_affine[:, None, None], affine_H, independent_H)
         return MarginJets(values - self.threshold, gradients, H)
 
 
