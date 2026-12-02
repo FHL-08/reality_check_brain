@@ -11,7 +11,7 @@ import numpy as np
 from brain.control.engine_limits import engine_limits
 
 
-def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ticks=600):
+def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ticks=600, share_controller=False):
     engine_limits()
     from scripts.eval_control_development import ProductionVisits
     from scripts.eval_control_env_labels import label_scene_block
@@ -27,6 +27,7 @@ def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ti
         servo_damping_scale=np.full(6, damping), actuator_delay_ticks=delay,
     )
     visits.probe_rejected_hold = True
+    visits.share_controller = share_controller
     # Correctness evidence isolates the controller certificate: idealized every-tick
     # control without wall-clock scheduling noise. Deadline behavior is measured
     # separately by the pinned RT probe.
@@ -72,12 +73,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--count", type=int, default=4)
     parser.add_argument("--seed", type=int, default=62091)
+    parser.add_argument("--share", action="store_true")
     args = parser.parse_args()
     result = {
         "scope": "local combined production replay; frozen collision margins active; half-closed held payload; contact-boundary sampler",
         "cases": [
-            run_case("nominal-held-boundary", args.count, args.seed, 1.0, 1.0, 0),
-            run_case("soft-underdamped-delay-held-boundary", args.count, args.seed + 1000, 0.5, 0.5, 2),
+            run_case("nominal-held-boundary", args.count, args.seed, 1.0, 1.0, 0, share_controller=args.share),
+            run_case("soft-underdamped-delay-held-boundary", args.count, args.seed + 1000, 0.5, 0.5, 2, share_controller=args.share),
         ],
     }
     args.output.write_text(json.dumps(result, indent=2))

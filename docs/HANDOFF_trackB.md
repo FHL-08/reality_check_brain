@@ -473,3 +473,33 @@ Full pilot rerun with all three interface fixes, 6 shards x 5 episodes x 2 cases
 - soft-underdamped-delay-held-boundary: 20/30 admitted, **all 20 completed**, same zero-violation result.
 - admission RuntimeError path now records rejections; no harness crashes.
 - identification updates now fire within episodes (fix 3 verified), but `servo_uncertainty` widths still read 1.0 because `ProductionVisits` creates a **fresh controller per episode** (`share_controller=False`): the a2 shrink chain cannot accumulate across episodes in this harness configuration. a2 validation needs a persistent-controller free-space flow or `share_controller=True` with episode ordering that shrinks before boundary approaches. Within one ~420-tick episode only ~1 update fires (min_new_samples 500), so per-episode shrink is inherently limited; whether normal task motion provides enough regressor excitation at 400 ticks is open — the direct probe needed 2500 ticks for width 0.047 on the moving joint.
+
+## Refusal truth analysis (2a0160e)
+
+Offline evidence over the 23 refused starts of the final pilot:
+
+- The blind hold probes run inside the true episode scenes, so they are
+  clearance evidence, not controller behavior. 9/22 probed refusals held
+  200+ ticks contact-free with travel <= 2.5e-3 rad: false refusals by the
+  reach criterion. ALL nine are sca rows.
+- The other 13 are true refusals: hard SafetyBox plane violations at probe
+  tick 1 (plane:back/plane:front), real environment contacts, or tcp force
+  stops. These starts are genuinely uncertifiable.
+- sca false-refusal decomposition: raw network minus threshold is strongly
+  positive at the exact rest configurations (+8.1 to +16.8), independent of
+  aperture context; true MuJoCo mesh self-collision clearance is uniformly
+  20.8-20.9 mm (base_link-upper_arm). The margin loss happens downstream of
+  the network: cumulative scenario-growth deduction along the 99-tick
+  horizon times steep near-boundary gradients, plus affine row interaction.
+  Boundary-near retraining would NOT fix these; the lever is row
+  construction (growth deduction shape, horizon-tail handling).
+- False-refusal rate: 9/22 probed = 41%; of all 30-episode cells,
+  false-refused starts are therefore roughly 20% of attempts.
+
+## RT progress (2a0160e)
+
+- Exact bitwise dedupe of repeated braking-tail rows (sound: identical
+  inputs) plus BLAS-backed Gram/covariance algebra: quiet 3000-tick hold
+  probe mean 2.18 -> 1.54 ms, p50 1.49, p99 2.08. Solver remains < 0.1 ms.
+- Residual spikes are tick%500 identification dispatch; steady-state p99.9
+  still above 2 ms. Quiet pinned 100k measurement pending.
