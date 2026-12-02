@@ -1404,16 +1404,21 @@ class HybridExecutor:
                             "collision_probability": collision_probability, "approach_err": r.pos_err})
         if not r.ok:
             return False
-        self.hold_gripper(close, 0.65)
-        closed_at = self._sim_time()
-        if not self._wait_for_observation_after(closed_at):
+        # Measure the part-in-tool transform while the jaws are still open enough for the cameras
+        # to see the table-supported part. After closure the part can be occluded and the posterior
+        # may transiently choose a clutter/duplicate hypothesis; that hypothesis must not define the
+        # grasp transform. The wait holds the arm at the descended pose, so the exposure encoders and
+        # camera pixels remain one synchronized measurement.
+        descended_at = self._sim_time()
+        if not self._wait_for_observation_after(descended_at):
             self.events.append({"part": part, "primitive": "pick_flat_nut",
-                                "failure": "no fresh observation after gripper closure"})
+                                "failure": "no fresh observation before gripper closure"})
             return False
         if not self.start_grasp_tracking(part):
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "part unobserved at grasp verification"})
             return False
+        self.hold_gripper(close, 0.65)
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part,
@@ -1543,17 +1548,18 @@ class HybridExecutor:
         self.hold_gripper(1.0, 0.75)
         released_at = self._sim_time()
         retreat = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.16], R, 1.0, 0.008, 0.10, 0.18)
+        retreat_end = self._sim_time()
         if not retreat.ok or self.sim.done():
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "seat retreat failed", "reason": retreat.reason,
                                 "pos_err": retreat.pos_err, "ori_err": retreat.ori_err})
             return False
         # Success is the observed post-release state, never the fact that every commanded motion
-        # converged. A lip-resting or jammed part makes the primitive fail and the planner replans
-        # from the newly perceived geometry.
-        if not self._wait_for_observation_after(released_at):
+        # converged. The exposure must also postdate the retreat: fingers inside or just above the
+        # pocket can occlude the seated part even though the release itself is already visible.
+        if not self._wait_for_observation_after(retreat_end):
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                                "failure": "no fresh observation after release"})
+                                "failure": "no fresh post-retreat observation", "released_at": released_at})
             return False
         poses2 = self.scene_parts()
         if part not in poses2:

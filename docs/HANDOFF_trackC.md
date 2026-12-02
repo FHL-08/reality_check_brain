@@ -180,3 +180,28 @@ Neither focused case succeeded:
 - w46 `/tmp/w46_1ecdd.json`: topple fixed again; lift z191mm, separation65mm, but only 1 endpoint sample and its translation error176mm. `grasp_rel_translation` was [-37,-172,-7]mm, clearly inconsistent with a correct small-nut grasp. Suspect initial closure-time held/object association or wrong duplicate object hypothesis, not motor lift.
 
 Next highest-value diagnosis: inspect raw ViabilityScene at closure and endpoint for w46/hv05. Determine whether network held candidate exists but `_convert` chooses table/static or wrong duplicate. Capture `objects`, `pose_modes`, `held_parts`, exposure times. Do not loosen thresholds yet. Also consider requiring minimum 2 endpoint samples or rejecting implausibly large closure rel before lift; user requires uncertainty reflect sample count.
+
+## Held-object integration fix validation
+
+Root cause confirmed by `/tmp/probe_w46_transform.json`: tool FK was correct at closure (about 1 mm xy from truth), while the camera posterior's closure-time small-nut position was 166 mm away. The bad closure hypothesis, not hand/flange/TCP math, produced the impossible 176 mm part-in-tool transform.
+
+Runtime-vs-Track-E diff:
+- wrist crop: held network itself crops `CROP_XYWH`; runtime class selection previously used global wrist heat, so clutter outside the network crop could choose the wrong class/CAD geometry;
+- opening: engine `obs.gripper` is measured normalized opening, same units as acceptance;
+- occlusion depth: runtime captured depth is robot FK depth, equivalent to acceptance's rendered reference depth for wrist;
+- closure gate: both use normalized opening <= 0.8;
+- hand frame: MuJoCo `gripperframe` and `ur_ik.fk_tcp` rotations match; positions match after BASE_Z/pinch offset;
+- rotation comparison already uses the stricter nut D6 quotient, so C6/flip aliases are not the failure.
+
+Current code changes:
+1. held class selection uses only keypoint heat inside the network crop;
+2. initial part-in-tool transform is measured before jaw closure, while the table-supported part is still visible. Closure-time occlusion hypotheses no longer define that transform;
+3. post-release seat checking now requires an exposure after retreat, not merely after release.
+
+Regression proof: `tests/symskill/test_camera_association.py`; hybrid focused tests 63 passed.
+
+Focused validation:
+- hv05 `/tmp/hv05_preclose.json`: grasp verified. rel [-2.1,1.9,4.5] mm, fused translation 6.86 mm, rotation 0.426 rad (<0.5 but marginal), 4 samples. Engine success true after physical seating, but post-release object unobserved in the pre-post-retreat-fix run.
+- w46 `/tmp/w46_preclose.json`: grasp verified. rel [0.9,3.3,-0.4] mm, fused translation 1.16 mm, rotation 0.185 rad, 3 samples. Seat starts at 43.25/60 s and exhausts budget mid-approach (`approach_err` 67.9 mm because motion did not finish).
+
+Next blocker is latency, not grasp association. Validate hv05 with post-retreat freshness, then reduce measurement latency without weakening endpoint freshness or fit accuracy.

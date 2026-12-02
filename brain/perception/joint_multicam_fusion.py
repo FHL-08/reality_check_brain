@@ -33,6 +33,27 @@ def bolt_endpoint_offsets(part):
     return np.array([(part["length"]+part["head_height"])/2,-(part["length"]+part["head_height"])/2])
 
 
+def held_class_index(heat, allowed):
+    """Strongest allowed part heat inside the fixed wrist crop used by the held-pose network.
+
+    The network never sees pixels outside that crop. Static clutter elsewhere in the wrist image
+    must therefore not choose the held part's class or CAD geometry.
+    """
+    from brain.perception.held_keypoint_observations import STRIDE  # noqa: PLC0415
+    from brain.perception.held_pose import CROP_XYWH  # noqa: PLC0415
+
+    x0, y0, w0, h0 = CROP_XYWH
+    xa = max(0, int(np.floor(x0 / STRIDE)))
+    ya = max(0, int(np.floor(y0 / STRIDE)))
+    xb = min(heat.shape[2], int(np.ceil((x0 + w0) / STRIDE)))
+    yb = min(heat.shape[1], int(np.ceil((y0 + h0) / STRIDE)))
+    crop = heat[:, ya:yb, xa:xb]
+    if crop.size == 0:
+        raise ValueError("held-pose crop does not intersect the keypoint heat map")
+    flat = crop.reshape(len(PARTS), -1).max(1)
+    return int(allowed[np.argmax(flat[allowed])])
+
+
 class MultiCamPerception:
     def __init__(self, weights: Path, assets: Path, *, sensor_profiles=None, calibration_systematic=None):
         self._arm_weights = weights / "arm_surface"
@@ -129,12 +150,11 @@ class MultiCamPerception:
         if frame is None or maps is None or self._held_net is None or self._held_kp is None:
             return None
         heat = maps.heat[:len(PARTS)]
-        flat = heat.reshape(len(PARTS), -1).max(1)
         allowed = np.arange(len(PARTS)) if self.held_classes is None else np.array(
             [i for i, n in enumerate(PARTS) if n in self.held_classes], dtype=int)
         if len(allowed) == 0:
             return None
-        idx = int(allowed[np.argmax(flat[allowed])])
+        idx = held_class_index(heat, allowed)
         name = PARTS[idx]
         vertices, part = self.objects.cad[name]
         kind = part["kind"]
