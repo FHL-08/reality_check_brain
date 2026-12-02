@@ -674,10 +674,9 @@ Round-6 uncertainty and contact-geometry hardening:
   half the bolt's standing length, not a learned attractor.
 
 
-Round-6 evaluation (MuJoCo, protective stops enforced, local CPU, one evaluation process). The
-first ten truth-mean rows are the unchanged deterministic round-5 tasks rerun under the round-6
-collision geometry; `nc_f3`, `hv_17`, `hv_18`, both lip-jam replays, noisy pose, and the bolt pick
-complete the required round-6 set.
+Round-6 evaluation (MuJoCo, protective stops enforced, local CPU, one run at a time). The
+round-5 truth-mean rows were rerun under the round-6 collision geometry; `nc_f3`, `hv_17`, `hv_18`,
+both lip-jam replays, noisy pose, and the bolt pick complete the required round-6 set.
 
 | case | seed | pose mean | engine success | symbolic/primitive success | stop | time |
 |---|---:|---|---:|---:|---:|---:|
@@ -691,6 +690,7 @@ complete the required round-6 set.
 | `on_02_far_nut_to_pocket` | 1000 | truth | yes | yes | no | 27.60 s |
 | `w_46_near_tray_nut_pocket` | 1001 | truth | yes | yes | no | 31.60 s |
 | `nc_f2_nut_m30_on_edge_pocket` | 1001 | truth | yes | yes | no | 30.90 s |
+| `w_50_near_robot_nut_pocket` | 1002 | truth | yes | yes | no | 27.45 s |
 | `nc_f3_two_nuts_on_edge_pockets` | 1002 | truth | yes | yes | no | 50.80 s |
 | `hv_17_nut_m30_pocket_decoy` | 1003 | truth | yes | yes | no | 30.75 s |
 | `hv_18_nut_m24_pocket_2decoys` | 1003 | truth | yes | yes | no | 31.25 s |
@@ -699,12 +699,28 @@ complete the required round-6 set.
 | `hv_05_nut_m36_pocket` noisy | 1000 | mode-aware posterior | no | no | no | 21.25 s |
 | `jm_07_short_bolt_stand_tray` bolt pick | 1000 | truth | n/a | yes primitive | no | 8.55 s |
 
-Truth-mean nut results: 13/13 engine and symbolic successes. Lip-jam replays: 2/2. Bolt pick: 1/1
+Truth-mean nut results: 14/14 engine and symbolic successes. Lip-jam replays: 2/2. Bolt pick: 1/1
 with verified support separation and co-motion. Noisy-pose result: 0/1. The noisy run toppled and
 picked the nut successfully, including verified co-motion, but the wide held-part rotational posterior
 made the seating pose inconsistent with the fixture; the swept CAD check correctly rejected the final
 approach at 1.60 mm penetration rather than colliding. This is a planning/no-go failure, not a hidden
 protective stop, and it quantifies the dependence on Track E/F perception precision.
+
+
+Standing-bolt acceptance (final code, MuJoCo, protective stops enforced). Each run releases, retreats,
+then holds the scene for 2.2 s before reading the engine goal/success checks; success is not inferred
+from the commanded release.
+
+| task | seed | co-motion lift | measured reorientation tilt | release offset | settled tilt | engine goal/success | stop | time |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `jm_07_short_bolt_stand_tray` (`short_bolt`) | 1000 | yes, 164.45 mm post-closure displacement | 1.937 deg | 10 mm | 0.033 deg | yes/yes | no | 29.40 s |
+| `hv_09_bolt_m30_stand_tray` (`bolt`) | 1000 | yes, 164.58 mm | 1.271 deg | 4 mm | 0.013 deg | yes/yes | no | 29.30 s |
+| `a4_bolt_standing_in_tray` (`bolt`) | 1000 | yes, 163.53 mm | 1.393 deg | 4 mm | 0.024 deg | yes/yes | no | 29.55 s |
+
+All three standing runs satisfy the slice acceptance: verified co-motion, measured vertical
+reorientation, release, stable standing for at least 2 s by the engine check, and zero protective
+stops. The slice remains narrow: it does not yet insert a bolt into a vertical bore, regrasp a slipped
+bolt, or stand bolts from every seed/pose family.
 
 ## 6. Reproduce
 
