@@ -356,7 +356,7 @@ class ProductionVisits:
         label_live()
         try:
             self.control.refresh(state, audit_scene, twist_cmd=cmd)
-        except (CommandKernelError, SceneSupportError) as exc:
+        except (CommandKernelError, SceneSupportError, RuntimeError) as exc:
             reason = str(exc).split("\n", 1)[0]
             self.admission[reason] += 1
             record["moving_reject_reason"] = reason

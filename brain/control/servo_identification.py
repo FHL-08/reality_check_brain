@@ -123,6 +123,12 @@ class ServoIdentification:
         else:
             time_s = float(timestamp)
             tick = round(time_s / UR_SERVO_DT)
+        last = getattr(self, "_last_timestamp", None)
+        if last is not None and time_s < last - UR_SERVO_DT:
+            # A backward clock jump is a new power-on segment (episode power
+            # cycle). Tick identities restart with the clock.
+            self._seen_ticks.clear()
+        self._last_timestamp = time_s
         if tick in self._seen_ticks:
             return False
         self._seen_ticks.add(tick)
