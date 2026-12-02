@@ -199,9 +199,14 @@ class ServoSafety:
 
         # Support admission compares two noisy estimates, while the safety
         # deduction compares the frozen estimate with the one true scene.
-        support_radii = _pose_uncertainty(pose_weights, SimpleNamespace(objects=objects, table=scene.table))[0]
+        posterior_dimension = 12 if held else 6
+        support_radii = _pose_uncertainty(
+            pose_weights, SimpleNamespace(objects=objects, table=scene.table),
+            posterior_dimension=posterior_dimension,
+        )[0]
         radii, covariances, remainders = _pose_uncertainty(
             pose_weights, SimpleNamespace(objects=objects, table=scene.table), draw_scale=1.0,
+            posterior_dimension=posterior_dimension,
         )
         fingerprint = None
         payload_radius = 0.
@@ -217,6 +222,7 @@ class ServoSafety:
             start = pose_start + 39
             payload_covariance, payload_remainder = pose_feature_covariance(
                 env_first[:, start:start + 9], pose[:3, :3], covariance, draw_scale=1.0,
+                posterior_dimension=posterior_dimension, lever_vector=pose[:3, 3],
             )
             payload_radius = np.sqrt(np.maximum(0, np.diag(payload_covariance))) + payload_remainder
             fingerprint = part, h.object_id, pose.copy(), covariance.copy()

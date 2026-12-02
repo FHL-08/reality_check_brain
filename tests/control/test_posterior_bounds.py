@@ -228,3 +228,49 @@ def test_cubic_rotation_residue_is_not_dropped():
     assert exact_cubic == np.float64(0.0021490213338311304)
     assert remainder[0] >= exact_cubic
     assert remainder[0] < 1.1 * exact_cubic
+
+
+def test_left_multiplied_grasp_rotation_includes_translation_lever_linearly():
+    from brain.control.env_viability import pose_feature_covariance, posterior_radius
+
+    weights = np.array([[0.3, -0.2, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    covariance = np.diag(np.r_[np.zeros(3), np.full(3, 1e-4)])
+    lever = np.array([0.04, -0.02, 0.08])
+    base, _ = pose_feature_covariance(weights, np.eye(3), covariance, draw_scale=1.0)
+    with_lever, remainder = pose_feature_covariance(
+        weights, np.eye(3), covariance, draw_scale=1.0, lever_vector=lever,
+    )
+    expected = posterior_radius(6) ** 2 * 1e-4 * np.linalg.norm(np.cross(lever, weights[0, :3])) ** 2
+    np.testing.assert_allclose((with_lever - base)[0, 0], expected, rtol=1e-12)
+    assert remainder[0] > 0
+
+
+def test_joint_scene_grasp_posterior_uses_twelve_dimensional_radius():
+    from brain.control.env_viability import pose_feature_covariance, posterior_radius
+
+    rng = np.random.default_rng(991)
+    weights = rng.normal(size=(3, 9)) * 0.1
+    covariance = np.diag(rng.uniform(1e-5, 4e-4, 6))
+    six, _ = pose_feature_covariance(weights, np.eye(3), covariance, draw_scale=1.0)
+    twelve, _ = pose_feature_covariance(
+        weights, np.eye(3), covariance, draw_scale=1.0, posterior_dimension=12,
+    )
+    ratio = posterior_radius(12) ** 2 / posterior_radius(6) ** 2
+    np.testing.assert_allclose(twelve, six * ratio, rtol=1e-12)
+
+
+def test_held_rotation_bound_degrades_monotonically_without_exception():
+    from brain.control.env_viability import pose_feature_covariance
+
+    weights = np.array([[0.2, -0.1, 0.4, 0.1, 0.0, -0.2, 0.3, 0.1, 0.0]])
+    lever = np.array([0.0, 0.0005, 0.07])
+    widths = []
+    for degrees in (1.0, 5.0, 20.0, 40.0, 60.0):
+        covariance = np.diag(np.r_[np.full(3, 0.004**2), np.full(3, np.deg2rad(degrees) ** 2)])
+        hidden, remainder = pose_feature_covariance(
+            weights, np.eye(3), covariance, draw_scale=1.0,
+            posterior_dimension=12, lever_vector=lever,
+        )
+        widths.append(float(np.sqrt(max(0.0, hidden[0, 0])) + remainder[0]))
+    assert np.all(np.diff(widths) > 0)
+    assert np.isfinite(widths).all()

@@ -141,7 +141,7 @@ def _expminus_quadratic(theta: float) -> float:
     return float(np.expm1(theta) - theta - theta**2 / 2)
 
 
-def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
+def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0, posterior_dimension=6, lever_vector=None):
     """Propagate the correlated SE(3) posterior into first-layer preactivations.
 
     The linearized rotation map preserves cross-hidden covariance. The
@@ -150,16 +150,27 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     Gaussian covariance term.
     """
     rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
+    vectors = rotation[:, :2].T
+    vector_weights = rotation_weights.copy()
+    if lever_vector is not None:
+        # The grasp sampler left-multiplies by exp([omega]). Its rotation
+        # therefore moves the translation p as exp([omega])p as well as the
+        # encoded orientation columns. Treat p as one more weighted vector.
+        lever_vector = np.asarray(lever_vector, dtype=float)
+        if lever_vector.shape != (3,):
+            raise ValueError("left-rotation lever arm must be a 3-vector")
+        vectors = np.vstack((vectors, lever_vector[None]))
+        vector_weights = np.concatenate((rotation_weights, weights[:, None, :3]), axis=1)
     # w · (omega × r) = (r × w) · omega, for each encoded rotation column.
-    rotation_grad = np.cross(rotation[:, :2].T, rotation_weights).sum(axis=1)
+    rotation_grad = np.cross(vectors, vector_weights).sum(axis=1)
     grad = np.column_stack((weights[:, :3], rotation_grad))
-    k = posterior_radius(6)
+    k = posterior_radius(posterior_dimension)
     linear_covariance = draw_scale * k**2 * grad @ covariance @ grad.T
     angular_covariance = covariance[3:, 3:]
     angular_variance = max(0, np.linalg.eigvalsh(angular_covariance)[-1])
     # Crude uniform matrix-exponential remainder. It is always sound, but it
     # ignores cancellation between the two encoded rotation columns.
-    weight_norms = np.linalg.norm(rotation_weights, axis=2)
+    weight_norms = np.linalg.norm(vector_weights, axis=2)
     crude = (draw_scale / 2) * k**2 * angular_variance * weight_norms.sum(axis=1)
 
     # Tighter correlated quadratic remainder. For one encoded column pair
@@ -173,9 +184,9 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     root = _symmetric_psd_sqrt(angular_covariance)
     for index, pair_weights in enumerate(rotation_weights):
         q = np.zeros((3, 3))
-        for column in range(2):
-            w_col = pair_weights[column]
-            r_col = rotation[:, column]
+        for column in range(vector_weights.shape[1]):
+            w_col = vector_weights[index, column]
+            r_col = vectors[column]
             q += 0.25 * (np.outer(w_col, r_col) + np.outer(r_col, w_col))
             q -= 0.5 * float(w_col @ r_col) * eye
         metric = root.T @ q @ root
@@ -192,14 +203,17 @@ def pose_feature_radius(weights, rotation, covariance):
     return np.sqrt(np.maximum(0, np.diag(covariance_hidden))) + remainder
 
 
-def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene, *, draw_scale=2.0):
+def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene, *, draw_scale=2.0, posterior_dimension=6):
     """Return marginal radii, hidden covariance and independent remainders."""
     radii, covariances, remainders = [], [], []
     for obj in scene.objects:
         drift = getattr(obj, "translation_drift_m", 0.0)
         if not np.isfinite(drift) or drift < 0:
             raise ValueError("object translation drift must be finite and nonnegative")
-        covariance, remainder = pose_feature_covariance(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance), draw_scale=draw_scale)
+        covariance, remainder = pose_feature_covariance(
+            weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance),
+            draw_scale=draw_scale, posterior_dimension=posterior_dimension,
+        )
         remainder = remainder + drift * np.linalg.norm(weights[:, :3], axis=1)
         radii.append(np.sqrt(np.maximum(0, np.diag(covariance))) + remainder)
         covariances.append(covariance)
