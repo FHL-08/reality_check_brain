@@ -38,6 +38,7 @@ class ObservationSceneProvider:
 
         self.part_types = {p.name: p.part.part_id for p in task_parts}
         self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
+        self.perception.held_classes = set(self.part_types.values())
         # Occlusion masks use GL and therefore must be captured on the control thread. The worker
         # gets these arrays and never touches GL itself, so camera rendering and CNN/CAD fitting overlap safely.
         from brain.perception.arm_reference import ArmReference  # noqa: PLC0415

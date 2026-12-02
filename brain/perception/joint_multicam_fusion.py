@@ -55,6 +55,7 @@ class MultiCamPerception:
         self._held_net = None
         self._held_tracker = None
         self._held_tracker_class = None
+        self.held_classes = None
         local_weights = Path(__file__).resolve().parents[2] / "out/perception_models"
         held_root = local_weights / "held_pose_net"
         self._held_kp = None
@@ -123,10 +124,17 @@ class MultiCamPerception:
         if frame is None or maps is None or self._held_net is None or self._held_kp is None:
             return None
         heat = maps.heat[:len(PARTS)]
-        idx = int(heat.reshape(len(PARTS), -1).max(1).argmax())
+        flat = heat.reshape(len(PARTS), -1).max(1)
+        allowed = np.arange(len(PARTS)) if self.held_classes is None else np.array(
+            [i for i, n in enumerate(PARTS) if n in self.held_classes], dtype=int)
+        if len(allowed) == 0:
+            return None
+        idx = int(allowed[np.argmax(flat[allowed])])
         name = PARTS[idx]
         vertices, part = self.objects.cad[name]
         kind = part["kind"]
+        if kind not in ("bolt", "nut"):
+            return None
         if self._held_tracker is None or self._held_tracker_class != name:
             self._held_tracker = self._held_tracker_type(
                 self._held_net, self._held_kp, self.ref, vertices, name, kind,

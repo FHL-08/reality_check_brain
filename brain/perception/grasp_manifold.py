@@ -219,7 +219,7 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
             if endpoints is not None and endpoint_offsets is not None:
                 world = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
                 pred, front = project_points(world, e.T, e.K)
-                r = (pred - np.asarray(endpoints)) / 8.0
+                r = (pred - np.asarray(endpoints)) / 24.0
                 r[~front] = 8.0
                 out.append(r.ravel())
         return np.concatenate(out)
