@@ -978,15 +978,23 @@ class HybridExecutor:
         wait = getattr(sim, "wait_for_observation_after", None)
         return True if wait is None else bool(wait(exposure_time))
 
-    def start_grasp_tracking(self, part: str) -> None:
+    def start_grasp_tracking(self, part: str) -> bool:
         """Capture the measured part-in-tool transform before a verification lift."""
         scene, Ttool = self.observed_scene_and_tool_pose()
-        Tpart = self.part_pose_world(object_poses(scene)[part][1])
+        scene_parts = object_poses(scene)
+        stamp = self._scene_stamp(scene)
+        start_time = (float(self.sim.observation_time())
+                      if hasattr(self.sim, "observation_time") else self._sim_time())
+        if part not in scene_parts:
+            self.grasp_tracking[part] = {"samples": [], "active": False, "stamp": stamp,
+                                         "start_time": start_time}
+            return False
+        Tpart = self.part_pose_world(scene_parts[part][1])
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
-                                     "stamp": self._scene_stamp(scene),
-                                     "start_time": float(self.sim.observation_time())
-                                     if hasattr(self.sim, "observation_time") else self._sim_time()}
+                                     "stamp": stamp,
+                                     "start_time": start_time}
+        return True
 
     def update_grasp_tracking(self, part: str) -> None:
         tr = self.grasp_tracking.get(part)
@@ -1000,7 +1008,11 @@ class HybridExecutor:
         if float(self.sim.observation_time()) < valid_after - 1e-9:
             tr["stamp"] = stamp
             return
-        Tpart = self.part_pose_world(object_poses(scene)[part][1])
+        scene_parts = object_poses(scene)
+        if part not in scene_parts:
+            tr["stamp"] = stamp
+            return
+        Tpart = self.part_pose_world(scene_parts[part][1])
         pred = Ttool @ tr["rel"]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
         rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
@@ -1063,7 +1075,12 @@ class HybridExecutor:
         if tr is None or not samples:
             self.grasp_evidence[part] = {"verified": False, "sample_count": len(samples)}
             return False
-        _mid, _T, cov = self.scene_parts()[part]
+        parts = self.scene_parts()
+        if part not in parts:
+            self.grasp_evidence[part] = {"verified": False, "sample_count": len(samples),
+                                         "failure": "part unobserved"}
+            return False
+        _mid, _T, cov = parts[part]
         pos_tol = max(0.010, grasp_pose_slack_m(cov))
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
@@ -1115,9 +1132,13 @@ class HybridExecutor:
             _mid, _T, cov = poses[part]
         else:
             scene, Ttool = self.observed_scene_and_tool_pose()
-            Tpart = self.part_pose_world(object_poses(scene)[part][1])
+            scene_parts = object_poses(scene)
+            if part not in scene_parts:
+                ev["verified"] = False
+                return False
+            Tpart = self.part_pose_world(scene_parts[part][1])
             pred = Ttool @ ev["rel"]
-            _mid, _T, cov = object_poses(scene)[part]
+            _mid, _T, cov = scene_parts[part]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
         rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
         ok = terr <= max(0.012, grasp_pose_slack_m(cov)) and rerr <= 0.55
@@ -1307,6 +1328,9 @@ class HybridExecutor:
 
     def pick_flat_nut(self, part: str, preferred_yaw: float) -> bool:
         poses = self.scene_parts()
+        if part not in poses:
+            self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "part unobserved"})
+            return False
         mid, T, cov = poses[part]
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
@@ -1355,7 +1379,10 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation after gripper closure"})
             return False
-        self.start_grasp_tracking(part)
+        if not self.start_grasp_tracking(part):
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "failure": "part unobserved at grasp verification"})
+            return False
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part,
@@ -1366,7 +1393,7 @@ class HybridExecutor:
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
             return False
         lift_end = self._sim_time()
-        if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
+        if not self.collect_grasp_observations(part, minimum_samples=1):
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation while lifted", "lift_end": lift_end})
@@ -1703,7 +1730,7 @@ class HybridExecutor:
                                                part_class=poses[part][0], part_name=part)
                 if lift.ok:
                     lift_end = self._sim_time()
-                    if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
+                    if not self.collect_grasp_observations(part, minimum_samples=1):
                         lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
             if lift.ok:
                 try:

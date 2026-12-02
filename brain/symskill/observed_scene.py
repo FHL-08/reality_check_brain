@@ -41,6 +41,7 @@ class ObservationSceneProvider:
         torch.set_num_threads(4)
         self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
         self.perception.held_classes = set(self.part_types.values())
+        self.perception.objects.allowed_classes = set(self.part_types.values())
         # Occlusion masks use GL and therefore must be captured on the control thread. The worker
         # gets these arrays and never touches GL itself, so camera rendering and CNN/CAD fitting overlap safely.
         from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
@@ -55,6 +56,7 @@ class ObservationSceneProvider:
         self._latest_raw = None
         self._worker = None
         self._closed = False
+        self._calibration_attempted = False
         self.update_count = 0
         self.failure_count = 0
         self.last_update_wall_s = 0.0
@@ -97,6 +99,19 @@ class ObservationSceneProvider:
         table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
         return Scene(tuple(out), table, dict(viability.timestamps), cross)
 
+    def _calibrate_once(self, bundle, episode: int) -> None:
+        if self._calibration_attempted or self.calibration.fixtures:
+            return
+        self._calibration_attempted = True
+        try:
+            observations = [self.perception.observe(episode, frame)[0] for frame in bundle]
+            self.calibration = self.perception.calibrate(observations, self.perception.ref.nominal,
+                                                         np.zeros(3))
+        except (FileNotFoundError, KeyError, ValueError):
+            # Nominal cameras remain the honest fallback when the arm calibration weights or
+            # observations are unavailable. Runtime control still never reads engine object truth.
+            return
+
     def _measure(self, packed):
         from brain.perception.scene_contract import Exposure  # noqa: PLC0415
 
@@ -105,6 +120,7 @@ class ObservationSceneProvider:
             K, _ = self.perception.ref.camera(view)
             rgb, q, opening, timestamp = packed[view]
             bundle.append(Exposure(view, rgb, K, q, opening, timestamp))
+        self._calibrate_once(bundle, int(packed["episode"]))
         t0 = time.time()
         record, arrays = self.perception.raw_scene(bundle, self.calibration, int(packed["episode"]),
                                                    occluders=packed["occluders"])

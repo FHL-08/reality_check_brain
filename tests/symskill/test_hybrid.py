@@ -1085,6 +1085,33 @@ def test_grasp_co_motion_accepts_dict_samples_without_key_errors():
     assert h.grasp_evidence["nut"]["max_translation_error"] == pytest.approx(0.001)
 
 
+def test_grasp_tracking_missing_camera_object_is_unobserved_not_key_error():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, TablePlane
+
+    table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+    empty = Scene((), table, {"left": 5.0, "right": 5.0, "wrist": 5.0})
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {}
+    h.part_pose_world = lambda T: T
+    h.tool_pose_world = lambda: np.eye(4)
+    sim = SimpleNamespace(t=5.0, current=empty)
+    sim.time = lambda: sim.t
+    sim.scene = lambda: sim.current
+    sim.observation_time = lambda: sim.current.timestamps["left"]
+    sim.q = lambda: np.zeros(6)
+    h.sim = sim
+
+    assert not h.start_grasp_tracking("nut")
+    h.update_grasp_tracking("nut")
+    assert h.grasp_tracking["nut"]["samples"] == []
+    h.scene_parts = lambda: {}
+    h.grasp_tracking["nut"]["samples"] = [(0.0, 0.0)]
+    h.grasp_evidence = {}
+    assert not h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["failure"] == "part unobserved"
+
+
 def test_perceive_missing_camera_object_is_unobserved_not_key_error():
     from types import SimpleNamespace
 

@@ -115,6 +115,7 @@ class JointPose:
             self.cad[path.stem]=(xyz[ConvexHull(xyz).vertices],part)
 
         self.scene_height=max(np.ptp(v,axis=0).max() for v,_ in self.cad.values())
+        self.allowed_classes = None
 
     def detected_probability(self, X, m, size):
         uv,front=project_points(np.atleast_2d(X),m.T,m.K)
@@ -227,7 +228,10 @@ class JointPose:
         for assignment,probability,probs,X in self.associate(modes, plane, held_centre):
             if held_centre is not None and "wrist" not in assignment:
                 continue
-            idx=int(probs.argmax()); name=PARTS[idx]; vertices,part=self.cad[name]
+            idx=int(probs.argmax()); name=PARTS[idx]
+            if self.allowed_classes is not None and name not in self.allowed_classes:
+                continue
+            vertices,part=self.cad[name]
             views=list(assignment)
             centres=np.stack([modes[v].T[:3,3] for v in views])
             kind=part["kind"]

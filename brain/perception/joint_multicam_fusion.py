@@ -77,10 +77,15 @@ class MultiCamPerception:
 
     def _load_arm(self):
         if self.arm is None:
+            weights = self._arm_weights
+            if not (weights / "arm.safetensors").exists():
+                local = Path(__file__).resolve().parents[2] / "out/perception_models/arm_surface"
+                if (local / "arm.safetensors").exists():
+                    weights = local
             self.arm = ArmLandmarks()
-            self.arm.load_state_dict(load_file(str(self._arm_weights / "arm.safetensors")))
+            self.arm.load_state_dict(load_file(str(weights / "arm.safetensors")))
             self.arm.eval()
-            self.arm_noise = LandmarkNoise(**json.loads((self._arm_weights / "noise.json").read_text()))
+            self.arm_noise = LandmarkNoise(**json.loads((weights / "noise.json").read_text()))
 
     def observe(self, ep, frame):
         self._load_arm()
@@ -216,8 +221,11 @@ class MultiCamPerception:
             for v,m in modes.items():
                 D=Href@np.linalg.inv(hands[v]["H"])
                 held_modes[v]=replace(m,T=D@m.T,ray=m.ray@D[:3,:3].T,shared_rotation=D[:3,:3])
-            held=self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
-                                       held_centre=hands[reference]["pad_centre"])
+            # A nearly open gripper cannot be holding any fastener in this cell. Keep the same
+            # geometric gate as the amortised held-pose network and skip the expensive multi-mode fit.
+            held=(self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
+                                        held_centre=hands[reference]["pad_centre"])
+                  if wrist_frame is not None and float(wrist_frame.opening) <= 0.8 else [])
             injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference],None if occluders is None else occluders.get("wrist"))
             if injected is not None:
                 held.append(injected)
