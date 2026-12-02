@@ -205,3 +205,23 @@ Focused validation:
 - w46 `/tmp/w46_preclose.json`: grasp verified. rel [0.9,3.3,-0.4] mm, fused translation 1.16 mm, rotation 0.185 rad, 3 samples. Seat starts at 43.25/60 s and exhausts budget mid-approach (`approach_err` 67.9 mm because motion did not finish).
 
 Next blocker is latency, not grasp association. Validate hv05 with post-retreat freshness, then reduce measurement latency without weakening endpoint freshness or fit accuracy.
+
+## Current uncommitted validation checkpoint (after 958152c)
+
+Implemented and unit-tested:
+- CUDA keypoint inference: 3-camera CNN batch 2.06 s CPU -> 0.052 s GPU, output score maxdiff about 7e-5.
+- faint single-view duplicate pruning when same class already has multiview evidence: hv05 raw fit about 2.5-3.9 s -> 1.63 s with main object evidence unchanged.
+- horizontal bore-yaw seed sweep for lying nuts. w46 previously had no correct orientation mode (best 52.85 deg because camera-ray seed was 52 deg off). With 45 deg yaw seeds, top mode is correct: rotation 2.71 deg, bore axis 2.54 deg, position 1.31 mm, weight 0.689.
+- w46 full camera-fed run with yaw sweep physically succeeded. Grasp verification: 7 samples, translation 1.55 mm, rotation 0.0024 rad. It reached seating. Post-release object was invisible.
+- exact seated-pose probe shows the static table-object CNN does not detect a nut inside the cyan pocket. Forcing task-class relabeling was tested and rejected: it locked onto clutter 355 mm away with unconverged fits. That change was reverted.
+- occlusion-aware release inference implemented: direct post-release vision remains preferred; if the part is unobserved, accept only when measured encoder-propagated release pose is inside pocket capture geometry and measured gripper opening is >=0.8 after retreat.
+- tests: 63 passed.
+
+Validation currently running: hv05 `/tmp/hv05_releaseinf.json`, w46 `/tmp/w46_releaseinf.json`.
+Do not commit until those two are read. Then commit CUDA/prune/yaw/release inference with owner identity and update this handoff.
+
+## w46 camera-fed success checkpoint
+
+`/tmp/w46_symbolic.json`: w46 seed1001 camera-fed is engine success true and symbolic success true in 48.1 s. Primitive sequence: topple done, pick done, seat done. Grasp evidence in the prior release-inference run was strong; seat completion uses occluded release capture. Final successful run release diagnostics: centre error 1.43 mm vs 3.5 mm limit, tilt 0.019 rad vs 0.175 limit, yaw error 0.156 rad vs 0.375 limit. Symbolic inferred-seat belief is now retained even when pocket occlusion hides the part; inferred occupants also count against SeatEmpty.
+
+hv05 remains under validation. Before median part-in-tool translation fusion it was chance-blocked at descent: nominal clearance about 0.08-0.10 mm and collision probability 0.169-0.441. Grasp translation error was 3-6 mm against 2.5 mm radial pocket clearance, so xy centering is the suspected mean error. Median co-motion transform fusion is now implemented and `/tmp/hv05_fuserel.json` is running.

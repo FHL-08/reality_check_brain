@@ -277,7 +277,8 @@ class ObservedEngineAdapter(EngineAdapter):
         # Fit only manipulation target parts. Clutter classes remain in the keypoint associator's
         # competing labels, but their exact CAD poses are not control evidence and cost seconds per
         # bundle without changing any hybrid precondition or collision predicate.
-        observed_parts = list(env.task.parts)
+        goal_parts = {g.part for g in env.task.goals}
+        observed_parts = [p for p in env.task.parts if p.name in goal_parts] or list(env.task.parts)
         self.provider = ObservationSceneProvider(observed_parts)
         self.episode_seed = int(seed)
         self.latest_obs = initial_obs if initial_obs is not None else env._obs()

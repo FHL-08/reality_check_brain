@@ -225,11 +225,20 @@ class JointPose:
 
     def estimate(self, modes, plane, calibration_covariance, held_centre=None):
         result=[]
+        associations=[]
         for assignment,probability,probs,X in self.associate(modes, plane, held_centre):
             if held_centre is not None and "wrist" not in assignment:
                 continue
             idx=int(probs.argmax()); name=PARTS[idx]
             if self.allowed_classes is not None and name not in self.allowed_classes:
+                continue
+            associations.append((assignment,probability,probs,X,name))
+        multiview={name for assignment,_,_,_,name in associations if len(assignment)>1}
+        for assignment,probability,probs,X,name in associations:
+            # A faint one-camera duplicate of a class already triangulated in several cameras costs
+            # several CAD fits but carries no decision mass. Keep faint singletons: they may be the
+            # only evidence for a heavily occluded real part.
+            if len(assignment)==1 and probability<0.05 and name in multiview:
                 continue
             vertices,part=self.cad[name]
             views=list(assignment)
@@ -261,11 +270,10 @@ class JointPose:
             reverse=T.copy(); reverse[:3,:3]=T[:3,:3]@flip
             seeds.append(("flip",reverse))
             if kind=="nut":
-                # The nut can rest on a hex flat instead of either broad annular face.
-                # A lying bore looks different from any C6 spin of a standing bore.
-                for v in views:
-                    side_axis=modes[v].T[:3,3]-X
-                    yaw=np.arctan2(side_axis[1],side_axis[0])
+                # The nut can rest on a hex flat instead of either broad annular face. Its horizontal
+                # bore yaw is independent of the camera direction; seed the circle coarsely rather than
+                # only the two/three viewing rays, which can be more than 50 degrees away.
+                for yaw in np.linspace(0.0,np.pi,4,endpoint=False):
                     for sign in (-1,1):
                         P=T.copy()
                         P[:3,:3]=Rotation.from_euler("Z",yaw).as_matrix()@Rotation.from_euler("Y",sign*np.pi/2).as_matrix()

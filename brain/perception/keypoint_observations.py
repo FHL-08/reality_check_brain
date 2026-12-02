@@ -91,6 +91,8 @@ class Keypoints(nn.Module):
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.load_state_dict(load_file(str(root / "astro_keypoint_detector.safetensors")), strict=True)
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.to(self.device)
         self.eval()
 
     @torch.inference_mode()

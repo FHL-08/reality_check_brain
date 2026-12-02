@@ -922,6 +922,7 @@ class HybridExecutor:
         self.motion_observer = None
         self.grasp_tracking: dict[str, dict] = {}
         self.grasp_evidence: dict[str, dict] = {}
+        self.inferred_seats: dict[tuple[str, str], dict] = {}
 
     def out_of_time(self) -> bool:
         return self.sim.time() - self.t0 >= self.budget_s or self.sim.done()
@@ -1103,6 +1104,14 @@ class HybridExecutor:
             fused_rotvec = np.median([x["rotvec"] for x in samples], axis=0)
             mean_rerr = float(np.linalg.norm(fused_rotvec))
             mean_terr = float(np.linalg.norm(fused_translation))
+            # The pre-closure transform is only the initial attachment measurement. During-lift
+            # co-motion exposures provide independent part-in-tool transforms; their median corrects
+            # millimetre-scale static-pose bias before precision insertion. Rotation stays anchored
+            # to the less-occluded pre-closure measurement until symmetry-aware rotation fusion exists.
+            rel_samples=[np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in samples
+                            if "tool_pose" in x and "part_pose" in x]
+            if rel_samples and "rel" in tr:
+                tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
         else:
             mean_terr = float(np.median([x[0] for x in samples]))
             mean_rerr = float(np.median([x[1] for x in samples]))
@@ -1523,7 +1532,10 @@ class HybridExecutor:
         # the same feedback law corrects alignment before the contact-critical descent rather than
         # assuming the lift transform remained perfectly rigid.
         poses_now = self.scene_parts()
-        Tpart_now = self.tracked_part_pose_world(part)
+        rel_pose = tr.get("rel") if isinstance(tr, dict) else None
+        Tpart_now = (self.tool_pose_world() @ np.asarray(rel_pose, dtype=np.float64)) if rel_pose is not None else None
+        if Tpart_now is None:
+            Tpart_now = self.tracked_part_pose_world(part)
         if Tpart_now is None:
             Tpart_now = self.part_pose_world(poses_now[part][1])
         Rcur = self.current_tool_rotation()
@@ -1538,13 +1550,31 @@ class HybridExecutor:
                                 "failure": "seat alignment failed", "reason": align.reason,
                                 "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
-        r = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.018, R), R, close, 0.0018, 0.05, 0.10,
+        descent_target = self.seat_pinch_target(part, seat_p, 0.018, R)
+        predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
+        centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
+        r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
                                     part_class=poses[part][0], part_name=part, uncertainty_cov=rel_cov,
                                     fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                            "approach_err": r.pos_err, "yaw": yaw})
+                            "approach_err": r.pos_err, "yaw": yaw,
+                            "predicted_centre_error": centre_err,
+                            "predicted_centre": predicted_centre.tolist(), "seat_centre": seat_p.tolist()})
         if not r.ok:
             return False
+        # The pocket walls and the retreating fingers can make the seated nut invisible to the
+        # table-object keypoint detector. Before opening, therefore capture the encoder-propagated
+        # measured part pose. Direct post-release vision remains preferred below; this is the
+        # occlusion-aware fallback, not success by command completion.
+        release_pose = self.tracked_part_pose_world(part)
+        release_diag = None
+        if release_pose is not None:
+            c0, sn0 = math.cos(fyaw), math.sin(fyaw)
+            Rfix0 = np.array([[c0, -sn0, 0.0], [sn0, c0, 0.0], [0.0, 0.0, 1.0]])
+            Trelease_local = np.eye(4)
+            Trelease_local[:3, :3] = Rfix0.T @ release_pose[:3, :3]
+            Trelease_local[:3, 3] = Rfix0.T @ (release_pose[:3, 3] - np.array([fx[0], fx[1], 0.0]))
+            release_diag = nut_seat_geometry_diagnostics(poses[part][0], Trelease_local, seat)
         self.hold_gripper(1.0, 0.75)
         released_at = self._sim_time()
         retreat = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.16], R, 1.0, 0.008, 0.10, 0.18)
@@ -1563,8 +1593,25 @@ class HybridExecutor:
             return False
         poses2 = self.scene_parts()
         if part not in poses2:
+            spec = PARTS[poses[part][0]]
+            seat_spec = FIXTURE_SEATS_LOCAL[seat]
+            zmin = float(seat_spec["floor_z"]) + 0.5 * float(spec["thickness"]) - FACE_HEIGHT_TOL_M
+            zmax = float(seat_spec["top_z"]) + 0.030
+            capture = (release_diag is not None and release_diag["valid_target"]
+                       and release_diag["centre_error"] <= release_diag["centre_limit"]
+                       and release_diag["tilt"] <= release_diag["tilt_limit"]
+                       and release_diag["yaw_error"] <= release_diag["yaw_limit"]
+                       and zmin <= release_diag["z"] <= zmax)
+            if capture and float(self.sim.gripper()) >= 0.8:
+                self.inferred_seats[(part, seat)] = dict(release_diag)
+                self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                    "post_release_in_seat": True, "seat_inference": "occluded_release_capture",
+                                    **{f"seat_{k}": v for k, v in release_diag.items()}})
+                return True
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                                "failure": "part unobserved after release"})
+                                "failure": "part unobserved after release",
+                                "release_capture": bool(capture),
+                                **({} if release_diag is None else {f"release_{k}": v for k, v in release_diag.items()})})
             return False
         mid2, T2, _cov2 = poses2[part]
         fx2, fyaw2 = self.fixture_state(poses2)
@@ -2277,6 +2324,8 @@ class HybridSymbolicExecutor:
         return out
 
     def _seat_state(self, part: str, seat: str) -> bool:
+        if (part, seat) in getattr(self.driver, "inferred_seats", {}):
+            return True
         poses = self.driver.scene_parts()
         if part not in poses or "fixture" not in poses:
             return False
@@ -2342,6 +2391,8 @@ class HybridSymbolicExecutor:
             atoms.add(("GripperOpen", ()))
         for p in parts:
             if p not in poses:
+                if seated[p]:
+                    atoms.add(("InSeat", (p, self.goal_seats[p])))
                 continue
             mid, T, _cov = poses[p]
             seat = self.goal_seats[p]
@@ -2375,6 +2426,9 @@ class HybridSymbolicExecutor:
                     continue
                 if part_occupies_seat_geometry(pmid, self._part_fixture_frame(pT, fx, fyaw), seat):
                     occupants[seat].add(pname)
+        for pname, seat in getattr(self.driver, "inferred_seats", {}):
+            if seat in occupants:
+                occupants[seat].add(pname)
         for seat in seats:
             if not occupants[seat]:
                 atoms.add(("SeatEmpty", (seat,)))
