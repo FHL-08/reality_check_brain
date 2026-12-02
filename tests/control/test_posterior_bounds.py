@@ -62,3 +62,17 @@ def test_correlated_posterior_bound_contains_random_ellipsoid_samples():
         delta_hidden = feature_weights @ delta_feature + rng.uniform(-remainder, remainder)
         actual = output @ np.tanh(nominal_hidden + delta_hidden)
         assert actual >= bound - 1e-10
+
+
+def test_truth_estimate_deduction_is_half_estimate_to_estimate_support():
+    from brain.control.env_viability import pose_feature_covariance, posterior_radius
+
+    rng = np.random.default_rng(3)
+    rotation = np.eye(3)
+    weights = rng.normal(size=(4, 9))
+    covariance = np.diag(np.r_[np.full(3, 1e-6), np.full(3, 1e-4)])
+    one_covariance, one_remainder = pose_feature_covariance(weights, rotation, covariance, draw_scale=1.0)
+    two_covariance, two_remainder = pose_feature_covariance(weights, rotation, covariance, draw_scale=2.0)
+    np.testing.assert_allclose(two_covariance, 2 * one_covariance)
+    np.testing.assert_allclose(two_remainder, 2 * one_remainder)
+    assert posterior_radius(6) > 1

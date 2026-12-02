@@ -122,7 +122,7 @@ def posterior_radius(dimension: int) -> float:
     return float(np.sqrt(chi2.isf(POSTERIOR_TRANSITION_TAIL / 2, dimension)))
 
 
-def pose_feature_covariance(weights, rotation, covariance):
+def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     """Propagate the correlated SE(3) posterior into first-layer preactivations.
 
     The linearized rotation map preserves cross-hidden covariance. The
@@ -135,11 +135,11 @@ def pose_feature_covariance(weights, rotation, covariance):
     rotation_grad = np.cross(rotation[:, :2].T, rotation_weights).sum(axis=1)
     grad = np.column_stack((weights[:, :3], rotation_grad))
     k = posterior_radius(6)
-    linear_covariance = 2 * k**2 * grad @ covariance @ grad.T
+    linear_covariance = draw_scale * k**2 * grad @ covariance @ grad.T
     angular_variance = max(0, np.linalg.eigvalsh(covariance[3:, 3:])[-1])
     # The matrix-exponential difference integral bounds the remainder by
     # (||a|| + ||b||) ||a - b|| / 2 using whitened sum and difference.
-    remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
+    remainder = (draw_scale / 2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
     return linear_covariance, remainder
 
 
@@ -149,20 +149,20 @@ def pose_feature_radius(weights, rotation, covariance):
     return np.sqrt(np.maximum(0, np.diag(covariance_hidden))) + remainder
 
 
-def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene):
+def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene, *, draw_scale=2.0):
     """Return marginal radii, hidden covariance and independent remainders."""
     radii, covariances, remainders = [], [], []
     for obj in scene.objects:
         drift = getattr(obj, "translation_drift_m", 0.0)
         if not np.isfinite(drift) or drift < 0:
             raise ValueError("object translation drift must be finite and nonnegative")
-        covariance, remainder = pose_feature_covariance(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance))
+        covariance, remainder = pose_feature_covariance(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance), draw_scale=draw_scale)
         remainder = remainder + drift * np.linalg.norm(weights[:, :3], axis=1)
         radii.append(np.sqrt(np.maximum(0, np.diag(covariance))) + remainder)
         covariances.append(covariance)
         remainders.append(remainder)
     cov = _table_input_covariance(scene.table)
-    table_covariance = 2 * posterior_radius(4) ** 2 * weights[:, :4] @ cov @ weights[:, :4].T
+    table_covariance = draw_scale * posterior_radius(4) ** 2 * weights[:, :4] @ cov @ weights[:, :4].T
     table_remainder = np.zeros(len(weights))
     radii.insert(0, np.sqrt(np.maximum(0, np.diag(table_covariance))))
     covariances.insert(0, table_covariance)

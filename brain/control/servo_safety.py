@@ -197,7 +197,12 @@ class ServoSafety:
         pose_weights = env_first[:, pose_start:pose_start + 9]
         from types import SimpleNamespace
 
-        radii, covariances, remainders = _pose_uncertainty(pose_weights, SimpleNamespace(objects=objects, table=scene.table))
+        # Support admission compares two noisy estimates, while the safety
+        # deduction compares the frozen estimate with the one true scene.
+        support_radii = _pose_uncertainty(pose_weights, SimpleNamespace(objects=objects, table=scene.table))[0]
+        radii, covariances, remainders = _pose_uncertainty(
+            pose_weights, SimpleNamespace(objects=objects, table=scene.table), draw_scale=1.0,
+        )
         fingerprint = None
         payload_radius = 0.
         payload_covariance = 0.
@@ -211,7 +216,7 @@ class ServoSafety:
             features = np.column_stack((features, np.broadcast_to(supplied, (len(names), len(supplied)))))
             start = pose_start + 39
             payload_covariance, payload_remainder = pose_feature_covariance(
-                env_first[:, start:start + 9], pose[:3, :3], covariance,
+                env_first[:, start:start + 9], pose[:3, :3], covariance, draw_scale=1.0,
             )
             payload_radius = np.sqrt(np.maximum(0, np.diag(payload_covariance))) + payload_remainder
             fingerprint = part, h.object_id, pose.copy(), covariance.copy()
@@ -287,7 +292,7 @@ class ServoSafety:
             aperture_high = min(min(hi for _, hi in aperture), float(measured_aperture) + float(aperture_radius))
             aperture_center = (aperture_low + aperture_high) / 2
             aperture_width = (aperture_high - aperture_low) / 2
-        return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, radii, keys, covariances, fingerprint,
+        return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, support_radii, keys, covariances, fingerprint,
                                (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)),
                                (aperture_center, aperture_width), tuple(compiled))
 
