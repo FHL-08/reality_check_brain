@@ -14,6 +14,7 @@ from pathlib import Path
 import clarabel
 import numpy as np
 from scipy import sparse
+from scipy.optimize import linprog
 
 from brain.control.dq_kinematics import UR12E_Q_DOT_MAX, UR12E_TAU_MAX, UR12eDQKinematics
 from brain.control.engine_limits import engine_limits
@@ -24,6 +25,7 @@ from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_chart import ServoJChart, servo_chart_rows, speed_enclosure
 from brain.control.servo_filter import ServoEstimate
 from brain.control.servo_identification import ServoIdentification
+from brain.control.servo_recovery import certify_relative_degree_two_recovery
 from brain.control.servo_safety import MODEL_DIR, ServoSafety, payload_hypothesis
 from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import SafetyStatus
@@ -81,6 +83,119 @@ def _prepare_worker(*args):
     return _worker.prepare(*args)
 
 
+def _negative_margins(jets_list):
+    negative = []
+    for jets in jets_list:
+        for value, gradient in zip(jets.values, jets.gradients, strict=True):
+            if value < 0:
+                negative.append((float(value), np.asarray(gradient, dtype=float)))
+    return negative
+
+
+def _joint_recovery_direction(negative, rate_cap):
+    """Find one unit rate direction increasing every negative margin."""
+    gradients = np.array([gradient for _value, gradient in negative])
+    a = np.column_stack((-gradients, np.ones(len(gradients))))
+    c = np.r_[np.zeros(6), -1.0]
+    bounds = [(-float(cap), float(cap)) for cap in rate_cap] + [(0.0, None)]
+    result = linprog(c, A_ub=a, b_ub=np.zeros(len(gradients)), bounds=bounds, method="highs")
+    if result.status != 0 or result.x[-1] <= 1e-12:
+        return None
+    direction = result.x[:6]
+    norm = float(np.linalg.norm(direction))
+    if norm <= 0:
+        return None
+    return direction / norm
+
+
+def _estimate_recovery_rate(negative, direction, local, tool, disturbance):
+    """Estimate the braking-derived joint rate needed before chart construction."""
+    projections = np.array([gradient @ direction for _value, gradient in negative])
+    if not np.all(projections > 1e-12):
+        return 0.0
+    critical = int(np.argmax(np.array([-value for value, _gradient in negative]) / projections))
+    h0 = negative[critical][0]
+    projection = float(projections[critical])
+    torque_room = np.minimum(tool.force_high - disturbance, -tool.force_low - disturbance)
+    required = np.abs(local.mass @ direction)
+    possible = required > 1e-12
+    if not np.any(possible):
+        return 0.0
+    joint_acceleration = np.min(torque_room[possible] / required[possible])
+    acceleration = projection * joint_acceleration
+    if not np.isfinite(acceleration) or acceleration <= 0:
+        return 0.0
+    return float(np.sqrt(acceleration * (-h0)) / projection)
+
+
+def _attach_recovery_certificate(chart, jets_list, local, tool, payload, disturbance):
+    """Attach one rest-recovery certificate covering all negative margins."""
+    negative = _negative_margins(jets_list)
+    if not negative:
+        return None
+    direction = _joint_recovery_direction(negative, chart.reference_rate)
+    if direction is None:
+        return "negative margins have no common positive-rate recovery direction"
+    projections = np.array([gradient @ direction for _value, gradient in negative])
+    positive = projections > 1e-12
+    if not np.all(positive):
+        return "negative margins have no common positive-rate recovery direction"
+    critical = int(np.argmax(np.array([-value for value, _gradient in negative]) / projections))
+    h0, _gradient = negative[critical]
+    projection = float(projections[critical])
+
+    # The maximum scalar speed along the unit direction is instead limited by
+    # the most restrictive nonzero joint component.
+    nonzero = np.abs(direction) > 1e-12
+    joint_scale = np.min(chart.reference_rate[nonzero] / np.abs(direction[nonzero]))
+    normal_rate_cap = projection * joint_scale
+    if normal_rate_cap <= 0:
+        return "negative margin direction has zero certified rate cap"
+
+    mass_upper = local.mass + chart.mass_variation_matrix
+    torque_room = np.minimum(
+        tool.force_high - disturbance,
+        -tool.force_low - disturbance,
+    )
+    required = np.abs(mass_upper @ direction)
+    possible = required > 1e-12
+    if not np.any(possible):
+        return "negative margin direction has no inertial acceleration model"
+    joint_acceleration = np.min(torque_room[possible] / required[possible])
+    acceleration = projection * joint_acceleration
+    if not np.isfinite(acceleration) or acceleration <= 0:
+        return "negative margin direction has no residual acceleration authority"
+
+    uncertainty = chart.servo_uncertainty
+    # Collapse the joint servo to a conservative normal-coordinate gain. The
+    # torque-derived authority above remains the braking authority; these
+    # coefficients model only the slowest tracking realisation of that authority.
+    directional_mass = float(direction @ mass_upper @ direction)
+    mass_low = max(chart.energy_tube.mass_floor, 0.5 * directional_mass)
+    mass_high = max(directional_mass, mass_low)
+    stiffness = float(np.min(chart.nominal_kp) / mass_high)
+    damping = float(np.max(chart.nominal_kv) / mass_low)
+    try:
+        certificate = certify_relative_degree_two_recovery(
+            h0,
+            stiffness_box=(stiffness * float(np.min(uncertainty.stiffness_low)),
+                           stiffness * float(np.max(uncertainty.stiffness_high))),
+            damping_box=(damping * float(np.min(uncertainty.damping_low)),
+                         damping * float(np.max(uncertainty.damping_high))),
+            mass_box=(1.0, 1.0),
+            acceleration_authority=acceleration,
+            rate_cap=normal_rate_cap,
+            delay_ticks=uncertainty.delay_ticks,
+            horizon_ticks=max(chart.horizon, 4500),
+        )
+    except ValueError as error:
+        return str(error)
+    chart.recovery_certificate = certificate
+    chart.recovery_direction = direction
+    chart.recovery_rate = certificate.class_k_rate / projection
+    return None
+
+
 @dataclass(frozen=True)
 class PreparedChart:
     chart: ServoJChart
@@ -131,12 +246,24 @@ class _ChartCompiler:
             np.array([self.limits.flange_mps, self.limits.elbow_mps, self.limits.tcp_mps])[:, None],
             levers, out=np.full_like(levers, np.inf), where=levers > 0,
         ), axis=0))
+        law = self.laws[self.nominal is not None]
         reference_rate = np.minimum(np.abs(preferred), cap)
+        initial_jets = law.jets(compiled, q[None], np.zeros((1, 6)))
+        initial_negative = _negative_margins(initial_jets)
+        if initial_negative:
+            recovery_direction = _joint_recovery_direction(initial_negative, cap)
+            if recovery_direction is not None:
+                recovery_disturbance = self.disturbance + (self.payload.gravity if self.payload is not None else 0.0)
+                needed = _estimate_recovery_rate(
+                    initial_negative, recovery_direction, local, tool, recovery_disturbance,
+                )
+                nonzero = np.abs(recovery_direction) > 1e-12
+                directional_scale = np.min(cap[nonzero] / np.abs(recovery_direction[nonzero]))
+                scalar_rate = min(directional_scale, 1.1 * needed)
+                reference_rate = np.abs(recovery_direction) * scalar_rate
         direction = reference_rate * self.limits.dt
         entry_width = np.zeros(6) if landing is None else landing
         upper = min(2 * ticks, int(np.ceil(servo.lookahead_s / self.limits.dt)))
-        law = self.laws[self.nominal is not None]
-
         reason = ""
 
         def candidate(samples):
@@ -150,12 +277,18 @@ class _ChartCompiler:
                 return None
             jets = law.jets(compiled, q[None], chart.joint_width[None])
             chart.reference_rate = reference_rate
+            recovery_reason = _attach_recovery_certificate(
+                chart, jets, local, tool, self.payload, self.disturbance + (self.payload.gravity if self.payload is not None else 0.0),
+            )
+            if recovery_reason is not None and any(jet.values.min(initial=np.inf) < 0 for jet in jets):
+                reason = "recovery certificate: " + recovery_reason
+                return None
             speeds, limits, chart.levers = speed_enclosure(self.kin, self.limits, q, chart.joint_width)
             rows = servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high, speeds, limits, *jets)
             if not chart.certifies_anchor_hold(rows):
                 detail = getattr(chart, "last_hold_rejection", None)
                 reason = "hard hold rows" if detail is None else (
-                    "hard hold rows: {kind} row {row} step {step} excess {excess:.6g} "
+                    "hard hold rows: {kind} row {row} {label} step {step} excess {excess:.6g} "
                     "limit {limit:.6g} nominal {nominal:.6g} tube {tube:.6g}".format(**detail)
                 )
                 return None
@@ -338,7 +471,10 @@ class VPPController:
         a, b = chart.matrices(
             chart.reference_rate, rate_tolerance=_NUMERIC_TOL, predecessor=self._last_sent,
         )
-        witness = chart.decision((self._last_sent - reference) / self.limits.dt, a.shape[1])
+        witness_rate = (self._last_sent - reference) / self.limits.dt
+        if getattr(chart, "recovery_direction", None) is not None:
+            witness_rate = chart.recovery_direction * chart.recovery_rate
+        witness = chart.decision(witness_rate, a.shape[1])
         witness_excess = a @ witness - b - _NUMERIC_TOL
         self.entry_witness_excess_max = float(witness_excess.max(initial=-np.inf))
         self.entry_witness_violations = int(np.count_nonzero(witness_excess > 0))
@@ -524,6 +660,8 @@ class VPPController:
         scale = np.max(np.abs(a), axis=1)
         scale[scale == 0.] = 1.
         witness_rate = (self._last_sent - reference) / dt
+        if getattr(chart, "recovery_direction", None) is not None:
+            witness_rate = chart.recovery_direction * chart.recovery_rate
         witness = chart.decision(witness_rate, a.shape[1])
         witness_excess = a @ witness - b - _NUMERIC_TOL
         clearance = (b - a @ witness) / scale

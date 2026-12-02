@@ -109,8 +109,6 @@ def _commands(width, horizon, seed=11):
     for tick in range(horizon):
         x += rng.uniform(-1.0, 1.0, 6) * 0.2 * 0.002
         x = np.clip(x, -width, width)
-        if tick % 5 == 4:
-            x = np.where(x >= 0, width, -width)
         commands[tick] = x
     return commands
 
@@ -134,7 +132,17 @@ def _simulate_delay_deviation(mass, stiffness, damping, nominal, commands, delay
         actual = a_actual @ actual + b_actual @ delayed
         nominal_state = a_nominal @ nominal_state + b_nominal @ command
         rows.append(np.abs(actual - nominal_state))
-    return np.max(np.asarray(rows), axis=0)
+    return np.asarray(rows)
+
+
+def _tube_limits_by_tick(tube):
+    return np.column_stack((
+        tube.position_radius[1:], 0.002 * tube.velocity_radius[1:],
+    ))
+
+
+def _assert_contained_by_tick(rows, tube, tolerance=2e-5):
+    assert np.all(rows <= _tube_limits_by_tick(tube) + tolerance)
 
 
 def test_lifted_impulse_tube_contains_vertices_interior_delay_and_payload_extremes():
@@ -143,7 +151,6 @@ def test_lifted_impulse_tube_contains_vertices_interior_delay_and_payload_extrem
     assert tube.queue_radius.shape == (horizon + 1, 2, 6)
     assert np.all(tube.queue_radius >= 0)
     assert tube.delay_ticks == 2
-    limit = np.r_[tube.position_radius[-1], 0.002 * tube.velocity_radius[-1]]
 
     from brain.control.plant_servo import AffineServo
     from brain.control.servo_energy import _dense_servo_system, _servo_vertices
@@ -162,32 +169,32 @@ def test_lifted_impulse_tube_contains_vertices_interior_delay_and_payload_extrem
     actual = np.zeros((len(a), 12))
     nominal_state = np.zeros(12)
     queue = [np.zeros(6), np.zeros(6)]
-    worst = np.zeros(12)
+    vertex_rows = []
     for command in commands:
         queue.append(command)
         delayed = queue.pop(0)
         actual = np.einsum("nij,nj->ni", a, actual) + np.einsum("nij,j->ni", b, delayed)
         nominal_state = nominal[0] @ nominal_state + nominal[1] @ command
-        worst = np.maximum(worst, np.max(np.abs(actual - nominal_state), axis=0))
-    assert np.all(worst <= limit + 2e-5)
+        vertex_rows.append(np.max(np.abs(actual - nominal_state), axis=0))
+    _assert_contained_by_tick(np.asarray(vertex_rows), tube)
 
     # Interior ratio draws are covered too; they are not used as proof points.
     rng = np.random.default_rng(19)
     for _ in range(6):
         stiffness = servo.stiffness * rng.uniform(uncertainty.stiffness_low, uncertainty.stiffness_high)
         damping = servo.damping * rng.uniform(uncertainty.damping_low, uncertainty.damping_high)
-        peak = _simulate_delay_deviation(mass, stiffness, damping, nominal, commands, 2)
-        assert np.all(peak <= limit + 2e-5)
+        rows = _simulate_delay_deviation(mass, stiffness, damping, nominal, commands, 2)
+        _assert_contained_by_tick(rows, tube)
 
     # Payload inertia is in the mass matrix. Check both no-extra-payload and
     # full-positive-payload extremes rather than an additive torque residual.
     stiffness = servo.stiffness * uncertainty.stiffness_high
     damping = servo.damping * uncertainty.damping_low
-    for actual_mass in (mass, mass + payload_matrix):
-        peak = _simulate_delay_deviation(
+    for actual_mass in (mass, mass + 0.37 * payload_matrix, mass + payload_matrix):
+        rows = _simulate_delay_deviation(
             mass, stiffness, damping, nominal, commands, 2, disturbance_mass=actual_mass,
         )
-        assert np.all(peak <= limit + 2e-5)
+        _assert_contained_by_tick(rows, tube)
 
 
 def test_lifted_impulse_tube_payload_and_delay_are_load_bearing():
@@ -201,7 +208,7 @@ def test_lifted_impulse_tube_payload_and_delay_are_load_bearing():
     nominal = nominal_model.transition[:12, :12], nominal_model.force_input[:12] * servo.stiffness
     commands = _commands(width, horizon, seed=23)
     payload_peak = _simulate_delay_deviation(
-        mass, servo.stiffness, servo.damping, nominal, commands, 2,
+        mass, servo.stiffness, servo.damping, nominal, commands, 0,
         disturbance_mass=mass + payload_matrix,
     )
 
@@ -210,10 +217,9 @@ def test_lifted_impulse_tube_payload_and_delay_are_load_bearing():
         mass, 0.0, servo.stiffness, servo.damping, exact,
         horizon=horizon, reference_rate=np.full(6, 0.2),
         reference_width=np.full(6, width), disturbance_torque=np.zeros(6),
-        mass_variation_matrix=np.zeros((6, 6)), delay_ticks=2,
+        mass_variation_matrix=np.zeros((6, 6)), delay_ticks=0,
     )
-    no_payload_limit = np.r_[no_payload.position_radius[-1], 0.002 * no_payload.velocity_radius[-1]]
-    assert np.any(payload_peak > no_payload_limit + 2e-6)
+    assert np.any(payload_peak > _tube_limits_by_tick(no_payload) + 1e-8)
 
     no_delay = certify_lifted_impulse_tube(
         mass, 0.0, servo.stiffness, servo.damping, exact,
@@ -223,6 +229,10 @@ def test_lifted_impulse_tube_payload_and_delay_are_load_bearing():
     )
     assert no_delay.queue_radius.shape[1] == 0
     assert np.max(tube.queue_radius) > 0
+    delayed_peak = _simulate_delay_deviation(
+        mass, servo.stiffness, servo.damping, nominal, commands, 2,
+    )
+    assert np.any(delayed_peak > _tube_limits_by_tick(no_delay) + 1e-8)
 
 
 def test_lifted_impulse_tube_dropping_binding_vertex_loses_containment():
@@ -240,7 +250,7 @@ def test_lifted_impulse_tube_dropping_binding_vertex_loses_containment():
     center_d = servo.damping.copy()
     common = {
         "horizon": horizon, "reference_rate": np.full(6, 0.2), "reference_width": np.full(6, width),
-        "disturbance_torque": np.zeros(6), "mass_variation_matrix": np.zeros((6, 6)), "delay_ticks": 2,
+        "disturbance_torque": np.zeros(6), "mass_variation_matrix": np.zeros((6, 6)), "delay_ticks": 0,
     }
     full = certify_lifted_impulse_tube(mass, 0.0, center_k, center_d, box, **common)
     low_only_box = ServoUncertaintySet(np.ones(6), np.ones(6), np.ones(6), np.ones(6), 2)
@@ -253,6 +263,6 @@ def test_lifted_impulse_tube_dropping_binding_vertex_loses_containment():
     nominal = nominal_model.transition[:12, :12], nominal_model.force_input[:12] * center_k
     commands = _commands(width, horizon, seed=31)
     high_stiffness = servo.stiffness * high
-    high_peak = _simulate_delay_deviation(mass, high_stiffness, servo.damping, nominal, commands, 2)
-    assert np.all(high_peak <= np.asarray(full_limit) + 2e-5)
-    assert np.any(high_peak > np.asarray(low_limit) + 2e-6)
+    high_peak = _simulate_delay_deviation(mass, high_stiffness, servo.damping, nominal, commands, 0)
+    _assert_contained_by_tick(high_peak, full)
+    assert np.any(high_peak > _tube_limits_by_tick(low_only) + 1e-8)

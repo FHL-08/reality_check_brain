@@ -23,6 +23,8 @@ class ServoUncertaintySet:
     damping_high: np.ndarray
     delay_ticks: int
     inflation: float = 0.0
+    drift_ratio_per_s: float = 0.001
+    jump_ratio: float = 0.01
 
     def __post_init__(self) -> None:
         for name in ("stiffness_low", "stiffness_high", "damping_low", "damping_high"):
@@ -38,6 +40,10 @@ class ServoUncertaintySet:
             raise ValueError("servo delay assumption requires 0..8 actuator ticks")
         if not 0 <= self.inflation < 1:
             raise ValueError("servo uncertainty inflation must be in [0, 1)")
+        if not np.isfinite(self.drift_ratio_per_s) or self.drift_ratio_per_s < 0:
+            raise ValueError("servo drift ratio must be finite and nonnegative")
+        if not np.isfinite(self.jump_ratio) or self.jump_ratio < 0:
+            raise ValueError("servo jump ratio must be finite and nonnegative")
 
     @classmethod
     def wide_assumption(cls) -> ServoUncertaintySet:
@@ -60,7 +66,7 @@ class ServoUncertaintySet:
             np.maximum(self.damping_low, damping_low),
             np.minimum(self.damping_high, damping_high),
             min(self.delay_ticks, int(delay_ticks)),
-            self.inflation,
+            self.inflation, self.drift_ratio_per_s, self.jump_ratio,
         )
 
     def inflated(self, prior: ServoUncertaintySet, fraction: float) -> ServoUncertaintySet:
@@ -74,7 +80,7 @@ class ServoUncertaintySet:
             mix(self.damping_low, prior.damping_low),
             mix(self.damping_high, prior.damping_high),
             max(self.delay_ticks, int(np.ceil(fraction * prior.delay_ticks))),
-            fraction,
+            fraction, self.drift_ratio_per_s, self.jump_ratio,
         )
 
     def covers(self, other: ServoUncertaintySet) -> bool:

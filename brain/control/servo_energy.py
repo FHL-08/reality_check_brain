@@ -197,7 +197,13 @@ def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
 
 
 def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt):
-    """Cached absolute impulse coefficients at gain vertices and dense mass cases."""
+    """Cached per-tick absolute impulse coefficients at gain/mass vertices.
+
+    Coefficients are componentwise maxima over vertices of cumulative absolute
+    convolution terms. Keeping the small per-tick coefficient series preserves
+    cache reuse across candidate chart widths; weighting by a width afterwards
+    remains conservative because every vertex is below that componentwise max.
+    """
     mass_cases = [np.asarray(case, dtype=float) for case in mass_cases]
     key = (
         tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)),
@@ -220,26 +226,30 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     a0 = nominal.transition[:12, :12].astype(np.float32)
     target0 = (nominal.force_input[:12] * stiffness).astype(np.float32)
 
-    target_sums = []
-    torque_sums = []
+    target_series = np.zeros((horizon, 12, 6), dtype=np.float32)
+    torque_series = np.zeros((horizon, 12, 6), dtype=np.float32)
+    nominal_series = np.zeros((horizon, 12, 6), dtype=np.float32)
     total = 0
     for dense_mass in mass_cases:
         a, target, torque = _dense_servo_system(dense_mass, stiffness_rows, damping_rows, dt)
         moving_target = target.copy()
         moving_torque = torque.copy()
         nominal_target = target0.copy()
+        nominal_sum = np.zeros_like(target0)
         target_sum = np.zeros_like(target)
         torque_sum = np.zeros_like(torque)
-        for _step in range(horizon):
+        for step in range(horizon):
             target_sum += np.abs(moving_target - nominal_target)
             torque_sum += np.abs(moving_torque)
+            target_series[step] = np.maximum(target_series[step], np.max(target_sum, axis=0))
+            torque_series[step] = np.maximum(torque_series[step], np.max(torque_sum, axis=0))
+            nominal_sum += np.abs(nominal_target)
+            nominal_series[step] = np.maximum(nominal_series[step], nominal_sum)
             moving_target = np.matmul(a, moving_target)
             moving_torque = np.matmul(a, moving_torque)
             nominal_target = a0 @ nominal_target
-        target_sums.append(target_sum)
-        torque_sums.append(torque_sum)
         total += len(target)
-    result = (np.concatenate(target_sums, axis=0), np.concatenate(torque_sums, axis=0), total)
+    result = (target_series, torque_series, nominal_series, total)
     _IMPULSE_CACHE.clear()  # one bounded worker cache entry; old posture/mass boxes are dead memory
     _IMPULSE_CACHE[key] = result
     return result
@@ -266,9 +276,9 @@ def certify_lifted_impulse_tube(
     initial_state=None,
     initial_radius=None,
     delay_ticks=None,
-    metric_drift_ratio_per_tick: float = 2e-6,
-    drift_ratio_per_tick: float = 1e-6,
-    jump_ratio: float = 0.01,
+    metric_drift_ratio_per_tick: float | None = None,
+    drift_ratio_per_tick: float | None = None,
+    jump_ratio: float | None = None,
     dt=UR_SERVO_DT,
 ):
     """Certify finite-horizon reachability by vertex impulse convolution.
@@ -276,10 +286,11 @@ def certify_lifted_impulse_tube(
     The homogeneous part is still the affine mechanical-energy proof. The
     input-driven part enumerates every stiffness/damping vertex of Θ and the
     scalar positive inertia envelope. For a frozen vertex, the exact linear
-    deviation from the nominal chart is the convolution of
-    ``A(θ)^k B(θ) - A0^k B0`` with the bounded target-position trajectory.
-    Componentwise absolute convolution therefore covers every target path in
-    the certified reference box. Torque disturbances use the matching input
+    deviation for one shared delayed target trajectory is the convolution of
+    ``A(θ)^k B(θ) - A0^k B0``. The explicit queue contributes the separate
+    nominal convolution of delayed minus current targets, bounded by the delay
+    and certified rate. Componentwise absolute convolution therefore covers
+    every rate-limited target path in the certified reference box. Torque disturbances use the matching input
     convolution of the actual vertex plant. Slow drift is small inside the
     already inflated estimator box; a dwell inflation and one bounded jump
     inflation are applied explicitly rather than hidden in the nominal model.
@@ -317,51 +328,67 @@ def certify_lifted_impulse_tube(
     if lowest < mass_floor:
         values, vectors = np.linalg.eigh(negative)
         negative = (vectors * np.maximum(values, mass_floor)) @ vectors.T
-    target_sum, torque_sum, vertex_count = _impulse_coefficients(
+    target_series, torque_series, nominal_series, vertex_count = _impulse_coefficients(
         (mass, positive, negative), stiffness, damping, uncertainty, impulse_horizon, dt,
     )
 
     delay = int(uncertainty.delay_ticks if delay_ticks is None else delay_ticks)
+    if drift_ratio_per_tick is None:
+        drift_ratio_per_tick = uncertainty.drift_ratio_per_s * dt
+    if metric_drift_ratio_per_tick is None:
+        metric_drift_ratio_per_tick = drift_ratio_per_tick
+    if jump_ratio is None:
+        jump_ratio = uncertainty.jump_ratio
     rate = np.asarray(reference_rate, dtype=float)
-    queue_width = np.minimum(reference_width, delay * dt * rate)
-    # Pending queue entries are explicit target states. Their values remain in
-    # the reference box, but delay makes the newest command and actuator input
-    # independent within that box; charge the union as two box vertices.
-    input_width = reference_width + queue_width
-    # float32 convolution roundoff, posture-direction inflation for scalar
-    # inertia envelopes, dwell drift, and one bounded parameter jump.
+    queue_width = np.minimum(2.0 * reference_width, delay * dt * rate)
+    # Split the deviation exactly before bounding it: parameter mismatch uses
+    # the same delayed input in both plants, while the explicit queue contributes
+    # the nominal plant's response to delayed minus current target positions.
+    input_width = reference_width
+    # float32 convolution roundoff, dwell drift, and one bounded parameter
+    # jump. Dense centre±variation inertia matrices are already convolution
+    # vertices, so no second isotropic direction factor is charged.
     roundoff_inflation = 1.01
-    direction_inflation = 1.0 + 2.0 * max(0.0, mass_radius) / mass_floor
+    direction_inflation = 1.0
     dwell_inflation = 1.0 + min(0.25, horizon * drift_ratio_per_tick / 0.5)
     jump_inflation = 1.0 + min(0.25, jump_ratio / 0.5)
     inflation = roundoff_inflation * direction_inflation * dwell_inflation * jump_inflation
 
-    reshaped = target_sum.reshape(len(target_sum), 12, 6)
-    torque_shaped = torque_sum.reshape(len(torque_sum), 12, 6)
-    parameter_state = np.max(reshaped @ input_width, axis=0)
-    disturbance_state = np.max(torque_shaped @ np.asarray(disturbance_torque, dtype=float), axis=0)
-    state_radius = (parameter_state + disturbance_state) * inflation
+    parameter_series = target_series @ input_width
+    queue_series = nominal_series @ queue_width
+    disturbance_series = torque_series @ np.asarray(disturbance_torque, dtype=float)
+    impulse_state = (parameter_series + queue_series + disturbance_series) * inflation
 
     state = np.zeros(12) if initial_state is None else np.asarray(initial_state, dtype=float)
     radius = np.zeros(12) if initial_radius is None else np.asarray(initial_radius, dtype=float)
-    # Homogeneous entry-state decay uses the nominal transition and then pays
-    # the same dwell/jump inflation. Entry boxes in admitted handoffs are small;
-    # input reachability above is the dominant certified uncertainty.
     nominal = AffineServoImport(mass, stiffness, damping, dt, 1.0, velocity_feedforward=False)
-    powers = np.linalg.matrix_power(nominal.transition[:12, :12], horizon)
-    entry_state = (np.abs(powers) @ (np.abs(state) + radius)) * dwell_inflation * jump_inflation
-    total_state = state_radius + entry_state
+    transition = nominal.transition[:12, :12]
+    entry_series = np.zeros((impulse_horizon + 1, 12))
+    entry_series[0] = np.abs(state) + radius
+    power = np.eye(12)
+    for step in range(1, impulse_horizon + 1):
+        power = transition @ power
+        entry_series[step] = np.abs(power) @ entry_series[0]
+    entry_series *= dwell_inflation * jump_inflation
 
-    position = np.broadcast_to(total_state[:6], (horizon + 1, 6)).copy()
-    velocity_state = np.broadcast_to(total_state[6:], (horizon + 1, 6)).copy()
+    total_series = impulse_state + entry_series[1:]
+    position = np.zeros((horizon + 1, 6))
+    velocity_state = np.zeros((horizon + 1, 6))
+    position[0] = entry_series[0, :6]
+    velocity_state[0] = entry_series[0, 6:]
+    position[1:] = total_series[:horizon, :6]
+    velocity_state[1:] = total_series[:horizon, 6:]
     velocity = velocity_state / dt
     stiffness_low = stiffness * uncertainty.stiffness_low
     energy_value = float(
         np.sqrt(np.max(stiffness * uncertainty.stiffness_high)) * np.linalg.norm(position[-1])
         + np.sqrt(mass_ceiling / dt**2) * np.linalg.norm(velocity_state[-1])
     )
-    energy = np.full(horizon + 1, energy_value)
-    inputs = np.full(horizon + 1, float(np.linalg.norm(parameter_state + disturbance_state)))
+    energy = np.sqrt(
+        np.max(stiffness * uncertainty.stiffness_high) * np.sum(position * position, axis=1)
+        + (mass_ceiling / dt**2) * np.sum(velocity_state * velocity_state, axis=1)
+    )
+    inputs = np.r_[0.0, np.linalg.norm(parameter_series + queue_series + disturbance_series, axis=1)[:horizon]]
     queue_shape = (horizon + 1, delay, 6)
     queue_radius = np.broadcast_to(queue_width, queue_shape).copy() if delay else np.zeros(queue_shape)
     contraction = float(np.sqrt(certificate.worst_vertex_energy_ratio) * (1.0 + metric_drift_ratio_per_tick))

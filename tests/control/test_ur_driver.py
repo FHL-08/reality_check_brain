@@ -127,7 +127,7 @@ def test_servoj_refresh_rows_preserve_a_hard_hold_witness():
     force = np.linspace(0.01, 0.04, 6)
     chart = ServoJChart(tool.local(q), servo, q, v, q, refresh * UR_SERVO_DT * rate_cap, force, refresh)
     directions = np.eye(12)[[2, 8]]
-    limits = np.array([0.0035, 0.12 * UR_SERVO_DT])
+    limits = np.array([0.003, 0.12 * UR_SERVO_DT])
     chart.attach(ServoChartRows(directions, np.zeros((2, 6)), limits))
     rng = np.random.default_rng(239)
     blocked = 0

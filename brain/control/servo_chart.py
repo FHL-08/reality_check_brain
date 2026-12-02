@@ -88,6 +88,7 @@ class ServoChartRows:
     plant: np.ndarray
     reference: np.ndarray
     limits: np.ndarray
+    labels: tuple[str, ...] = ()
 
 
 class ServoJChart:
@@ -132,15 +133,16 @@ class ServoJChart:
         self.powers = matrix_powers(self.transition, self.horizon)
         rate_width = UR_SERVO_DT * (UR12E_Q_DOT_MAX if reference_rate is None else reference_rate)
         equilibrium_offset = np.abs(self.reference - self.q)
-        nominal_travel = rate_width * int(np.ceil(servo.lookahead_s / UR_SERVO_DT))
-        angle_base = equilibrium_offset + self.reference_width + nominal_travel
+        # reference_width is the whole certified target box for this chart. The
+        # rate cap constrains motion inside that box; it is not extra travel.
+        angle_base = equilibrium_offset + self.reference_width
 
         # Reachability is certified in energy coordinates, not by an additive
         # comparison inverse. Payload posterior inertia enters the symmetric
         # mass spectral interval. Coriolis forces are energy-neutral in the
         # mechanical plant; remaining matched inputs are payload gravity and
         # explicitly bounded external torque.
-        mass_variation = inertia.mass_variation(angle_base + self.reference_width)
+        mass_variation = inertia.mass_variation(angle_base)
         mass_radius = float(np.linalg.eigvalsh(mass_variation)[-1])
         payload_gravity = np.zeros(6)
         if payload is not None:
@@ -162,6 +164,7 @@ class ServoJChart:
             delay_ticks=uncertainty.delay_ticks,
         )
         self.energy_tube = tube
+        self.mass_variation_matrix = mass_variation
         tube_error = np.column_stack((tube.position_radius, UR_SERVO_DT * tube.velocity_radius))
         tube_max = tube_error.max(axis=0)
         joint_width = angle_base + tube_max[:6]
@@ -204,6 +207,7 @@ class ServoJChart:
             self.last_hold_rejection = {
                 "kind": kind, "row": int(row), "step": int(step), "excess": float(excess.max()),
                 "limit": float(rows.limits[row]),
+                "label": rows.labels[row] if rows.labels else "unknown",
                 "nominal": float((state @ plant.T)[step, row] if kind == "finite" else np.linalg.norm(plant[row] @ self.metric_inverse) * terminal),
                 "tube": float((self.error @ absolute.T)[step, row] if kind == "finite" else absolute[row] @ self.infinite_error),
             }
@@ -214,7 +218,8 @@ class ServoJChart:
     def attach(self, rows: ServoChartRows) -> None:
         """Cache the plant rows that can become active over this chart."""
         plant, direct, limit = rows.plant, rows.reference, rows.limits
-        keep = np.abs(plant) @ self.state_width + np.abs(direct) @ self.reference_width > limit
+        activation_width = self.state_width + np.r_[self.reference_width, np.zeros(6)]
+        keep = np.abs(plant) @ activation_width + np.abs(direct) @ self.reference_width > limit
         c, d, limit = plant[keep], direct[keep], limit[keep]
         state_rows = c @ self.powers[:-1]
         self.steady_rows = c[:, :6] + d
@@ -255,8 +260,17 @@ class ServoJChart:
             upper = np.minimum(upper, (anchor + half_width - self.applied_reference) / UR_SERVO_DT)
         rate_bounds = np.r_[upper, -lower]
         rate_bounds -= np.minimum(rate_tolerance, np.maximum(0., rate_bounds) / 2)
+        def with_recovery(constraints, bounds):
+            if getattr(self, "recovery_direction", None) is None:
+                return constraints, bounds
+            row = np.zeros((1, constraints.shape[1]))
+            row[0, :6] = -self.recovery_direction
+            return np.vstack((constraints[:-12], row, constraints[-12:])), np.r_[
+                bounds[:-12], -self.recovery_rate, bounds[-12:]
+            ]
+
         if not self.tail_rows.size:
-            return _RATE_SIGNS, rate_bounds
+            return with_recovery(_RATE_SIGNS, rate_bounds)
         centre = (lower + upper) / 2
         width = np.maximum(0, (upper - lower) / 2)
         end = np.searchsorted(self.sample_index, remaining)
@@ -285,7 +299,7 @@ class ServoJChart:
         group = len(a) > len(np.unique(channels)) + 2 * len(rate_cap)
         tail = bool(tail_keep.any())
         if not tail and not group:
-            return np.vstack((a, _RATE_SIGNS)), np.r_[b, rate_bounds]
+            return with_recovery(np.vstack((a, _RATE_SIGNS)), np.r_[b, rate_bounds])
         tail_count, group_count = 12 * tail, 6 * group
         if group:
             a, variation, b = _hold_envelopes(a, b, channels)
@@ -303,7 +317,7 @@ class ServoJChart:
             bounds.append(np.zeros(12))
         constraints.append(np.pad(_RATE_SIGNS, ((0, 0), (0, tail_count + group_count))))
         bounds.append(rate_bounds)
-        return np.vstack(constraints), np.concatenate(bounds)
+        return with_recovery(np.vstack(constraints), np.concatenate(bounds))
 
     def decision(self, rate: np.ndarray, variables: int) -> np.ndarray:
         blocks = [rate]
@@ -316,7 +330,10 @@ class ServoJChart:
         return np.concatenate(blocks) if len(blocks) > 1 else rate
 
     def witness(self, variables: int) -> np.ndarray:
-        return self.decision(np.zeros(6), variables)
+        rate = np.zeros(6)
+        if getattr(self, "recovery_direction", None) is not None:
+            rate = self.recovery_direction * self.recovery_rate
+        return self.decision(rate, variables)
 
     def handoff_radius(self, q: np.ndarray, velocity: np.ndarray, width: np.ndarray, ticks: int,
                        midpoint: np.ndarray | None = None, center_shift=None) -> np.ndarray:
@@ -370,6 +387,13 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
         np.pad(speed_rows / UR_SERVO_DT, ((0, 0), (6, 0))),
         np.vstack((c_torque, -c_torque)),
     ]
+    labels = [
+        ["joint-position"] * 12,
+        ["joint-reference"] * 12,
+        ["joint-speed"] * 12,
+        ["cartesian-speed"] * len(speed_rows),
+        ["actuator-torque"] * 12,
+    ]
     reference = [
         np.zeros((12, 6)), joints, np.zeros((12, 6)), np.zeros_like(speed_rows),
         np.vstack((np.diag(chart.kp), -np.diag(chart.kp))),
@@ -382,16 +406,27 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
         np.r_[force_high - chart.servo_torque_width, -force_low - chart.servo_torque_width],
     ]
 
-    def add_margin(value, gradient, remainder):
+    def add_margin(value, gradient, remainder, recoverable=False, label="scene-margin"):
+        margin_bounds = value + gradient @ (chart.reference - chart.q) - remainder
+        if recoverable and getattr(chart, "recovery_certificate", None) is not None:
+            keep = margin_bounds >= 0
+            value, gradient, margin_bounds = value[keep], gradient[keep], margin_bounds[keep]
         plant.append(np.pad(-gradient, ((0, 0), (0, 6))))
         reference.append(np.zeros_like(gradient))
-        bounds.append(value + gradient @ (chart.reference - chart.q) - remainder)
+        bounds.append(margin_bounds)
+        labels.append([label] * len(margin_bounds))
 
     box, gradient, joint_count = box_geometry(kin, limits, chart.q[None])
     active = np.arange(6) < joint_count[:, None]
     box_error = 0.5 * _CHAIN_LENGTH * (active @ chart.joint_width) ** 2
-    add_margin(box.ravel(), gradient.reshape(-1, 6), np.repeat(box_error, len(limits.box_axes)))
+    add_margin(box.ravel(), gradient.reshape(-1, 6), np.repeat(box_error, len(limits.box_axes)), recoverable=False, label="safety-box")
     for jets in margin_jets:
         remainder = 0.5 * np.einsum("i,nij,j->n", chart.joint_width, jets.hessians, chart.joint_width)
-        add_margin(jets.values, jets.gradients, remainder)
-    return ServoChartRows(np.vstack(plant), np.vstack(reference), np.concatenate(bounds))
+        add_margin(jets.values, jets.gradients, remainder, recoverable=True)
+    plant = [rows for rows in plant if len(rows)]
+    reference = [rows for rows in reference if len(rows)]
+    bounds = [rows for rows in bounds if len(rows)]
+    return ServoChartRows(
+        np.vstack(plant), np.vstack(reference), np.concatenate(bounds),
+        tuple(label for group in labels for label in group),
+    )

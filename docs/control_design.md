@@ -2079,3 +2079,59 @@ admitted episode. Recovery from negative margins likewise remains open. A
 relative-degree-two barrier or multi-step decrease contract still must be
 derived from acceleration, braking authority, queue state and delay. No such
 certificate is claimed here.
+
+### Round-9 reachability and recovery checkpoint
+
+Admission no longer uses the additive comparison-inverse fixed point. The
+servo chart now builds a finite-horizon lifted reachability tube. The frozen
+homogeneous mechanical plant uses the positive energy Schur proof. The
+input-driven part enumerates every stiffness/damping gain vertex at dense
+centre, positive-variation and negative-variation inertia matrices. Payload
+inertia is included inside those mass matrices rather than as an additive
+torque disturbance. The delayed actuator target queue is split out explicitly:
+parameter mismatch is convolved under one shared delayed input, while the
+nominal plant is separately convolved with the delayed-minus-current target
+difference bounded by the certified rate and queue length. Radii are stored
+per tick rather than charging the converged tail radius to the entry tick.
+Entry boxes use `abs(A^k)`, not the unsoundly conservative `abs(A)^k`.
+Estimator-owned drift and jump rates are carried in the uncertainty object
+and inflate the finite-horizon dwell/jump bound.
+
+The repository oracle simulates every gain vertex in a batched plant, random
+interior gain ratios, an interior payload mass, both payload extremes and a
+two-tick queue. Containment is checked per tick. Focused mutants die: dropping
+the binding gain vertex, dropping payload inertia from the mass cases, or
+dropping the queue states each loses containment of the corresponding
+simulated trajectory. One legacy row-activation defect was also repaired: hard
+rows now account for nominal reference-box travel before being discarded.
+
+Recovery from rest now has a scalar relative-degree-two certificate. It
+integrates the delayed target queue explicitly at every servo vertex, derives
+the class-K rate from braking authority through the stopping-distance
+relation, includes a braking phase and rejects nonfinite or nonmonotone worst
+vertices. The controller solves a small linear program for one joint direction
+that increases every negative margin, sizes the recovery chart rate from the
+derived braking rate rather than the full actuator cap, inserts the minimum
+recovery-rate row into every matrix path and uses that recovery rate as the
+hold witness. The `h=-4.3` regression recovers monotonically to nonnegative
+with a two-tick queue. Plain `h>=0` admission cannot represent the negative
+initial margin, and the first derivative is exactly zero while old zero
+targets remain queued, so a first-order-decrease mutant cannot represent the
+certificate. A grouped-matrix regression kills both dropping the recovery row
+and using the old zero witness.
+
+Round-9 local count-1 combined replay still does not admit, but the blocking
+term is no longer the reachability tube. In the nominal case the finite row
+failure is `cartesian-speed` at entry step zero: conservative nominal speed
+1.24314 exceeds limit 0.6 while the tube contribution is exactly zero.
+Artifact: `/tmp/combined_round9_final.json`. The soft/underdamped/delay case
+still stops during lead-in at `plane:back`, so it does not reach chart
+admission and is not certificate evidence. The remaining nominal blocker is
+therefore entry speed plus the conservative Cartesian speed enclosure, not
+parameter/payload/queue reachability. Because neither smoke admits, the
+100k-tick RT run was not started.
+
+The mass-input enumeration is evidence over dense endpoint inertia cases and
+interior simulations. It is not yet a complete affine proof for interior mass
+matrices because the inverse-inertia input map is nonlinear in mass. That
+remaining proof obligation is explicit rather than hidden.

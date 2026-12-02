@@ -108,6 +108,7 @@ class ServoIdentification:
                 self.prior.stiffness_low, self.prior.stiffness_high,
                 self.prior.damping_low, self.prior.damping_high,
                 self.prior.delay_ticks, min(0.999, self.prior.inflation + 0.5),
+                self.drift_ratio_per_s, self.jump_ratio,
             )
             self.pending = 0
             self.current_time = time_s
@@ -199,6 +200,7 @@ class ServoIdentification:
             np.maximum(self.prior.damping_low, self.current.damping_low - drift),
             np.minimum(self.prior.damping_high, self.current.damping_high + drift),
             self.current.delay_ticks, self.current.inflation,
+            self.drift_ratio_per_s, self.jump_ratio,
         )
 
     def update(self, now=None) -> bool:
@@ -224,6 +226,7 @@ class ServoIdentification:
             candidate = ServoUncertaintySet(
                 stiffness_low, stiffness_high, damping_low, damping_high,
                 self.current.delay_ticks, self.current.inflation,
+                self.drift_ratio_per_s, self.jump_ratio,
             )
         except ValueError:
             self.inconsistencies += 1
@@ -233,6 +236,7 @@ class ServoIdentification:
                 self.prior.stiffness_low, self.prior.stiffness_high,
                 self.prior.damping_low, self.prior.damping_high,
                 self.prior.delay_ticks, min(0.999, self.prior.inflation + 0.5),
+                self.drift_ratio_per_s, self.jump_ratio,
             )
             return False
         if (

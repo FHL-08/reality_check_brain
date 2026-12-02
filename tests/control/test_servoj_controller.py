@@ -473,3 +473,39 @@ def test_newer_target_cannot_skip_older_fifo_target(controller):
     with pytest.raises(vpp.CommandKernelError, match="uncertified target"):
         ctl._receive(_receipt(ctl, zero, 1, second))
     assert len(ctl._outstanding) == 2
+
+
+def test_grouped_tail_matrices_retain_recovery_row_and_witness():
+    q = CELL_HOME_Q.copy()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q,
+        np.full(6, .002), np.zeros(6), 4,
+    )
+    rows = 4
+    chart.sample_index = np.zeros(rows, dtype=int)
+    chart.sample_channel = np.arange(rows) % 2
+    chart.state_rows = np.zeros((rows, 12))
+    chart.target_rows = np.zeros((rows, 6))
+    chart.sample_bounds = np.full((chart.horizon + 1, 2), .01)
+    chart.steady_rows = np.zeros((2, 6))
+    chart.tail_bounds = np.full(2, .01)
+    chart.tail_rows = np.ones(2)
+    chart.epigraph_scale = 1.
+    chart._tail_gradients = chart.epigraph_scale * np.einsum(
+        "ij,njk->nik", chart.metric, matrix_powers(chart.transition, chart.horizon),
+    )
+    chart.reference_rate = np.full(6, .4)
+    direction = np.zeros(6)
+    direction[0] = 1.0
+    chart.recovery_direction = direction
+    chart.recovery_rate = 0.05
+
+    a, b = chart.matrices(chart.reference_rate)
+    recovery_rows = np.flatnonzero(np.isclose(b, -0.05))
+    assert len(recovery_rows) == 1
+    np.testing.assert_array_equal(a[recovery_rows[0], :6], -direction)
+    witness = chart.witness(a.shape[1])
+    assert witness[0] == pytest.approx(0.05)
+    assert np.max(a @ witness - b) <= vpp._NUMERIC_TOL
+    zero = chart.decision(np.zeros(6), a.shape[1])
+    assert np.max(a @ zero - b) > 0
