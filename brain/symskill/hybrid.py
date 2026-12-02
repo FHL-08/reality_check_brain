@@ -818,22 +818,37 @@ class HybridExecutor:
         out[:3, 3] = self.pinch_pos_world()
         return out
 
+    @staticmethod
+    def _scene_stamp(scene) -> tuple:
+        return tuple(sorted((str(k), float(v)) for k, v in scene.timestamps.items()))
+
     def start_grasp_tracking(self, part: str) -> None:
         """Capture the measured part-in-tool transform before a verification lift."""
-        Tpart = self.part_pose_world(self.scene_parts()[part][1])
+        scene = self.sim.scene()
+        Tpart = self.part_pose_world(object_poses(scene)[part][1])
         Ttool = self.tool_pose_world()
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
-                                     "samples": [], "active": True}
+                                     "samples": [], "active": True,
+                                     "stamp": self._scene_stamp(scene),
+                                     "start_time": float(self.sim.time())}
 
     def update_grasp_tracking(self, part: str) -> None:
         tr = self.grasp_tracking.get(part)
         if tr is None or not tr.get("active"):
             return
-        Tpart = self.part_pose_world(self.scene_parts()[part][1])
+        scene = self.sim.scene()
+        stamp = self._scene_stamp(scene)
+        if stamp == tr.get("stamp"):
+            return
+        if float(self.sim.observation_time()) < float(tr.get("start_time", 0.0)) - 1e-9:
+            tr["stamp"] = stamp
+            return
+        Tpart = self.part_pose_world(object_poses(scene)[part][1])
         pred = self.tool_pose_world() @ tr["rel"]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
         rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
         tr["samples"].append((terr, rerr))
+        tr["stamp"] = stamp
 
     def support_separation_m(self, part: str) -> float:
         """Observed clearance of the lowest hull point above the highest possible fixture support."""
@@ -1075,6 +1090,11 @@ class HybridExecutor:
         if not r.ok:
             return False
         self.hold_gripper(close, 0.65)
+        closed_at = float(self.sim.time())
+        if not self.sim.wait_for_observation_after(closed_at):
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "failure": "no fresh observation after gripper closure"})
+            return False
         self.start_grasp_tracking(part)
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part)
@@ -1083,6 +1103,13 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "lift motion failed",
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
             return False
+        lift_end = float(self.sim.time())
+        if not self.sim.wait_for_observation_after(lift_end):
+            self.grasp_tracking.get(part, {})["active"] = False
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "failure": "no fresh observation after verification lift"})
+            return False
+        self.update_grasp_tracking(part)
         T2 = self.scene_parts()[part][1]
         z1 = float(self._world_pos(T2)[2])
         displaced = z1 > z0 + 0.025
@@ -1189,10 +1216,16 @@ class HybridExecutor:
         if not self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20).ok:
             return False
         self.hold_gripper(1.0, 0.45)
+        settled_at = float(self.sim.time())
+        fresh = self.sim.wait_for_observation_after(settled_at)
+        obs_time = float(self.sim.observation_time())
         T2 = self.scene_parts()[part][1]
-        post = self.nut_posture(T2)
-        self.events.append({"part": part, "primitive": "topple_edge_nut", "posture_after": post})
-        return post == "flat"
+        post = self.nut_posture(T2) if fresh else "unobserved"
+        self.events.append({"part": part, "primitive": "topple_edge_nut", "posture_after": post,
+                            "settled_at": settled_at, "observation_time": obs_time,
+                            "observation_delay": max(0.0, obs_time - settled_at),
+                            "fresh_observation": bool(fresh)})
+        return bool(fresh and post == "flat")
 
     def pinch_pos_for_q(self, q: np.ndarray) -> np.ndarray:
         """Pinch position in tabletop coordinates for an arbitrary joint configuration."""

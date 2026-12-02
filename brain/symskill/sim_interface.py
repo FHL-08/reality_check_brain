@@ -17,6 +17,7 @@ driver replaces it by implementing the same small interface; nothing above this 
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, replace
 from typing import Callable
 
@@ -229,6 +230,18 @@ class EngineAdapter(ServoAdapter):
     def time(self) -> float:
         return self.env.step_count * self.PERIOD
 
+    def observation_time(self) -> float:
+        """Exposure time of the newest runtime observation; the oracle scene is current."""
+        return self.time()
+
+    def wait_for_observation_after(self, exposure_time: float) -> bool:
+        """Wait until the runtime scene includes an exposure after `exposure_time`.
+
+        The oracle/noisy stand-ins evaluate the current state, so no wait is needed. Camera-fed
+        subclasses override this with their asynchronous sensor cadence.
+        """
+        return self.observation_time() >= float(exposure_time)
+
     def truth(self):
         """The simulator's true object poses (evaluation, and the perception stand-in's input)."""
         from brain.symskill.scene import sim_scene  # noqa: PLC0415
@@ -268,11 +281,15 @@ class ObservedEngineAdapter(EngineAdapter):
         return not (worker is not None and worker.is_alive())
 
     def _send(self, delta, g):
+        wall0 = time.monotonic()
         self.env.render = self._perception_due()
         try:
             super()._send(delta, g)
         finally:
             self.env.render = False
+        remaining = self.PERIOD - (time.monotonic() - wall0)
+        if remaining > 0.0:
+            time.sleep(remaining)
 
     def _observe_step(self, res, g):
         if res.obs.images:
@@ -284,6 +301,31 @@ class ObservedEngineAdapter(EngineAdapter):
     def scene(self):
         """Newest completed camera-derived posterior; never simulator object truth."""
         return self.provider.scene()
+
+    def observation_time(self) -> float:
+        """Oldest camera exposure contributing to the newest completed posterior.
+
+        The three cameras belong to one exposure bundle. Taking the minimum is conservative when
+        their timestamps ever differ: a decision after `t` must not use any older pixels.
+        """
+        timestamps = self.scene().timestamps
+        vals = [float(timestamps[v]) for v in ("left", "right", "wrist") if v in timestamps]
+        return min(vals) if vals else float("-inf")
+
+    def wait_for_observation_after(self, exposure_time: float) -> bool:
+        """Hold the arm until a post-`exposure_time` camera bundle reaches the posterior.
+
+        The timeout is derived from the measured sensor pipeline latency: in the worst case a stale
+        measurement must finish before the new exposure is even submitted, so two pipeline latencies
+        bound the wait. The hold still advances the simulator and produces render frames.
+        """
+        latency = max(float(self.provider.last_update_wall_s), self.PERIOD)
+        deadline = self.time() + 2.0 * latency + 2.0 * self.PERIOD
+        while not self.done() and self.time() <= deadline:
+            if self.observation_time() >= float(exposure_time):
+                return True
+            self.hold(self.g_cmd, self.PERIOD)
+        return bool(self.observation_time() >= float(exposure_time))
 
     def close(self):
         self.provider.close()

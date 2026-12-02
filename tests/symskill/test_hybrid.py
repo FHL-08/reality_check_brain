@@ -798,3 +798,105 @@ def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
     white_x = provider.scene().objects[0].pose.to_matrix()[0, 3]
     assert black_x == pytest.approx(0.0)
     assert white_x == pytest.approx(1.0)
+
+
+def test_topple_classification_requires_post_motion_camera_exposure():
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridExecutor)
+    center = np.array([0.5, 0.0, 0.02])
+    edge = np.eye(4)
+    edge[:3, 3] = center
+    edge[:3, 2] = [1.0, 0.0, 0.0]  # bore axis horizontal: physically on edge
+    flat = edge.copy()
+    flat[:3, 2] = [0.0, 0.0, -1.0]  # broad face down: flat
+
+    class Sim:
+        def __init__(self):
+            self.t = 10.0
+            self.obs_t = 9.0
+            self.wait_after = None
+            self.wait_result = True
+
+        def time(self):
+            return self.t
+
+        def observation_time(self):
+            return self.obs_t
+
+        def wait_for_observation_after(self, exposure_time):
+            self.wait_after = float(exposure_time)
+            if self.wait_result:
+                self.obs_t = float(exposure_time) + 0.1
+            return self.wait_result
+
+    sim = Sim()
+    h.sim = sim
+    h.events = []
+    h.scene_parts = lambda: {
+        "fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+        "nut": ("nut_m36", flat if sim.obs_t >= (sim.wait_after or 1e9) else edge, np.zeros((6, 6))),
+    }
+    h._world_pos = lambda T: T[:3, 3]
+    h.fixture_state = lambda _poses: (np.array([-0.5, 0.0]), 0.0)
+    h.yaw_total_cost = lambda *_args: (0.0, 0.0, 1.0)
+    h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.0, 0.0)
+
+    def hold(_g, seconds):
+        sim.t += float(seconds)
+
+    h.hold_gripper = hold
+    assert h.topple_edge_nut("nut")
+    ev = h.events[-1]
+    assert sim.wait_after == pytest.approx(10.45)
+    assert ev["posture_after"] == "flat"
+    assert ev["fresh_observation"] is True
+    assert ev["observation_time"] > ev["settled_at"]
+
+    sim = Sim()
+    sim.wait_result = False
+    h.sim = sim
+    h.events = []
+    h.scene_parts = lambda: {
+        "fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+        "nut": ("nut_m36", edge, np.zeros((6, 6))),
+    }
+    assert not h.topple_edge_nut("nut")
+    ev = h.events[-1]
+    assert ev["posture_after"] == "unobserved"
+    assert ev["fresh_observation"] is False
+
+
+def test_grasp_tracking_counts_only_distinct_post_reference_observations():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    def scene_at(t):
+        obj = SceneObject("nut", "nut_m36", PoseSE3.identity(), np.zeros((6, 6)), {"nut_m36": 1.0}, {})
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+        return Scene((obj,), table, {"left": t, "right": t, "wrist": t})
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {}
+    h.part_pose_world = lambda T: T
+    h.tool_pose_world = lambda: np.eye(4)
+    sim = SimpleNamespace(t=5.0, current=scene_at(5.0))
+    sim.time = lambda: sim.t
+    sim.scene = lambda: sim.current
+    sim.observation_time = lambda: sim.current.timestamps["left"]
+    h.sim = sim
+
+    h.start_grasp_tracking("nut")
+    h.update_grasp_tracking("nut")
+    assert h.grasp_tracking["nut"]["samples"] == []
+
+    sim.current = scene_at(4.8)  # stale pre-reference exposure, even though it is newly completed
+    h.update_grasp_tracking("nut")
+    assert h.grasp_tracking["nut"]["samples"] == []
+
+    sim.current = scene_at(5.2)
+    h.update_grasp_tracking("nut")
+    assert len(h.grasp_tracking["nut"]["samples"]) == 1
+    h.update_grasp_tracking("nut")
+    assert len(h.grasp_tracking["nut"]["samples"]) == 1

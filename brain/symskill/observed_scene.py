@@ -37,6 +37,8 @@ class ObservationSceneProvider:
         from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
 
         self.part_types = {p.name: p.part.part_id for p in task_parts}
+        import torch  # noqa: PLC0415
+        torch.set_num_threads(4)
         self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
         self.perception.held_classes = set(self.part_types.values())
         # Occlusion masks use GL and therefore must be captured on the control thread. The worker
