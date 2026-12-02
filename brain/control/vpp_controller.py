@@ -39,6 +39,7 @@ _SOLVER_TOL = np.sqrt(np.finfo(float).eps)
 # tolerance is the strict interior reserve: any result inside one tolerance of
 # the tightened rows still satisfies the original rows.
 _STRICT_ROW_MARGIN = 2 * _SOLVER_TOL
+_INERTIA_CELL = 0.01
 
 
 @dataclass(frozen=True)
@@ -243,7 +244,16 @@ class _ChartCompiler:
         if debug_timing:
             print(f"chart prepare entry refresh_ticks={ticks} landing={landing is not None}", flush=True)
         servo, tool = self.servo, self.tool
-        local = tool.local(q)
+        # Mass is invariant to base rotation and smoothly dependent on joints
+        # 1..5. Certify one inertia centre per small posture cell and charge
+        # the half-cell in the mass-variation width. This makes the expensive
+        # vertex coefficients reusable without dropping any posture inside
+        # the cell; the Taylor/hessian mass bound already covers that width.
+        inertia_q = np.asarray(q, dtype=float).copy()
+        inertia_q[1:] = np.round(inertia_q[1:] / _INERTIA_CELL) * _INERTIA_CELL
+        local = tool.local(inertia_q)
+        inertia_cell_width = np.zeros(6)
+        inertia_cell_width[1:] = 0.5 * _INERTIA_CELL
         objective = self.kin.jacobian(q) / self.scale[:, None]
         tracking = objective.T / self.scale, objective.T @ objective + self.ridge
         preferred = np.linalg.solve(tracking[1], tracking[0] @ twist)
@@ -323,7 +333,15 @@ class _ChartCompiler:
         # Track the largest useful box online. At a warm handoff try
         # one more actuator sample than the preceding enclosure.
         probe = upper if self.reference_samples is None else min(upper, self.reference_samples + 1)
-        search_mass_width = np.maximum(entry_width, direction * probe)
+        # Cache coefficients at one extra actuator sample of mass width. The
+        # warm width search itself grows by at most one sample; the small
+        # constant absorbs centre-shift roundoff without becoming a free
+        # performance margin. This width is inside the certificate, so reuse
+        # remains a conservative superset rather than a numerical shortcut.
+        search_mass_width = (
+            np.maximum(entry_width, direction * probe)
+            + inertia_cell_width + direction + 1e-4
+        )
         best = candidate(probe)
         chosen = probe
         if best is None:
@@ -482,15 +500,18 @@ class VPPController:
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
                                         self._twist(twist_cmd), self._scene.context, None,
-                                        self.identification.current_at(
-            state.timestamp + (bootstrap_ticks + self.identification.current.delay_ticks + 1) * self.limits.dt
-        )).result()
+                                        self.identification.current).result()
         if isinstance(bootstrap, CommandKernelError):
             raise bootstrap
         if not self._admit(bootstrap, state, reference):
             reasons = "+".join(sorted(self.refresh_rejections)) or "unspecified admission failure"
             raise CommandKernelError(f"initial servoJ chart cannot certify the held reference: {reasons}")
         self._latency.clear()
+        # The first pipelined refresh must use the measured cold-miss compile
+        # lead. Cache-hit compiles are much faster, but using their latency as
+        # the first lead would incorrectly mark the first unavoidable mass/Θ
+        # cache miss late. Exact-horizon caching prevents this cold lead from
+        # amplifying the next horizon geometrically.
         self._latency.append((time.perf_counter(), bootstrap.seconds + self._ipc_s))
         self.refresh_times.append(bootstrap.seconds * 1000)
         self._pairs = frozenset(allowed_contact_pairs)
@@ -499,8 +520,13 @@ class VPPController:
         return state.timestamp + (self.identification.current.delay_ticks + 1) * self.limits.dt
 
     def _chart_covers_application(self, chart, state):
+        # The chart enumerates vertices of the estimator's current certified
+        # set. Its tube separately inflates convolution and entry terms for
+        # bounded dwell drift and one bounded jump over the certified horizon.
+        # Requiring coverage of current_at here would double-count that same
+        # evolution and make every cache key time-dependent.
         return chart.servo_uncertainty is not None and chart.servo_uncertainty.covers(
-            self.identification.current_at(self._coverage_time(state))
+            self.identification.current
         )
 
     def _admit(self, prepared, state, reference):
@@ -668,9 +694,11 @@ class VPPController:
             self._pending = self._worker.submit(
                 _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
                 ref + midpoint, radius, ticks, twist, self._scene.context, landing,
-                self.identification.current_at(
-                    state.timestamp + (ticks + self.identification.current.delay_ticks + 1) * self.limits.dt
-                ),
+                # The vertex certificate uses the estimator's current certified
+                # set. Bounded dwell drift and jumps are charged explicitly in
+                # the tube inflation factors; adding current_at here would
+                # double-count them and defeat reuse between estimator updates.
+                self.identification.current,
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):

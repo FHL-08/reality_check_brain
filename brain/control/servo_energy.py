@@ -268,6 +268,33 @@ def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
 _HOMOGENEOUS_CACHE = {}
 
 
+def _mass_cache_parts(mass_cases):
+    centre = np.asarray(mass_cases[0], dtype=float)
+    parts = [tuple(np.round(centre.ravel(), 7))]
+    if len(mass_cases) == 3:
+        parts.extend((np.asarray(mass_cases[1], dtype=float), np.asarray(mass_cases[2], dtype=float)))
+    else:
+        parts.append(tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)))
+    return tuple(parts)
+
+
+def _mass_cache_covers(cached, mass_cases) -> bool:
+    """Whether cached endpoint mass cases conservatively cover requested cases."""
+    parts = _mass_cache_parts(mass_cases)
+    cached_parts = cached["mass"]
+    if parts[0] != cached_parts[0] or len(parts) != len(cached_parts):
+        return False
+    if len(parts) == 2:
+        return parts[1] == cached_parts[1]
+    _centre, positive, negative = parts
+    _cached_centre, cached_positive, cached_negative = cached_parts
+    tolerance = 1e-12
+    return bool(
+        np.all(cached_positive + tolerance >= positive)
+        and np.all(cached_negative - tolerance <= negative)
+    )
+
+
 def _grouped_homogeneous_step(moving, gain, kscale, dscale):
     """One exact grouped homogeneous power step for twelve state columns."""
     x1, x2 = moving[:, :6, :], moving[:, 6:, :]
@@ -290,26 +317,38 @@ def _homogeneous_vertex_powers(mass_cases, stiffness, damping, uncertainty, step
     """
     if steps < 1:
         return np.broadcast_to(np.eye(12), (1, 12, 12)).copy()
+    requested_steps = int(steps)
     mass_cases = [np.asarray(case, dtype=float) for case in mass_cases]
     key = (
-        tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)),
         tuple(np.asarray(stiffness, dtype=float)), tuple(np.asarray(damping, dtype=float)),
         tuple(uncertainty.stiffness_low), tuple(uncertainty.stiffness_high),
         tuple(uncertainty.damping_low), tuple(uncertainty.damping_high),
-        int(steps), float(dt),
+        float(dt),
     )
-    if key in _HOMOGENEOUS_CACHE:
-        return _HOMOGENEOUS_CACHE[key].copy()
+    cached = _HOMOGENEOUS_CACHE.get(key)
+    if (
+        cached is not None and len(cached["data"]) > steps
+        and _mass_cache_covers(cached, mass_cases)
+    ):
+        if os.environ.get("RC_CHART_TIMING"):
+            print(f"homogeneous cache hit steps={steps} cached={len(cached['data']) - 1}", flush=True)
+        return cached["data"][:steps + 1].copy()
+    if os.environ.get("RC_CHART_TIMING"):
+        print(f"homogeneous cache miss steps={steps} key={hash(key)} cached={len(_HOMOGENEOUS_CACHE)}", flush=True)
+    # Precompute twice the first required prefix. Later chart horizons inside
+    # that certified prefix become array slices instead of repeated vertex
+    # recurrence work; a longer request simply rebuilds a longer exact prefix.
+    steps = requested_steps
     stiffness_rows, damping_rows = _servo_vertices(stiffness, damping, uncertainty)
     result = np.zeros((steps + 1, 12, 12), dtype=np.float32)
     result[0] = np.eye(12, dtype=np.float32)
     try:
         import torch as backend
-        backend.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
+        backend.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "2")), len(os.sched_getaffinity(0)))))
     except Exception:
         backend = None
     debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
-    for mass_index, dense_mass in enumerate(mass_cases):
+    def compute_mass_case(mass_index, dense_mass):
         gain, _target = _dense_servo_blocks(dense_mass, stiffness_rows, damping_rows, dt)
         if backend is not None and len(stiffness_rows) == 4096:
             nd, ns = 64, 64
@@ -352,10 +391,17 @@ def _homogeneous_vertex_powers(mass_cases, stiffness, damping, uncertainty, step
             for step in range(steps):
                 moving = np.matmul(transition, moving)
                 series[step] = np.max(np.abs(moving), axis=0)
+        return series
+
+    series_cases = [compute_mass_case(*item) for item in enumerate(mass_cases)]
+    for series in series_cases:
         result[1:] = np.maximum(result[1:], series)
     _HOMOGENEOUS_CACHE.clear()
-    _HOMOGENEOUS_CACHE[key] = result
-    return result.copy()
+    _HOMOGENEOUS_CACHE[key] = {
+        "data": result,
+        "mass": _mass_cache_parts(mass_cases),
+    }
+    return result[:requested_steps + 1].copy()
 
 
 def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt, monotone_target=False):
@@ -368,14 +414,24 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     """
     mass_cases = [np.asarray(case, dtype=float) for case in mass_cases]
     key = (
-        tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)),
         tuple(np.asarray(stiffness, dtype=float)), tuple(np.asarray(damping, dtype=float)),
         tuple(uncertainty.stiffness_low), tuple(uncertainty.stiffness_high),
         tuple(uncertainty.damping_low), tuple(uncertainty.damping_high),
-        int(horizon), float(dt), bool(monotone_target),
+        float(dt), bool(monotone_target),
     )
-    if key in _IMPULSE_CACHE:
-        return _IMPULSE_CACHE[key]
+    requested_horizon = int(horizon)
+    cached = _IMPULSE_CACHE.get(key)
+    if (
+        cached is not None and len(cached["data"][0]) >= requested_horizon
+        and _mass_cache_covers(cached, mass_cases)
+    ):
+        if os.environ.get("RC_CHART_TIMING"):
+            print(f"impulse cache hit horizon={requested_horizon} cached={len(cached['data'][0])}", flush=True)
+        data = cached["data"]
+        return tuple(part[:requested_horizon].copy() for part in data[:3]) + (data[3],)
+    if os.environ.get("RC_CHART_TIMING"):
+        print(f"impulse cache miss horizon={requested_horizon} key={hash(key)} cached={len(_IMPULSE_CACHE)}", flush=True)
+    horizon = int(horizon)
 
     stiffness_rows, damping_rows = _servo_vertices(stiffness, damping, uncertainty)
     pairs = np.column_stack((stiffness_rows, damping_rows))
@@ -394,7 +450,7 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     total = 0
     try:
         import torch
-        torch.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
+        torch.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "2")), len(os.sched_getaffinity(0)))))
     except Exception:
         torch = None
 
@@ -543,7 +599,8 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
         return target_steps, torque_steps, nominal_steps
 
     debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
-    for mass_index, dense_mass in enumerate(mass_cases):
+
+    def compute_impulse_mass_case(mass_index, dense_mass):
         if debug_timing:
             print(f"tube mass case {mass_index} blocks start horizon={horizon}", flush=True)
         gain, target = _dense_servo_blocks(dense_mass, stiffness_rows, damping_rows, dt)
@@ -553,14 +610,21 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
         target_steps, torque_steps, nominal_steps = accumulate_backend(torch, dense_mass, gain, target)
         if debug_timing:
             print(f"tube mass case {mass_index} recurrence end horizon={horizon} seconds={time.perf_counter() - recurrence_started:.6f}", flush=True)
+        return target_steps, torque_steps, nominal_steps, len(target)
+
+    impulse_cases = [compute_impulse_mass_case(*item) for item in enumerate(mass_cases)]
+    for target_steps, torque_steps, nominal_steps, count in impulse_cases:
         target_series = np.maximum(target_series, target_steps)
         torque_series = np.maximum(torque_series, torque_steps)
         nominal_series = np.maximum(nominal_series, nominal_steps)
-        total += len(target)
+        total += count
     result = (target_series, torque_series, nominal_series, total)
     _IMPULSE_CACHE.clear()  # one bounded worker cache entry; old posture/mass boxes are dead memory
-    _IMPULSE_CACHE[key] = result
-    return result
+    _IMPULSE_CACHE[key] = {
+        "data": result,
+        "mass": _mass_cache_parts(mass_cases),
+    }
+    return tuple(part[:requested_horizon].copy() for part in result[:3]) + (total,)
 
 
 def _grouped_step(moving, target_sum, torque_sum, nominal_target, nominal_sum,
@@ -634,6 +698,14 @@ def warm_grouped_step_compiler():
     scale = torch.zeros((nd, 6, 6 * ns), dtype=torch.float32)
     inverse = torch.zeros((nd, 12, 6 * ns), dtype=torch.float32)
     a0 = torch.eye(12, dtype=torch.float32)
+    hmoving = torch.zeros((64, 12, 12 * 64), dtype=torch.float32)
+    hkscale = torch.zeros((64, 6, 12 * 64), dtype=torch.float32)
+    global _COMPILED_HOMOGENEOUS_STEP
+    if _COMPILED_HOMOGENEOUS_STEP is None:
+        _COMPILED_HOMOGENEOUS_STEP = torch.compile(
+            _grouped_homogeneous_step, mode="max-autotune-no-cudagraphs"
+        )
+    _COMPILED_HOMOGENEOUS_STEP(hmoving, gain, hkscale, hkscale)
     for monotone in (False, True):
         step = _grouped_step_backend(monotone, True)
         if monotone:
@@ -812,20 +884,21 @@ def certify_lifted_impulse_tube(
         entry_series[:, :6] = np.maximum(entry_series[:, :6], position_projection[:, None])
         entry_series[:, 6:] = np.maximum(entry_series[:, 6:], velocity_projection[:, None])
 
-    if entry_vertex_steps > 0 and entry_energy > 0:
+    if entry_vertex_steps > 0:
         exact_steps = min(int(entry_vertex_steps), impulse_horizon)
         homogeneous = _homogeneous_vertex_powers(
             (mass, positive, negative), stiffness, damping, uncertainty, exact_steps, dt,
         ).astype(float)
-        exact_entry = np.zeros_like(entry_series[:exact_steps + 1])
-        initial_radius_vector = initial_entry_radius
-        for step in range(exact_steps + 1):
-            exact_entry[step] = (homogeneous[step] @ initial_radius_vector) * (
-                roundoff_inflation * dwell_inflation * jump_inflation
+        if entry_energy > 0:
+            exact_entry = np.zeros_like(entry_series[:exact_steps + 1])
+            initial_radius_vector = initial_entry_radius
+            for step in range(exact_steps + 1):
+                exact_entry[step] = (homogeneous[step] @ initial_radius_vector) * (
+                    roundoff_inflation * dwell_inflation * jump_inflation
+                )
+            entry_series[:exact_steps + 1] = np.minimum(
+                entry_series[:exact_steps + 1], exact_entry
             )
-        entry_series[:exact_steps + 1] = np.minimum(
-            entry_series[:exact_steps + 1], exact_entry
-        )
 
     total_series = impulse_state + entry_series[1:]
     position = np.zeros((horizon + 1, 6))

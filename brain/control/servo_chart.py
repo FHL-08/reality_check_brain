@@ -18,6 +18,7 @@ from brain.control.ur_servo import UR_SERVO_DT
 
 _RATE_SIGNS = np.vstack((np.eye(6), -np.eye(6)))
 _CHAIN_LENGTH = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
+_MASS_WIDTH_QUANTUM = 0.001
 
 
 def speed_enclosure(kin, limits, q, joint_width):
@@ -159,8 +160,16 @@ class ServoJChart:
         mass_width = angle_base if mass_uncertainty_width is None else (
             equilibrium_offset + np.asarray(mass_uncertainty_width, dtype=float)
         )
+        # Vertex convolution is cached behind a conservative outward lattice.
+        # Without this, insignificant floating-point drift in a width vector
+        # forces a full recompute even when the physical certificate is
+        # effectively unchanged. Rounding upward never narrows the mass interval.
+        mass_width = np.ceil(mass_width / _MASS_WIDTH_QUANTUM) * _MASS_WIDTH_QUANTUM
         mass_variation = inertia.mass_variation(mass_width)
         mass_radius = float(np.linalg.eigvalsh(mass_variation)[-1])
+        if os.environ.get("RC_CHART_TIMING"):
+            print("mass key widthmax={:.6g} radius={:.6g} equilibrium={:.6g}".format(
+                float(np.max(mass_width)), mass_radius, float(np.max(equilibrium_offset))), flush=True)
         payload_gravity = np.zeros(6)
         if payload is not None:
             mass_variation = mass_variation + payload.mass_matrix
@@ -396,7 +405,12 @@ class ServoJChart:
         impulse = powers[:-1] @ self.force_input
         forcing = self.force + self.kp * width
         reach = np.vstack((np.zeros_like(initial), (np.abs(impulse) @ forcing).cumsum(axis=0)))
-        return (np.abs(drift) + reach).max(axis=0) + self.state_width
+        # The active chart already certifies a time-indexed error series. Use
+        # the error at the actual preparation ticks rather than its lifetime
+        # maximum: both are valid upper bounds, but the lifetime maximum can be
+        # reached hundreds of ticks away and is needlessly conservative here.
+        future_error = self.error[self.elapsed:self.elapsed + ticks + 1].max(axis=0)
+        return (np.abs(drift) + reach).max(axis=0) + future_error
 
     def enter(self, q: np.ndarray, velocity: np.ndarray, reference: np.ndarray, tolerance: float) -> bool:
         """Start a prepared chart from an encoder state in its proven entry set."""

@@ -249,3 +249,25 @@ Exact implementation notes:
 - `_homogeneous_vertex_powers` computes componentwise vertex maxima of absolute homogeneous transitions and was regression-checked against independent dense recurrence (maxdiff 1.43e-6 on probe system). An off-by-one identity/`A^1` defect was found and fixed by that check.
 - It is currently invoked for the full chart horizon from `ServoJChart`. Homogeneous cache reuse across width candidates works because mass uncertainty uses the fixed search-width superset.
 - Next optimization must preserve vertices. Do not revert to nominal-only propagation; it is unsound. Candidates: incremental horizon-prefix reuse when mass/Theta keys repeat, lower-cost exact homogeneous algebra, or reduced candidate count. Do not hide latency by loosening deadlines.
+
+## Cache, pipeline, and handoff-radius measurement round
+
+Implemented and measured:
+
+- Θ used by vertex certificates is now the estimator's stable current certified set. Bounded dwell drift/jump remain charged by explicit tube inflation factors. Passing `current_at` into vertices double-counted that evolution and made every cache key time-dependent.
+- Impulse and homogeneous coefficient caches reuse exact horizon prefixes. Endpoint mass-cache reuse is coverage-aware: same centre, cached positive endpoint componentwise above, negative endpoint componentwise below. Arbitrary non-production mass-case lists fall back to exact keys.
+- Inertia centres are quantized only in joints 1-5 to 0.01 rad cells; joint 0 is invariant. The half-cell is included in certified mass variation. Mass widths are rounded outward on a 0.001 rad lattice. Neither narrowing nor dropping vertices occurs.
+- Cache-hit chart candidates now compile in measured `8-30 ms` instead of `1.1-1.5 s`.
+- Thread-splitting the three mass cases was measured and rejected: per-case recurrence rose from about `0.3 s` to `2.7-4.6 s` because torch kernels serialized/contended. Production recurrence remains sequential.
+- Exact-horizon compilation removed the previous 2x horizon amplification. A cold mass/Θ miss at horizon 932 measured about `1.1 s`; horizon 1408 measured about `1.73 s`.
+- Handoff entry radius no longer adds the lifetime maximum tube width. It adds the active chart's certified error at the actual preparation ticks. This is the same proof with correct time indexing. Existing handoff containment regressions pass.
+- Full control gate after these repairs: `111 passed`.
+
+Measured remaining structural shortfall:
+
+1. If the lead is based on cache-hit latency (`~30-60 ms`), the first unavoidable mass/Θ cache miss is correctly marked late and rejected.
+2. If the lead includes measured cold-miss latency (`~566 ticks`), the prediction interval inflates handoff entry radius to about `0.017 rad`; even a zero-width candidate fails Cartesian speed (`tube 0.949` vs limit `0.6`) and actuator torque rows. Thus correct pipelining alone cannot certify at the current bootstrap speed.
+3. This is exactly the owner-anticipated case for step 3: bootstrap must certify a longer prefix at a lower speed. The rate must be derived from certificate feasibility/compile lead, not hand-set.
+4. Wall-clock harness evidence is not RT acceptance: control and MuJoCo share one busy-wait Python thread, causing receiver delay faults unrelated to QP cost. A valid RT harness needs separated actuator/control scheduling.
+
+Next technical move: search certified reference rate downward inside chart preparation when even zero-width candidates fail. Use the widest/highest-rate cache as a conservative superset for lower-rate retries. Then re-measure free-space handoff, ordinary-motion Θ shrinkage, and boundary admission.
