@@ -274,13 +274,10 @@ class ObservedEngineAdapter(EngineAdapter):
 
         self._user_on_step = on_step
         self.on_step = self._observe_step
-        from types import SimpleNamespace  # noqa: PLC0415
-
+        # Fit only manipulation target parts. Clutter classes remain in the keypoint associator's
+        # competing labels, but their exact CAD poses are not control evidence and cost seconds per
+        # bundle without changing any hybrid precondition or collision predicate.
         observed_parts = list(env.task.parts)
-        task_names = {p.name for p in observed_parts}
-        for clutter_name in env.active_clutter:
-            if clutter_name not in task_names:
-                observed_parts.append(SimpleNamespace(name=clutter_name, part=env._parts[clutter_name].part))
         self.provider = ObservationSceneProvider(observed_parts)
         self.episode_seed = int(seed)
         self.latest_obs = initial_obs if initial_obs is not None else env._obs()

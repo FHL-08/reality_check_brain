@@ -27,7 +27,7 @@ from brain.symskill.hybrid import (
     seat_tool_yaw_for_measured_nut,
     HybridExecutor,
     HybridSymbolicExecutor,
-    MoveResult, quotient_part_error,
+    MoveResult, quotient_part_error, nearest_hex_yaw,
 )
 from brain.symskill.planner import ground, plan
 
@@ -1083,6 +1083,11 @@ def test_grasp_co_motion_accepts_dict_samples_without_key_errors():
     h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [sample], "active": True}}
     assert h.verify_grasp_co_motion("nut")
     assert h.grasp_evidence["nut"]["max_translation_error"] == pytest.approx(0.001)
+
+
+def test_nearest_hex_yaw_selects_measured_flat_normal():
+    assert math.degrees(nearest_hex_yaw(math.radians(10.0), 0.0)) == pytest.approx(0.0)
+    assert math.degrees(nearest_hex_yaw(math.radians(40.0), 0.0)) == pytest.approx(60.0)
 
 
 def test_grasp_rotation_error_uses_nut_c6_symmetry():

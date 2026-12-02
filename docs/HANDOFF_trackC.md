@@ -102,3 +102,62 @@ MUJOCO_GL=egl PYTHONPATH=. uv run python scripts/symskill_hybrid_eval.py \
   --seed 1000 --perception-fed > /tmp/hv05_seatfix.json 2>/tmp/hv05_seatfix.err
 ```
 Read result before further edits. If seat transport starts, next likely blockers are held-object posterior world pose, chance sweep rejection, or release verification.
+
+## a004ff2 checkpoint and post-checkpoint state
+
+Commit `a004ff2 Verify lifted grasps from endpoint observations` includes endpoint freshness, symmetry-quotient grasp rotation error, measured carried-part transform in swept carriage, CNN batching, eval traceback, and seat diagnostics. Tests were 61 passed at commit; after nearest-hex pick-yaw regression test, 62 passed.
+
+Measured after a004ff2:
+- `/tmp/hv05_seatfix.json`: physical engine success true. Camera pipeline toppled, picked, verified lift (z 197 mm, 3 co-motion samples), descended to pocket. Symbolic controller false because post-release seat test false, then budget ended. This proves endpoint freshness fix works.
+- `/tmp/hv05_seatdiag.json`: nondeterministic rerun failed earlier: co-motion rotation error 1.55 rad. Intermittent in-hand rotation/perception orientation instability remains.
+- `/tmp/w46_focus.json`: large progress. Grasp verified with sub-mm translation and 0.005 rad rotation. Seat started only at 58.2/60 s, then transport could not finish. Primary blocker there is perception latency.
+- `/tmp/nca2_focus.json`: large nut lift still failed physically/perceptually; z only 38.7 mm, support negative.
+- `/tmp/hv18_focus.json`: topple still failed silently; atoms show on_edge. Need primitive failure events.
+
+Uncommitted now:
+1. `nearest_hex_yaw` uses measured nut yaw in pick alignment. Prior code aligned only to fixture sector, allowing up to 30° off-flat gripper contact. This is a substantive suspected cause of intermittent in-hand rotation.
+2. Experimental parallel seed fitting did not improve raw latency (still about 5.9-6.2 s); likely revert unless further evidence appears.
+3. Experimental fast Rodrigues/log map is numerically correct (max retract error 8e-16) but also did not materially reduce raw latency.
+4. `/tmp/probe_fit_budget.py` is running to measure max_nfev 24/12/8/5 accuracy-speed tradeoff.
+
+Next commands:
+```bash
+cat /tmp/fit_budget.json
+PYTHONPATH=. uv run pytest tests/symskill/test_hybrid.py -q
+```
+Then choose principled latency reduction, validate hv05/w46, commit. Do not weaken endpoint freshness.
+
+## Latency measurement and current validation
+
+Controlled probe on hv05 initial bundle:
+- all task+clutter classes, max_nfev24: raw_scene 5.54 s;
+- target nut only, max_nfev24: 4.22 s;
+- target nut only, max_nfev12: 2.77 s.
+Cap 12 versus 24 changes initial orientation little (~2 deg relative); cap 8 is worse and cap 5 wrong. Therefore code now uses max_nfev12 and fits only env.task.parts, not active clutter exact poses. Clutter remains a competing keypoint class but is not control evidence. Tests 62 passed.
+
+Also uncommitted: pick yaw now uses nearest measured hex-flat normal rather than only fixture sector. This should reduce intermittent in-hand nut rotation.
+
+Current validation jobs:
+```bash
+# hv05 -> /tmp/hv05_fast.json
+# w46  -> /tmp/w46_fast.json
+```
+Inspect actions/events. If w46 reaches seat with enough budget, commit latency+grasp alignment, then run full lean table using `/tmp/run_camera_lean.py` (max4 workers). If grasp rotation still fails intermittently, inspect held pose mode selection; do not loosen rotation check without evidence.
+
+## Immediate state before possible context reset
+
+Uncommitted changes beyond a004ff2:
+- max_nfev 12;
+- target-only perception fitting in `sim_interface.py`;
+- nearest measured hex yaw in `pick_flat_nut`;
+- topple movement failure events;
+- this handoff.
+Tests 62 passed after these changes.
+
+Warning: `/tmp/w46_fast.json` regressed versus `/tmp/w46_focus.json`: topple failed silently at 13.05 s. Failure events were added afterward. `/tmp/w46_diag.json` is running with those events. `/tmp/hv05_fast.json` is running with pre-event code. `/tmp/w46_initial.json` probe rerunning to compare initial camera pose versus truth under max_nfev12.
+
+Do not commit yet. First read those three files. If cap12 corrupts initial pose enough to explain topple failure, try max_nfev16 or revert to24 while keeping target-only fitting. Target-only fitting alone already saves 1.3 s (5.54 -> 4.22 in probe); cap12 saves another 1.45 s but may be too inaccurate.
+
+## cap12 rejected
+
+w46 initial calibrated camera probe with cap12: xy error only 1.2 mm but z error -187.6 mm and rotation badly wrong. Thus cap12 is rejected. Code reverted to max_nfev24. Target-only fitting remains (probe saving 5.54 -> 4.22 s without changing hv05 target fit). Post-release missing object now returns failure event instead of KeyError.

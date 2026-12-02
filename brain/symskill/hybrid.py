@@ -107,6 +107,11 @@ def signed_hex_yaw_delta(current_yaw: float, desired_yaw: float) -> float:
     return (desired_yaw - current_yaw + math.pi / 6.0) % (math.pi / 3.0) - math.pi / 6.0
 
 
+def nearest_hex_yaw(base_yaw: float, measured_yaw: float) -> float:
+    """Nearest 60-degree-equivalent measured hex-flat normal to a preferred yaw."""
+    return (float(base_yaw) + signed_hex_yaw_delta(float(base_yaw), float(measured_yaw)) + math.pi) % (2.0 * math.pi) - math.pi
+
+
 def seat_tool_yaw_for_measured_nut(T_part_world: np.ndarray, fixture_yaw: float, base_tool_yaw: float) -> float:
     """Tool yaw that rotates the measured held nut onto the pocket's nearest equivalent flat alignment.
 
@@ -1360,6 +1365,10 @@ class HybridExecutor:
         rel_cov = self.relative_fixture_covariance(part, poses)
         candidates = []
         Tcur = ur_ik.fk_tcp(self.sim.q())
+        # Parallel pads must close on opposite hex flats. Fixture-seat alignment chooses only the
+        # preferred 60-degree sector; the measured nut yaw chooses the exact flat normal inside it.
+        nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
+        preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
         horizontally_exposed = grasp_bottom_z <= FIXTURE_TOP_Z + PINCH_POSE_ALLOWANCE_M
         for k in range(6):
@@ -1547,6 +1556,10 @@ class HybridExecutor:
                                 "failure": "no fresh observation after release"})
             return False
         poses2 = self.scene_parts()
+        if part not in poses2:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "part unobserved after release"})
+            return False
         mid2, T2, _cov2 = poses2[part]
         fx2, fyaw2 = self.fixture_state(poses2)
         p = self._world_pos(T2)
@@ -1596,17 +1609,29 @@ class HybridExecutor:
         zpush = 0.78 * af + 0.0055
         start = np.array([center[0] - 0.055 * d[0], center[1] - 0.055 * d[1], zpush])
         end = np.array([center[0] + 0.040 * d[0], center[1] + 0.040 * d[1], zpush])
-        if not self.move_pinch_checked(start + [0, 0, 0.12], R, 0.0, 0.005, 0.10, 0.24,
-                                           uncertainty_cov=rel_cov).ok:
+        r = self.move_pinch_checked(start + [0, 0, 0.12], R, 0.0, 0.005, 0.10, 0.24,
+                                    uncertainty_cov=rel_cov)
+        if not r.ok:
+            self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push approach failed",
+                                "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
             return False
-        if not self.move_pinch_checked(start, R, 0.0, 0.002, 0.06, 0.10,
-                                           uncertainty_cov=rel_cov, fresh_observation=True).ok:
+        r = self.move_pinch_checked(start, R, 0.0, 0.002, 0.06, 0.10,
+                                    uncertainty_cov=rel_cov, fresh_observation=True)
+        if not r.ok:
+            self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push descent failed",
+                                "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
             return False
-        if not self.move_pinch_checked(end, R, 0.0, 0.004, 0.08, 0.09,
-                                           uncertainty_cov=rel_cov).ok:
+        r = self.move_pinch_checked(end, R, 0.0, 0.004, 0.08, 0.09,
+                                    uncertainty_cov=rel_cov)
+        if not r.ok:
+            self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push stroke failed",
+                                "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
             return False
-        if not self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20,
-                                           uncertainty_cov=rel_cov).ok:
+        r = self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20,
+                                    uncertainty_cov=rel_cov)
+        if not r.ok:
+            self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push retreat failed",
+                                "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
             return False
         self.hold_gripper(1.0, 0.45)
         settled_at = self._sim_time()
