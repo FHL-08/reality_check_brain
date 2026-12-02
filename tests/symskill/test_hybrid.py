@@ -15,11 +15,11 @@ from brain.symskill.hybrid import (
     swept_fixture_clearance,
     tool_clearance,
     expected_tool_clearance,
-    tool_clearance,
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
     convex_polygons_overlap,
     gap_for_g2f_cmd,
+    pad_centre_local,
     rz,
     seat_tool_yaw_for_measured_nut,
     HybridExecutor,
@@ -689,10 +689,20 @@ def test_expected_clearance_integrates_covariance_near_fixture_corner():
 
     center = np.array([0.17, 0.12])
     nominal = tool_clearance(center, 0.0, np.zeros(2), 0.0)
-    expected = expected_tool_clearance(center, 0.0, np.zeros(2), 0.0, perception_covariance())
+    cov = perception_covariance()
+    expected = expected_tool_clearance(center, 0.0, np.zeros(2), 0.0, cov, rotation_cov=cov)
     assert nominal == pytest.approx(0.005)
     assert expected > nominal
-    assert expected == pytest.approx(0.0061193858526180055)
+    assert expected == pytest.approx(0.02645601421147553)
+
+
+def test_compiled_pad_centre_depth_depends_on_aperture():
+    closed = pad_centre_local(1.0, 0.0107)
+    open_ = pad_centre_local(1.0, 0.1272)
+    assert closed == pytest.approx(np.array([0.009220, 0.0, -0.027206]), abs=2e-6)
+    assert open_ == pytest.approx(np.array([0.067465, 0.0, -0.050705]), abs=2e-6)
+    assert open_[2] < closed[2] - 0.020
+
 
 
 def test_noisy_pose_adapter_uses_fixed_sampled_error_and_keeps_covariance():

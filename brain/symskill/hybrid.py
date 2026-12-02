@@ -24,6 +24,22 @@ PINCH_BEYOND_TCP = PAD_PINCH_Z - TCP_Z
 _G2F_CMD = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0])
 _G2F_GAP = np.array([-0.0006, -0.0004, 0.0107, 0.0265, 0.0421, 0.0574, 0.0725, 0.1011, 0.1272])
 
+# Compiled-model pad kinematics measured in MuJoCo at the same free-space apertures. Columns are
+# aperture (m), absolute pad-centre opening coordinate (m), and pad-centre depth behind the pinch
+# point (m). The pads are parallel; their orientation in pinch coordinates is the fixed permutation
+# in pad_box_collision_data, with only millimetre/subdegree noise across the aperture range.
+_PAD_CAL = np.array([
+    [-0.0006, 0.003581, -0.027018],
+    [-0.0004, 0.003685, -0.027016],
+    [0.0107, 0.009220, -0.027206],
+    [0.0265, 0.017125, -0.028018],
+    [0.0421, 0.024909, -0.029450],
+    [0.0574, 0.032560, -0.031498],
+    [0.0725, 0.040106, -0.034185],
+    [0.1011, 0.054453, -0.041340],
+    [0.1272, 0.067465, -0.050705],
+])
+
 PARTS = {
     "bolt_m16x50": dict(kind="bolt", across_flats=0.024, diameter=0.016, length=0.050, head_height=0.010),
     "bolt_m24x70": dict(kind="bolt", across_flats=0.036, diameter=0.024, length=0.070, head_height=0.015),
@@ -308,6 +324,10 @@ def convex_collision_data(vertices: np.ndarray) -> dict:
     from scipy.spatial import ConvexHull  # noqa: PLC0415
 
     v = np.asarray(vertices, dtype=np.float64)
+    # CAD tessellation repeats many coplanar/interior points. SAT needs only extreme hull vertices;
+    # keeping dense mesh vertices multiplies every projection and edge-axis test without changing
+    # the convex geometry.
+    v = v[ConvexHull(v).vertices]
     hull = ConvexHull(v)
     edges = set()
     for tri in hull.simplices:
@@ -475,25 +495,43 @@ def part_hull_collision_data(part_class: str) -> dict:
 
 
 def pad_box_collision_data() -> dict:
-    """Conservative engine-pad envelope in pinch coordinates.
+    """Compiled 2F-140 pad collision box in pinch coordinates.
 
-    The compiled 2F-140 finger/pad collision geometry extends about 65 mm behind the pinch plane,
-    not merely 12 mm around it. The opening-axis centre is aperture-dependent and is applied by
-    pad_collision_boxes; this local solid spans the measured 7.8 mm pad thickness conservatively.
+    The MuJoCo collider (`gripper/*_pad1`) is a box with half extents 13.5 mm across the pad face,
+    32.5 mm along the finger, and 3.75 mm across the opening. In pinch coordinates those axes map
+    to Y, Z, and X respectively. The orientation is fixed by the parallel-jaw linkage; only the
+    centre moves with aperture. This is the engine geometry, not a spaced-point surrogate.
     """
     global _PAD_BOX_CACHE
     if _PAD_BOX_CACHE is None:
-        lo = np.array([-0.0040, -PAD_HALF_WIDTH_Y, -0.0650])
-        hi = np.array([0.0040, PAD_HALF_WIDTH_Y, 0.0010])
-        _PAD_BOX_CACHE = convex_collision_data(box_vertices(lo, hi))
+        half = np.array([0.0135, 0.0325, 0.00375])
+        local = np.array([[sx * half[0], sy * half[1], sz * half[2]]
+                          for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)])
+        # Columns are the compiled pad geom axes expressed in pinch coordinates. Signs differ
+        # between left and right pads but are irrelevant for a centred symmetric box.
+        Rpad = np.array([
+            [0.0, 0.0042, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, -0.0042],
+        ], dtype=np.float64)
+        Rpad, _ = np.linalg.qr(Rpad)
+        _PAD_BOX_CACHE = convex_collision_data(local @ Rpad.T)
     return _PAD_BOX_CACHE
+
+
+def pad_centre_local(side: float, gap_m: float) -> np.ndarray:
+    """Aperture-dependent compiled pad-centre position in pinch coordinates."""
+    gaps = _PAD_CAL[:, 0]
+    x = float(np.interp(gap_m, gaps, _PAD_CAL[:, 1]))
+    z = float(np.interp(gap_m, gaps, _PAD_CAL[:, 2]))
+    return np.array([float(side) * x, 0.0, z])
 
 
 def pad_collision_boxes(center: np.ndarray, R: np.ndarray, gap_m: float) -> list[tuple[dict, np.ndarray]]:
     out = []
     data = pad_box_collision_data()
     for sx in (-1.0, 1.0):
-        c = center + R @ np.array([sx * (0.5 * gap_m + 0.0040), 0.0, 0.0])
+        c = center + R @ pad_centre_local(sx, gap_m)
         out.append((transform_convex_data(data, R, c), c))
     return out
 
@@ -538,6 +576,9 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     rots = slerp(times)
     best = (float("inf"), {"kind": "none"})
     part_data = None
+    part_initial_clearance = None
+    part_contact_improved = False
+    part_contact_worst = (float("inf"), None)
     colliders = fixture_colliders_world(fixture_xy, fyaw)
     if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] in ("nut", "bolt"):
         part_data = part_hull_collision_data(part_class)
@@ -585,8 +626,26 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
                 sdf_hint = min_z - FIXTURE_TOP_Z
             fixture_cl = collision_margin_against_fixture(shape, colliders, sdf_hint)
             cl = min(fixture_cl, min_z + TABLE_CONTACT_SLOP_M)
+            if part_initial_clearance is None:
+                part_initial_clearance = cl
+            # A verification lift starts with the grasped part resting on its support. That initial
+            # contact is intentional only along a separating path: never deeper than the measured
+            # initial contact, and improving beyond it somewhere along the path. A path that merely
+            # preserves contact remains a collision, as does new or deeper penetration.
+            witness = {"kind": "held_part", "point": world[min_j].tolist(), "sample": min_j, "t": float(a)}
+            if part_initial_clearance < 0.0:
+                if cl >= 0.0 or cl > part_initial_clearance + TABLE_CONTACT_SLOP_M:
+                    part_contact_improved = True
+                if cl >= part_initial_clearance - TABLE_CONTACT_SLOP_M:
+                    if cl < part_contact_worst[0]:
+                        part_contact_worst = (cl, witness)
+                    cl = float("inf")
             if cl < best[0]:
-                best = (cl, {"kind": "held_part", "point": world[min_j].tolist(), "sample": min_j, "t": float(a)})
+                best = (cl, witness)
+    if part_initial_clearance is not None and part_initial_clearance < 0.0 and not part_contact_improved:
+        cl, witness = part_contact_worst
+        if witness is not None and cl < best[0]:
+            best = (cl, witness)
     return best
 
 def pose_uncertainty_margin(cov: np.ndarray | None) -> float:
@@ -615,29 +674,43 @@ def choose_clear_yaw(center_xy, fixture_xy, fyaw: float, preferred_yaw: float, s
 
 
 def expected_tool_clearance(center_xy, yaw: float, fixture_xy, fyaw: float,
-                            cov: np.ndarray | None = None, nodes: int = 5) -> float:
-    """Gaussian expectation of horizontal tool/fixture clearance under the published pose covariance.
+                            cov: np.ndarray | None = None, nodes: int = 5,
+                            rotation_cov: np.ndarray | None = None) -> float:
+    """Gaussian expectation of horizontal tool/fixture clearance under the pose distribution.
 
-    The nonlinear rectangle distance is integrated by tensor-product Gauss-Hermite quadrature.
-    This preserves the measured covariance instead of turning its 3-sigma radius into a hard
-    feasibility cut. Rotational modes are scored separately by callers rather than marginalised.
+    Translation uses the relative part/fixture covariance. Rotation uses the fixture covariance:
+    a sampled base-frame rotvec left-perturbs the measured fixture rotation, and the resulting yaw
+    is extracted rather than approximated as a small-angle offset. Object rotation is a grasp-contact
+    nuisance variable for this particular clearance functional; the object's hexagonal yaw modes are
+    enumerated by the caller. This keeps the published covariance intact instead of turning a 3-sigma
+    radius into a hard feasibility cut.
     """
     if cov is None or not np.asarray(cov).size:
         return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
+    from itertools import product  # noqa: PLC0415
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
     c = np.asarray(cov, dtype=np.float64)
+    rc = c if rotation_cov is None else np.asarray(rotation_cov, dtype=np.float64)
     sx = math.sqrt(max(float(c[0, 0]), 0.0))
     sy = math.sqrt(max(float(c[1, 1]), 0.0))
-    if sx == 0.0 and sy == 0.0:
+    sr = np.sqrt(np.maximum(np.diag(rc)[3:6], 0.0))
+    if sx == 0.0 and sy == 0.0 and not np.any(sr):
         return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
     x, w = np.polynomial.hermite_e.hermegauss(nodes)
     total = 0.0
     norm = 0.0
-    for i, xi in enumerate(x):
-        for j, xj in enumerate(x):
-            weight = float(w[i] * w[j])
-            p = np.asarray(center_xy, dtype=np.float64) + math.sqrt(2.0) * np.array([sx * xi, sy * xj])
-            total += weight * tool_clearance(p, yaw, fixture_xy, fyaw)
-            norm += weight
+    root2 = math.sqrt(2.0)
+    Rfixture0 = rz(fyaw)
+    centre = np.asarray(center_xy, dtype=np.float64)
+    for ix, iy, irx, iry, irz in product(range(nodes), repeat=5):
+        weight = float(w[ix] * w[iy] * w[irx] * w[iry] * w[irz])
+        p = centre + root2 * np.array([sx * x[ix], sy * x[iy]])
+        rotvec = root2 * sr * np.array([x[irx], x[iry], x[irz]])
+        Rf = Rotation.from_rotvec(rotvec).as_matrix() @ Rfixture0 if np.any(rotvec) else Rfixture0
+        fyaw_sample = float(math.atan2(Rf[1, 0], Rf[0, 0]))
+        total += weight * tool_clearance(p, yaw, fixture_xy, fyaw_sample)
+        norm += weight
     return float(total / max(norm, 1e-12))
 
 
@@ -975,7 +1048,7 @@ class HybridExecutor:
             # Horizontal footprint filtering is needed only when the pad volume reaches fixture
             # height. A nut resting on a pocket lip protrudes high enough that the measured grasp is
             # above the rim; exact swept convex geometry remains the collision authority.
-            cl = (expected_tool_clearance(center[:2], cand, fx, fyaw, rel_cov)
+            cl = (expected_tool_clearance(center[:2], cand, fx, fyaw, rel_cov, rotation_cov=fixture_cov)
                   if horizontally_exposed else float("inf"))
             if cl < MIN_HORIZONTAL_CLEARANCE_M:
                 continue
@@ -1277,11 +1350,12 @@ class HybridExecutor:
         Tpart = self.part_pose_world(Tpart_meas)
         Ttool = self.tool_pose_world()
         rel = np.linalg.inv(Ttool) @ Tpart
-        goal = next((g for g in self.sim.env.task.goals if g.get("part") == part and g.get("seat") == "tray"), None)
-        if goal is None:
-            raise ValueError(f"no standing tray goal for {part}")
-        slot, nslots = self.sim.env._tray_slots()[part]
-        target_pos, _target_quat = self.sim.env.seated_pose(goal, slot, nslots)
+        fx, fyaw = self.fixture_state(poses)
+        tray = FIXTURE_SEATS_LOCAL["tray"]
+        spec = PARTS[_mid]
+        xy = np.asarray(fx, dtype=np.float64) + rz(fyaw)[:2, :2] @ np.asarray(tray["xy"], dtype=np.float64)
+        centre_height = 0.5 * (float(spec["length"]) + float(spec["head_height"]))
+        target_pos = np.array([xy[0], xy[1], float(tray["floor_z"]) + centre_height])
         rzdelta = Rotation.from_euler("z", float(yaw_delta)).as_matrix()
         Tpt = np.eye(4)
         Tpt[:3, :3] = rzdelta @ Tpart[:3, :3]
@@ -1364,10 +1438,56 @@ class HybridExecutor:
 
         # Choose the yaw that points the long pad-depth envelope along the tray's long dimension.
         p0, R0, _target0, _rel0 = self._standing_bolt_target(part, 0.0)
-        yaw_delta = self._upright_pad_yaw_delta(R0)
-        pdest, Rdest, target_pos, rel = self._standing_bolt_target(part, yaw_delta)
+        base_delta = self._upright_pad_yaw_delta(R0)
+        # Both directions along the tray's long axis are geometrically equivalent for the bolt
+        # (180 degrees is a hex-head symmetry), but not for the trailing gripper body. Score both
+        # descent corridors with the same swept CAD collision invariant instead of fixing a sign.
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
+        yaw_choices = []
+        for extra in (0.0, math.pi):
+            cand_delta = base_delta + extra
+            cp, cR, ctarget, crel = self._standing_bolt_target(part, cand_delta)
+            chigh = cp.copy()
+            chigh[2] += 0.15
+            clearance, witness = swept_fixture_clearance(
+                chigh, cR, cp, cR, fx, fyaw, gap_for_g2f_cmd(close), mid,
+                part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()))
+            turn_cost = abs((cand_delta + math.pi) % (2.0 * math.pi) - math.pi)
+            yaw_choices.append((clearance, -turn_cost, cand_delta, cp, cR, ctarget, crel, witness))
+        clearance, _neg_turn, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness = max(yaw_choices)
+        # The parallel pads are 27 mm tall in the vertical-release orientation. Releasing exactly at
+        # the settled centre height can therefore require the lower pad volume to occupy the tray floor.
+        # Choose the lowest release height whose swept CAD corridor is actually clear; the bolt then
+        # drops only that measured residual height onto its head. This is collision geometry, not a
+        # task-specific drop-height constant.
+        release_offset = 0.0
+        release_clearance = clearance
+        release_witness = descent_witness
+        offset_trials = []
+        for trial in (0.0, 0.002, 0.004, 0.006, 0.008, 0.010, 0.012):
+            cp = pdest + np.array([0.0, 0.0, trial])
+            chigh = cp.copy()
+            chigh[2] += 0.15
+            cl, wit = swept_fixture_clearance(
+                chigh, Rdest, cp, Rdest, fx, fyaw, gap_for_g2f_cmd(close), mid,
+                part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()))
+            offset_trials.append({"offset": trial, "clearance": cl})
+            if cl >= 0.0005:
+                release_offset = float(trial)
+                release_clearance = cl
+                release_witness = wit
+                break
+            if cl > release_clearance:
+                release_offset = float(trial)
+                release_clearance = cl
+                release_witness = wit
+        pdest = pdest + np.array([0.0, 0.0, release_offset])
         high = pdest.copy()
         high[2] += 0.15
+        out["descent_precheck"] = {"clearance": release_clearance, "witness": release_witness,
+                                   "candidates": [c[0] for c in yaw_choices],
+                                   "release_offset": release_offset, "offset_trials": offset_trials}
         highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
                                            part_class=mid, part_name=part)
         out["transport"] = {"ok": highmove.ok, "reason": highmove.reason, "pos_err": highmove.pos_err,
@@ -1392,10 +1512,10 @@ class HybridExecutor:
         retreat_p = self.pinch_pos_world().copy()
         retreat_p[2] += 0.12
         retreat = self.move_pinch_checked(retreat_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
-        self.sim.hold(1.0, 2.2)
+        self.sim.hold(1.0, STANDING_SETTLE_HOLD_S)
         final_pose = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
         final_axis = self.bolt_axis_world(part)
-        goal = next(g for g in self.sim.env.task.goals if g.get("part") == part and g.get("seat") == "tray")
+        goal = next(g for g in self.sim.env.task.goals if g.part == part and g.seat == "tray")
         engine_goal = bool(self.sim.env._goal_ok(goal))
         engine_success = bool(self.sim.success)
         final_tilt = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(final_axis, desired)))))))
@@ -1406,6 +1526,7 @@ class HybridExecutor:
             "settled_tilt_deg": final_tilt,
             "engine_goal_ok": engine_goal, "engine_success": engine_success,
             "protective_stop": self.sim.stop,
+            "settle_hold_s": STANDING_SETTLE_HOLD_S,
             "co_motion_verified": bool(pick.get("co_motion_verified")),
         })
         out["ok"] = bool(engine_goal and engine_success and self.sim.stop is None and final_tilt <= math.degrees(UPRIGHT_TILT_RAD))
@@ -1436,6 +1557,7 @@ FACE_HEIGHT_TOL_M = 0.002
 NUT_CENTRE_SLACK_M = 0.001
 NUT_YAW_SLACK_RAD = math.radians(1.0)
 UPRIGHT_TILT_RAD = math.radians(10.0)
+STANDING_SETTLE_HOLD_S = 2.2
 APERTURE_INTERPRETATION_ALLOWANCE_M = 0.001
 APERTURE_CALIBRATION_ALLOWANCE_M = 0.001
 PINCH_POSE_ALLOWANCE_M = 0.002  # measured servo/pinch positioning allowance; see design constants audit

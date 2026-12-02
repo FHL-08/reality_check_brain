@@ -88,3 +88,30 @@ def test_w50_both_settled_lip_jam_poses_regrasp_and_seat_without_stop():
             assert sim.stop is None
         finally:
             env.close()
+
+
+@pytest.mark.slow
+def test_jm07_standing_bolt_slice_lifts_reorients_releases_and_stands():
+    from brain.symskill import cell
+    cell.import_engine()
+    from rc_engine.tasks.tabletop import TabletopEnv
+
+    from brain.symskill.hybrid import HybridExecutor
+    from brain.symskill.sim_interface import EngineAdapter
+
+    spec = "out/symskill_evals/evals/tasks/packs/tier_d2/jm_07_short_bolt_stand_tray.json"
+    env = TabletopEnv(cell.load_task_spec(spec))
+    env.render = False
+    env.reset(1000, {"profile": "public"})
+    sim = EngineAdapter(env)
+    try:
+        out = HybridExecutor(sim).stand_bolt_in_tray("short_bolt")
+        assert out["ok"] is True
+        assert out["co_motion_verified"] is True
+        assert out["reorientation"]["measured_vertical"] is True
+        assert out["engine_goal_ok"] is True
+        assert out["engine_success"] is True
+        assert out["settled_tilt_deg"] <= 10.0
+        assert sim.stop is None
+    finally:
+        env.close()

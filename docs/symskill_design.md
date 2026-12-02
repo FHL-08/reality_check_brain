@@ -589,8 +589,9 @@ Round-5 review hardening:
   normalized progress increment, with a two-tick minimum and two consecutive bad windows for
   hysteresis. Frozen 50 ms, 30 ms and 2 ms control loops all terminate as stalls at 0.20 s, 0.12 s
   and 0.032 s respectively in the reviewer probe.
-* Bolt pick success now requires observed bolt displacement of at least 25 mm in addition to
-  approach and lift convergence. The head target uses the measured 3D shaft axis and measured head
+* Bolt pick success is measured from jaw closure and requires support separation plus rigid
+  part/tool co-motion, the same attachment invariant as nuts; there is no distance-only heuristic.
+  The head target uses the measured 3D shaft axis and measured head
   centre height. The primitive re-measures the settling/rolling bolt at the high corridor and before
   final descent. It does not use invalid 60-degree jaw rotations as if bolt-head rotation about the
   shaft were free. Seed 1000 displacement is 164.37 mm; seed 1001 displacement is 165.59 mm in the
@@ -637,6 +638,38 @@ approach only; tray insertion/standing, washers, bolt insertion, regrasping, blo
 perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The
 required evaluation is a focused vertical-slice result, not a full replacement result across the
 381-scenario suite.
+
+
+Round-6 uncertainty and contact-geometry hardening:
+
+* Grasp yaw selection uses the pose distribution rather than a hard 3-sigma position cut.
+  `expected_tool_clearance` integrates relative part/fixture translation covariance and sampled
+  base-frame fixture rotation perturbations with tensor-product Gauss-Hermite quadrature, extracts
+  the resulting fixture yaw from the rotated matrix, and scores each hex-symmetry yaw mode. The
+  published Track-A covariance is unchanged. Its orientation standard deviation is about 0.633 rad
+  per rotvec coordinate, so grasp feasibility is explicitly perception-precision dependent; Tracks
+  E/F must reduce that uncertainty for reliable noisy-pose execution. Expected clearance is a
+  selection functional, not a collision certificate: the swept CAD check remains the authority.
+* `NoisyPoseEngineAdapter` is the honest noisy-mean stand-in. It samples one fixed 6D error per
+  object at episode reset from the published covariance, left-composes the rotational error, adds
+  the translation error, and still publishes the unchanged covariance. It does not resample every
+  frame and does not alter physics.
+* Pad collision geometry now uses the compiled MuJoCo `gripper/*_pad1` box transform. The box has
+  half extents 13.5 mm x 32.5 mm x 3.75 mm; its axes map to pinch Y/Z/X; measured free-space pad
+  centres move from about 27 mm behind the pinch when closed to 51 mm when fully open. The sweep
+  interpolates that aperture-dependent centre instead of using a fixed depth envelope. Convex part
+  collision data keeps only extreme convex-hull vertices; dense CAD tessellation points do not
+  change the convex hull but made SAT quadratic in practice.
+* A verification lift may begin with the carried part resting on its support. The sweep therefore
+  treats that initial measured contact as admissible only along a separating path: penetration may
+  never deepen, must improve somewhere along the path, and any new or deeper contact remains a
+  collision. Merely preserving contact is still rejected.
+* The standing-bolt slice uses the measured bolt axis and measured part-in-tool transform. It lifts
+  only after support separation plus co-motion, closes the reorientation loop on the measured axis,
+  aligns the 65 mm pad-depth direction with the tray's long dimension, chooses the lowest release
+  height whose swept corridor is clear, releases, retreats, and requires the engine goal check after
+  a 2.2 s settle hold with no protective stop. The tray target is the fixture CAD tray centre plus
+  half the bolt's standing length, not a learned attractor.
 
 ## 6. Reproduce
 
