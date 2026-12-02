@@ -119,7 +119,7 @@ class MultiCamPerception:
     def close(self):
         self.ref.close()
 
-    def network_held_candidate(self, frame, maps, hand):
+    def network_held_candidate(self, frame, maps, hand, occluder=None):
         """Amortised held-object candidate in the world-frame form publication already owns."""
         if frame is None or maps is None or self._held_net is None or self._held_kp is None:
             return None
@@ -144,7 +144,7 @@ class MultiCamPerception:
                 self._held_net, self._held_kp, self.ref, vertices, name, kind,
                 bolt_endpoint_offsets(part) if kind == "bolt" else None)
             self._held_tracker_class = name
-        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening)
+        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening, occluder)
         H = np.asarray(hand["H"])
         T_world = H @ state["T_hand_object"]
         # Network sigma is (rotation, translation); pose_distribution covariance is
@@ -218,7 +218,7 @@ class MultiCamPerception:
                 held_modes[v]=replace(m,T=D@m.T,ray=m.ray@D[:3,:3].T,shared_rotation=D[:3,:3])
             held=self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
                                        held_centre=hands[reference]["pad_centre"])
-            injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference])
+            injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference],None if occluders is None else occluders.get("wrist"))
             if injected is not None:
                 held.append(injected)
         grid=table_grid(self.objects,calibration.plane)

@@ -47,10 +47,11 @@ class HeldTracker:
         self.lm_nfev = int(lm_nfev)
         self.state = None
 
-    def observation(self, rgb, q, opening):
+    def observation(self, rgb, q, opening, robot_depth=None):
         self.ref.set_joints(np.asarray(q, dtype=float), float(opening))
         K, T = self.ref.camera("wrist")
-        robot_depth, _ = self.ref.render("wrist", {})
+        if robot_depth is None:
+            robot_depth, _ = self.ref.render("wrist", {})
         maps = self.kp.maps(rgb)
         evidence = make_evidence(rgb, K, T, q, float(opening), "wrist", maps, robot_depth)
         H, pad_centre, aperture = hand_state(self.ref)
@@ -65,10 +66,10 @@ class HeldTracker:
                 endpoints = STRIDE * (cell + maps.reg[ENDPOINTS, y, x].reshape(2, 2) * 16) + (STRIDE - 1) / 2
         return evidence, H, endpoints, endpoint_score
 
-    def update(self, rgb, q, opening):
+    def update(self, rgb, q, opening, robot_depth=None):
         network = self.net.infer(rgb, float(opening), self.shape)
         prior = network if self.state is None else fuse_pose(self.state, network)
-        evidence, H, endpoints, endpoint_score = self.observation(rgb, q, opening)
+        evidence, H, endpoints, endpoint_score = self.observation(rgb, q, opening, robot_depth)
         fit = refine_held_pose(self.vertices[::4], prior["T_hand_object"], [evidence], [H], prior["sigma"],
                                [endpoints], self.endpoint_offsets, max_nfev=self.lm_nfev)
         R = fit["T_hand_object"][:3, :3]
