@@ -18,9 +18,8 @@ from multiprocessing import get_context
 from pathlib import Path
 from types import SimpleNamespace
 
-import clarabel
+import daqp
 import numpy as np
-from scipy import sparse
 
 from brain.control.braking import brake, stoppable_rate
 from brain.control.dq_kinematics import (
@@ -146,15 +145,7 @@ class VPPController:
         )
         self.speed_rows = np.concatenate([_sign_rows(n) * lever for n, lever, _ in levers])
         self.speed_bounds = np.concatenate([np.full(2**n, cap) for n, _, cap in levers]) * (1 - _NUMERIC_TOL)
-        self.settings = clarabel.DefaultSettings()
-        self.settings.verbose = False
-        self.settings.max_threads = 1
-        self.settings.time_limit = 0.0015
-        self.settings.tol_feas = _SOLVER_TOL
-        self.settings.tol_gap_abs = _SOLVER_TOL
-        self.settings.tol_gap_rel = _SOLVER_TOL
-        self.settings.presolve_enable = False
-        self.settings.input_sparse_dropzeros = False
+        self._qp_primal_start = None
         self.reset()
 
     def observe(self, state):
@@ -353,9 +344,12 @@ class VPPController:
         env_a, env_b = learned_rows(jets[0], chart, witness)
 
         eye = np.eye(6)
-        rate_rows = np.vstack((eye, -eye, self.speed_rows))
+        speed_maximum = np.maximum(self.speed_rows @ vmax, self.speed_rows @ vmin)
+        speed_active = speed_maximum > self.speed_bounds
+        speed_rows = self.speed_rows[speed_active]
+        rate_rows = np.vstack((eye, -eye, speed_rows))
         rows = [np.pad(rate_rows, ((0, 0), (0, 6)))]
-        bounds = [np.r_[vmax, -vmin, self.speed_bounds]]
+        bounds = [np.r_[vmax, -vmin, self.speed_bounds[speed_active]]]
         rows.extend((np.column_stack((eye, -eye)), np.column_stack((-eye, -eye)), np.column_stack((np.zeros((6, 6)), eye))))
         bounds.extend((witness, -witness, chart.width))
         rows.extend((box_a, sca_a, env_a))
@@ -378,12 +372,16 @@ class VPPController:
         rows.append(np.asarray(torque_rows))
         bounds.append(np.asarray(torque_bounds))
 
-        a = sparse.csc_matrix(np.vstack(rows))
-        b = np.concatenate(bounds)
-        if not np.isfinite(np.r_[a.data, b]).all():
+        a_raw = np.asarray(np.vstack(rows), dtype=np.float64)
+        b_raw = np.concatenate(bounds)
+        if not (np.isfinite(a_raw).all() and np.isfinite(b_raw).all()):
             raise ValueError("QP requires finite constraints")
+        row_scale = np.linalg.norm(a_raw, axis=1)
+        row_scale = np.where(row_scale > 0.0, row_scale, 1.0)
+        a = np.ascontiguousarray(a_raw / row_scale[:, None])
+        b = np.ascontiguousarray(b_raw / row_scale)
         witness_variables = np.r_[witness, np.abs(witness - witness)]
-        witness_residual = a @ witness_variables - b
+        witness_residual = a_raw @ witness_variables - b_raw
         witness_error = float(np.max(witness_residual))
         if witness_error > _NUMERIC_TOL and os.environ.get("RC_QP_DEBUG"):
             print("qpdebug witness", witness, "vmin", vmin, "vmax", vmax, flush=True)
@@ -411,22 +409,26 @@ class VPPController:
         hessian = task_j.T @ task_j + np.diag(ridge)
         linear = -task_j.T @ (twist / scale)
         variables_count = 12
-        p = np.pad(np.triu(hessian), ((0, 6), (0, 6)))
+        p = np.zeros((variables_count, variables_count), dtype=np.float64)
+        p[:6, :6] = hessian
+        p[6:, 6:] = 1e-9 * np.eye(6)
         cost = np.r_[linear, 1e-6 * np.ones(6)]
+        kwargs = {}
+        if self._qp_primal_start is not None:
+            initial = self._qp_primal_start
+            kwargs["primal_start"] = initial
+            kwargs["sense"] = (a @ initial >= b - 1e-7).astype(np.int32)
         start = time.perf_counter()
-        solver = clarabel.DefaultSolver(
-            sparse.csc_matrix(p), cost, a, b, [clarabel.NonnegativeConeT(len(b))], self.settings,
+        solution, _fval, exitflag, info = daqp.solve(
+            p, cost, a, b, **kwargs,
+            primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
         )
-        result = solver.solve()
         qp_ms = 1000 * (time.perf_counter() - start)
-        variables = np.asarray(result.x)
-        residual = max(0.0, float(np.max(a @ variables - b)))
-        if (
-            result.status not in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved, clarabel.SolverStatus.MaxTime)
-            or residual > _SOLVER_TOL
-        ):
+        variables = np.asarray(solution, dtype=np.float64)
+        residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
+        if exitflag != 1 or residual > _SOLVER_TOL:
             if os.environ.get("RC_QP_DEBUG"):
-                excess = a @ variables - b
+                excess = a_raw @ variables - b_raw
                 order = np.argsort(excess)[-8:][::-1]
                 spans = []
                 start_row = 0
@@ -437,11 +439,14 @@ class VPPController:
                 ):
                     spans.append((name, start_row, start_row + len(group)))
                     start_row += len(group)
-                print("qpdebug failure", result.status, "residual", residual, flush=True)
+                print("qpdebug failure", exitflag, "residual", residual, "info", info, flush=True)
+                print("qpdebug vmin", vmin, "vmax", vmax, "witness", witness, "previous", previous, flush=True)
+                print("qpdebug lower_gap", lower_gap, "upper_gap", upper_gap, "position_error", position_error, flush=True)
                 for index in order:
                     owner = next(f"{name}[{index - lo}]" for name, lo, hi in spans if lo <= index < hi)
-                    print("qpdebug row", owner, "excess", float(excess[index]), "bound", float(b[index]), flush=True)
-            raise RuntimeError(f"joint-rate QP failed: {result.status}, residual={residual:g}")
+                    print("qpdebug row", owner, "excess", float(excess[index]), "bound", float(b_raw[index]), flush=True)
+            raise RuntimeError(f"joint-rate QP failed: exitflag={exitflag}, residual={residual:g}")
+        self._qp_primal_start = variables.copy()
         u = variables[:6]
         target = q_reference + dt * u
         positions, rates = filtered_substeps(
@@ -457,7 +462,7 @@ class VPPController:
             target, u, (u - previous) / dt, 0.0,
             SafetyStatus(
                 qp_ms, sca_margin, float("inf"), bool(np.any(np.isclose(u, vmin) | np.isclose(u, vmax))),
-                bool(len(sca_b)), bool(len(env_b)), True, solver_status=str(result.status),
+                bool(len(sca_b)), bool(len(env_b)), True, solver_status=f"daqp:{exitflag}",
                 min_env_margin=env_margin if np.isfinite(env_margin) else None,
             ),
             float(_FLANGE_LEVER @ np.abs(u)), float(_ELBOW_LEVER @ np.abs(u)),

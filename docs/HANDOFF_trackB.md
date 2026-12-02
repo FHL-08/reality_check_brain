@@ -378,3 +378,26 @@ Major ownership fix now applied: learned posterior jets receive only the action-
 Solver/runtime investigation update: exact fast matrix FK/Jacobian now replaces the dual-quaternion hot path and is numerically validated (pose max error about 1.5e-15, linear Jacobian finite-difference error about 2.1e-9). Stride-16 chart decimation halves average cost but causes early MaxTime and was reverted to stride 8. Clarabel tolerance was relaxed from sqrt(eps) to 1e-6; this did not remove intermittent MaxTime failures. Corrected jets/rows ownership alone also did not remove them. Current failures must be classified by row family before further margin tuning; `RC_QP_DEBUG=1` now prints top violated row owners when the solver result is rejected.
 
 Latest debug evidence (`/tmp/trackB_stat/move_path_debugrows.log`): with corrected ownership, fast kinematics, stride 8 and 1e-6 solver tolerance, a MaxTime rejection occurred at tick 124 with residual only 0.00307. Top excesses are epigraph rows 12-17 (about 0.0015-0.0031) and rate row 0 (0.00093); no hard-box, learned environment/self-collision, or torque row appears in the top violations. This indicates solver convergence/conditioning near active rate-epigraph constraints, not yet a measured safety-margin infeasibility. Next step: inspect exact vmin/vmax/witness at that tick, then either make the QP better conditioned/warm-started or account explicitly for a small certified solver slack. Do not merely ignore nonzero residual.
+
+## DAQP active-set solver checkpoint
+
+Implemented in the direct controller QP:
+
+- replaced Clarabel with DAQP 0.11.2 dense active-set solves;
+- one-sided rows are passed as upper bounds with implicit lower `-inf`;
+- Hessian is dense positive definite, with a `1e-9` epigraph block because epigraph variables otherwise have no quadratic cost;
+- rows are unit-norm scaled for the solver while feasibility residuals are still evaluated on unscaled physical rows;
+- speed rows are pruned only when their upper bound is provably inactive over the full current `[vmin,vmax]` rate box;
+- warm start uses the previous primal solution and a current-row active-set guess computed from that solution;
+- no fallback command exists: non-optimal exit or excessive physical residual still raises immediately.
+
+Measured on the negative-90° probe before the structural final-boundary failure:
+
+- DAQP solve p50/p99/p99.9: `0.0236 / 0.0508 / 0.0657 ms` over 2359 ticks;
+- total controller-step p50/p99/p99.9: `1.74 / 30.6 / 332 ms`; the tail is not solver cost and coincides with background margin calibration CPU contention;
+- DAQP reached the same tick as the long-solve Clarabel experiment and then returned true infeasible (`exitflag=-1`) at tick 2359, not timeout;
+- residual at infeasible iterates is meaningless (`7059`); do not interpret it as row magnitude. Witness torque slack is large (estimated worst affine torque about 37 Nm vs 330 Nm on joint0), so torque coefficients alone do not explain infeasibility;
+- exact state at failure: joint0 lower gap `0.1334 rad`, position error lookup about `0.12 rad` for every joint; witness is pinned at several rate-box edges; one hard-box row bound is about `-1.37e-4`, so the wide-margin certificate is essentially exactly at infeasibility;
+- updates reached 9, but margins never shrank because background recalibration cannot finish in episode time. This is now the primary correctness blocker.
+
+Conclusion: solver-choice blocker is solved. The remaining final-boundary blocker is statistical-margin freshness/conservatism, not active-set solver performance.
