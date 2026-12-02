@@ -161,3 +161,22 @@ Do not commit yet. First read those three files. If cap12 corrupts initial pose 
 ## cap12 rejected
 
 w46 initial calibrated camera probe with cap12: xy error only 1.2 mm but z error -187.6 mm and rotation badly wrong. Thus cap12 is rejected. Code reverted to max_nfev24. Target-only fitting remains (probe saving 5.54 -> 4.22 s without changing hv05 target fit). Post-release missing object now returns failure event instead of KeyError.
+
+## 1ecdd79 validation in progress
+
+Committed `1ecdd79 Align nut grasps with measured hex yaw`. Contains target-only fitting, max_nfev restored 24, nearest-hex grasp yaw, topple failure events, post-release missing-object clean failure. Tests 62 passed.
+
+Now running:
+- hv05 `/tmp/hv05_1ecdd.json`
+- w46 `/tmp/w46_1ecdd.json`
+Read both. If both reach seat or succeed, run `/tmp/run_camera_lean.py`. If w46 topple push stroke still stalls, compare initial camera orientation at max_nfev24 using `/tmp/probe_initial_cam.py`.
+
+If context resets while jobs run: shell ids were eca599 hv05 and fd1fec w46, but output files are authoritative. Do not start duplicates until checking `/tmp/hv05_1ecdd.json` and `/tmp/w46_1ecdd.json` nonempty.
+
+## 1ecdd79 validation result
+
+Neither focused case succeeded:
+- hv05 `/tmp/hv05_1ecdd.json`: physical/camera lift reached z194mm and separation63mm, but co-motion rotation fused .672 rad > .5. Translation 6mm. 3 samples.
+- w46 `/tmp/w46_1ecdd.json`: topple fixed again; lift z191mm, separation65mm, but only 1 endpoint sample and its translation error176mm. `grasp_rel_translation` was [-37,-172,-7]mm, clearly inconsistent with a correct small-nut grasp. Suspect initial closure-time held/object association or wrong duplicate object hypothesis, not motor lift.
+
+Next highest-value diagnosis: inspect raw ViabilityScene at closure and endpoint for w46/hv05. Determine whether network held candidate exists but `_convert` chooses table/static or wrong duplicate. Capture `objects`, `pose_modes`, `held_parts`, exposure times. Do not loosen thresholds yet. Also consider requiring minimum 2 endpoint samples or rejecting implausibly large closure rel before lift; user requires uncertainty reflect sample count.
