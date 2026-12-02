@@ -503,3 +503,42 @@ Offline evidence over the 23 refused starts of the final pilot:
   probe mean 2.18 -> 1.54 ms, p50 1.49, p99 2.08. Solver remains < 0.1 ms.
 - Residual spikes are tick%500 identification dispatch; steady-state p99.9
   still above 2 ms. Quiet pinned 100k measurement pending.
+
+## a2 persistent-controller pilot (d480bcc)
+
+60 episodes (2 shards x 15-chain x 2 plants) with share_controller=True:
+- nominal: 15/30 admitted, 14/15 admitted completed (one
+  SceneSupportError:gripper aperture at tick 2 of its episode); soft/delay:
+  18/30 admitted, 18/18 completed. Zero protective stops, zero contacts.
+  Completion-of-admitted Clopper-Pearson 95% lower bounds: 0.68 nominal
+  (14/15), 0.81 soft (18/18).
+- Identification state now persists across episodes: soft-chain joint1
+  stiffness halfwidth 0.5 -> 0.181, joint2 0.5 -> 0.234, joint3 -> 0.492 by
+  chain position 6. Shrink accumulates across power cycles as designed.
+- Admission rate does not improve with shrink (late-chain 8/16 both
+  plants), consistent with the refusal truth analysis: refusals are
+  row-construction-driven, not uncertainty-width-driven, so shrinking the
+  parameter set cannot fix them.
+
+## RT final measurement (d480bcc)
+
+- Quiet pinned (cpus 10-11) 20k-tick continuous-motion probe: mean 2.38 ms,
+  p50 2.41, p99 2.89, p99.9 3.45, max 12.2, no stops or errors.
+- The dedupe win is real but only for holds (quiet 3k-tick hold probe mean
+  1.54 ms): repeated stopped tail rows collapse. Continuous motion has all
+  rows unique, so motion-path cost is unchanged. p99.9 < 2 ms NOT met.
+- Remaining levers, ordered: (1) fuse the two _scenario_error passes and
+  the row assembly allocations; (2) batch env+sca jet evaluation sharing
+  trig; (3) compiled hot path (Cython/C) for box geometry and jets - python
+  per-op overhead is the binding constraint, not FLOPs; (4) isolate the LP
+  worker process off the control cores (fork child inherits affinity).
+
+## Open items in order
+
+1. Refusal fix at the row-construction layer: growth-deduction shape along
+   the horizon tail and affine interaction, NOT envelope retraining (raw
+   margins are strongly positive at refused rest configs; measured).
+2. RT motion-path optimization per lever list above; then 100k-tick quiet
+   pinned deadline-drop measurement.
+3. Rare aperture-support termination in shared-controller chains (1/33
+   admitted episodes); investigate bind-time vs measured aperture.
