@@ -805,8 +805,10 @@ def clearance_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.nda
     xy = slice(0, 2)
     out = np.zeros((6, 6))
     out[:2, :2] = a[:2, :2] + b[:2, :2] - c[:2, :2] - c[:2, :2].T
-    out[5, 5] = b[5, 5]
-    xy_yaw = c[:2, 5] - b[:2, 5]
+    # The clearance geometry depends on object-minus-fixture yaw. Even when the gripper commands
+    # object yaw, measurement error in that commanded relative angle remains collision-relevant.
+    out[5, 5] = a[5, 5] + b[5, 5] - c[5, 5] - c[5, 5]
+    xy_yaw = a[:2, 5] - c[:2, 5] - c[5, :2].T + b[:2, 5]
     out[:2, 5] = xy_yaw
     out[5, :2] = xy_yaw
     out = 0.5 * (out + out.T)
@@ -1316,6 +1318,38 @@ class HybridExecutor:
         newest = max(samples, key=lambda x: float(x.get("exposure_time", float("-inf"))))
         return self.tool_pose_world() @ np.linalg.inv(newest["tool_pose"]) @ newest["part_pose"]
 
+    def update_grasp_covariance(self, part: str) -> np.ndarray | None:
+        """Fuse repeated rigid-attachment exposures into a conservative held-pose covariance."""
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is None:
+            return None
+        samples = [x for x in tr.get("samples", [])
+                   if isinstance(x, dict) and "translation" in x and "rotvec" in x
+                   and "measurement_covariance" in x]
+        if not samples:
+            return None
+        measurement_covs = [np.asarray(x["measurement_covariance"], dtype=np.float64)
+                            for x in samples
+                            if np.asarray(x["measurement_covariance"]).shape == (6, 6)]
+        if not measurement_covs:
+            return None
+        cov = sum(measurement_covs) / len(measurement_covs)
+        n = max(1, len(samples))
+        fused_cov = cov / n
+        translations = np.array([x["translation"] for x in samples], dtype=np.float64)
+        rotvecs = np.array([x["rotvec"] for x in samples], dtype=np.float64)
+        if len(samples) > 1:
+            deviations = np.column_stack([translations - np.median(translations, axis=0),
+                                          rotvecs - np.median(rotvecs, axis=0)])
+            empirical = np.cov(deviations.T)
+            fused_cov = fused_cov + 0.5 * (empirical + empirical.T)
+        fused_cov = fused_cov + 1e-12 * np.eye(6)
+        vals, vecs = np.linalg.eigh(0.5 * (fused_cov + fused_cov.T))
+        fused_cov = (vecs * np.maximum(vals, 0.0)) @ vecs.T
+        tr["world_covariance"] = fused_cov.tolist()
+        tr["world_covariance_sample_count"] = len(samples)
+        return fused_cov
+
     def verify_grasp_co_motion(self, part: str) -> bool:
         """Verify support separation plus rigid part/tool co-motion over the checked lift."""
         tr = self.grasp_tracking.get(part)
@@ -1361,8 +1395,10 @@ class HybridExecutor:
                     tr["rel"][:3, :3] = fused_rotation
                     distances = [quotient_rotation_distance(fused_rotation, R, _mid) for R in rel_rotations]
                     tr["rel_rotation_spread"] = float(max(distances, default=0.0))
-                tr["rel_translation_spread"] = np.cov(np.array([x[:3, 3] for x in rel_samples]).T).tolist()
+                rel_translation_array = np.array([x[:3, 3] for x in rel_samples])
+                tr["rel_translation_spread"] = np.cov(rel_translation_array.T).tolist()
                 tr["rel_translation_sample_count"] = len(rel_samples)
+            self.update_grasp_covariance(part)
         else:
             mean_terr = float(np.median([x[0] for x in samples]))
             mean_rerr = float(np.median([x[1] for x in samples]))
@@ -1471,6 +1507,17 @@ class HybridExecutor:
         window_err0 = 0.0
         window_expected = 0.0
         stall_votes = 0
+        joint_fallback = False
+        q_goal = None
+        try:
+            from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
+            q_now = self.sim.q()
+            branches = [q for q in ur_ik.ik_tcp_all(Ttgt) if robot_limits_ok(q)]
+            if branches and collision_context is not None:
+                q_goal = ur_ik.nearest_branch(branches, q_now)[0]
+        except Exception:
+            q_goal = None
         prev_p = self.pinch_pos_world() if collision_context is not None else None
         prev_R = self.current_tool_rotation() if collision_context is not None else None
         prev_gap = gap_for_g2f_cmd(float(self.sim.gripper())) if collision_context is not None else None
@@ -1499,10 +1546,21 @@ class HybridExecutor:
                          and actual < noise_norm)
                 stall_votes = stall_votes + 1 if stall else 0
                 if stall_votes >= 2:
-                    return MoveResult(False, pe, oe, "progress stall")
+                    if q_goal is not None and not joint_fallback:
+                        joint_fallback = True
+                        stall_votes = 0
+                    else:
+                        return MoveResult(False, pe, oe, "progress stall")
                 window_start, window_err0, window_expected = now, err_scalar, 0.0
             J = ur_ik.jacobian_tcp(qcur)
             dq = J.T @ np.linalg.solve(J @ J.T + 0.01 ** 2 * np.eye(6), e)
+            if joint_fallback and q_goal is not None:
+                qerr = np.asarray(q_goal, dtype=np.float64) - qcur
+                qmax = float(np.abs(qerr).max()) if len(qerr) else 0.0
+                if qmax > 1e-12:
+                    task_step = float(np.abs(dq).max())
+                    step_scale = min(qmax, max(task_step, 0.25 * self.sim.CLAMP))
+                    dq = qerr * (step_scale / qmax)
             step = self.sim._admissible_step(dq)
             if not np.any(step):
                 return MoveResult(False, pe, oe, "robot limits veto")
@@ -1646,6 +1704,10 @@ class HybridExecutor:
     def relative_fixture_covariance(self, part: str, poses: dict) -> np.ndarray | None:
         """Joint object-minus-fixture covariance, including camera-published cross-covariance."""
         cov = poses.get(part, (None, None, None))[2]
+        evidence = getattr(self, "grasp_evidence", {}).get(part, {})
+        tr = getattr(self, "grasp_tracking", {}).get(part, {})
+        if evidence.get("verified") and tr.get("world_covariance") is not None:
+            cov = np.asarray(tr["world_covariance"], dtype=np.float64)
         fixture_cov = poses.get("fixture", (None, None, None))[2]
         cross = None
         try:
@@ -1855,7 +1917,9 @@ class HybridExecutor:
                 fused_rotation = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], poses[part][0])
                 if fused_rotation is not None:
                     tr["rel"][:3, :3] = fused_rotation
+            self.update_grasp_covariance(part)
         poses_now = self.scene_parts()
+        rel_cov = self.relative_fixture_covariance(part, poses_now)
         rel_pose = tr.get("rel") if isinstance(tr, dict) else None
         Tpart_now = (self.tool_pose_world() @ np.asarray(rel_pose, dtype=np.float64)) if rel_pose is not None else None
         if Tpart_now is None:
@@ -2186,7 +2250,8 @@ class HybridExecutor:
         axis = T[:3, 0].copy()
         return axis / max(float(np.linalg.norm(axis)), 1e-9)
 
-    def _standing_bolt_target(self, part: str, yaw_delta: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _standing_bolt_target(self, part: str, yaw_delta: float = 0.0,
+                              tray_local_xy: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Pinch pose that places the measured held bolt centre at the engine tray-standing pose.
 
         The measured part-in-tool transform is preserved. yaw_delta rotates the cylindrically
@@ -2203,7 +2268,9 @@ class HybridExecutor:
         fx, fyaw = self.fixture_state(poses)
         tray = FIXTURE_SEATS_LOCAL["tray"]
         spec = PARTS[_mid]
-        xy = np.asarray(fx, dtype=np.float64) + rz(fyaw)[:2, :2] @ np.asarray(tray["xy"], dtype=np.float64)
+        local_xy = (np.asarray(tray["xy"], dtype=np.float64) if tray_local_xy is None
+                    else np.asarray(tray_local_xy, dtype=np.float64))
+        xy = np.asarray(fx, dtype=np.float64) + rz(fyaw)[:2, :2] @ local_xy
         centre_height = 0.5 * (float(spec["length"]) + float(spec["head_height"]))
         target_pos = np.array([xy[0], xy[1], float(tray["floor_z"]) + centre_height])
         rzdelta = Rotation.from_euler("z", float(yaw_delta)).as_matrix()
@@ -2214,7 +2281,7 @@ class HybridExecutor:
         return Ttarget_tool[:3, 3].copy(), Ttarget_tool[:3, :3].copy(), np.asarray(target_pos, dtype=np.float64), rel
 
     @staticmethod
-    def _upright_pad_yaw_delta(R_tool: np.ndarray) -> float:
+    def _upright_pad_yaw_delta(R_tool: np.ndarray, fixture_yaw: float = 0.0) -> float:
         """World-Z yaw aligning the horizontal 65 mm pad-depth axis with the tray's long axis."""
         hz = R_tool[:, 2].copy()
         hz[2] = 0.0
@@ -2223,8 +2290,9 @@ class HybridExecutor:
             return 0.0
         hz /= n
         ang = math.atan2(float(hz[1]), float(hz[0]))
-        plus = (math.pi / 2.0 - ang + math.pi) % (2.0 * math.pi) - math.pi
-        minus = (-math.pi / 2.0 - ang + math.pi) % (2.0 * math.pi) - math.pi
+        long_yaw = float(fixture_yaw) + math.pi / 2.0
+        plus = (long_yaw - ang + math.pi) % (2.0 * math.pi) - math.pi
+        minus = (long_yaw + math.pi - ang + math.pi) % (2.0 * math.pi) - math.pi
         return float(plus if abs(plus) <= abs(minus) else minus)
 
     def upright_axis_tolerance(self, part: str) -> float:
@@ -2335,7 +2403,7 @@ class HybridExecutor:
             Rcur = self.current_tool_rotation()
             correction, _ = Rotation.align_vectors([desired], [axis])
             move = self.move_pinch_checked(self.pinch_pos_world(), correction.as_matrix() @ Rcur,
-                                           close, 0.004, 0.025, 0.12, 0.8,
+                                           close, 0.004, 0.005, 0.12, 0.8,
                                            part_class=mid, part_name=part)
             reorient_moves.append({"ok": move.ok, "reason": move.reason, "pos_err": move.pos_err,
                                    "ori_err": move.ori_err, "tilt_before": tilt})
@@ -2356,37 +2424,62 @@ class HybridExecutor:
             return out
 
         # Choose the yaw that points the long pad-depth envelope along the tray's long dimension.
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
         p0, R0, _target0, _rel0 = self._standing_bolt_target(part, 0.0)
-        base_delta = self._upright_pad_yaw_delta(R0)
+        base_delta = self._upright_pad_yaw_delta(R0, fyaw)
         # Both directions along the tray's long axis are geometrically equivalent for the bolt
         # (180 degrees is a hex-head symmetry), but not for the trailing gripper body. Score both
         # descent corridors with the same swept CAD collision invariant instead of fixing a sign.
-        poses = self.scene_parts()
-        fx, fyaw = self.fixture_state(poses)
         yaw_choices = []
-        for extra in (0.0, math.pi):
-            cand_delta = base_delta + extra
-            cp, cR, ctarget, crel = self._standing_bolt_target(part, cand_delta)
-            chigh = cp.copy()
-            chigh[2] += 0.15
-            rel_cov = self.relative_fixture_covariance(part, poses)
-            chance = chance_swept_fixture_clearance(
-                chigh, cR, cp, cR, fx, fyaw, gap_for_g2f_cmd(close), mid,
-                part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()), covariance=rel_cov)
-            clearance = -float(chance["probability"]) if not chance["feasible"] else float(chance["clearance"])
-            witness = {"collision_probability": chance["probability"], "chance_eps": chance["eps"]}
-            turn_cost = abs((cand_delta + math.pi) % (2.0 * math.pi) - math.pi)
-            yaw_choices.append((clearance, -turn_cost, cand_delta, cp, cR, ctarget, crel, witness))
-        clearance, _neg_turn, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness = max(yaw_choices)
-        # The parallel pads are 27 mm tall in the vertical-release orientation. Releasing exactly at
-        # the settled centre height can therefore require the lower pad volume to occupy the tray floor.
-        # Choose the lowest release height whose swept CAD corridor is actually clear; the bolt then
-        # drops only that measured residual height onto its head. This is collision geometry, not a
-        # task-specific drop-height constant.
+        from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
+        tray_spec = FIXTURE_SEATS_LOCAL["tray"]
+        spec = PARTS[mid]
+        radial_margin = 0.5 * float(spec["across_flats"]) + 0.004
+        xlo = float(tray_spec["xy"][0]) - 0.0475 + radial_margin
+        xhi = float(tray_spec["xy"][0]) + 0.0475 - radial_margin
+        ylo = float(tray_spec["xy"][1]) - 0.111 + radial_margin
+        yhi = float(tray_spec["xy"][1]) + 0.111 - radial_margin
+        xgrid = np.linspace(xlo, xhi, 3)
+        ygrid = np.linspace(ylo, yhi, 5)
+        rel_cov = self.relative_fixture_covariance(part, poses)
+        for local_xy in np.array([(x, y) for x in xgrid for y in ygrid]):
+            for extra in (0.0, math.pi):
+                cand_delta = base_delta + extra
+                cp, cR, ctarget, crel = self._standing_bolt_target(part, cand_delta, local_xy)
+                tcp_target = self.tcp_target_for_pinch(cp, cR)
+                reachable = any(robot_limits_ok(q) for q in ur_ik.ik_tcp_all(tcp_target))
+                if not reachable:
+                    continue
+                chigh = cp.copy()
+                chigh[2] += 0.15
+                chance = chance_swept_fixture_clearance(
+                    chigh, cR, cp, cR, fx, fyaw, gap_for_g2f_cmd(close), mid,
+                    part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()), covariance=rel_cov)
+                clearance_score = -float(chance["probability"]) if not chance["feasible"] else float(chance["clearance"])
+                witness = {"collision_probability": chance["probability"], "chance_eps": chance["eps"]}
+                turn_cost = abs((cand_delta + math.pi) % (2.0 * math.pi) - math.pi)
+                robot_dir_world = -np.asarray(fx, dtype=np.float64)
+                robot_dir_world /= max(float(np.linalg.norm(robot_dir_world)), 1e-9)
+                robot_dir_local = rz(fyaw)[:2, :2].T @ robot_dir_world
+                robot_score = float(np.dot(local_xy, robot_dir_local))
+                yaw_choices.append((bool(chance["feasible"]), -float(chance["probability"]),
+                                    float(chance["clearance"]), -turn_cost, robot_score,
+                                    cand_delta, cp, cR, ctarget, crel, witness, local_xy.copy()))
+        if not yaw_choices:
+            out["failure"] = "no reachable chance-feasible tray release pose"
+            out["release_search"] = {"x_grid": xgrid.tolist(), "y_grid": ygrid.tolist(),
+                                     "radial_margin": radial_margin}
+            self.events.append(out)
+            return out
+        _feasible, _neg_probability, _clearance_score, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
+        clearance = _clearance_score
+        # The parallel pads are 27 mm tall in the vertical-release orientation. Release height is
+        # therefore part of collision geometry, not a fixed task constant.
         release_offset = 0.0
         release_clearance = clearance
         release_witness = descent_witness
-        rel_cov = self.relative_fixture_covariance(part, poses)
         tray_spec = FIXTURE_SEATS_LOCAL["tray"]
         release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
 
@@ -2398,41 +2491,21 @@ class HybridExecutor:
                 chigh, Rdest, cp, Rdest, fx, fyaw, gap_for_g2f_cmd(close), mid,
                 part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()), covariance=rel_cov)
 
-        lo_chance = offset_chance(0.0)
-        hi_chance = offset_chance(release_hi)
-        evaluations = 2
-        if lo_chance["feasible"]:
-            release_offset = 0.0
-            chosen = lo_chance
-        elif not hi_chance["feasible"]:
-            # If no height in the CAD tray bracket satisfies the chance constraint, use the continuous
-            # clearance maximum and let the motion gate reject it honestly rather than snapping to a grid.
-            from scipy.optimize import minimize_scalar  # noqa: PLC0415
-
-            def negative_clearance(z):
-                nonlocal evaluations
-                evaluations += 1
-                return -float(offset_chance(float(z))["clearance"])
-            best = minimize_scalar(negative_clearance, bounds=(0.0, release_hi), method="bounded",
-                                   options={"xatol": 2e-5})
-            release_offset = float(best.x)
-            chosen = offset_chance(release_offset)
+        # Release height is a planner decision under the same chance predicate. Do not choose the
+        # lowest barely feasible height: that is a zero-margin contact plan by construction. Score a
+        # continuous-height grid by feasibility, collision probability, then exact swept clearance.
+        # A small lower-height term breaks exact ties toward less drop without overriding clearance.
+        height_grid = np.linspace(0.0, release_hi, 9)
+        height_candidates = []
+        evaluations = 0
+        for height in height_grid:
+            c = offset_chance(float(height))
             evaluations += 1
-        else:
-            lo, hi = 0.0, release_hi
-            # Continuous bisection to the measurement-resolvable millimetre scale, not a fixed
-            # 2 mm release grid. Monotone increasing clearance is the tray/pad geometry here.
-            for _ in range(12):
-                mid_offset = 0.5 * (lo + hi)
-                c = offset_chance(mid_offset)
-                evaluations += 1
-                if c["feasible"]:
-                    hi = mid_offset
-                else:
-                    lo = mid_offset
-            release_offset = hi
-            chosen = offset_chance(release_offset)
-            evaluations += 1
+            height_candidates.append((bool(c["feasible"]), -float(c["probability"]),
+                                      float(c["clearance"]), -float(height), float(height), c))
+        chosen_tuple = max(height_candidates)
+        release_offset = float(chosen_tuple[4])
+        chosen = chosen_tuple[5]
         release_clearance = float(chosen["clearance"])
         release_witness = {"collision_probability": chosen["probability"], "chance_eps": chosen["eps"]}
         offset_trials = {"continuous_bracket": [0.0, release_hi], "evaluations": evaluations}
@@ -2440,7 +2513,8 @@ class HybridExecutor:
         high = pdest.copy()
         high[2] += 0.15
         out["descent_precheck"] = {"clearance": release_clearance, "witness": release_witness,
-                                   "candidates": [c[0] for c in yaw_choices],
+                                   "candidate_count": len(yaw_choices),
+                                   "tray_local_xy": np.asarray(tray_local_xy).tolist(),
                                    "release_offset": release_offset, "offset_trials": offset_trials}
         highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
                                            part_class=mid, part_name=part)
@@ -2454,7 +2528,9 @@ class HybridExecutor:
         descend = self.move_pinch_checked(pdest, Rdest, close, 0.0025, 0.035, 0.08, 0.6,
                                           part_class=mid, part_name=part)
         out["descent"] = {"ok": descend.ok, "reason": descend.reason, "pos_err": descend.pos_err,
-                          "target_pinch": pdest.tolist(), "target_part": target_pos.tolist()}
+                          "target_pinch": pdest.tolist(), "target_part": target_pos.tolist(),
+                          "target_rotation": Rdest.tolist(), "actual_pinch": self.pinch_pos_world().tolist(),
+                          "actual_q": self.sim.q().tolist()}
         if not descend.ok:
             out["failure"] = "descent failed"
             self.events.append(out)

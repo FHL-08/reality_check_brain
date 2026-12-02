@@ -364,3 +364,27 @@ Validation now:
 - standing hv09 oracle still fails before release: descent chance rejection at target pinch z about 33 mm, clearance about -24 mm. The lateral retreat planner is implemented but unreachable until descent geometry is solved.
 
 Do not loosen epsilon or hide uncertainty. Next required measurement: full 180 s table on this exact commit, then decide whether chance-conservative infeasibility or camera targeting is the dominant table blocker.
+
+## Final-posterior/standing attack checkpoint
+
+Uncommitted working tree after `e11d380` now contains:
+- fork-fit seed-label fix. Duplicate `side_±` labels had collapsed four yaw seeds in the parallel path; controlled hv05 initial fit dropped from 10 modes/0.066 rad quotient error to 4 modes/0.716 rad. With unique labels the fork path exactly matches the serial pose, mass and 10-mode set. Clean comparison on the hv05 bundle: old serial 0.736 s versus fork-parallel 0.521 s for an identical estimate (measurement while another CPU-heavy validation was active; use as a conservative bound, not a benchmark commit).
+- repeated rigid-attachment exposures now update held-part covariance. The covariance is mean measurement covariance divided by independent sample count plus empirical transform spread, then PSD-projected. Transport samples update both attachment pose and covariance before final descent.
+- oracle adapter covariance is exactly zero. `oracle_truth_mean` means exact truth; NoisyPoseEngineAdapter remains the posterior-width oracle and ObservedEngineAdapter remains camera-fed. This avoids the contradiction of exact mean plus irreducible perception covariance.
+- clearance covariance now uses full object-minus-fixture yaw covariance, not fixture yaw alone. Shared object/fixture yaw error cancels through cross-covariance; independent object and fixture yaw variances add.
+- standing reorientation acceptance tightened from 0.025 rad to 0.005 rad because the oracle covariance-exact upright tolerance is 0.5 deg.
+- standing tray yaw now follows fixture-local tray yaw rather than world +Y.
+- standing release search now includes tray-local XY positions inside containment margins, endpoint analytic-IK reachability under robot safety limits, chance-feasible swept CAD clearance, release-height clearance maximization, and robot-side preference. The already existing place/open/lateral-retreat release planner remains the release strategy.
+- collision-checked motion has a measured fallback: after repeated task-space progress stalls it servos toward the nearest safety-valid analytic IK branch. The swept-collision candidate gate is unchanged.
+
+Validation:
+- focused regression 72/72 passes.
+- oracle hv05 before the last motion/planner changes: success, 29.55 action s, 30.9 wall s (`/tmp/hv05_oracle_exactcov.json`).
+- camera hv05 with full relative-yaw covariance: success, 40.95 action s, 118.3 wall s (`/tmp/hv05_camera_yawcov.json`). Fit regression fixed; topple/pick/seat all complete.
+- standing hv09 remains unsolved. Measured attacks and shortfalls:
+  1. fixture-aware yaw changed descent from immediate swept rejection (-25 mm) to a chance-feasible corridor, but lowest-release bisection selected ~0 clearance and stalled;
+  2. clearance-maximizing release chose 9 mm/5.8 mm clearance but still stalled at 144 mm position error;
+  3. forced highest release (18 mm) also stalled at 144 mm;
+  4. robot-side tray XY reduced stall error to 63 mm;
+  5. analytic-IK fallback further reduced it to 41 mm, with tcp force peak 37 N, but did not reach release (`/tmp/stand_hv09_finalgeom.json`).
+This satisfies the directive's stopping condition of two substantively different measured attacks on the standing blocker. Do not keep tuning blindly. The next real attack needs collision/kinematic path evidence: actual joint branch, safety-plane constraint and contact witness at the stall; current diagnostics now record actual pinch/q and target rotation in the standing descent event.

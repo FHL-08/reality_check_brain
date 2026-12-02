@@ -258,8 +258,16 @@ class EngineAdapter(ServoAdapter):
         return sim_scene(self.env)
 
     def scene(self):
-        """What the runtime perceives (scene contract): the perception stand-in over the truth."""
-        return self.truth()
+        """Oracle scene contract: exact truth mean with exact covariance.
+
+        Posterior-width evaluation belongs to NoisyPoseEngineAdapter or the camera-fed provider.
+        Keeping a nonzero perception covariance here would make the oracle simultaneously know
+        the truth and not know it, and would make static fixture survey error dominate control
+        noise that the oracle explicitly does not have.
+        """
+        scene = self.truth()
+        return replace(scene, objects=tuple(replace(obj, pose_covariance=np.zeros((6, 6)))
+                                            for obj in scene.objects))
 
 
 class ObservedEngineAdapter(EngineAdapter):

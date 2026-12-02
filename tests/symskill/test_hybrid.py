@@ -746,7 +746,14 @@ def test_cross_covariance_cancels_shared_relative_translation_error():
     shared[5, 5] = 1e-4
     out = clearance_pose_covariance(shared, shared, shared)
     assert out[:2, :2] == pytest.approx(np.zeros((2, 2)), abs=1e-12)
-    assert out[5, 5] == pytest.approx(1e-4)
+    assert out[5, 5] == pytest.approx(0.0, abs=1e-12)
+
+    object_only = np.zeros((6, 6))
+    object_only[5, 5] = 2e-4
+    fixture_only = np.zeros((6, 6))
+    fixture_only[5, 5] = 1e-4
+    independent = clearance_pose_covariance(object_only, fixture_only, None)
+    assert independent[5, 5] == pytest.approx(3e-4)
 
 
 
@@ -1402,3 +1409,17 @@ def test_holding_uses_verified_part_in_tool_offset_not_raw_pinch_centre():
 
     ex.driver = make_driver(pinch + offset + np.array([0.02, 0.0, 0.0]))
     assert not ex._holding_state("nut")
+
+
+def test_oracle_adapter_scene_has_exact_covariance():
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.symskill.sim_interface import EngineAdapter
+    from brain.types import PoseSE3
+
+    cov = np.eye(6)
+    scene = Scene((SceneObject("fixture", "fixture", PoseSE3.from_matrix(np.eye(4)), cov, {"fixture": 1.0}, {"family": "C1"}),),
+                  TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    adapter = object.__new__(EngineAdapter)
+    adapter.truth = lambda: scene
+    out = adapter.scene()
+    assert np.asarray(out.objects[0].pose_covariance) == pytest.approx(np.zeros((6, 6)))

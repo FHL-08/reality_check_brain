@@ -401,11 +401,11 @@ class JointPose:
                 # The nut can rest on a hex flat instead of either broad annular face. Its horizontal
                 # bore yaw is independent of the camera direction; seed the circle coarsely rather than
                 # only the two/three viewing rays, which can be more than 50 degrees away.
-                for yaw in np.linspace(0.0,np.pi,4,endpoint=False):
+                for yaw_index,yaw in enumerate(np.linspace(0.0,np.pi,4,endpoint=False)):
                     for sign in (-1,1):
                         P=T.copy()
                         P[:3,:3]=Rotation.from_euler("Z",yaw).as_matrix()@Rotation.from_euler("Y",sign*np.pi/2).as_matrix()
-                        seeds.append((f"side_{sign:+d}",P))
+                        seeds.append((f"side_{sign:+d}_{yaw_index}",P))
             if kind=="bolt" and len(views)==1:
                 # Projected length fixes only the magnitude of the out-of-plane tilt.
                 ray=modes[views[0]].ray[assignment[views[0]]]
