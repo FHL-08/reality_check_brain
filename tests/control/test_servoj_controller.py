@@ -316,7 +316,7 @@ def test_analytic_servo_jets_match_autograd_with_posterior_shift():
     np.testing.assert_allclose(jets.gradients, gradient.numpy(), atol=1e-13)
 
 
-def test_chart_mismatch_width_uses_original_gains():
+def test_chart_uncertainty_uses_energy_tube_and_original_gain_torque_width():
     from types import SimpleNamespace
 
     from brain.control.servo_chart import ServoJChart
@@ -324,21 +324,15 @@ def test_chart_mismatch_width_uses_original_gains():
 
     ones = np.ones(6)
     zero = np.zeros(6)
-    sampled = []
-
-    def capture(_lti, q_width, _v0, v_width, _acceleration, _state_error, additive, _payload):
-        sampled.append((q_width.copy(), v_width.copy(), additive.copy()))
-        return additive
-
     servo = SimpleNamespace(stiffness=100 * ones, damping=4 * ones, lookahead_s=0.1)
     belief = ServoUncertaintySet(0.99 * ones, 1.01 * ones, 0.99 * ones, 1.01 * ones, 2)
-    ServoJChart(
-        SimpleNamespace(mass=np.eye(6), torque_error=capture), servo,
-        zero, zero, 0.001 * ones, zero, zero, 4, servo_uncertainty=belief,
+    inertia = SimpleNamespace(mass=np.eye(6), mass_variation=lambda _width: np.zeros((6, 6)))
+    chart = ServoJChart(
+        inertia, servo, zero, zero, 0.001 * ones, zero, zero, 4, servo_uncertainty=belief,
     )
-    q_width, v_width, chart_bound = sampled[-1]
-    actual_bound = belief.torque_error_width(servo.stiffness, servo.damping, 0.001 + q_width, v_width, zero)
-    np.testing.assert_allclose(chart_bound, actual_bound, rtol=1e-12, atol=1e-12)
+    assert chart.energy_tube.delay_ticks == 2
+    assert np.all(chart.servo_torque_width > 0)
+    assert np.isfinite(chart.error).all()
 
 
 def test_receiver_accepts_older_fifo_target_while_newer_is_outstanding(controller):

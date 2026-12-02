@@ -153,7 +153,11 @@ class _ChartCompiler:
             speeds, limits, chart.levers = speed_enclosure(self.kin, self.limits, q, chart.joint_width)
             rows = servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high, speeds, limits, *jets)
             if not chart.certifies_anchor_hold(rows):
-                reason = "hard hold rows"
+                detail = getattr(chart, "last_hold_rejection", None)
+                reason = "hard hold rows" if detail is None else (
+                    "hard hold rows: {kind} row {row} step {step} excess {excess:.6g} "
+                    "limit {limit:.6g} nominal {nominal:.6g} tube {tube:.6g}".format(**detail)
+                )
                 return None
             margins = np.array([jet.values.min(initial=np.inf) for jet in jets] +
                                [box_geometry(self.kin, self.limits, q[None])[0].min()])

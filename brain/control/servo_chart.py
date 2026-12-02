@@ -9,7 +9,8 @@ from scipy.linalg import cholesky, solve_discrete_lyapunov
 
 from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D, UR12E_Q_DOT_MAX
 from brain.control.hard_barrier import box_geometry
-from brain.control.plant_servo import AffineServo, held_tail_bounds, matrix_powers
+from brain.control.plant_servo import AffineServo, matrix_powers
+from brain.control.servo_energy import certify_lifted_impulse_tube
 from brain.control.servo_uncertainty import ServoUncertaintySet
 from brain.control.ur_servo import UR_SERVO_DT
 
@@ -129,97 +130,86 @@ class ServoJChart:
         # verifies contraction across the chosen block of steps.
         self.horizon = refresh_ticks + prefix
         self.powers = matrix_powers(self.transition, self.horizon)
-        reference_input = -self.transition[:, :6]
-        base, combined_gain = held_tail_bounds(
-            self.powers[:prefix + 1], np.column_stack((self.force_input, reference_input)),
-            self.x[:, None], self.entry_radius, np.empty(0),
-        )
-        gain, rate_gain = np.split(combined_gain, 2, axis=1)
-        force = np.asarray(external_torque, dtype=float).copy()
-        inverse = self.lti.gain / UR_SERVO_DT**2
-        acceleration_map = -np.column_stack((inverse * self.kp, inverse * (self.kv / UR_SERVO_DT)))
-        equilibrium_offset = np.abs(self.reference - self.q)
-        homogeneous = self.powers[:prefix + 1] @ self.x
-        prefix_displacement = (
-            np.abs(homogeneous[:, :6] - self.x[:6])
-            + np.abs(self.powers[:prefix + 1, :6]) @ self.entry_radius
-        ).max(axis=0)
-        tail_displacement = equilibrium_offset + np.abs(self.powers[prefix, :6]) @ base
-        angle_base = np.maximum(prefix_displacement, tail_displacement)
-        projected_acceleration = acceleration_map @ self.powers[:prefix + 1]
-        # Preserve the position/velocity correlation of the servo. Bounding
-        # the P and D torques separately counts the tracking lag twice.
-        acceleration_base = np.maximum(
-            (np.abs(projected_acceleration @ self.x) + np.abs(projected_acceleration) @ self.entry_radius).max(axis=0),
-            np.abs(projected_acceleration[-1]) @ base,
-        )
-        acceleration_gain = (
-            np.abs(projected_acceleration[:-1] @ self.force_input).sum(axis=0)
-            + np.abs(projected_acceleration[-1]) @ gain
-        )
-        acceleration_rate_gain = (
-            np.abs(projected_acceleration[:-1] @ reference_input).sum(axis=0)
-            + np.abs(projected_acceleration[-1]) @ rate_gain
-        )
         rate_width = UR_SERVO_DT * (UR12E_Q_DOT_MAX if reference_rate is None else reference_rate)
-        rate_reachable = base + rate_gain @ rate_width
-        reference_force = self.kp * self.reference_width
-        acceleration_change = np.abs(inverse * self.kp)
-        for _ in range(np.finfo(float).nmant):
-            forcing = reference_force + force
-            reachable = base + gain @ forcing
-            joint_width = angle_base + gain[:6] @ forcing
-            # A second enclosure expresses the state relative to the last
-            # applied target. Its input is the certified target increment,
-            # so it never assumes a full-box reference jump in one tick.
-            rate_state = rate_reachable + gain @ force
-            joint_width = np.minimum(joint_width, equilibrium_offset + self.reference_width + rate_state[:6])
-            velocity = np.minimum(reachable[6:12], rate_state[6:12]) / UR_SERVO_DT
-            nominal_acceleration = acceleration_base + acceleration_gain @ force + np.minimum(
-                acceleration_change @ self.reference_width + acceleration_gain @ reference_force,
-                (acceleration_change + acceleration_rate_gain) @ rate_width,
-            )
-            additive_torque = external_torque
-            if servo_uncertainty is not None:
-                tracking_width = equilibrium_offset + joint_width + self.reference_width
-                additive_torque = external_torque + servo_uncertainty.torque_error_width(
-                    self.nominal_kp, self.nominal_kv, tracking_width, velocity, rate_width,
-                )
-            needed = inertia.torque_error(
-                self.lti, joint_width, np.zeros(6), velocity, nominal_acceleration,
-                np.zeros(18), additive_torque, payload,
-            )
-            if np.all(needed <= force):
-                break
-            force += 2 * np.maximum(needed - force, 0)
-        else:
-            raise ValueError("servoJ refresh interval has no certified inertia tube")
-        self.servo_torque_width = np.zeros(6) if servo_uncertainty is None else servo_uncertainty.torque_error_width(
-            self.nominal_kp, self.nominal_kv,
-            equilibrium_offset + joint_width + self.reference_width, velocity, rate_width,
+        equilibrium_offset = np.abs(self.reference - self.q)
+        nominal_travel = rate_width * int(np.ceil(servo.lookahead_s / UR_SERVO_DT))
+        angle_base = equilibrium_offset + self.reference_width + nominal_travel
+
+        # Reachability is certified in energy coordinates, not by an additive
+        # comparison inverse. Payload posterior inertia enters the symmetric
+        # mass spectral interval. Coriolis forces are energy-neutral in the
+        # mechanical plant; remaining matched inputs are payload gravity and
+        # explicitly bounded external torque.
+        mass_variation = inertia.mass_variation(angle_base + self.reference_width)
+        mass_radius = float(np.linalg.eigvalsh(mass_variation)[-1])
+        payload_gravity = np.zeros(6)
+        if payload is not None:
+            mass_variation = mass_variation + payload.mass_matrix
+            mass_radius += float(np.linalg.eigvalsh(payload.mass_matrix)[-1])
+            payload_gravity = payload.gravity
+        disturbance = np.asarray(external_torque, dtype=float) + payload_gravity
+        uncertainty = servo_uncertainty or ServoUncertaintySet(
+            np.ones(6), np.ones(6), np.ones(6), np.ones(6), 0,
         )
-        self.state_width = reachable[:12]
+        tube = certify_lifted_impulse_tube(
+            inertia.mass, mass_radius, self.kp, self.kv, uncertainty,
+            horizon=self.horizon,
+            reference_rate=UR12E_Q_DOT_MAX if reference_rate is None else reference_rate,
+            reference_width=self.reference_width,
+            disturbance_torque=disturbance,
+            mass_variation_matrix=mass_variation,
+            initial_state=np.zeros(12), initial_radius=self.entry_radius,
+            delay_ticks=uncertainty.delay_ticks,
+        )
+        self.energy_tube = tube
+        tube_error = np.column_stack((tube.position_radius, UR_SERVO_DT * tube.velocity_radius))
+        tube_max = tube_error.max(axis=0)
+        joint_width = angle_base + tube_max[:6]
+        velocity = tube_max[6:] / UR_SERVO_DT
+        tracking_width = equilibrium_offset + joint_width + self.reference_width
+        self.servo_torque_width = np.zeros(6) if servo_uncertainty is None else servo_uncertainty.torque_error_width(
+            self.nominal_kp, self.nominal_kv, tracking_width, velocity, rate_width,
+        )
+        self.state_width = tube_max
         self.joint_width = joint_width
-        self.force = force
-        self.infinite_error = gain @ force
+        self.force = disturbance
+        tail_error = np.r_[tube.tail_position_radius, UR_SERVO_DT * tube.tail_velocity_radius]
+        if not np.isfinite(tail_error).all():
+            raise ValueError("servoJ energy tube has no finite invariant tail")
+        self.infinite_error = tail_error
+        # The nominal transition still carries the optimized command response.
+        # The energy tube is the additive uncertainty radius around it.
+        self.error = tube_error[:self.horizon + 1].copy()
         p = solve_discrete_lyapunov(self.transition.T, np.eye(12))
         self.metric = cholesky(p)
         self.metric_inverse = np.linalg.solve(self.metric, np.eye(12))
         if np.linalg.norm(self.metric @ self.transition @ self.metric_inverse, ord=2) >= 1:
             raise ValueError("servoJ refresh interval has no contractive tail metric")
-        impulse = self.powers[:-1] @ self.force_input
-        self.error = np.vstack((np.zeros(12), (np.abs(impulse) @ force).cumsum(axis=0)))
 
     def certifies_anchor_hold(self, rows: ServoChartRows) -> bool:
         """Check the preparation snapshot's hold before caching its rows."""
         plant = rows.plant
         absolute = np.abs(plant)
         state = self.powers @ self.x
-        if np.any(state @ plant.T + self.error @ absolute.T > rows.limits):
-            return False
+        finite = state @ plant.T + self.error @ absolute.T - rows.limits
         terminal = np.sum(np.abs(self.metric @ state[-1]))
         upper = np.linalg.norm(plant @ self.metric_inverse, axis=1) * terminal + absolute @ self.infinite_error
-        return bool(np.all(upper <= rows.limits))
+        tail = upper - rows.limits
+        worst_finite = float(finite.max(initial=-np.inf))
+        worst_tail = float(tail.max(initial=-np.inf))
+        if worst_finite > 0 or worst_tail > 0:
+            kind = "finite" if worst_finite >= worst_tail else "tail"
+            excess = finite if kind == "finite" else tail
+            step, row = np.unravel_index(int(np.argmax(excess)), excess.shape) if kind == "finite" else (0, int(np.argmax(tail)))
+            self.last_hold_rejection = {
+                "kind": kind, "row": int(row), "step": int(step), "excess": float(excess.max()),
+                "limit": float(rows.limits[row]),
+                "nominal": float((state @ plant.T)[step, row] if kind == "finite" else np.linalg.norm(plant[row] @ self.metric_inverse) * terminal),
+                "tube": float((self.error @ absolute.T)[step, row] if kind == "finite" else absolute[row] @ self.infinite_error),
+            }
+            return False
+        self.last_hold_rejection = None
+        return True
 
     def attach(self, rows: ServoChartRows) -> None:
         """Cache the plant rows that can become active over this chart."""
@@ -344,7 +334,7 @@ class ServoJChart:
         impulse = powers[:-1] @ self.force_input
         forcing = self.force + self.kp * width
         reach = np.vstack((np.zeros_like(initial), (np.abs(impulse) @ forcing).cumsum(axis=0)))
-        return (np.abs(drift) + reach).max(axis=0)
+        return (np.abs(drift) + reach).max(axis=0) + self.state_width
 
     def enter(self, q: np.ndarray, velocity: np.ndarray, reference: np.ndarray, tolerance: float) -> bool:
         """Start a prepared chart from an encoder state in its proven entry set."""

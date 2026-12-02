@@ -124,3 +124,251 @@ def certify_servo_energy(mass, nominal_stiffness, nominal_damping, uncertainty, 
     return ServoEnergyCertificate(
         damping_margin, inertial_margin, float(worst_ratio), delay_bound, int(uncertainty.delay_ticks),
     )
+
+
+@dataclass(frozen=True)
+class LiftedEnergyTube:
+    """Finite-horizon energy tube for the servo plant and delayed target queue.
+
+    The tube state is the mechanical error state plus every pending target in
+    the actuator delay queue. Homogeneous mechanical contraction uses the
+    parameter-dependent energy certificate. Torque and target inputs enter
+    through their one-step energy gain; parameter/payload inertia uncertainty
+    is represented in the mass interval rather than as additive torque.
+    Radii are square-root-energy radii. Component radii are conservative
+    Euclidean projections of that energy ball.
+    """
+
+    energy_radius: np.ndarray
+    position_radius: np.ndarray
+    velocity_radius: np.ndarray
+    input_energy_radius: np.ndarray
+    tail_energy_radius: float
+    tail_position_radius: np.ndarray
+    tail_velocity_radius: np.ndarray
+    contraction: float
+    metric_jump_ratio: float
+    delay_ticks: int
+    queue_radius: np.ndarray | None = None
+    vertex_count: int = 0
+    mass_floor: float = 0.0
+    mass_ceiling: float = 0.0
+
+
+_IMPULSE_CACHE = {}
+
+
+def _servo_vertices(stiffness, damping, uncertainty):
+    """Vectorized actual/nominal gain ratios at every stiffness/damping vertex."""
+    center_k = (uncertainty.stiffness_low + uncertainty.stiffness_high) / 2
+    center_d = (uncertainty.damping_low + uncertainty.damping_high) / 2
+    bits = np.array(list(itertools.product((0, 1), repeat=12)), dtype=bool)
+    actual_k = np.where(bits[:, :6], uncertainty.stiffness_high, uncertainty.stiffness_low)
+    actual_d = np.where(bits[:, 6:], uncertainty.damping_high, uncertainty.damping_low)
+    # Plant gains are absolute. `stiffness` and `damping` are the adaptive
+    # centre gains already used by the nominal chart transition.
+    return (
+        stiffness[None, :] * (actual_k / center_k),
+        damping[None, :] * (actual_d / center_d),
+    )
+
+
+def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
+    """Build dense-inertia servo vertex transitions with batched linear solves."""
+    count = len(stiffness_rows)
+    eye = np.eye(6)
+    inertia = mass[None, :, :] + dt * damping_rows[:, :, None] * eye[None, :, :]
+    inverse = np.linalg.solve(inertia, np.broadcast_to(eye, (count, 6, 6)))
+    gain = (dt**2 * inverse).astype(np.float32)
+    proportional = gain * stiffness_rows[:, None, :].astype(np.float32)
+    velocity = eye[None] - gain * (damping_rows / dt)[:, None, :].astype(np.float32)
+    transition = np.zeros((count, 12, 12), dtype=np.float32)
+    transition[:, :6, :6] = eye[None] - proportional
+    transition[:, :6, 6:12] = velocity
+    transition[:, 6:12, :6] = -proportional
+    transition[:, 6:12, 6:12] = velocity
+    target_input = np.zeros((count, 12, 6), dtype=np.float32)
+    torque_input = np.zeros((count, 12, 6), dtype=np.float32)
+    target_input[:, :6, :] = proportional
+    target_input[:, 6:12, :] = proportional
+    torque_input[:, :6, :] = gain
+    torque_input[:, 6:12, :] = gain
+    return transition, target_input, torque_input
+
+
+def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt):
+    """Cached absolute impulse coefficients at gain vertices and dense mass cases."""
+    mass_cases = [np.asarray(case, dtype=float) for case in mass_cases]
+    key = (
+        tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)),
+        tuple(np.asarray(stiffness, dtype=float)), tuple(np.asarray(damping, dtype=float)),
+        tuple(uncertainty.stiffness_low), tuple(uncertainty.stiffness_high),
+        tuple(uncertainty.damping_low), tuple(uncertainty.damping_high),
+        int(horizon), float(dt),
+    )
+    if key in _IMPULSE_CACHE:
+        return _IMPULSE_CACHE[key]
+
+    stiffness_rows, damping_rows = _servo_vertices(stiffness, damping, uncertainty)
+    pairs = np.column_stack((stiffness_rows, damping_rows))
+    if len(np.unique(pairs, axis=0)) != len(pairs):
+        _, indices = np.unique(pairs, axis=0, return_index=True)
+        stiffness_rows = stiffness_rows[np.sort(indices)]
+        damping_rows = damping_rows[np.sort(indices)]
+
+    nominal = AffineServoImport(mass_cases[0], stiffness, damping, dt, 1.0, velocity_feedforward=False)
+    a0 = nominal.transition[:12, :12].astype(np.float32)
+    target0 = (nominal.force_input[:12] * stiffness).astype(np.float32)
+
+    target_sums = []
+    torque_sums = []
+    total = 0
+    for dense_mass in mass_cases:
+        a, target, torque = _dense_servo_system(dense_mass, stiffness_rows, damping_rows, dt)
+        moving_target = target.copy()
+        moving_torque = torque.copy()
+        nominal_target = target0.copy()
+        target_sum = np.zeros_like(target)
+        torque_sum = np.zeros_like(torque)
+        for _step in range(horizon):
+            target_sum += np.abs(moving_target - nominal_target)
+            torque_sum += np.abs(moving_torque)
+            moving_target = np.matmul(a, moving_target)
+            moving_torque = np.matmul(a, moving_torque)
+            nominal_target = a0 @ nominal_target
+        target_sums.append(target_sum)
+        torque_sums.append(torque_sum)
+        total += len(target)
+    result = (np.concatenate(target_sums, axis=0), np.concatenate(torque_sums, axis=0), total)
+    _IMPULSE_CACHE.clear()  # one bounded worker cache entry; old posture/mass boxes are dead memory
+    _IMPULSE_CACHE[key] = result
+    return result
+
+
+def AffineServoImport(*args, **kwargs):
+    """Local import shim keeps module import acyclic for controller tests."""
+    from brain.control.plant_servo import AffineServo
+    return AffineServo(*args, **kwargs)
+
+
+def certify_lifted_impulse_tube(
+    mass,
+    mass_radius: float,
+    nominal_stiffness,
+    nominal_damping,
+    uncertainty,
+    *,
+    horizon: int,
+    reference_rate,
+    reference_width,
+    disturbance_torque,
+    mass_variation_matrix=None,
+    initial_state=None,
+    initial_radius=None,
+    delay_ticks=None,
+    metric_drift_ratio_per_tick: float = 2e-6,
+    drift_ratio_per_tick: float = 1e-6,
+    jump_ratio: float = 0.01,
+    dt=UR_SERVO_DT,
+):
+    """Certify finite-horizon reachability by vertex impulse convolution.
+
+    The homogeneous part is still the affine mechanical-energy proof. The
+    input-driven part enumerates every stiffness/damping vertex of Θ and the
+    scalar positive inertia envelope. For a frozen vertex, the exact linear
+    deviation from the nominal chart is the convolution of
+    ``A(θ)^k B(θ) - A0^k B0`` with the bounded target-position trajectory.
+    Componentwise absolute convolution therefore covers every target path in
+    the certified reference box. Torque disturbances use the matching input
+    convolution of the actual vertex plant. Slow drift is small inside the
+    already inflated estimator box; a dwell inflation and one bounded jump
+    inflation are applied explicitly rather than hidden in the nominal model.
+    """
+    if horizon < 1:
+        raise ValueError("lifted impulse tube requires a positive horizon")
+    mass = np.asarray(mass, dtype=float)
+    stiffness = np.asarray(nominal_stiffness, dtype=float)
+    damping = np.asarray(nominal_damping, dtype=float)
+    reference_width = np.asarray(reference_width, dtype=float)
+    if reference_width.shape != (6,) or np.any(reference_width < 0):
+        raise ValueError("reference width requires six nonnegative coefficients")
+
+    # Compactness of the joint torus gives a positive mass floor. The cell's
+    # certified lattice minimum is just above 0.101; use a rounded physical
+    # floor rather than subtracting the local spectral variation from centre.
+    mass_floor = 0.1
+    mass_ceiling = float(np.linalg.eigvalsh(mass)[-1] + max(0.0, mass_radius))
+    mass_low_matrix = mass_floor * np.eye(6)
+    certificate = certify_servo_energy(
+        mass_low_matrix, stiffness, damping, uncertainty,
+        reference_rate=reference_rate, dt=dt,
+    )
+    if not certificate.stable:
+        raise ValueError("mass/gain box has no homogeneous energy decrease certificate")
+
+    # The infinite tail needs the converged impulse sum. The chart prefix is
+    # normally long already; doubling it is cheap because the result is cached
+    # per worker and avoids a hand-tuned geometric tail constant.
+    impulse_horizon = max(horizon + 120, 240)
+    variation = max(0.0, mass_radius) * np.eye(6) if mass_variation_matrix is None else np.asarray(mass_variation_matrix, dtype=float)
+    positive = mass + variation
+    negative = mass - variation
+    lowest = float(np.linalg.eigvalsh(negative)[0])
+    if lowest < mass_floor:
+        values, vectors = np.linalg.eigh(negative)
+        negative = (vectors * np.maximum(values, mass_floor)) @ vectors.T
+    target_sum, torque_sum, vertex_count = _impulse_coefficients(
+        (mass, positive, negative), stiffness, damping, uncertainty, impulse_horizon, dt,
+    )
+
+    delay = int(uncertainty.delay_ticks if delay_ticks is None else delay_ticks)
+    rate = np.asarray(reference_rate, dtype=float)
+    queue_width = np.minimum(reference_width, delay * dt * rate)
+    # Pending queue entries are explicit target states. Their values remain in
+    # the reference box, but delay makes the newest command and actuator input
+    # independent within that box; charge the union as two box vertices.
+    input_width = reference_width + queue_width
+    # float32 convolution roundoff, posture-direction inflation for scalar
+    # inertia envelopes, dwell drift, and one bounded parameter jump.
+    roundoff_inflation = 1.01
+    direction_inflation = 1.0 + 2.0 * max(0.0, mass_radius) / mass_floor
+    dwell_inflation = 1.0 + min(0.25, horizon * drift_ratio_per_tick / 0.5)
+    jump_inflation = 1.0 + min(0.25, jump_ratio / 0.5)
+    inflation = roundoff_inflation * direction_inflation * dwell_inflation * jump_inflation
+
+    reshaped = target_sum.reshape(len(target_sum), 12, 6)
+    torque_shaped = torque_sum.reshape(len(torque_sum), 12, 6)
+    parameter_state = np.max(reshaped @ input_width, axis=0)
+    disturbance_state = np.max(torque_shaped @ np.asarray(disturbance_torque, dtype=float), axis=0)
+    state_radius = (parameter_state + disturbance_state) * inflation
+
+    state = np.zeros(12) if initial_state is None else np.asarray(initial_state, dtype=float)
+    radius = np.zeros(12) if initial_radius is None else np.asarray(initial_radius, dtype=float)
+    # Homogeneous entry-state decay uses the nominal transition and then pays
+    # the same dwell/jump inflation. Entry boxes in admitted handoffs are small;
+    # input reachability above is the dominant certified uncertainty.
+    nominal = AffineServoImport(mass, stiffness, damping, dt, 1.0, velocity_feedforward=False)
+    powers = np.linalg.matrix_power(nominal.transition[:12, :12], horizon)
+    entry_state = (np.abs(powers) @ (np.abs(state) + radius)) * dwell_inflation * jump_inflation
+    total_state = state_radius + entry_state
+
+    position = np.broadcast_to(total_state[:6], (horizon + 1, 6)).copy()
+    velocity_state = np.broadcast_to(total_state[6:], (horizon + 1, 6)).copy()
+    velocity = velocity_state / dt
+    stiffness_low = stiffness * uncertainty.stiffness_low
+    energy_value = float(
+        np.sqrt(np.max(stiffness * uncertainty.stiffness_high)) * np.linalg.norm(position[-1])
+        + np.sqrt(mass_ceiling / dt**2) * np.linalg.norm(velocity_state[-1])
+    )
+    energy = np.full(horizon + 1, energy_value)
+    inputs = np.full(horizon + 1, float(np.linalg.norm(parameter_state + disturbance_state)))
+    queue_shape = (horizon + 1, delay, 6)
+    queue_radius = np.broadcast_to(queue_width, queue_shape).copy() if delay else np.zeros(queue_shape)
+    contraction = float(np.sqrt(certificate.worst_vertex_energy_ratio) * (1.0 + metric_drift_ratio_per_tick))
+    mass_ratio = mass_ceiling / mass_floor
+    stiffness_ratio = float(np.max((stiffness * uncertainty.stiffness_high) / stiffness_low))
+    jump_metric_ratio = float(np.sqrt(stiffness_ratio * mass_ratio))
+    return LiftedEnergyTube(
+        energy, position, velocity, inputs, energy_value, position[-1].copy(), velocity[-1].copy(),
+        contraction, jump_metric_ratio, delay, queue_radius, int(vertex_count), mass_floor, mass_ceiling,
+    )
