@@ -630,14 +630,15 @@ Round-5 required evaluation (MuJoCo, protective stops enforced, local CPU, one p
 | `nc_f3_two_nuts_on_edge_pockets` | 1002 | yes | yes | no | 50.80 s |
 | `jm_07_short_bolt_stand_tray` bolt pick | 1000 | yes primitive | n/a | no | 8.55 s |
 
-The bolt pick displaced the measured bolt by 164.37 mm (31.37 mm to 195.74 mm). Approach error was
-2.287 mm; lift error was 5.328 mm. The full tray-standing task remains outside this slice.
+At the round-5 checkpoint the bolt pick displaced the measured bolt by 164.37 mm (31.37 mm to
+195.74 mm). Approach error was 2.287 mm; lift error was 5.328 mm. Round 6 adds the tray-standing
+slice below.
 
-Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus the bolt pick
-approach only; tray insertion/standing, washers, bolt insertion, regrasping, blocker clearing, real
-perception noise, continuous-parameter adaptation, and reliability learning are not yet ported. The
-required evaluation is a focused vertical-slice result, not a full replacement result across the
-381-scenario suite.
+Remaining risks are explicit: the hybrid slice covers hex-pocket nut placement plus standing a bolt
+in the tray; washers, bolt insertion, general regrasping, blocker clearing, continuous-parameter
+adaptation, and reliability learning are not yet ported. Noisy-pose execution remains limited by the
+pre-recalibration held-part posterior width. The required evaluation is a focused vertical-slice
+result, not a full replacement result across the 381-scenario suite.
 
 
 Round-6 uncertainty and contact-geometry hardening:
@@ -650,10 +651,11 @@ Round-6 uncertainty and contact-geometry hardening:
   per rotvec coordinate, so grasp feasibility is explicitly perception-precision dependent; Tracks
   E/F must reduce that uncertainty for reliable noisy-pose execution. Expected clearance is a
   selection functional, not a collision certificate: the swept CAD check remains the authority.
-* `NoisyPoseEngineAdapter` is the honest noisy-mean stand-in. It samples one fixed 6D error per
-  object at episode reset from the published covariance, left-composes the rotational error, adds
-  the translation error, and still publishes the unchanged covariance. It does not resample every
-  frame and does not alter physics.
+* `NoisyPoseEngineAdapter` is the noisy-mean stand-in. Static objects use a 2 mm / 2 degree
+  posterior. Once a part is lifted, the adapter adds a fixed held-part error drawn from a 5 mm /
+  45 degree posterior, matching Track E's measured pre-recalibration rotational spread (median
+  about 39-56 degrees). Errors do not resample every frame and physics is unchanged. This is a
+  pessimistic pre-recalibration noise model, not evidence that the recalibrated filter has that width.
 * Pad collision geometry now uses the compiled MuJoCo `gripper/*_pad1` box transform. The box has
   half extents 13.5 mm x 32.5 mm x 3.75 mm; its axes map to pinch Y/Z/X; measured free-space pad
   centres move from about 27 mm behind the pinch when closed to 51 mm when fully open. The sweep

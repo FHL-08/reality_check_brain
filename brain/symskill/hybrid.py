@@ -1019,14 +1019,16 @@ class HybridExecutor:
         e = ur_ik._pose_err(Tcur, self.tcp_target_for_pinch(p_world, R_tool))
         return float(np.linalg.norm(e[3:]))
 
-    def yaw_total_cost(self, center: np.ndarray, yaw: float, fixture_xy: np.ndarray, fyaw: float) -> tuple[float, float, float]:
+    def yaw_total_cost(self, center: np.ndarray, yaw: float, fixture_xy: np.ndarray, fyaw: float,
+                       clearance_value: float | None = None) -> tuple[float, float, float]:
         """Expected cost: rotation time plus clearance risk; lexicographically risk first, then time.
 
         Clearance risk decays to zero at 50 mm. Inside the feasible set a 1-2 mm clearance difference
         is therefore not allowed to beat a multi-radian reorientation.
         """
         R = R_down_with_yaw(yaw)
-        clearance = tool_clearance(center[:2], yaw, fixture_xy, fyaw)
+        clearance = (tool_clearance(center[:2], yaw, fixture_xy, fyaw)
+                     if clearance_value is None else float(clearance_value))
         rotation_time = self.rotation_error_to(R, center + np.array([0.0, 0.0, 0.15])) / ROTATION_RATE_RAD_S
         risk = CLEARANCE_RISK_SECONDS * max(0.0, 1.0 - min(clearance / CLEARANCE_RISK_FREE_M, 1.0))
         return risk + rotation_time, rotation_time, clearance
@@ -1232,6 +1234,9 @@ class HybridExecutor:
         head, preferred_yaw, width = self.flat_bolt_head_target(part)
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
+        _mid, _Tpart, cov = poses[part]
+        fixture_cov = poses.get("fixture", (None, None, None))[2]
+        rel_cov = combined_covariance(cov, fixture_cov)
 
         def bolt_yaw_candidates(head_xy, base_yaw):
             # A downward gripper can close only across the horizontal perpendicular to the shaft.
@@ -1240,9 +1245,12 @@ class HybridExecutor:
             out = []
             for cand0 in (base_yaw, base_yaw + math.pi):
                 cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                if tool_clearance(head_xy[:2], cand, fx, fyaw) < MIN_HORIZONTAL_CLEARANCE_M:
+                expected_cl = expected_tool_clearance(head_xy[:2], cand, fx, fyaw, rel_cov,
+                                                      rotation_cov=fixture_cov)
+                if expected_cl < MIN_HORIZONTAL_CLEARANCE_M:
                     continue
-                cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw)
+                cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
+                                                                     clearance_value=expected_cl)
                 out.append((cost, rotation_time, clearance, cand))
             return out
 

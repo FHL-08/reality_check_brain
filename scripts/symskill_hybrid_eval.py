@@ -32,7 +32,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
 
         task = cell.load_task_spec(Path(spec))
         out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
-               "safety_stop_mode": safety, "pose_mean_mode": "sampled_covariance" if noisy_pose else "truth_mean"}
+               "safety_stop_mode": safety, "pose_mean_mode": "sampled_mode_aware_posterior" if noisy_pose else "truth_mean"}
         try:
             env = TabletopEnv(task)
             env.render = False

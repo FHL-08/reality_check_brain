@@ -239,19 +239,28 @@ class EngineAdapter(ServoAdapter):
         """What the runtime perceives (scene contract): the perception stand-in over the truth."""
         return self.truth()
 
-class NoisyPoseEngineAdapter(EngineAdapter):
-    """Engine adapter whose perception stand-in samples one fixed pose error per object.
+STATIC_POSTERIOR_SIGMA = np.array([0.002, 0.002, 0.002] + [math.radians(2.0)] * 3)
+HELD_POSTERIOR_SIGMA = np.array([0.005, 0.005, 0.005] + [math.radians(45.0)] * 3)
+STATIC_POSTERIOR_COVARIANCE = np.diag(STATIC_POSTERIOR_SIGMA**2)
+HELD_POSTERIOR_COVARIANCE = np.diag(HELD_POSTERIOR_SIGMA**2)
+HELD_LIFT_Z_M = 0.03
 
-    The physical simulator is unchanged. Each episode samples the published perception covariance
-    once per object and applies that constant error to every perceived mean pose. This is the
-    honest noisy-mean counterpart of the zero-mean GT stand-in: the covariance itself is still
-    published unchanged on every object.
+
+class NoisyPoseEngineAdapter(EngineAdapter):
+    """Engine adapter whose perception stand-in uses mode-aware posterior widths.
+
+    Static objects use a few-millimetre/few-degree posterior. A lifted object uses the wide held-part
+    posterior measured by Track E before recalibration (median rotational spread about 39-56 deg,
+    represented here by 45 deg sigma). The physical simulator is unchanged. Errors are fixed within
+    each mode rather than resampled every frame; the held error is added when lift is first observed.
     """
 
     def __init__(self, env, noise_seed: int, on_step=None):
         super().__init__(env, on_step=on_step)
         self.noise_rng = np.random.default_rng(int(noise_seed))
         self._pose_errors = {}
+        self._held_errors = {}
+        self._initial_z = {}
 
     def scene(self):
         from scipy.spatial.transform import Rotation  # noqa: PLC0415
@@ -260,15 +269,24 @@ class NoisyPoseEngineAdapter(EngineAdapter):
         scene = super().scene()
         objs = []
         for obj in scene.objects:
-            if obj.id not in self._pose_errors:
-                cov = np.asarray(obj.pose_covariance, dtype=np.float64)
-                self._pose_errors[obj.id] = self.noise_rng.multivariate_normal(np.zeros(6), cov)
-            err = self._pose_errors[obj.id]
             T = obj.pose.to_matrix()
+            z = float(T[2, 3])
+            self._initial_z.setdefault(obj.id, z)
+            held = obj.id != "fixture" and z - self._initial_z[obj.id] > HELD_LIFT_Z_M
+            if obj.id not in self._pose_errors:
+                self._pose_errors[obj.id] = self.noise_rng.multivariate_normal(
+                    np.zeros(6), STATIC_POSTERIOR_COVARIANCE)
+            err = np.array(self._pose_errors[obj.id], dtype=np.float64, copy=True)
+            if held:
+                if obj.id not in self._held_errors:
+                    self._held_errors[obj.id] = self.noise_rng.multivariate_normal(
+                        np.zeros(6), HELD_POSTERIOR_COVARIANCE)
+                err = err + self._held_errors[obj.id]
+            cov = HELD_POSTERIOR_COVARIANCE if held else STATIC_POSTERIOR_COVARIANCE
             Tn = np.asarray(T, dtype=np.float64).copy()
             # Contract convention: translation in base frame, rotational error as a left perturbation.
             Tn[:3, :3] = Rotation.from_rotvec(err[3:]).as_matrix() @ Tn[:3, :3]
             Tn[:3, 3] = Tn[:3, 3] + err[:3]
-            objs.append(replace(obj, pose=PoseSE3.from_matrix(Tn)))
+            objs.append(replace(obj, pose=PoseSE3.from_matrix(Tn), pose_covariance=cov))
         return replace(scene, objects=tuple(objs))
 

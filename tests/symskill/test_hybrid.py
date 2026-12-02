@@ -705,21 +705,24 @@ def test_compiled_pad_centre_depth_depends_on_aperture():
 
 
 
-def test_noisy_pose_adapter_uses_fixed_sampled_error_and_keeps_covariance():
-    from types import SimpleNamespace
+def test_noisy_pose_adapter_uses_mode_aware_fixed_posterior_errors():
     from brain.symskill.scene import perception_covariance, Scene, SceneObject, TablePlane
-    from brain.symskill.sim_interface import NoisyPoseEngineAdapter
+    from brain.symskill.sim_interface import (
+        HELD_POSTERIOR_COVARIANCE,
+        STATIC_POSTERIOR_COVARIANCE,
+        NoisyPoseEngineAdapter,
+    )
     from brain.types import PoseSE3
 
     adapter = object.__new__(NoisyPoseEngineAdapter)
     adapter.noise_rng = np.random.default_rng(7)
     adapter._pose_errors = {}
+    adapter._held_errors = {}
+    adapter._initial_z = {}
     cov = perception_covariance()
     obj = SceneObject("part", "nut_m36", PoseSE3.identity(), cov, {"nut_m36": 1.0}, {})
     scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(NoisyPoseEngineAdapter, "scene", NoisyPoseEngineAdapter.scene)
-        # Call the method with a synthetic parent scene by monkeypatching EngineAdapter.scene.
         import brain.symskill.sim_interface as si
         mp.setattr(si.EngineAdapter, "scene", lambda _self: scene)
         first = NoisyPoseEngineAdapter.scene(adapter)
@@ -728,4 +731,17 @@ def test_noisy_pose_adapter_uses_fixed_sampled_error_and_keeps_covariance():
     T2 = second.objects[0].pose.to_matrix()
     assert np.allclose(T1, T2)
     assert not np.allclose(T1, np.eye(4))
-    assert first.objects[0].pose_covariance is cov
+    assert first.objects[0].pose_covariance is STATIC_POSTERIOR_COVARIANCE
+
+    lifted_T = np.eye(4)
+    lifted_T[2, 3] = 0.04
+    lifted = SceneObject("part", "nut_m36", PoseSE3.from_matrix(lifted_T), cov, {"nut_m36": 1.0}, {})
+    held_scene = Scene((lifted,), scene.table, {})
+    with pytest.MonkeyPatch.context() as mp:
+        import brain.symskill.sim_interface as si
+        mp.setattr(si.EngineAdapter, "scene", lambda _self: held_scene)
+        held_first = NoisyPoseEngineAdapter.scene(adapter)
+        held_second = NoisyPoseEngineAdapter.scene(adapter)
+    assert held_first.objects[0].pose_covariance is HELD_POSTERIOR_COVARIANCE
+    assert np.allclose(held_first.objects[0].pose.to_matrix(), held_second.objects[0].pose.to_matrix())
+    assert not np.allclose(held_first.objects[0].pose.to_matrix()[:3, :3], T1[:3, :3])
