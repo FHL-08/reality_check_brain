@@ -1839,6 +1839,46 @@ certificate uses Θ_t for every admission and refresh. Closing the remaining
 gap requires sign-aware robust linear bounds or a manufacturer passivity
 certificate; it is not hidden.
 
+Round-7 numerical evidence sharpened that requirement. At the cell-home
+linearization, every one of the 4096 stiffness/damping vertices of the
+independent ±50% box has a stable discrete servo energy decrease when using
+the parameter-dependent mechanical energy `q_err^T K q_err + v^T M v`. The
+worst measured one-step energy ratio was 0.9994165972776031, at the
+low-stiffness/high-damping vertex. One-dimensional scans were monotone in
+each ratio over the box, but monotone scans are not yet a proof for the
+12-dimensional interior. The scalar decay factor is a matrix-valued rational
+function, so checking vertices alone is not automatically valid. A rigorous
+interior proof must either derive the coupled matrix inequality or use a
+Lipschitz-bounded interval/grid certificate. The same scan also showed why
+this certificate cannot simply inflate the existing rows: over the roughly
+900-actuator-tick tail, worst-case input energy accumulation is orders of
+magnitude wider than the tight nonlinear chart because it ignores input
+phase. Energy is therefore a stability certificate, not a direct replacement
+for finite-horizon reachability.
+
+Two additional structural facts block a shortcut. First, catalogue payload
+mass variation produces the same false small-gain obstruction when it is
+treated as an independent additive torque, even though it is passive inertia
+variation. The robust passivity treatment must cover mass/inertia uncertainty
+as well as K/D, or payload reserve must be phase-separated. Second, an
+experimental controller-routed commissioning loop exposed negative frozen
+learned-margin rows at some initial contact-boundary postures before any
+motion. Row layout at one measured posture placed torque rows at indices
+104-115 and margin rows from 116; rows 156 onward were margin rows with
+negative limits. No nonzero tube can certify a state whose frozen margin is
+already negative. This is a scene/posterior admission problem independent of
+servo-parameter robustness. It must be repaired or commissioning must start
+from a certified-positive posture; hiding it inside servo tuning would be
+unsound.
+
+The correlated posterior-ellipsoid hidden-state deduction redesign and the
+three-axis posterior schema remain intentionally open for the next round.
+Current posterior deduction is exact worst case only for independent hidden
+marginal intervals. Tightening it requires preserving correlated posterior
+covariance/ellipsoid geometry into hidden space; local Taylor tightening
+alone cannot soundly improve it. The posterior schema likewise does not yet
+support full three-axis posterior-held certification.
+
 The local servo mismatch matrix in `scripts/eval_control_servo_mismatch.py`
 uses hard joint, speed and force rows but open learned-collision margins. It
 is servo-layer evidence, not scene-collision certification. Seven MuJoCo cases
