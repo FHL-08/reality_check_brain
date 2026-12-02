@@ -166,6 +166,7 @@ class ProductionVisits:
         self.solver_failure_ticks = frozenset()
         self.probe_rejected_hold = False
         self.share_controller = False
+        self.real_time = True
 
     def start(self, model, data, part_bodies, carried):
         from brain.control.dq_kinematics import UR12eDQKinematics
@@ -378,7 +379,7 @@ class ProductionVisits:
             while sim_tick < ticks:
                 now = time.perf_counter()
                 wall_tick = int(np.floor((now - release) / dt + 1e-9))
-                if wall_tick > sim_tick:
+                if self.real_time and wall_tick > sim_tick:
                     # While the control thread is occupied or late, the receiver
                     # repeats its last acknowledged target on real actuator ticks.
                     missing = min(wall_tick, ticks) - sim_tick
@@ -409,8 +410,9 @@ class ProductionVisits:
                     continue
 
                 target_time = release + sim_tick * dt
-                while time.perf_counter() < target_time:
-                    pass
+                if self.real_time:
+                    while time.perf_counter() < target_time:
+                        pass
                 started = time.perf_counter()
                 control_index = record["control_attempts"] + 1
                 inject_solver = control_index in self.solver_failure_ticks
@@ -435,7 +437,7 @@ class ProductionVisits:
                     record["solver_statuses"].append(command.safety.solver_status)
                     record["command_alpha"].append(command.safety.slack)
                 injected = bool(self.drop_every and control_index % self.drop_every == 0)
-                deadline_miss = finish_tick != sim_tick
+                deadline_miss = self.real_time and finish_tick != sim_tick
                 apply = not injected and not deadline_miss
                 state = self.driver.servoj(
                     command.q_cmd, gripper_closure=command.gripper_norm, drop=not apply,
@@ -453,7 +455,7 @@ class ProductionVisits:
                 record["cycle_ms"].append((finished - target_time) * 1000)
                 sim_tick += 1
                 record["ticks"] += 1
-                next_control_tick = finish_tick + 1
+                next_control_tick = (finish_tick + 1) if self.real_time else sim_tick
                 self._observe_tick(record, state, label_live)
                 self._append_margin(record, state.q)
                 if self.driver.stop:
@@ -470,6 +472,7 @@ class ProductionVisits:
             record["rejected_refreshes"] = self.control.rejected_refreshes
             record["handoffs"] = self.control.handoffs
             record["refresh_ms"] = list(self.control.refresh_times)
+            record["refresh_rejections"] = dict(self.control.refresh_rejections)
             for name in ("compute", "qp", "receipt", "cycle", "refresh"):
                 values = record[f"{name}_ms"]
                 _histogram_add(self.histograms[name], values)

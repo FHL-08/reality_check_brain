@@ -230,3 +230,22 @@ Measured after worker warmup and width-superset coefficient reuse:
 - The required sound repair is short-prefix vertex-exact homogeneous propagation, then componentwise minimum with the existing energy projection. Do not replace the robust proof by nominal propagation.
 - A separate tiny solver residual (`2.7e-08`) can still terminate an episode before target issue. Do not solve it by widening `_NUMERIC_TOL`; enforce/projective backoff in the same QP witness logic.
 - Debug timing prints are opt-in through `RC_CHART_TIMING=1` and have no default cost.
+
+## Vertex-exact entry and torque proof checkpoint
+
+Measured decisive proof facts:
+
+1. Energy-projection entry propagation is not merely slightly conservative. Its velocity projection dominates actuator torque rows: example step-1 torque tube 1914 Nm, of which 1598 Nm was velocity contribution.
+2. Full vertex-exact homogeneous propagation reduces the same handoff tube position maximum from about 0.106 rad to 0.033 rad and velocity state maximum from 0.0107 to 0.00134. Actuator torque width falls from about 655 Nm to 114 Nm.
+3. Constant additive `servo_torque_width` double-counted parameter error even when feedback error was zero. Replaced it with exact gain-endpoint torque rows. Rows are linear because torque is linear in each joint's stiffness/damping ratios; endpoints of the independent ratio intervals suffice.
+4. Combining those two sound repairs certifies warm handoff candidates that previously all failed. Example: samples=5, horizon=1293 certified in 1.47 s; samples=6, horizon=1070 certified in 1.12 s.
+5. Remaining blocker is timing/admission, not row impossibility: initial chart horizon is only 904 ticks. First warm compiles are late because exact full-horizon homogeneous+input convolution costs about 1.1-1.5 s. A later certified chart can exist but cannot retroactively cover the exhausted prefix. Episode then correctly faults with `servoJ plant chart exhausted its certified prefix`.
+6. One non-late admission rejection remains unclassified because the harness reset rejection evidence; `refresh_rejections` is now recorded before reset. Admission witness excess was negative (`-0.00388`) in the latest run, so strict witness feasibility is no longer the blocker.
+7. Solver tiny-residual episodes are fixed by measured Newton-scaled backoff toward the certified witness inside the same QP constraints. Logical free-space episode then completed 801/801 with zero deadline drops.
+8. `ProductionVisits.real_time=False` is explicit logical-actuator mode for identification/flow measurement. Production default remains wall-clock True. Logical mode is not RT evidence; RT remains a separate acceptance item.
+
+Exact implementation notes:
+
+- `_homogeneous_vertex_powers` computes componentwise vertex maxima of absolute homogeneous transitions and was regression-checked against independent dense recurrence (maxdiff 1.43e-6 on probe system). An off-by-one identity/`A^1` defect was found and fixed by that check.
+- It is currently invoked for the full chart horizon from `ServoJChart`. Homogeneous cache reuse across width candidates works because mass uncertainty uses the fixed search-width superset.
+- Next optimization must preserve vertices. Do not revert to nominal-only propagation; it is unsound. Candidates: incremental horizon-prefix reuse when mass/Theta keys repeat, lower-cost exact homogeneous algebra, or reduced candidate count. Do not hide latency by loosening deadlines.

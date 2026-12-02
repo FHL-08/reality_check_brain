@@ -264,6 +264,100 @@ def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
     return transition, target_input, torque_input
 
 
+
+_HOMOGENEOUS_CACHE = {}
+
+
+def _grouped_homogeneous_step(moving, gain, kscale, dscale):
+    """One exact grouped homogeneous power step for twelve state columns."""
+    x1, x2 = moving[:, :6, :], moving[:, 6:, :]
+    z = x1 * kscale + x2 * dscale
+    w = torch.bmm(gain, z)
+    y2 = x2 - w
+    moving = torch.cat((x1 + y2, y2), dim=1)
+    reduced = torch.abs(moving.reshape(moving.shape[0], 12, 12, 64)).amax(dim=3)
+    return moving, reduced
+
+
+_COMPILED_HOMOGENEOUS_STEP = None
+
+
+def _homogeneous_vertex_powers(mass_cases, stiffness, damping, uncertainty, steps, dt):
+    """Componentwise vertex maxima of absolute homogeneous state transitions.
+
+    Index zero is the identity. The layout/proof enumerates the same gain and
+    dense-mass vertices as the input convolution; only execution order changes.
+    """
+    if steps < 1:
+        return np.broadcast_to(np.eye(12), (1, 12, 12)).copy()
+    mass_cases = [np.asarray(case, dtype=float) for case in mass_cases]
+    key = (
+        tuple(np.round(np.concatenate([case.ravel() for case in mass_cases]), 7)),
+        tuple(np.asarray(stiffness, dtype=float)), tuple(np.asarray(damping, dtype=float)),
+        tuple(uncertainty.stiffness_low), tuple(uncertainty.stiffness_high),
+        tuple(uncertainty.damping_low), tuple(uncertainty.damping_high),
+        int(steps), float(dt),
+    )
+    if key in _HOMOGENEOUS_CACHE:
+        return _HOMOGENEOUS_CACHE[key].copy()
+    stiffness_rows, damping_rows = _servo_vertices(stiffness, damping, uncertainty)
+    result = np.zeros((steps + 1, 12, 12), dtype=np.float32)
+    result[0] = np.eye(12, dtype=np.float32)
+    try:
+        import torch as backend
+        backend.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
+    except Exception:
+        backend = None
+    debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
+    for mass_index, dense_mass in enumerate(mass_cases):
+        gain, _target = _dense_servo_blocks(dense_mass, stiffness_rows, damping_rows, dt)
+        if backend is not None and len(stiffness_rows) == 4096:
+            nd, ns = 64, 64
+            stiffness_group = backend.from_numpy(stiffness_rows.reshape(nd, ns, 6).astype(np.float32))
+            damping_group = backend.from_numpy(damping_rows.reshape(nd, ns, 6).astype(np.float32))
+            kbase = stiffness_group.transpose(1, 2)
+            dbase = damping_group.transpose(1, 2) / dt
+            kscale = (kbase[:, :, None, :].expand(nd, 6, 12, ns)
+                      .reshape(nd, 6, 12 * ns).contiguous())
+            dscale = (dbase[:, :, None, :].expand(nd, 6, 12, ns)
+                      .reshape(nd, 6, 12 * ns).contiguous())
+            eye = np.zeros((nd, 12, 12, ns), dtype=np.float32)
+            for column in range(12):
+                eye[:, column, column, :] = 1.0
+            moving = backend.from_numpy(eye.reshape(nd, 12, 12 * ns))
+            gain_b = backend.from_numpy(gain.reshape(nd, ns, 6, 6)[:, 0].copy())
+            global _COMPILED_HOMOGENEOUS_STEP
+            if steps >= 50:
+                if _COMPILED_HOMOGENEOUS_STEP is None:
+                    _COMPILED_HOMOGENEOUS_STEP = torch.compile(
+                        _grouped_homogeneous_step, mode="max-autotune-no-cudagraphs"
+                    )
+                step_backend = _COMPILED_HOMOGENEOUS_STEP
+            else:
+                step_backend = _grouped_homogeneous_step
+            started = time.perf_counter()
+            reduced_steps = []
+            for _step in range(steps):
+                moving, reduced = step_backend(moving, gain_b, kscale, dscale)
+                reduced_steps.append(reduced)
+            series = backend.stack(reduced_steps).amax(dim=1).numpy()
+            if debug_timing:
+                print(f"homogeneous mass case {mass_index} steps={steps} seconds={time.perf_counter() - started:.6f}", flush=True)
+        else:
+            transition, _target_input, _torque_input = _dense_servo_system(
+                dense_mass, stiffness_rows, damping_rows, dt
+            )
+            moving = np.broadcast_to(np.eye(12, dtype=np.float32), (len(transition), 12, 12)).copy()
+            series = np.zeros((steps, 12, 12), dtype=np.float32)
+            for step in range(steps):
+                moving = np.matmul(transition, moving)
+                series[step] = np.max(np.abs(moving), axis=0)
+        result[1:] = np.maximum(result[1:], series)
+    _HOMOGENEOUS_CACHE.clear()
+    _HOMOGENEOUS_CACHE[key] = result
+    return result.copy()
+
+
 def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt, monotone_target=False):
     """Cached per-tick absolute impulse coefficients at gain/mass vertices.
 
@@ -575,6 +669,7 @@ def certify_lifted_impulse_tube(
     drift_ratio_per_tick: float | None = None,
     jump_ratio: float | None = None,
     monotone_target: bool = False,
+    entry_vertex_steps: int = 0,
     dt=UR_SERVO_DT,
 ):
     """Certify finite-horizon reachability by vertex impulse convolution.
@@ -683,6 +778,7 @@ def certify_lifted_impulse_tube(
     transition = nominal.transition[:12, :12]
     entry_series = np.zeros((impulse_horizon + 1, 12))
     entry_series[0] = np.abs(state) + radius
+    initial_entry_radius = entry_series[0].copy()
     power = np.eye(12)
     for step in range(1, impulse_horizon + 1):
         power = transition @ power
@@ -715,6 +811,21 @@ def certify_lifted_impulse_tube(
         velocity_projection = entry_energy * decay * dwell_jump * dt / np.sqrt(mass_floor)
         entry_series[:, :6] = np.maximum(entry_series[:, :6], position_projection[:, None])
         entry_series[:, 6:] = np.maximum(entry_series[:, 6:], velocity_projection[:, None])
+
+    if entry_vertex_steps > 0 and entry_energy > 0:
+        exact_steps = min(int(entry_vertex_steps), impulse_horizon)
+        homogeneous = _homogeneous_vertex_powers(
+            (mass, positive, negative), stiffness, damping, uncertainty, exact_steps, dt,
+        ).astype(float)
+        exact_entry = np.zeros_like(entry_series[:exact_steps + 1])
+        initial_radius_vector = initial_entry_radius
+        for step in range(exact_steps + 1):
+            exact_entry[step] = (homogeneous[step] @ initial_radius_vector) * (
+                roundoff_inflation * dwell_inflation * jump_inflation
+            )
+        entry_series[:exact_steps + 1] = np.minimum(
+            entry_series[:exact_steps + 1], exact_entry
+        )
 
     total_series = impulse_state + entry_series[1:]
     position = np.zeros((horizon + 1, 6))

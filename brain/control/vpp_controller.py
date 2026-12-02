@@ -309,7 +309,7 @@ class _ChartCompiler:
                 detail = getattr(chart, "last_hold_rejection", None)
                 reason = "hard hold rows" if detail is None else (
                     "hard hold rows: {kind} row {row} {label} step {step} excess {excess:.6g} "
-                    "limit {limit:.6g} nominal {nominal:.6g} tube {tube:.6g}".format(**detail)
+                    "limit {limit:.6g} nominal {nominal:.6g} tube {tube:.6g} pos {tube_pos:.6g} vel {tube_vel:.6g}".format(**detail)
                 )
                 if debug_timing:
                     print(f"chart candidate fail samples={samples} stage=hold reason={reason}", flush=True)
@@ -790,6 +790,25 @@ class VPPController:
         decision = chart.decision(rate, a.shape[1])
         excess = (a @ decision - b) / scale
         residual = max(0., float(excess.max()))
+        # Clarabel's interior-point solution can land a few roundoffs outside
+        # the reconstructed epigraph even when the certified witness is
+        # strictly interior. Move a Newton-scaled distance back toward that
+        # witness inside the same convex constraint set. This is not a row
+        # tolerance increase: the issued decision still must satisfy the
+        # original rows within the pre-existing numerical validation bound.
+        slope = float(np.max(np.abs(direction))) if len(direction) else 0.0
+        for _ in range(8):
+            if residual <= _NUMERIC_TOL:
+                break
+            if alpha <= 0.0:
+                break
+            step = residual / max(slope, np.finfo(float).tiny) if slope > 0 else 1.0
+            alpha = max(0.0, alpha - step - 8 * np.finfo(float).eps)
+            blended = witness + alpha * (proposal - witness)
+            rate = blended[:6]
+            decision = chart.decision(rate, a.shape[1])
+            excess = (a @ decision - b) / scale
+            residual = max(0., float(excess.max()))
         if residual > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ hard-row residual {residual:.6g} before target issue")
         target = reference + dt * rate

@@ -403,7 +403,7 @@ def test_receiver_infers_unapplied_command_drop_after_delay_bound(controller):
         ctl._receive(late)
 
 
-def test_effort_rows_include_preclipping_parameter_error_width(controller):
+def test_effort_rows_use_exact_preclipping_parameter_endpoints(controller):
     ctl = controller
     q = CELL_HOME_Q.copy()
     servo = ServoJ.cell_model()
@@ -420,10 +420,16 @@ def test_effort_rows_include_preclipping_parameter_error_width(controller):
         chart, ctl.kin, ctl.limits, -vpp.UR12E_TAU_MAX, vpp.UR12E_TAU_MAX,
         np.zeros((1, 6)), np.zeros(1), empty, empty,
     )
-    width = chart.servo_torque_width
     torque_start = 37
-    np.testing.assert_allclose(rows.limits[torque_start:torque_start + 6], vpp.UR12E_TAU_MAX - width)
-    np.testing.assert_allclose(rows.limits[torque_start + 6:torque_start + 12], vpp.UR12E_TAU_MAX - width)
+    rows_per_joint = 8
+    assert len(rows.labels) >= torque_start + 6 * rows_per_joint
+    np.testing.assert_allclose(
+        rows.limits[torque_start:torque_start + 6 * rows_per_joint],
+        np.concatenate([np.tile(np.repeat(vpp.UR12E_TAU_MAX[joint], 2), 4) for joint in range(6)]),
+    )
+    joint0 = rows.plant[torque_start:torque_start + rows_per_joint, 0]
+    assert np.any(np.isclose(joint0, -0.99 * chart.kp[0]))
+    assert np.any(np.isclose(joint0, -1.01 * chart.kp[0]))
 
 
 def test_fifo_predecessor_constrains_rate_and_witness_repeats_last_sent():

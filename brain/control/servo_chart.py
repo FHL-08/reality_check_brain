@@ -181,6 +181,7 @@ class ServoJChart:
             mass_variation_matrix=mass_variation,
             initial_state=np.zeros(12), initial_radius=self.entry_radius,
             delay_ticks=uncertainty.delay_ticks, monotone_target=monotone_target,
+            entry_vertex_steps=self.horizon,
         )
         if os.environ.get("RC_CHART_TIMING"):
             print("chart construct tube end", flush=True)
@@ -235,6 +236,8 @@ class ServoJChart:
                 "label": rows.labels[row] if rows.labels else "unknown",
                 "nominal": float((state @ plant.T)[step, row] if kind == "finite" else np.linalg.norm(plant[row] @ self.metric_inverse) * terminal),
                 "tube": float((self.error @ absolute.T)[step, row] if kind == "finite" else absolute[row] @ self.infinite_error),
+                "tube_pos": float((self.error[:, :6] @ absolute[:, :6].T)[step, row] if kind == "finite" else 0.0),
+                "tube_vel": float((self.error[:, 6:] @ absolute[:, 6:].T)[step, row] if kind == "finite" else 0.0),
             }
             return False
         self.last_hold_rejection = None
@@ -421,31 +424,58 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
     """Compile bounds before the fast loop, including the learned Taylor remainder."""
     eye = np.eye(6)
     joints = np.vstack((eye, -eye))
-    c_torque = np.column_stack((-np.diag(chart.kp), -np.diag(chart.kv / UR_SERVO_DT)))
+    uncertainty = chart.servo_uncertainty
+    if uncertainty is None:
+        k_factors = d_factors = [np.ones(6)]
+    else:
+        k_center = (uncertainty.stiffness_low + uncertainty.stiffness_high) / 2
+        d_center = (uncertainty.damping_low + uncertainty.damping_high) / 2
+        k_factors = [uncertainty.stiffness_low / k_center, uncertainty.stiffness_high / k_center]
+        d_factors = [uncertainty.damping_low / d_center, uncertainty.damping_high / d_center]
+    torque_plant_rows = []
+    torque_reference_rows = []
+    torque_bounds = []
+    torque_row_count = 0
+    for joint in range(6):
+        combinations = sorted({(float(kf[joint]), float(df[joint])) for kf in k_factors for df in d_factors})
+        for k_factor, d_factor in combinations:
+            kp = chart.kp[joint] * k_factor
+            kv = chart.kv[joint] * d_factor / UR_SERVO_DT
+            upper_plant = np.zeros(12)
+            upper_plant[joint] = -kp
+            upper_plant[6 + joint] = -kv
+            upper_reference = np.zeros(6)
+            upper_reference[joint] = kp
+            torque_plant_rows.extend((upper_plant, -upper_plant))
+            torque_reference_rows.extend((upper_reference, -upper_reference))
+            torque_bounds.extend((force_high[joint], -force_low[joint]))
+            torque_row_count += 2
+    torque_plant = np.asarray(torque_plant_rows)
+    torque_reference = np.asarray(torque_reference_rows)
     plant = [
         np.pad(joints, ((0, 0), (0, 6))),
         np.zeros((12, 12)),
         np.pad(joints / UR_SERVO_DT, ((0, 0), (6, 0))),
         np.pad(speed_rows / UR_SERVO_DT, ((0, 0), (6, 0))),
-        np.vstack((c_torque, -c_torque)),
+        torque_plant,
     ]
     labels = [
         ["joint-position"] * 12,
         ["joint-reference"] * 12,
         ["joint-speed"] * 12,
         ["cartesian-speed"] * len(speed_rows),
-        ["actuator-torque"] * 12,
+        ["actuator-torque"] * torque_row_count,
     ]
     reference = [
         np.zeros((12, 6)), joints, np.zeros((12, 6)), np.zeros_like(speed_rows),
-        np.vstack((np.diag(chart.kp), -np.diag(chart.kp))),
+        torque_reference,
     ]
     bounds = [
         np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
         np.r_[kin.q_max - chart.reference, chart.reference - kin.q_min],
         np.tile(UR12E_Q_DOT_MAX, 2),
         speed_bounds,
-        np.r_[force_high - chart.servo_torque_width, -force_low - chart.servo_torque_width],
+        np.asarray(torque_bounds),
     ]
 
     def add_margin(value, gradient, remainder, recoverable=False, label="scene-margin"):
