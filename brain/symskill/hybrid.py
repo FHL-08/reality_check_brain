@@ -818,6 +818,26 @@ class HybridExecutor:
         out[:3, 3] = self.pinch_pos_world()
         return out
 
+    def tool_pose_for_q(self, q: np.ndarray) -> np.ndarray:
+        out = np.eye(4)
+        out[:3, :3] = self.tool_rotation_for_q(q)
+        out[:3, 3] = self.pinch_pos_for_q(q)
+        return out
+
+    def observed_scene_and_tool_pose(self) -> tuple[object, np.ndarray]:
+        """Newest posterior and tool pose at that posterior's exposure, as one pair."""
+        sim = getattr(self, "sim", None)
+        state = getattr(sim, "observation_state", None)
+        if state is not None:
+            scene, q = state()
+        else:
+            scene, q = sim.scene(), sim.q()
+        return scene, self.tool_pose_for_q(q)
+
+    def observed_tool_pose_world(self) -> np.ndarray:
+        """Tool pose at the exposure time of the newest camera posterior."""
+        return self.observed_scene_and_tool_pose()[1]
+
     @staticmethod
     def _scene_stamp(scene) -> tuple:
         return tuple(sorted((str(k), float(v)) for k, v in scene.timestamps.items()))
@@ -833,31 +853,62 @@ class HybridExecutor:
 
     def start_grasp_tracking(self, part: str) -> None:
         """Capture the measured part-in-tool transform before a verification lift."""
-        scene = self.sim.scene()
+        scene, Ttool = self.observed_scene_and_tool_pose()
         Tpart = self.part_pose_world(object_poses(scene)[part][1])
-        Ttool = self.tool_pose_world()
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
                                      "stamp": self._scene_stamp(scene),
-                                     "start_time": self._sim_time()}
+                                     "start_time": float(self.sim.observation_time())
+                                     if hasattr(self.sim, "observation_time") else self._sim_time()}
 
     def update_grasp_tracking(self, part: str) -> None:
         tr = self.grasp_tracking.get(part)
         if tr is None or not tr.get("active"):
             return
-        scene = self.sim.scene()
+        scene, Ttool = self.observed_scene_and_tool_pose()
         stamp = self._scene_stamp(scene)
         if stamp == tr.get("stamp"):
             return
-        if float(self.sim.observation_time()) < float(tr.get("start_time", 0.0)) - 1e-9:
+        valid_after = max(float(tr.get("start_time", 0.0)), float(tr.get("motion_start_time", 0.0)))
+        if float(self.sim.observation_time()) < valid_after - 1e-9:
             tr["stamp"] = stamp
             return
         Tpart = self.part_pose_world(object_poses(scene)[part][1])
-        pred = self.tool_pose_world() @ tr["rel"]
+        pred = Ttool @ tr["rel"]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
         rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
-        tr["samples"].append((terr, rerr))
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+        rotvec = Rotation.from_matrix(Tpart[:3, :3] @ pred[:3, :3].T).as_rotvec()
+        tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
+                              "rotvec": rotvec, "terr": terr, "rerr": rerr,
+                              "part_pose": Tpart.copy(), "tool_pose": Ttool.copy(),
+                              "exposure_time": float(self.sim.observation_time())})
         tr["stamp"] = stamp
+
+    def collect_grasp_observations(self, part: str, minimum_samples: int = 1,
+                                   after_time: float | None = None) -> bool:
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is None:
+            return False
+        sim = getattr(self, "sim", None)
+
+        def fresh_count() -> int:
+            if after_time is None:
+                return len(tr["samples"])
+            return sum(x.get("exposure_time", float("inf")) >= float(after_time)
+                       for x in tr["samples"] if isinstance(x, dict))
+
+        if sim is None or not hasattr(sim, "wait_for_observation_after"):
+            return fresh_count() >= minimum_samples
+        while fresh_count() < minimum_samples and not self.out_of_time():
+            self.update_grasp_tracking(part)
+            if fresh_count() >= minimum_samples:
+                return True
+            newest = float(sim.observation_time())
+            if not self._wait_for_observation_after(newest + 1e-9):
+                return False
+        self.update_grasp_tracking(part)
+        return fresh_count() >= minimum_samples
 
     def support_separation_m(self, part: str) -> float:
         """Observed clearance of the lowest hull point above the highest possible fixture support."""
@@ -865,6 +916,18 @@ class HybridExecutor:
         Tw = self.part_pose_world(T)
         pts = part_hull_points(mid) @ Tw[:3, :3].T + Tw[:3, 3]
         return float(np.min(pts[:, 2])) - FIXTURE_TOP_Z
+
+    def tracked_part_pose_world(self, part: str) -> np.ndarray | None:
+        """Propagate the newest synchronized camera/encoder grasp sample to the present tool pose."""
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is None:
+            return None
+        samples = [x for x in tr.get("samples", [])
+                   if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x]
+        if not samples:
+            return None
+        newest = max(samples, key=lambda x: float(x.get("exposure_time", float("-inf"))))
+        return self.tool_pose_world() @ np.linalg.inv(newest["tool_pose"]) @ newest["part_pose"]
 
     def verify_grasp_co_motion(self, part: str) -> bool:
         """Verify support separation plus rigid part/tool co-motion over the checked lift."""
@@ -878,19 +941,34 @@ class HybridExecutor:
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
         rot_tol = 0.50
-        sample_good = sum(terr <= pos_tol and rerr <= rot_tol for terr, rerr in samples)
-        good = 1 + sample_good
-        n_endpoint_observations = 1 + len(samples)
+        if isinstance(samples[0], dict):
+            fused_translation = np.median([x["translation"] for x in samples], axis=0)
+            fused_rotvec = np.median([x["rotvec"] for x in samples], axis=0)
+            mean_rerr = float(np.linalg.norm(fused_rotvec))
+            mean_terr = float(np.linalg.norm(fused_translation))
+        else:
+            mean_terr = float(np.median([x[0] for x in samples]))
+            mean_rerr = float(np.median([x[1] for x in samples]))
+        if cov is None or not np.asarray(cov).size:
+            measurement_margin = POSE_MARGIN_M
+        else:
+            c = np.asarray(cov, dtype=np.float64)
+            measurement_margin = 3.0 * math.sqrt(max(float(c[0, 0]), float(c[1, 1]), 0.0))
+        pos_tol = max(0.010, PINCH_POSE_ALLOWANCE_M
+                      + 1.25 * measurement_margin / math.sqrt(len(samples)))
+        final_good = mean_terr <= pos_tol and mean_rerr <= rot_tol
         separated = self.support_separation_m(part) > grasp_pose_slack_m(cov)
-        ok = separated and good >= int(math.ceil(0.8 * n_endpoint_observations))
+        ok = separated and final_good
         self.grasp_evidence[part] = {"verified": bool(ok), "rel": tr["rel"].copy(),
                                      "support_separation": self.support_separation_m(part),
-                                     "co_motion_fraction": good / n_endpoint_observations,
+                                     "co_motion_fraction": (1.0 if final_good else 0.0),
                                      "sample_count": len(samples),
-                                     "max_translation_error": max((x[0] for x in samples), default=float("inf")),
-                                     "max_rotation_error": max((x[1] for x in samples), default=float("inf")),
-                                     "last_translation_error": samples[-1][0],
-                                     "last_rotation_error": samples[-1][1],
+                                     "max_translation_error": max((x["terr"] if isinstance(x, dict) else x[0] for x in samples), default=float("inf")),
+                                     "max_rotation_error": max((x["rerr"] if isinstance(x, dict) else x[1] for x in samples), default=float("inf")),
+                                     "fused_translation_error": mean_terr,
+                                     "fused_rotation_error": mean_rerr,
+                                     "last_translation_error": samples[-1]["terr"] if isinstance(samples[-1], dict) else samples[-1][0],
+                                     "last_rotation_error": samples[-1]["rerr"] if isinstance(samples[-1], dict) else samples[-1][1],
                                      "position_tolerance": pos_tol, "rotation_tolerance": rot_tol}
         tr["active"] = False
         return bool(ok)
@@ -904,9 +982,15 @@ class HybridExecutor:
             return False
         if not ev or not ev.get("verified"):
             return False
-        Tpart = self.part_pose_world(poses[part][1])
-        pred = self.tool_pose_world() @ ev["rel"]
-        _mid, _T, cov = self.scene_parts()[part]
+        if getattr(self, "sim", None) is None:
+            Tpart = self.part_pose_world(poses[part][1])
+            pred = self.tool_pose_world() @ ev["rel"]
+            _mid, _T, cov = poses[part]
+        else:
+            scene, Ttool = self.observed_scene_and_tool_pose()
+            Tpart = self.part_pose_world(object_poses(scene)[part][1])
+            pred = Ttool @ ev["rel"]
+            _mid, _T, cov = object_poses(scene)[part]
         terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
         rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
         ok = terr <= max(0.012, grasp_pose_slack_m(cov)) and rerr <= 0.55
@@ -1115,6 +1199,7 @@ class HybridExecutor:
                                 "failure": "no fresh observation after gripper closure"})
             return False
         self.start_grasp_tracking(part)
+        self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part)
         if not lift_move.ok:
@@ -1123,12 +1208,11 @@ class HybridExecutor:
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
             return False
         lift_end = self._sim_time()
-        if not self._wait_for_observation_after(lift_end):
+        if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut",
-                                "failure": "no fresh observation after verification lift"})
+                                "failure": "no fresh observation while lifted", "lift_end": lift_end})
             return False
-        self.update_grasp_tracking(part)
         T2 = self.scene_parts()[part][1]
         z1 = float(self._world_pos(T2)[2])
         displaced = z1 > z0 + 0.025
@@ -1141,9 +1225,33 @@ class HybridExecutor:
                             "grasp_sample_count": evidence.get("sample_count", 0),
                             "grasp_last_translation_error": evidence.get("last_translation_error"),
                             "grasp_last_rotation_error": evidence.get("last_rotation_error"),
+                            "grasp_fused_translation_error": evidence.get("fused_translation_error"),
+                            "grasp_fused_rotation_error": evidence.get("fused_rotation_error"),
+                            "grasp_max_translation_error": evidence.get("max_translation_error"),
+                            "grasp_max_rotation_error": evidence.get("max_rotation_error"),
                             "grasp_position_tolerance": evidence.get("position_tolerance"),
-                            "grasp_rotation_tolerance": evidence.get("rotation_tolerance")})
+                            "grasp_rotation_tolerance": evidence.get("rotation_tolerance"),
+                            "grasp_rel_translation": (evidence.get("rel")[:3, 3].tolist()
+                                                       if evidence.get("rel") is not None else None)})
         return ok
+
+    def grasp_part_offset_world(self, part: str, R_tool: np.ndarray) -> np.ndarray:
+        """Measured held-part centre offset from the pinch point in world coordinates."""
+        tr = getattr(self, "grasp_tracking", {}).get(part, {})
+        rel = tr.get("rel")
+        if rel is None:
+            ev = getattr(self, "grasp_evidence", {}).get(part, {})
+            rel = ev.get("rel")
+        if rel is None:
+            return np.zeros(3)
+        return np.asarray(R_tool, dtype=np.float64) @ np.asarray(rel, dtype=np.float64)[:3, 3]
+
+    def seat_pinch_target(self, part: str, seat_p: np.ndarray, z_above_seat: float,
+                          R_tool: np.ndarray) -> np.ndarray:
+        """Pinch target whose measured held-part centre is over the pocket centre horizontally."""
+        target = np.asarray(seat_p, dtype=np.float64) + np.array([0.0, 0.0, z_above_seat])
+        target[:2] -= self.grasp_part_offset_world(part, R_tool)[:2]
+        return target
 
     def seat_nut_pocket(self, part: str, seat: str) -> bool:
         poses = self.scene_parts()
@@ -1158,32 +1266,65 @@ class HybridExecutor:
         yaw = seat_tool_yaw_for_measured_nut(poses[part][1], fyaw, base)
         R = R_down_with_yaw(yaw)
         close = self.sim.gripper()
-        if not self.move_pinch_checked(seat_p + [0.0, 0.0, 0.15], R, close, 0.004, 0.08, 0.24, part_class=poses[part][0], part_name=part).ok:
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is not None:
+            tr["active"] = True
+            tr["motion_start_time"] = self._sim_time()
+        transport_start = self._sim_time()
+        transport = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.15, R), R, close, 0.004, 0.08, 0.24,
+                                            part_class=poses[part][0], part_name=part)
+        if not transport.ok:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "seat transport failed", "reason": transport.reason,
+                                "pos_err": transport.pos_err, "ori_err": transport.ori_err})
+            return False
+        transport_end = self._sim_time()
+        if tr is not None:
+            fresh_transport = self.collect_grasp_observations(part, minimum_samples=1, after_time=transport_start)
+        else:
+            fresh_transport = self._wait_for_observation_after(transport_end)
+        if not fresh_transport:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "no fresh observation during seat transport"})
             return False
         # Re-measure after the transport rotation. Compliant contact can shift the nut in the jaws;
         # the same feedback law corrects alignment before the contact-critical descent rather than
         # assuming the lift transform remained perfectly rigid.
         poses_now = self.scene_parts()
+        Tpart_now = self.tracked_part_pose_world(part)
+        if Tpart_now is None:
+            Tpart_now = self.part_pose_world(poses_now[part][1])
         Rcur = self.current_tool_rotation()
         current_yaw = math.atan2(float(Rcur[1, 0]), float(Rcur[0, 0]))
-        yaw = seat_tool_yaw_for_measured_nut(poses_now[part][1], fyaw, current_yaw)
+        yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
         R = R_down_with_yaw(yaw)
-        align = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.15], R, close, 0.002, 0.025, 0.12, 0.8,
+        align = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.15, R), R, close, 0.002, 0.025, 0.12, 0.8,
                                         part_class=poses[part][0], part_name=part)
         if not align.ok:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "seat alignment failed", "reason": align.reason,
+                                "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
-        r = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.018], R, close, 0.0018, 0.05, 0.10, part_class=poses[part][0], part_name=part)
+        r = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.018, R), R, close, 0.0018, 0.05, 0.10, part_class=poses[part][0], part_name=part)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "yaw": yaw})
         if not r.ok:
             return False
         self.hold_gripper(1.0, 0.75)
+        released_at = self._sim_time()
         retreat = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.16], R, 1.0, 0.008, 0.10, 0.18)
         if not retreat.ok or self.sim.done():
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "seat retreat failed", "reason": retreat.reason,
+                                "pos_err": retreat.pos_err, "ori_err": retreat.ori_err})
             return False
         # Success is the observed post-release state, never the fact that every commanded motion
         # converged. A lip-resting or jammed part makes the primitive fail and the planner replans
         # from the newly perceived geometry.
+        if not self._wait_for_observation_after(released_at):
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "no fresh observation after release"})
+            return False
         poses2 = self.scene_parts()
         mid2, T2, _cov2 = poses2[part]
         fx2, fyaw2 = self.fixture_state(poses2)
@@ -1379,19 +1520,15 @@ class HybridExecutor:
                 bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
                 try:
                     self.start_grasp_tracking(part)
+                    self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
                 except AttributeError:
                     pass
                 lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
                                                part_class=poses[part][0], part_name=part)
                 if lift.ok:
                     lift_end = self._sim_time()
-                    if not self._wait_for_observation_after(lift_end):
+                    if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
                         lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
-                    else:
-                        try:
-                            self.update_grasp_tracking(part)
-                        except AttributeError:
-                            pass
             if lift.ok:
                 try:
                     attached = self.verify_grasp_co_motion(part)

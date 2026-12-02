@@ -56,6 +56,7 @@ class ObservationSceneProvider:
         self._worker = None
         self._closed = False
         self.update_count = 0
+        self.failure_count = 0
         self.last_update_wall_s = 0.0
 
     def _convert(self, viability) -> Scene:
@@ -154,7 +155,8 @@ class ObservationSceneProvider:
             except Exception:
                 # Perception may miss or fail a frame. Keeping the previous posterior is the honest
                 # asynchronous-sensor behaviour; the next exposure can recover.
-                pass
+                with self._lock:
+                    self.failure_count += 1
 
         self._worker = threading.Thread(target=work, name="observed-scene", daemon=True)
         self._worker.start()
@@ -164,6 +166,17 @@ class ObservationSceneProvider:
             if self._latest_scene is None:
                 raise RuntimeError("no completed camera-derived scene yet")
             return self._latest_scene
+
+    def observation_state(self) -> tuple[Scene, np.ndarray]:
+        """Newest posterior and the encoder positions captured with it, as one atomic pair."""
+        with self._lock:
+            if self._latest_scene is None or self._latest_raw is None:
+                raise RuntimeError("no completed camera-derived scene yet")
+            return self._latest_scene, np.array(self._latest_raw["left"][1], copy=True)
+
+    def observation_joint_positions(self) -> np.ndarray:
+        """Encoder positions captured with the newest completed exposure bundle."""
+        return self.observation_state()[1]
 
     def close(self) -> None:
         self._closed = True

@@ -234,12 +234,20 @@ class EngineAdapter(ServoAdapter):
         """Exposure time of the newest runtime observation; the oracle scene is current."""
         return self.time()
 
+    def observation_failure_count(self) -> int:
+        return 0
+
     def wait_for_observation_after(self, exposure_time: float) -> bool:
         """Wait until the runtime scene includes an exposure after `exposure_time`.
 
-        The oracle/noisy stand-ins evaluate the current state, so no wait is needed. Camera-fed
+        The oracle/noisy stand-ins evaluate the current state after every control step. Camera-fed
         subclasses override this with their asynchronous sensor cadence.
         """
+        deadline = self.time() + 1.0
+        while not self.done() and self.time() <= deadline:
+            if self.observation_time() >= float(exposure_time):
+                return True
+            self.hold(self.g_cmd, self.PERIOD)
         return self.observation_time() >= float(exposure_time)
 
     def truth(self):
@@ -311,6 +319,17 @@ class ObservedEngineAdapter(EngineAdapter):
         timestamps = self.scene().timestamps
         vals = [float(timestamps[v]) for v in ("left", "right", "wrist") if v in timestamps]
         return min(vals) if vals else float("-inf")
+
+    def observation_failure_count(self) -> int:
+        return int(self.provider.failure_count)
+
+    def observation_state(self):
+        """Newest posterior and synchronized joint encoders as one atomic pair."""
+        return self.provider.observation_state()
+
+    def observation_joint_positions(self) -> np.ndarray:
+        """Joint encoders belonging to the newest completed camera posterior."""
+        return self.provider.observation_joint_positions()
 
     def wait_for_observation_after(self, exposure_time: float) -> bool:
         """Hold the arm until a post-`exposure_time` camera bundle reaches the posterior.

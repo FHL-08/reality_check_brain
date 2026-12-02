@@ -885,6 +885,7 @@ def test_grasp_tracking_counts_only_distinct_post_reference_observations():
     sim.time = lambda: sim.t
     sim.scene = lambda: sim.current
     sim.observation_time = lambda: sim.current.timestamps["left"]
+    sim.q = lambda: np.zeros(6)
     h.sim = sim
 
     h.start_grasp_tracking("nut")
@@ -902,6 +903,39 @@ def test_grasp_tracking_counts_only_distinct_post_reference_observations():
     assert len(h.grasp_tracking["nut"]["samples"]) == 1
 
 
+def test_grasp_tracking_compares_part_and_tool_at_the_same_exposure():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    def scene_at(t):
+        obj = SceneObject("nut", "nut_m36", PoseSE3.identity(), np.zeros((6, 6)), {"nut_m36": 1.0}, {})
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+        return Scene((obj,), table, {"left": t, "right": t, "wrist": t})
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {}
+    h.part_pose_world = lambda T: T
+    exposure_q = np.zeros(6)
+    current_q = np.array([0.7, -0.4, 0.3, 0.2, -0.5, 0.1])
+    sim = SimpleNamespace(t=5.0, current=scene_at(5.0))
+    sim.time = lambda: sim.t
+    sim.scene = lambda: sim.current
+    sim.observation_time = lambda: sim.current.timestamps["left"]
+    sim.q = lambda: current_q
+    sim.observation_state = lambda: (sim.current, exposure_q)
+    h.sim = sim
+
+    h.start_grasp_tracking("nut")
+    assert h.grasp_tracking["nut"]["rel"] == pytest.approx(np.linalg.inv(h.tool_pose_for_q(exposure_q)))
+    sim.current = scene_at(5.2)
+    h.update_grasp_tracking("nut")
+    sample = h.grasp_tracking["nut"]["samples"][-1]
+    predicted = h.tool_pose_for_q(exposure_q) @ h.grasp_tracking["nut"]["rel"]
+    assert sample["translation"] == pytest.approx(-predicted[:3, 3])
+
+
+
 def test_grasp_co_motion_uses_post_reference_endpoint_not_sample_repetition():
     h = object.__new__(HybridExecutor)
     rel = np.eye(4)
@@ -917,3 +951,72 @@ def test_grasp_co_motion_uses_post_reference_endpoint_not_sample_repetition():
 
     h.grasp_tracking = {"nut": {"rel": rel, "samples": [(0.02, 0.01)], "active": True}}
     assert not h.verify_grasp_co_motion("nut")
+
+
+def test_grasp_co_motion_fuses_multiple_fresh_endpoint_samples():
+    h = object.__new__(HybridExecutor)
+    h.grasp_evidence = {}
+    T = np.eye(4)
+    T[2, 3] = 0.20
+    cov = np.diag([0.005 ** 2] * 6)
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, cov)}
+    h.support_separation_m = lambda _part: 0.05
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.012, 0.01), (0.001, 0.01), (0.001, 0.01)], "active": True}}
+    assert h.verify_grasp_co_motion("nut")
+    one = h.grasp_evidence["nut"]["position_tolerance"]
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.001, 0.01)], "active": True}}
+    assert h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["position_tolerance"] > one
+
+
+def test_collect_grasp_observations_requests_a_new_exposure_until_one_arrives():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    def scene_at(t):
+        obj = SceneObject("nut", "nut_m36", PoseSE3.identity(), np.zeros((6, 6)), {"nut_m36": 1.0}, {})
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+        return Scene((obj,), table, {"left": t, "right": t, "wrist": t})
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {}
+    h.part_pose_world = lambda T: T
+    h.tool_pose_world = lambda: np.eye(4)
+    sim = SimpleNamespace(t=5.0, current=scene_at(5.0), waits=[], g_cmd=1.0)
+    sim.time = lambda: sim.t
+    sim.scene = lambda: sim.current
+    sim.observation_time = lambda: sim.current.timestamps["left"]
+    sim.q = lambda: np.zeros(6)
+    sim.done = lambda: False
+
+    def wait(after):
+        sim.waits.append(after)
+        sim.t += 1.0
+        sim.current = scene_at(sim.t)
+        return True
+
+    sim.wait_for_observation_after = wait
+    h.sim = sim
+    h.t0 = 0.0
+    h.budget_s = 10.0
+    h.start_grasp_tracking("nut")
+    assert h.grasp_tracking["nut"]["samples"] == []
+    assert h.collect_grasp_observations("nut", minimum_samples=1)
+    assert len(h.grasp_tracking["nut"]["samples"]) == 1
+    assert sim.waits == [pytest.approx(5.0 + 1e-9)]
+
+
+def test_grasp_co_motion_accepts_dict_samples_without_key_errors():
+    h = object.__new__(HybridExecutor)
+    h.grasp_evidence = {}
+    T = np.eye(4)
+    T[2, 3] = 0.20
+    cov = np.zeros((6, 6))
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, cov)}
+    h.support_separation_m = lambda _part: 0.05
+    sample = {"translation": np.array([0.001, 0.0, 0.0]), "rotvec": np.array([0.01, 0.0, 0.0]),
+              "terr": 0.001, "rerr": 0.01, "exposure_time": 1.0}
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [sample], "active": True}}
+    assert h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["max_translation_error"] == pytest.approx(0.001)
