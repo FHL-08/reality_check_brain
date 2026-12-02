@@ -216,7 +216,7 @@ class MultiCamPerception:
                                        held_centre=hands[reference]["pad_centre"])
             injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference])
             if injected is not None:
-                held=[injected]
+                held.append(injected)
         grid=table_grid(self.objects,calibration.plane)
         evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
         record=dict(timestamps={f.view:f.timestamp for f in bundle},reference=reference,
