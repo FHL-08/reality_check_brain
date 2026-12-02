@@ -155,6 +155,17 @@ class MujocoURDriver:
             raise ValueError("UR commands require six finite joint coordinates")
         return vector
 
+    def reset_receiver(self, reference: np.ndarray) -> None:
+        """Model a cabinet power cycle: the receiver restarts with its current
+        posture as the acknowledged target and an empty actuation pipeline."""
+        reference = self._joint_vector(reference)
+        self.reference = reference.copy()
+        self.speed_reference = None
+        self._target_queue = deque(
+            (reference.copy() for _ in range(self.actuator_delay_ticks)),
+            maxlen=max(1, self.actuator_delay_ticks + 1),
+        )
+
     def _step(self, target: np.ndarray, closure: float | None) -> RobotState:
         from rc_engine.arm_limits import SAFETY_LIMITS, over_limit
 

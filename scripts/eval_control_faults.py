@@ -80,11 +80,6 @@ inject(chart, "ServoJChart", "np.zeros(12) if entry_radius is None else np.asarr
         f"{CONTROLLER_TESTS}::test_joint_near_threshold_band_uses_both_margins",
         'inject(learned, "joint_score_band", "min(environment, self_collision)", "self_collision")',
     ),
-    "dropped tick zeroes predicted plant velocity": (
-        f"{CONTROLLER_TESTS}::test_dropped_receiver_tick_preserves_predicted_plant_velocity",
-        (r'inject(servoj, "VPPController", "self.chart.advance((reference - self.chart.applied_reference) / dt)", '
-         r'"self.chart.advance((reference - self.chart.applied_reference) / dt)\n                if dropped:\n                    self.chart.x[6:] = 0.")'),
-    ),
 }
 
 

@@ -314,8 +314,7 @@ class ProductionVisits:
         # audited receiver starts powered with its current posture as the
         # acknowledged target.
         self.driver.stop = None
-        self.driver.speed_reference = None
-        self.driver.reference = encoder.q.copy()
+        self.driver.reset_receiver(encoder.q.copy())
         data.ctrl[self.driver.actuators] = encoder.q
         state = self.driver.read()
         record["initial_q"] = state.q.tolist()
