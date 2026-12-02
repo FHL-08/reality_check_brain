@@ -2012,3 +2012,70 @@ visits per population, about 30,000. Freeze the inputs, thresholds and
 populations before opening the certification set. Report the
 near-threshold audit, plant and deadline evidence with that gate.
 This deployment certification remains a later step.
+
+### Round-8 reviewer repair checkpoint
+
+The joint posture/posterior margin defect is fixed in the chart lower
+envelope. The bound now differentiates the adverse hidden-state lower envelope
+rather than applying a centre posterior deduction with the nominal posture
+gradient. Both the exact independent-strip envelope and the affine zonotope
+envelope are evaluated jointly over the posture chart and posterior ellipsoid,
+and their pointwise maximum is used. The reviewer sign-flip probe is a
+regression: before the repair the chart value was -0.047919799654679185 while
+the supported value was -0.0995030633255306, so a +0.075 output bias produced
+a positive but false certificate. After the repair the chart value is
+-0.10598677921754533, below the true supported value, and the biased chart
+remains negative at -0.030986779217545335.
+
+Posterior covariance propagation now uses a symmetric PSD square root with a
+roundoff-scaled tolerance rather than Cholesky. A rank-one angular covariance
+no longer raises `LinAlgError`. The cubic matrix-exponential tail is evaluated
+in cancellation-safe form; the axis-aligned probe keeps true remainder
+0.0021490213338311304 inside certified remainder 0.0022876574737890794, while
+the quadratic-only value is 6.88602931563766e-05. Focused mutants die:
+removing the cubic residue, forcing either single envelope, or diagonalizing
+the propagated covariance each fails at least one regression.
+
+Held-object deduction now uses one calibrated joint scene+grasp posterior
+event rather than summing two same-radius six-dimensional covariance events.
+The joint covariance uses the twelve-dimensional chi-square radius. The grasp
+sampler left-multiplies the hand-object transform, so the rotational error
+also moves the held translation. That lever arm is now included as a weighted
+vector in both the linear covariance map and nonlinear rotation remainder. On
+the production held network at a 20 degree isotropic rotational posterior and
+a 4 mm translation posterior, the median/maximum payload hidden width changed
+from 0.7956445576203446/3.7642369402033893 to
+1.617641895862995/5.34829941077953. This is intentionally wider: the old value
+omitted the translation lever arm and used an under-calibrated event radius.
+Widths increase monotonically without exceptions as rotational spread grows
+through 1, 5, 20, 40 and 60 degrees.
+
+A catalogue-owned symmetry quotient now exists. Washer collision geometry is
+SO2 about the local Z axis, so the axial component of a left-multiplied scene
+rotation error is projected out of the certified posterior. Hex nuts remain
+C6 and bolts remain conservative C1 in this certificate. The regression shows
+that pure axial washer spin contributes no covariance or nonlinear remainder,
+while the same nut spin still contributes both. This quotient is currently
+applied only where the perturbation has no hand-frame translation lever arm;
+held-object axial spin still needs a gauge decomposition that separates real
+lever-arm translation from orientation gauge freedom.
+
+Solver exceptions and uncovered servo parameter sets no longer substitute the
+prior target witness silently. They raise a controller kernel defect. The
+former tests that required hidden fallback behaviour now require the defect to
+surface. This removes the disallowed mode but does not by itself supply the
+missing reachability proof.
+
+Round-8 local count-1 combined replay still does not admit. The nominal held
+boundary case is rejected because the additive comparison inverse does not
+exist; the soft/underdamped/delay case stops during lead-in at `plane:back`.
+Artifact: `/tmp/combined_round8_count1.json`. This confirms that admission is
+still not reachability-based. The exact homogeneous energy proof remains only
+one component of the required certificate: payload mass intervals,
+parameter-varying trajectories and delayed target queues are not yet
+integrated into a sound finite-horizon reachability tube. The 100k-tick RT
+probe is therefore still meaningless and was not run; it exits without an
+admitted episode. Recovery from negative margins likewise remains open. A
+relative-degree-two barrier or multi-step decrease contract still must be
+derived from acceleration, braking authority, queue state and delay. No such
+certificate is claimed here.
