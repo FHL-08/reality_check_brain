@@ -1195,10 +1195,13 @@ class HybridExecutor:
         return float(np.min(pts[:, 2])) - FIXTURE_TOP_Z
 
     def tracked_part_pose_world(self, part: str) -> np.ndarray | None:
-        """Propagate the newest synchronized camera/encoder grasp sample to the present tool pose."""
+        """Propagate the verified fused part-in-tool attachment to the present tool pose."""
         tr = getattr(self, "grasp_tracking", {}).get(part)
         if tr is None:
             return None
+        rel = tr.get("rel")
+        if isinstance(rel, np.ndarray) and rel.shape == (4, 4):
+            return self.tool_pose_world() @ rel
         samples = [x for x in tr.get("samples", [])
                    if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x]
         if not samples:
@@ -1725,7 +1728,7 @@ class HybridExecutor:
             return False
         transport_end = self._sim_time()
         if tr is not None:
-            fresh_transport = self.collect_grasp_observations(part, minimum_samples=1, after_time=transport_start)
+            fresh_transport = self.collect_grasp_observations(part, minimum_samples=1, after_time=transport_end)
         else:
             fresh_transport = self._wait_for_observation_after(transport_end)
         if not fresh_transport:
@@ -1735,6 +1738,16 @@ class HybridExecutor:
         # Re-measure after the transport rotation. Compliant contact can shift the nut in the jaws;
         # the same feedback law corrects alignment before the contact-critical descent rather than
         # assuming the lift transform remained perfectly rigid.
+        if tr is not None and isinstance(tr.get("rel"), np.ndarray):
+            transport_samples = [x for x in tr.get("samples", [])
+                                 if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x
+                                 and float(x.get("exposure_time", float("-inf"))) >= transport_end - 1e-9]
+            rel_samples = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in transport_samples]
+            if rel_samples:
+                tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
+                fused_rotation = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], poses[part][0])
+                if fused_rotation is not None:
+                    tr["rel"][:3, :3] = fused_rotation
         poses_now = self.scene_parts()
         rel_pose = tr.get("rel") if isinstance(tr, dict) else None
         Tpart_now = (self.tool_pose_world() @ np.asarray(rel_pose, dtype=np.float64)) if rel_pose is not None else None
@@ -2589,11 +2602,12 @@ class HybridSymbolicExecutor:
             return False
         # A grasp is believed only after a lift has produced both support separation and rigid
         # part/tool co-motion. Absolute height is not evidence: a nut seated in a deep pocket is high
-        # but still supported. Attachment is revalidated from the current tracked pose plus FK.
-        # Compliant pads can close with ambiguous observable position error. Verified support
-        # separation plus co-motion is therefore the decisive observable attachment test.
-        validate = getattr(self.driver, "validate_grasp_attachment", None)
-        return bool(validate is not None and validate(part))
+        # but still supported. Do not re-test that verified attachment against an asynchronous
+        # camera scene: during transport its exposure predates the current encoder pose, so even a
+        # correct grasp can look inconsistent. Aperture plus the propagated attachment pose above
+        # remain the current evidence; verified support separation plus co-motion is the decisive
+        # attachment test.
+        return bool(evidence.get("verified"))
 
     def _order_ready(self, part: str) -> bool:
         if not self.ordered:

@@ -672,7 +672,8 @@ def test_holding_accepts_aperture_obstruction_with_verified_attachment():
                                 _world_pos=lambda x: x[:3, 3],
                                 pinch_pos_world=lambda: np.array([0.6, 0.0, 0.035]),
                                 current_tool_rotation=lambda: np.eye(3),
-                                validate_grasp_attachment=lambda _part: True)
+                                tracked_part_pose_world=lambda _part: None,
+                                grasp_evidence={"nut": {"verified": True}})
     from brain.symskill.hybrid import PARTS, g2f_cmd_for_gap
     width = float(PARTS["nut_m36"]["across_flats"])
     close_cmd = g2f_cmd_for_gap(width - 0.0075)

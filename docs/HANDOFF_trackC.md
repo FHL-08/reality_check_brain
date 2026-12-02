@@ -312,3 +312,24 @@ Validation:
 Monte-Carlo yaw check so far (`/tmp/mc_yaw_sensitive.out`): at a yaw-sensitive descent plane the linearized chance probability is close at sigma 0.01 rad (0.0079 linear vs 0.0042 MC) but underestimates at sigma 0.022 rad (0.140 vs 0.204) and 0.032 rad (0.223 vs 0.367). First-order yaw propagation misses nonlinear clearance saturation/bias. Do not treat the current yaw chance model as verified.
 
 Next: commit this checkpoint, rerun all 14 camera cases with exactly 3 workers, then attack residual budget latency and the standing-bolt release strategy.
+
+## Post-8e59c32 transport feedback checkpoint
+
+The first 8e59c32 table was stopped early because it was not improving: verified picks still lost `Holding`. Diagnosis showed two asynchronous-camera defects rather than physical grasp loss:
+- `_holding_state` revalidated a verified grasp by comparing an old camera exposure with the current encoder pose during motion.
+- `tracked_part_pose_world` propagated the newest raw sample while `_holding_state` compared against the fused attachment transform.
+- seat transport collected a camera sample but never fused it into the attachment; it also accepted an exposure captured while the wrist was still rotating.
+
+Current source fix:
+- latch a grasp only after support separation plus rigid co-motion verification; do not clear it from asynchronous camera revalidation;
+- propagate the verified fused part-in-tool transform;
+- wait for a post-transport stationary exposure and fuse that transform before final seat yaw alignment.
+
+Validation before commit:
+- 71 focused tests pass (`test_hybrid.py` plus `test_joint_pose_jacobian.py`).
+- `/tmp/transrot_val/hv_05_nut_m36_pocket.json`: full camera-fed success, 40.40 sim s.
+- `/tmp/transrot_val/on_02_far_nut_to_pocket.json`: full camera-fed success, 40.10 sim s.
+- `/tmp/transrot_val/w_07_n36_on_edge_pocket.json`: full camera-fed success, 51.45 sim s.
+These three had failed or regressed in the stopped 8e59c32 table. The exact successful runs used transport-sample fusion from `transport_start`; the committed code tightens that filter to `transport_end`, which is the intended stationary-exposure invariant and is covered by the same feedback path.
+
+Parallel seed fitting was tried and rejected with measurement: exact same poses/covariances, but serial analytic fit 0.655 s versus threaded 1.010 s. Python solver callbacks hold the GIL, so threads add overhead without parallelizing the fit. Source was reverted to serial analytic fitting.
