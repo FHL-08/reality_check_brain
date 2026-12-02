@@ -169,7 +169,7 @@ class ServoJChart:
         tube_max = tube_error.max(axis=0)
         joint_width = angle_base + tube_max[:6]
         velocity = tube_max[6:] / UR_SERVO_DT
-        tracking_width = equilibrium_offset + joint_width + self.reference_width
+        tracking_width = joint_width
         self.servo_torque_width = np.zeros(6) if servo_uncertainty is None else servo_uncertainty.torque_error_width(
             self.nominal_kp, self.nominal_kv, tracking_width, velocity, rate_width,
         )

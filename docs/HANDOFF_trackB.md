@@ -81,3 +81,38 @@ RC_PACK_DIR=$PWD/out_pack uv run python -m scripts.eval_control_combined_replay 
 - Use `/usr/bin/git commit`, never the shell `git` wrapper.
 - No Devin/AI co-author lines, no Devin mention, no logs committed.
 - Before any push, check `/usr/bin/git log --format=%B origin/t3/kinematics-safety-controller..HEAD | grep -i devin` is empty. Do not push unless asked.
+
+## Update after checkpoint d36d7dc
+
+Committed checkpoint `d36d7dc repair rest-start safety certification path` as Faisal Lawan. It contains:
+- rest-at-tick-0 smoke harness with consistent receiver queue and wide prior;
+- malformed solver output and receiver-fault witness fallback removal;
+- hard-row residual validation before target issue;
+- every-vertex recovery validation and braking-depth-dependent recovery command law;
+- dense inverse Neumann-interval first impulse plus energy-projection entry containment;
+- full raw washer rotational posterior bound;
+- focused 49-test pass.
+
+Measured local smoke state after checkpoint:
+- nominal starts rest and reaches chart compilation. Original speed blocker gone.
+- width zero defect found: compiler selected zero-width chart, then demanded nonzero recovery rate. Requiring at least one sample exposed actuator-torque tube failure.
+- actuator-torque failure was present with old and new tube unchanged: row 107 step 904, tube 40.9301, limit 30.3934.
+- correcting a real double count in `ServoJChart.tracking_width` (`tracking_width = joint_width`) raised limit to 31.9642 but did not admit.
+- tube decomposition at the nominal initial posture with unit disturbance:
+  input uncertainty dominates; zeroing input width leaves position radius about 0.0015-0.0046 at tick 300, while zeroing torque leaves about 0.0066-0.021.
+- high recovery rate causes input-driven tube/margin failure; low rate clears tube but fails recovery clearance.
+- measured rate-fraction probes by temporary patch:
+  - 10% physical direction cap: torque passed after tracking-width fix, but scene-margin row 174 failed: tube 0.039373 vs limit 0.0202652;
+  - 1%: margin rows passed, but recovery did not clear (`final_h -2.6399`);
+  - 3%: recovery closer but still did not clear (`final_h -0.539854`).
+  - 5% measurement was running at handoff time; inspect `/tmp/rate_005.log`.
+These fractions are measurements only, not acceptable final constants. The correct design is an algorithmic recovery-rate interval search: lower bound from clearance horizon, upper bound from robust tube/hard-row feasibility. Do not commit a hand-picked fraction.
+
+Important uncommitted fix in working tree: `brain/control/servo_chart.py` now has `tracking_width = joint_width`. `docs/control_design.md` documents washer retraining debt.
+
+Next command:
+```sh
+RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice \
+PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/test_rate_fraction.py 0.05
+```
+Then implement principled rate interval search rather than fractions. Also finish signed `J(q)qdot` speed enclosure, mutant tests, soft smoke, false-viable pilot and RT benchmark.

@@ -2050,15 +2050,15 @@ omitted the translation lever arm and used an under-calibrated event radius.
 Widths increase monotonically without exceptions as rotational spread grows
 through 1, 5, 20, 40 and 60 degrees.
 
-A catalogue-owned symmetry quotient now exists. Washer collision geometry is
-SO2 about the local Z axis, so the axial component of a left-multiplied scene
-rotation error is projected out of the certified posterior. Hex nuts remain
-C6 and bolts remain conservative C1 in this certificate. The regression shows
-that pure axial washer spin contributes no covariance or nonlinear remainder,
-while the same nut spin still contributes both. This quotient is currently
-applied only where the perturbation has no hand-frame translation lever arm;
-held-object axial spin still needs a gauge decomposition that separates real
-lever-arm translation from orientation gauge freedom.
+The washer rotational quotient was removed from the certificate. The learned
+network observes raw rotation features rather than symmetry-reduced collision
+geometry, so even geometrically invariant axial spin changes its hidden
+preactivations and must contribute posterior covariance and nonlinear
+remainder. A pure axial washer spin regression now requires nonzero certified
+width. Encoding the washer SO2 invariant directly in the perception network
+and retraining it is deliberate later work; only after that retraining may a
+quotient be represented in the input contract rather than hidden inside the
+safety bound.
 
 Solver exceptions and uncovered servo parameter sets no longer substitute the
 prior target witness silently. They raise a controller kernel defect. The
