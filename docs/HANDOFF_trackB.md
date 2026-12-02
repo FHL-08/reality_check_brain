@@ -299,3 +299,32 @@ Measured true wall-clock pinned probe:
 - travel was only 4.96e-5 rad and estimator did not shrink in wall mode due that starvation. Logical mode remains necessary for identification flow; final RT evidence still requires a harness whose physics can meet the actuator clock or a separated plant.
 
 Remaining measured performance defect: once cache-hit lead falls to about 40 ticks, rate scale `1/ticks` still allows enough target motion for handoff entry radius to grow to about 0.01 rad under wide Θ. Some successors then fail actuator torque (`156.8` vs `150`) or Cartesian speed (`0.774` vs `0.6`). Rate reduction is reactive for the next chart and cannot undo motion already made by the active chart. The correct next proof-level repair is chainability-aware rate/width selection: a candidate should certify not only itself but a zero-width/small successor at its predicted handoff error, using cached coefficients. Do not merely hand-tune another fixed rate divisor.
+
+## Fixed pipeline horizon and cold-update measurement round
+
+Implemented and validated after the cache/compile fixed-point round:
+
+- Chart replacement is now scheduled. A completed compile is not admitted before the handoff tick whose prediction generated its entry radius. Previously a cache hit could compile before the predicted tick and then be installed too early, invalidating the premise used to calculate that radius.
+- The handoff tube error uses the certified error at the exact final preparation tick, not the maximum over the preparation interval.
+- Every warm chart uses the fixed bootstrap-derived pipeline horizon rather than a horizon based on the remaining active prefix. Cache-hit compiles still cost milliseconds because coefficient series are reused; the long tail exists specifically so an estimator update cannot strand the system inside a short active chart.
+- The first pipeline lead is measured with three pre-motion cache-hit compiles, not the cold fixed-point compile. If the estimator's Θ differs from the active chart's Θ, the next compile lead expands to the measured cold-compile interval. Object identity is not used across the process boundary; exact equality means mutual interval coverage.
+- Energy-only entry propagation was measured as a cost-reduction experiment. Bootstrap compilation roughly halved, but wide-entry actuator torque rows exploded to about 1150 Nm against the 150 Nm limit. Vertex-exact entry propagation remains required and production has been restored to the full exact proof. A bounded 100-tick exact-prefix tier was also measured and did not improve handoff count; the failed rows moved only slightly (for example torque tube about 382 Nm at step 397). Both lazy proof tiers were rejected experimentally rather than kept.
+
+Measured fixed-horizon logical free-space evidence:
+
+- fixed pipeline horizon examples: 1298-3571 ticks depending on compile calibration;
+- cache-hit candidates compile in about 18-40 ms;
+- free-space handoffs occur, but only 1-2 within 1200 logical ticks once an estimator update forces a cold full-horizon recompile;
+- cold recompiles still cost about 1.0-3.9 s depending on fixed horizon and cache state;
+- exact-entry torque failures remain under wide Θ for larger handoff radii: examples tube 352-382 Nm versus limit 150 Nm;
+- zero deadline drops and no protective stop/violation in the measured logical episodes;
+- estimator shrinkage remains concentrated in joint 0 after one update; travel remains only about 0.001-0.0016 rad over 1200 ticks.
+
+Measured interpretation:
+
+1. The user-requested Θ-dependent cache and exact pipeline now work mechanically: warm candidates compile in milliseconds and handoffs happen.
+2. The remaining blocking item is chainability under unpredictable estimator updates. A cache-hit rate that is locally admissible can move the chart enough that the successor after a Θ update needs either a cold compile or a lower rate. Reactive rate reduction happens only after that motion and cannot retroactively prevent it.
+3. Fixed long horizons are necessary for cold compile survival, but 1200 logical ticks are often too short to observe the replacement installed. They do not solve certificate feasibility for wide-Θ successors.
+4. Two measured approaches now have shortfalls on this blocking item: reactive compile-lead/rate scaling fails because active motion is already too fast; fixed pipeline horizons plus lazy exact-proof cost reduction still fail wide-Θ successor rows and/or finish after the measured episode. A chainability-aware candidate proof remains unimplemented.
+
+Full control gate after the final production cleanup: `111 passed`.

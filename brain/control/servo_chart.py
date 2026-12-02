@@ -405,11 +405,12 @@ class ServoJChart:
         impulse = powers[:-1] @ self.force_input
         forcing = self.force + self.kp * width
         reach = np.vstack((np.zeros_like(initial), (np.abs(impulse) @ forcing).cumsum(axis=0)))
-        # The active chart already certifies a time-indexed error series. Use
-        # the error at the actual preparation ticks rather than its lifetime
-        # maximum: both are valid upper bounds, but the lifetime maximum can be
-        # reached hundreds of ticks away and is needlessly conservative here.
-        future_error = self.error[self.elapsed:self.elapsed + ticks + 1].max(axis=0)
+        # The active chart already certifies a time-indexed error series. The
+        # replacement is installed at the scheduled handoff tick, so only the
+        # error at that final tick is needed. A lifetime or preparation-interval
+        # maximum can be reached away from the handoff and is needlessly
+        # conservative here.
+        future_error = self.error[self.elapsed + ticks]
         return (np.abs(drift) + reach).max(axis=0) + future_error
 
     def enter(self, q: np.ndarray, velocity: np.ndarray, reference: np.ndarray, tolerance: float) -> bool:

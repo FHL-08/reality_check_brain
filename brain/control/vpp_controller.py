@@ -239,7 +239,7 @@ class _ChartCompiler:
                                              nominal=nominal is not None)
         return time.perf_counter() - start
 
-    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None, rate_scale=1.0):
+    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None, rate_scale=1.0, horizon_ticks=None):
         started = time.perf_counter()
         debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
         if debug_timing:
@@ -287,6 +287,7 @@ class _ChartCompiler:
         entry_width = np.zeros(6) if landing is None else landing
         upper = min(2 * ticks, int(np.ceil(servo.lookahead_s / self.limits.dt)))
         reason = ""
+        certificate_ticks = max(1, int(ticks if horizon_ticks is None else horizon_ticks))
 
         def candidate(samples):
             nonlocal reason
@@ -294,11 +295,13 @@ class _ChartCompiler:
             if debug_timing:
                 print(f"chart candidate start samples={samples} refresh_ticks={ticks}", flush=True)
             try:
-                chart = ServoJChart(local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
-                                    self.disturbance, ticks, self.payload, entry_radius=entry_radius,
-                                    reference_rate=reference_rate, servo_uncertainty=servo_uncertainty,
-                                    monotone_target=recovery_direction is not None,
-                                    mass_uncertainty_width=search_mass_width)
+                chart = ServoJChart(
+                    local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
+                    self.disturbance, certificate_ticks, self.payload, entry_radius=entry_radius,
+                    reference_rate=reference_rate, servo_uncertainty=servo_uncertainty,
+                    monotone_target=recovery_direction is not None,
+                    mass_uncertainty_width=search_mass_width,
+                )
             except (ValueError, np.linalg.LinAlgError) as error:
                 reason = str(error)
                 if debug_timing:
@@ -307,7 +310,8 @@ class _ChartCompiler:
             jets = law.jets(compiled, q[None], chart.joint_width[None])
             chart.reference_rate = reference_rate
             recovery_reason = _attach_recovery_certificate(
-                chart, jets, local, tool, self.payload, self.disturbance + (self.payload.gravity if self.payload is not None else 0.0),
+                chart, jets, local, tool, self.payload,
+                self.disturbance + (self.payload.gravity if self.payload is not None else 0.0),
             )
             if recovery_reason is not None and any(jet.values.min(initial=np.inf) < 0 for jet in jets):
                 reason = "recovery certificate: " + recovery_reason
@@ -355,7 +359,7 @@ class _ChartCompiler:
                     if rate_scale > 1e-5:
                         return self.prepare(
                             q, velocity, reference, entry_radius, ticks, twist,
-                            compiled, landing, servo_uncertainty, 0.5 * rate_scale,
+                            compiled, landing, servo_uncertainty, 0.5 * rate_scale, horizon_ticks,
                         )
                     return CommandKernelError(f"no chart certifies the current held reference: {reason}")
                 while hi - lo > 1:
@@ -462,6 +466,8 @@ class VPPController:
         self._latency = deque()
         self._outstanding = deque()
         self._command_seq = 0
+        self._pipeline_horizon_ticks = None
+        self._cold_compile_s = 0.0
         self.receiver_fault = None
         self._previous_rate = np.zeros(6)
         self.handoff_ms = 0.
@@ -540,16 +546,37 @@ class VPPController:
                 break
             calibrated_ticks = measured_ticks
 
+        # The first handoff uses the same mass/Θ vertex key and no longer a
+        # longer horizon: the fixed-point bootstrap deliberately covers the
+        # cold compile interval. Measure that guaranteed cache-hit path during
+        # admission rather than seeding the pipeline with the cold fixed-point
+        # latency. Three pre-motion hits use the maximum, avoiding a lucky
+        # single measurement while costing only tens of milliseconds.
+        hit_latencies = []
+        for _hit_calibration in range(3):
+            hit = self._worker.submit(
+                _prepare_worker, state.q, state.q_dot, reference, None,
+                calibrated_ticks, twist, self._scene.context, None,
+                self.identification.current, rate_scale,
+            ).result()
+            if isinstance(hit, CommandKernelError):
+                raise hit
+            hit_latencies.append(hit.seconds + self._ipc_s)
+            bootstrap = hit
+        cache_hit_compile_s = max(hit_latencies)
+        self._pipeline_horizon_ticks = calibrated_ticks
+        self._cold_compile_s = cold_compile_s
+
         if not self._admit(bootstrap, state, reference):
             reasons = "+".join(sorted(self.refresh_rejections)) or "unspecified admission failure"
             raise CommandKernelError(f"initial servoJ chart cannot certify the held reference: {reasons}")
         self._latency.clear()
-        # The first pipelined refresh must use the measured cold-miss compile
-        # lead. Cache-hit compiles are much faster, but using their latency as
-        # the first lead would incorrectly mark the first unavoidable mass/Θ
-        # cache miss late. Exact-horizon caching prevents this cold lead from
-        # amplifying the next horizon geometrically.
-        self._latency.append((time.perf_counter(), cold_compile_s))
+        # The fixed-point prefix already accounts for cold-miss compilation.
+        # Its first replacement is a measured cache hit, so the initial lead
+        # uses that measured hit latency rather than the much longer cold
+        # calibration time. A later genuinely cold mass/Θ miss is still safe:
+        # it is rejected when late rather than installed outside its proof.
+        self._latency.append((time.perf_counter(), cache_hit_compile_s))
         self.refresh_times.append(bootstrap.seconds * 1000)
         self._pairs = frozenset(allowed_contact_pairs)
 
@@ -679,7 +706,10 @@ class VPPController:
 
     def _poll_refresh(self, state, twist):
         now = time.perf_counter()
-        if self._pending is not None and self._pending.done():
+        if (
+            self._pending is not None and self._pending.done()
+            and self._tick >= self._refresh_deadline
+        ):
             if os.environ.get("RC_CHART_TIMING"):
                 print(f"chart done tick={self._tick} wall={(now - self._sent):.6f}", flush=True)
             prepared = self._pending.result()
@@ -703,6 +733,19 @@ class VPPController:
                 self._latency.popleft()
             latency = max(duration for _, duration in self._latency)
             ticks = int(np.ceil(latency / self.limits.dt)) + 1
+            current_uncertainty = self.identification.current
+            chart_uncertainty = getattr(self.chart, "servo_uncertainty", current_uncertainty)
+            same_uncertainty = (
+                chart_uncertainty is not None
+                and chart_uncertainty.covers(current_uncertainty)
+                and current_uncertainty.covers(chart_uncertainty)
+            )
+            if not same_uncertainty:
+                # An estimator update replaces the vertex key. Old wider-Θ
+                # charts remain sound, but the first chart compiled at the new
+                # key is a measured cold cache miss. Give it the fixed-point
+                # compile lead instead of incorrectly predicting a cache hit.
+                ticks = max(ticks, int(np.ceil(self._cold_compile_s / self.limits.dt)) + 1)
             ticks = min(ticks, self.chart.horizon - self.chart.elapsed)
             if ticks < 1:
                 raise CommandKernelError("no certified interval remains for servoJ refresh")
@@ -742,6 +785,7 @@ class VPPController:
                 # of one actuator tick; the exact certificate rows still decide
                 # the admissible width and may reduce rate further.
                 min(1.0, 1.0 / max(1, ticks)),
+                self._pipeline_horizon_ticks,
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):
