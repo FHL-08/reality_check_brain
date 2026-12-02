@@ -674,32 +674,33 @@ Round-6 uncertainty and contact-geometry hardening:
   half the bolt's standing length, not a learned attractor.
 
 
-Round-6 evaluation (MuJoCo, protective stops enforced, local CPU, one run at a time). The
+Round-6 evaluation (MuJoCo, protective stops enforced, local CPU, one run at a time). All rows in this table are oracle results: the runtime scene comes from simulator object
+truth, or from noise added around that truth. They are not perception-fed results. The
 round-5 truth-mean rows were rerun under the round-6 collision geometry; `nc_f3`, `hv_17`, `hv_18`,
 both lip-jam replays, noisy pose, and the bolt pick complete the required round-6 set.
 
 | case | seed | pose mean | engine success | symbolic/primitive success | stop | time |
 |---|---:|---|---:|---:|---:|---:|
-| `b3_two_nuts_to_pockets` | 1000 | truth | yes | yes | no | 44.35 s |
-| `w_07_n36_on_edge_pocket` | 1000 | truth | yes | yes | no | 28.35 s |
-| `nc_a2_large_nut_then_small_nut` | 1000 | truth | yes | yes | no | 44.75 s |
-| `w_26_ord_two_nuts_pockets` | 1000 | truth | yes | yes | no | 46.85 s |
-| `gp_04_mid_nut_pocket_2decoys` | 1000 | truth | yes | yes | no | 27.35 s |
-| `nc_f1_nut_m24_on_edge_pocket` | 1000 | truth | yes | yes | no | 27.95 s |
-| `hv_05_nut_m36_pocket` | 1000 | truth | yes | yes | no | 28.60 s |
-| `on_02_far_nut_to_pocket` | 1000 | truth | yes | yes | no | 27.60 s |
-| `w_46_near_tray_nut_pocket` | 1001 | truth | yes | yes | no | 31.60 s |
-| `nc_f2_nut_m30_on_edge_pocket` | 1001 | truth | yes | yes | no | 30.90 s |
-| `w_50_near_robot_nut_pocket` | 1002 | truth | yes | yes | no | 27.45 s |
-| `nc_f3_two_nuts_on_edge_pockets` | 1002 | truth | yes | yes | no | 50.80 s |
-| `hv_17_nut_m30_pocket_decoy` | 1003 | truth | yes | yes | no | 30.75 s |
-| `hv_18_nut_m24_pocket_2decoys` | 1003 | truth | yes | yes | no | 31.25 s |
-| `w_50` lip-jam replay +11.9869 deg | 1002 | truth | yes | yes | no | 20.25 s |
-| `w_50` lip-jam replay -11.9869 deg | 1002 | truth | yes | yes | no | 20.25 s |
-| `hv_05_nut_m36_pocket` noisy | 1000 | mode-aware posterior | no | no | no | 21.25 s |
-| `jm_07_short_bolt_stand_tray` bolt pick | 1000 | truth | n/a | yes primitive | no | 8.55 s |
+| `b3_two_nuts_to_pockets` | 1000 | oracle truth | yes | yes | no | 44.35 s |
+| `w_07_n36_on_edge_pocket` | 1000 | oracle truth | yes | yes | no | 28.35 s |
+| `nc_a2_large_nut_then_small_nut` | 1000 | oracle truth | yes | yes | no | 44.75 s |
+| `w_26_ord_two_nuts_pockets` | 1000 | oracle truth | yes | yes | no | 46.85 s |
+| `gp_04_mid_nut_pocket_2decoys` | 1000 | oracle truth | yes | yes | no | 27.35 s |
+| `nc_f1_nut_m24_on_edge_pocket` | 1000 | oracle truth | yes | yes | no | 27.95 s |
+| `hv_05_nut_m36_pocket` | 1000 | oracle truth | yes | yes | no | 28.60 s |
+| `on_02_far_nut_to_pocket` | 1000 | oracle truth | yes | yes | no | 27.60 s |
+| `w_46_near_tray_nut_pocket` | 1001 | oracle truth | yes | yes | no | 31.60 s |
+| `nc_f2_nut_m30_on_edge_pocket` | 1001 | oracle truth | yes | yes | no | 30.90 s |
+| `w_50_near_robot_nut_pocket` | 1002 | oracle truth | yes | yes | no | 27.45 s |
+| `nc_f3_two_nuts_on_edge_pockets` | 1002 | oracle truth | yes | yes | no | 50.80 s |
+| `hv_17_nut_m30_pocket_decoy` | 1003 | oracle truth | yes | yes | no | 30.75 s |
+| `hv_18_nut_m24_pocket_2decoys` | 1003 | oracle truth | yes | yes | no | 31.25 s |
+| `w_50` lip-jam replay +11.9869 deg | 1002 | oracle truth | yes | yes | no | 20.25 s |
+| `w_50` lip-jam replay -11.9869 deg | 1002 | oracle truth | yes | yes | no | 20.25 s |
+| `hv_05_nut_m36_pocket` noisy | 1000 | oracle noisy posterior | no | no | no | 21.25 s |
+| `jm_07_short_bolt_stand_tray` bolt pick | 1000 | oracle truth | n/a | yes primitive | no | 8.55 s |
 
-Truth-mean nut results: 14/14 engine and symbolic successes. Lip-jam replays: 2/2. Bolt pick: 1/1
+Oracle-truth nut results: 14/14 engine and symbolic successes. Lip-jam replays: 2/2. Bolt pick: 1/1
 with verified support separation and co-motion. Noisy-pose result: 0/1. The noisy run toppled and
 picked the nut successfully, including verified co-motion, but the wide held-part rotational posterior
 made the seating pose inconsistent with the fixture; the swept CAD check correctly rejected the final

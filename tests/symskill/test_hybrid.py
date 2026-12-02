@@ -745,3 +745,56 @@ def test_noisy_pose_adapter_uses_mode_aware_fixed_posterior_errors():
     assert held_first.objects[0].pose_covariance is HELD_POSTERIOR_COVARIANCE
     assert np.allclose(held_first.objects[0].pose.to_matrix(), held_second.objects[0].pose.to_matrix())
     assert not np.allclose(held_first.objects[0].pose.to_matrix()[:3, :3], T1[:3, :3])
+
+
+def test_observed_adapter_scene_never_uses_engine_truth():
+    import inspect
+    from brain.symskill.sim_interface import ObservedEngineAdapter
+
+    src = inspect.getsource(ObservedEngineAdapter.scene)
+    assert ".truth" not in src
+    assert "super().scene" not in src
+    assert "provider.scene" in src
+
+    import brain.symskill.hybrid as hybrid
+    assert ".truth(" not in inspect.getsource(hybrid)
+
+
+def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from brain.symskill.observed_scene import ObservationSceneProvider
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    provider = object.__new__(ObservationSceneProvider)
+    provider._lock = threading.Lock()
+    provider._latest_scene = None
+    provider._latest_raw = None
+    provider._worker = None
+    provider._closed = False
+    provider.update_count = 0
+    provider.last_update_wall_s = 0.0
+
+    def measured(self, packed):
+        value = float(packed["left"][0][0, 0, 0])
+        T = np.eye(4)
+        T[0, 3] = value / 255.0
+        obj = SceneObject("part", "nut_m36", PoseSE3.from_matrix(T), np.eye(6), {"nut_m36": 1.0}, {})
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4)))
+        return Scene((obj,), table, {}), 0.0
+
+    monkeypatch.setattr(ObservationSceneProvider, "_measure", measured)
+    monkeypatch.setattr(ObservationSceneProvider, "_capture_occluders",
+                        lambda self, obs: {v: np.zeros((2, 2)) for v in ("left", "right", "wrist")})
+    obs = SimpleNamespace(joint_pos=np.zeros(6), gripper=1.0,
+                          images={v: np.zeros((2, 2, 3), dtype=np.uint8) for v in ("left", "right", "wrist")})
+    provider.update(obs, 0, 0.0, block=True)
+    black_x = provider.scene().objects[0].pose.to_matrix()[0, 3]
+    for image in obs.images.values():
+        image[:] = 255
+    provider.update(obs, 0, 0.1, block=True)
+    white_x = provider.scene().objects[0].pose.to_matrix()[0, 3]
+    assert black_x == pytest.approx(0.0)
+    assert white_x == pytest.approx(1.0)

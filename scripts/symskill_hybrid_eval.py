@@ -16,7 +16,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 
-def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool = False) -> dict:
+def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool = False,
+               perception_fed: bool = False) -> dict:
     t0 = time.time()
     old_safety = os.environ.get("RC_SAFETY_STOP")
     os.environ["RC_SAFETY_STOP"] = safety
@@ -32,15 +33,21 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
 
         task = cell.load_task_spec(Path(spec))
         out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
-               "safety_stop_mode": safety, "pose_mean_mode": "sampled_mode_aware_posterior" if noisy_pose else "truth_mean"}
+               "safety_stop_mode": safety,
+               "pose_mean_mode": ("camera_posterior" if perception_fed else
+                                  "sampled_mode_aware_posterior_oracle" if noisy_pose else "oracle_truth_mean")}
         try:
             env = TabletopEnv(task)
-            env.render = False
-            env.reset(seed, {"profile": "public"})
+            env.render = bool(perception_fed)
+            initial_obs = env.reset(seed, {"profile": "public"})
             goals = {g.part: g.seat for g in env.task.goals if g.seat.startswith("hex_")}
             if len(goals) != len(env.task.goals):
                 raise ValueError("hybrid vertical slice currently supports explicit hex-pocket nut goals only")
-            sim = NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17) if noisy_pose else EngineAdapter(env)
+            if perception_fed:
+                from brain.symskill.sim_interface import ObservedEngineAdapter  # noqa: PLC0415
+                sim = ObservedEngineAdapter(env, initial_obs=initial_obs, seed=seed)
+            else:
+                sim = NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17) if noisy_pose else EngineAdapter(env)
             ex = HybridSymbolicExecutor(sim, goals, ordered=env.task.ordered)
             result = ex.run()
             if result["success"] and not sim.done():
@@ -56,6 +63,8 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         try:
             if env is not None:
                 env.close()
+                if "sim" in locals() and hasattr(sim, "close"):
+                    sim.close()
         finally:
             if old_safety is None:
                 os.environ.pop("RC_SAFETY_STOP", None)
@@ -70,5 +79,6 @@ if __name__ == "__main__":
     ap.add_argument("--spec", required=True)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--noisy-pose", action="store_true")
+    ap.add_argument("--perception-fed", action="store_true")
     a = ap.parse_args()
-    print(json.dumps(run_hybrid(a.spec, a.seed, noisy_pose=a.noisy_pose), indent=1, default=str))
+    print(json.dumps(run_hybrid(a.spec, a.seed, noisy_pose=a.noisy_pose, perception_fed=a.perception_fed), indent=1, default=str))

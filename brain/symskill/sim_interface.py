@@ -239,6 +239,55 @@ class EngineAdapter(ServoAdapter):
         """What the runtime perceives (scene contract): the perception stand-in over the truth."""
         return self.truth()
 
+
+class ObservedEngineAdapter(EngineAdapter):
+    """Engine adapter whose runtime scene comes only from RGB plus measured FK.
+
+    Engine object state remains available to EngineAdapter.truth() for scoring/oracle evaluation,
+    but this class never calls it. `scene()` returns the newest completed camera posterior.
+    """
+
+    def __init__(self, env, initial_obs=None, seed: int = 0, on_step=None):
+        super().__init__(env, on_step=on_step)
+        from brain.symskill.observed_scene import ObservationSceneProvider  # noqa: PLC0415
+
+        self._user_on_step = on_step
+        self.on_step = self._observe_step
+        self.provider = ObservationSceneProvider(env.task.parts)
+        self.episode_seed = int(seed)
+        self.latest_obs = initial_obs if initial_obs is not None else env._obs()
+        if not self.latest_obs.images:
+            raise ValueError("observation-fed runtime requires env.render=True")
+        self.provider.update(self.latest_obs, self.episode_seed, self.time(), block=True)
+        # Cameras are rendered only for frames the asynchronous perception worker can consume.
+        # Unused high-rate frames carry no information into the policy and are not worth CPU cost.
+        self.env.render = False
+
+    def _perception_due(self) -> bool:
+        worker = self.provider._worker
+        return not (worker is not None and worker.is_alive())
+
+    def _send(self, delta, g):
+        self.env.render = self._perception_due()
+        try:
+            super()._send(delta, g)
+        finally:
+            self.env.render = False
+
+    def _observe_step(self, res, g):
+        if res.obs.images:
+            self.latest_obs = res.obs
+            self.provider.update(res.obs, self.episode_seed, self.time(), block=False)
+        if self._user_on_step is not None:
+            self._user_on_step(res, g)
+
+    def scene(self):
+        """Newest completed camera-derived posterior; never simulator object truth."""
+        return self.provider.scene()
+
+    def close(self):
+        self.provider.close()
+
 STATIC_POSTERIOR_SIGMA = np.array([0.002, 0.002, 0.002] + [math.radians(2.0)] * 3)
 HELD_POSTERIOR_SIGMA = np.array([0.005, 0.005, 0.005] + [math.radians(45.0)] * 3)
 STATIC_POSTERIOR_COVARIANCE = np.diag(STATIC_POSTERIOR_SIGMA**2)

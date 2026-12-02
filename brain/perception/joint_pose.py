@@ -1,0 +1,382 @@
+"""Shared identity and CAD pose from simultaneous image modes. No single-view metric depth."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import cache
+from itertools import combinations, product
+from pathlib import Path
+
+import cv2
+import numpy as np
+import trimesh
+from scipy.optimize import least_squares
+from scipy.optimize._numdiff import approx_derivative
+from scipy.spatial import ConvexHull
+from scipy.spatial.transform import Rotation
+from scipy.special import expit, logit, logsumexp, softmax
+from scipy.stats import norm
+
+from brain.perception.contours import gradients, peaks, support_points
+from brain.perception.association import partition
+from brain.perception.keypoint_observations import PARTS, heatmap_pixels
+from brain.perception.landmark_likelihood import LandmarkNoise
+from brain.perception.online_calibration import project_points, retract
+from brain.perception.pose_distribution import calibration, quotient_error, require
+
+
+@dataclass
+class Modes:
+    K: np.ndarray
+    T: np.ndarray
+    grad: np.ndarray
+    uv: np.ndarray
+    classes: np.ndarray
+    reg: np.ndarray
+    ray: np.ndarray
+    endpoints: np.ndarray
+    occluder: np.ndarray | None
+    threshold: float = -np.inf
+    heat: np.ndarray | None = None
+    shared_rotation: np.ndarray | None = None
+
+
+@cache
+def sensor_model():
+    return json.loads(Path(__file__).with_name("observation_r3.json").read_text())
+
+
+def pose_features(o):
+    return np.r_[1.,np.log(len(o["views"])),np.log1p(o["area_px"]),
+                 o["object_type"]=="nut",o["object_type"]=="washer"]
+
+
+def detection_features(radius, fraction):
+    return np.column_stack([np.ones(len(radius)),np.log(np.maximum(1,(2*radius)**2)),fraction])
+
+
+def retained(features, threshold):
+    """P(a visible part keeps a heatmap peak above this view's first omitted maximum).
+
+    Fitted on MuJoCo seeds 2-7: a logistic for owning any local maximum, and a Gaussian on the
+    logit height of its best maximum. The view's observed truncation level enters directly."""
+    (model,)=require(calibration(),"detection")
+    sigma=model["height_sigma"]
+    tail=1. if not np.isfinite(threshold) else norm.sf((threshold-features@model["height"])/sigma)
+    return expit(features[:,:len(model["peak"])]@model["peak"])*tail
+
+
+def image_modes(frame, maps, T, occluder=None):
+    hm, reg = maps
+    prob = hm[:len(PARTS)].max(0)
+    maxima = prob == cv2.dilate(prob, np.ones((3,3),np.uint8))
+    y,x = np.nonzero(maxima)
+    # Quadrature budget for multimodal association, not a confidence cut. The first omitted
+    # maximum is observed: a part is retained only if its own peak exceeds it (detected_probability).
+    order = np.argsort(-prob[y,x], kind="stable")
+    budget = sensor_model()["peak_budget"]
+    threshold = float(logit(np.clip(prob[y[order[budget]],x[order[budget]]],1e-7,1-1e-7))) if len(order)>budget else -np.inf
+    take = order[:budget]
+    y,x=y[take],x[take]
+    uv=heatmap_pixels(x,y,reg[:2,y,x].T)
+    end=heatmap_pixels(x[:,None],y[:,None],16*reg[3:7,y,x].T.reshape(-1,2,2))
+    ray=np.column_stack([uv,np.ones(len(uv))]) @ np.linalg.inv(frame.K).T @ T[:3,:3].T
+    ray/=np.linalg.norm(ray,axis=1,keepdims=True)
+    return Modes(frame.K,T,gradients(frame.rgb),uv,hm[:len(PARTS),y,x].T,reg[:,y,x].T,ray,end,occluder,
+                 threshold,prob)
+
+
+def triangulate(cameras, rays, weights=None):
+    projectors=np.eye(3)-rays[:,:,None]*rays[:,None,:]
+    if weights is not None: projectors=projectors*weights[:,None,None]
+    A=projectors.sum(0)
+    if np.linalg.matrix_rank(A)<3:
+        raise ValueError("parallel rays cannot localize an object")
+    return np.linalg.solve(A,np.einsum("nij,nj->i",projectors,cameras))
+
+
+class JointPose:
+    def __init__(self, assets):
+        cfg=json.loads(Path(__file__).with_name("part_noise.json").read_text())
+        self.center=LandmarkNoise(**cfg["part"])
+        self.sensor = sensor_model()
+        self.edge=LandmarkNoise(**self.sensor["part_edge"])
+        self.confusion=np.asarray(self.sensor["confusion"])
+        table=json.loads((assets/"cell/cell.json").read_text())["table"]
+        self.table_size=np.asarray(table["size"])
+        self.table_xy=np.asarray(table["centre_xy"])
+        self.table_yaw=np.deg2rad(table["yaw_deg"])
+        self.cad={}
+        manifest=json.loads((assets/"fasteners/manifest.json").read_text())
+        for part in manifest["parts"]:
+            path=assets/"fasteners"/part["file"]
+            xyz=trimesh.load_mesh(path,process=False).vertices
+            self.cad[path.stem]=(xyz[ConvexHull(xyz).vertices],part)
+
+        self.scene_height=max(np.ptp(v,axis=0).max() for v,_ in self.cad.values())
+
+    def detected_probability(self, X, m, size):
+        uv,front=project_points(np.atleast_2d(X),m.T,m.K)
+        z=((np.atleast_2d(X)-m.T[:3,3])@m.T[:3,:3])[:,2]
+        focal=np.sqrt(m.K[0,0]*m.K[1,1])
+        radius=.5*focal*size/np.maximum(z,np.finfo(float).eps)
+        low=np.maximum(uv-radius[:,None],0)
+        high=np.minimum(uv+radius[:,None],[640,360])
+        fraction=np.maximum(high-low,0).prod(1)/np.maximum((2*radius)**2,1)
+        if m.occluder is not None:
+            x,y=np.clip(np.rint(uv).astype(int),0,[639,359]).T
+            depth=m.occluder[y,x]
+            fraction*=((depth<=0)|(z-size/2<=depth))
+        return front*(fraction>0)*retained(detection_features(radius,fraction),m.threshold)
+
+    def associate(self, modes, plane, held_centre=None):
+        """Select mutually exclusive stereo groupings. Unclaimed peaks remain Bernoulli objects."""
+        views=list(modes)
+        prob={v:m.classes/np.maximum(m.classes.sum(1,keepdims=True),1e-30)@self.confusion for v,m in modes.items()}
+        a,b=self.sensor["foreground"]
+        odds={v:a+b*logit(np.clip(m.classes.max(1),1e-7,1-1e-7)) for v,m in modes.items()}
+        candidates={}; singles={}
+        normal=np.r_[-np.array(plane[:2]),1.]
+        volume=self.table_size.prod()*self.scene_height
+        for v,m in modes.items():
+            for i,r in enumerate(m.ray):
+                origin=m.T[:3,3]; name=PARTS[prob[v][i].argmax()]
+                verts=self.cad[name][0]
+                height=(np.ptp(verts[:,1]) if name.startswith("bolt") else np.ptp(verts[:,2]))/2
+                # Gaussian table-height prior plus finite workspace depth handles grazing rays.
+                mu=np.linalg.norm(np.r_[self.table_xy,plane[2]]-origin)
+                var=self.table_size.max()**2/12
+                hvar=(self.scene_height**2)/12
+                slope=normal@r
+                depth=(mu/var+slope*(plane[2]+height-normal@origin)/hvar)/(1/var+slope*slope/hvar)
+                X=origin+r*max(height,depth)
+                if held_centre is not None:
+                    X=origin+r*max(height,(held_centre-origin)@r)
+                missed=sum(np.log1p(-np.clip(self.detected_probability(X,modes[w],np.ptp(verts,axis=0).max())[0],0,1-1e-12))
+                           for w in views if w!=v)
+                singles[v,i]=(float(odds[v][i]+missed),prob[v][i],X)
+
+        def evidence(X,v):
+            m=modes[v]
+            xy,front=project_points(X[None],m.T,m.K)
+            sq=((xy-m.uv)**2).sum(1)
+            _,_,tail=self.center.terms(m.classes.max(1),sq,1)
+            return (odds[v]+np.log(m.grad.shape[1]*m.grad.shape[2]/(2*np.pi*self.center.sigma_px**2))+tail
+                    if front[0] else np.full(len(sq),-np.inf))
+        for a,b in combinations(views,2):
+            ma,mb=modes[a],modes[b]
+            for ia,ib in product(range(len(ma.uv)),range(len(mb.uv))):
+                rays=np.stack((ma.ray[ia],mb.ray[ib]))
+                origins=np.stack((ma.T[:3,3],mb.T[:3,3]))
+                try:
+                    X=triangulate(origins,rays)
+                except ValueError:
+                    continue
+                if np.any(((X-origins)*rays).sum(1)<=0): continue
+                used={a:ia,b:ib}
+                ev=(evidence(X,a)[ia]+evidence(X,b)[ib]+np.log(prob[a][ia]*prob[b][ib]*len(PARTS)))
+                J=[]
+                for m in (ma,mb):
+                    cam=(X-m.T[:3,3])@m.T[:3,:3]
+                    xy=cam[:2]/cam[2]
+                    J.append((m.K[:2,:2] @ np.column_stack([np.eye(2),-xy]) @ m.T[:3,:3].T)/cam[2])
+                J=np.vstack(J)/self.center.sigma_px
+                sign,ld=np.linalg.slogdet(J.T@J)
+                if sign<=0 or not np.isfinite(ev).any():
+                    continue  # Degenerate stereo grouping; both peaks retain their single-view hypothesis.
+                ev+=1.5*np.log(2*np.pi)-.5*ld-np.log(volume)
+                # The prior is centred on the surveyed workspace, not at infinity.
+                if held_centre is None:
+                    ev-=.5*((normal@X-plane[2]) / self.scene_height)**2
+                def store(ids, score):
+                    key=tuple(sorted(ids.items()))
+                    gain=float(logsumexp(score))
+                    if np.isfinite(gain) and (key not in candidates or candidates[key][0]<gain):
+                        candidates[key]=(gain,softmax(score),X)
+                for v in views:
+                    if v in used: continue
+                    likelihood=evidence(X,v)
+                    # The extra view may contribute a match or a missed detection.
+                    joint=likelihood[:,None]+np.log(prob[v]*len(PARTS))
+                    size=np.ptp(self.cad[PARTS[ev.argmax()]][0],axis=0).max()
+                    miss=np.log1p(-np.clip(self.detected_probability(X,modes[v],size)[0],0,1-1e-12))
+                    for idx,row in enumerate(joint):
+                        store({**used,v:idx},ev+row)
+                    ev=ev+miss
+                store(used,ev)
+        candidates.update({(p,):val for p,val in singles.items()})
+        marginal, chosen=partition({g:v[0] for g,v in candidates.items()}, singles)
+        used={p for g in chosen for p in g}
+        # A representative's anchor defines its Bernoulli event. A group cannot count
+        # twice when it joins anchors from two competing representatives.
+        reps=[*chosen,*[(p,) for p in singles if p not in used]]
+        anchors={max(g,key=lambda p:singles[p][0]):g for g in reps}
+        owned={g:[] for g in reps}
+        for h,w in marginal.items():
+            hits=[p for p in h if p in anchors]
+            if hits:
+                owner=max(hits,key=lambda p:(len(set(anchors[p])&set(h)),singles[p][0]))
+                owned[anchors[owner]].append((w,candidates[h][1]))
+        return [(dict(g),min(1.,sum(w for w,_ in items)),
+                 sum(w*c for w,c in items)/sum(w for w,_ in items) if sum(w for w,_ in items)>0 else candidates[g][1],
+                 candidates[g][2]) for g,items in owned.items()]
+
+    def estimate(self, modes, plane, calibration_covariance, held_centre=None):
+        result=[]
+        for assignment,probability,probs,X in self.associate(modes, plane, held_centre):
+            if held_centre is not None and "wrist" not in assignment:
+                continue
+            idx=int(probs.argmax()); name=PARTS[idx]; vertices,part=self.cad[name]
+            views=list(assignment)
+            centres=np.stack([modes[v].T[:3,3] for v in views])
+            kind=part["kind"]
+            T=np.eye(4);T[:3,3]=X
+            if kind=="bolt":
+                ends=[]
+                for n in (0,1):
+                    rays=[]
+                    for v,i in assignment.items():
+                        m=modes[v];ray=m.T[:3,:3] @ np.linalg.solve(m.K,[*m.endpoints[i,n],1])
+                        rays.append(ray/np.linalg.norm(ray))
+                    if len(views)>1 and np.linalg.matrix_rank(np.eye(3)-np.mean(np.einsum("ni,nj->nij",rays,rays),axis=0))==3:
+                        ends.append(triangulate(centres,np.stack(rays)))
+                    else:
+                        ends.append(centres[0]+rays[0]*np.linalg.norm(X-centres[0]))
+                axis=ends[0]-ends[1]
+                axis=axis/np.linalg.norm(axis) if np.linalg.norm(axis)>np.finfo(float).eps else np.array([1.,0.,0.])
+                alt=np.eye(3)[np.argmin(abs(axis))]
+                cross=np.cross(alt,axis);cross/=np.linalg.norm(cross)
+                T[:3,:3]=np.column_stack([axis,cross,np.cross(axis,cross)])
+            elif kind=="nut":
+                angles=[np.arctan2(modes[v].reg[i,8],modes[v].reg[i,7])+
+                        6*np.arctan2(modes[v].T[1,0],modes[v].T[0,0]) for v,i in assignment.items()]
+                T[:3,:3]=Rotation.from_euler("z",np.angle(np.mean(np.exp(1j*np.array(angles))))/6).as_matrix()
+            seeds=[("direct",T.copy())]
+            flip=Rotation.from_euler("y",np.pi).as_matrix()
+            reverse=T.copy(); reverse[:3,:3]=T[:3,:3]@flip
+            seeds.append(("flip",reverse))
+            if kind=="nut":
+                # The nut can rest on a hex flat instead of either broad annular face.
+                # A lying bore looks different from any C6 spin of a standing bore.
+                for v in views:
+                    side_axis=modes[v].T[:3,3]-X
+                    yaw=np.arctan2(side_axis[1],side_axis[0])
+                    for sign in (-1,1):
+                        P=T.copy()
+                        P[:3,:3]=Rotation.from_euler("Z",yaw).as_matrix()@Rotation.from_euler("Y",sign*np.pi/2).as_matrix()
+                        seeds.append((f"side_{sign:+d}",P))
+            if kind=="bolt" and len(views)==1:
+                # Projected length fixes only the magnitude of the out-of-plane tilt.
+                ray=modes[views[0]].ray[assignment[views[0]]]
+                distance=np.linalg.norm(X-centres[0])
+                m=modes[views[0]]
+                length=np.linalg.norm(np.diff(m.endpoints[assignment[views[0]]],axis=0))
+                fraction=min(1.,length*distance/(np.sqrt(m.K[0,0]*m.K[1,1])*
+                                                 (part["length"]+.5*part["head_height"])))
+                tilt=np.arccos(fraction)
+                for sign,label in ((1,"near"),(-1,"far")):
+                    R=Rotation.from_rotvec(sign*tilt*np.cross(T[:3,0],ray)).as_matrix()
+                    P=T.copy(); P[:3,:3]=R@T[:3,:3]; seeds.append((label,P))
+                    Q=P.copy(); Q[:3,:3]=P[:3,:3]@flip; seeds.append((label+"_flip",Q))
+            fitted=[self._fit_mode(start,views,assignment,modes,plane,calibration_covariance,
+                                   vertices,part,held_centre) for _,start in seeds]
+            # Starts reaching the same quotient basin are not separate observations.
+            distinct=[]
+            for (label,_),fit in sorted(zip(seeds,fitted,strict=True),key=lambda item:-item[1]["log_mass"]):
+                if not any(np.linalg.norm(quotient_error(fit["pose"],other["pose"],kind)[3:]) <
+                           np.sqrt(np.finfo(np.float32).eps) for other in distinct):
+                    distinct.append(dict(fit,label=label))
+            mass=softmax([m["log_mass"] for m in distinct])
+            for mode,w in zip(distinct,mass,strict=True): mode["weight"]=float(w)
+            best=distinct[0]; T=best["pose"]
+            result.append({"object_type":kind,"class":name,"T_world_object":T,
+                           "covariance":best["covariance"],"shared_jacobian":best["shared_jacobian"],
+                           "pose_modes":distinct,"area_px":best["area_px"],"converged":best["converged"],
+                           "raw_existence":probability,"existence_probability":probability,
+                           "assignment":assignment,"class_distribution":dict(zip(PARTS,probs.tolist(),strict=True)),
+                           "views":views,"symmetry_modes":{"axis":[1,0,0] if kind=="bolt" else [0,0,1],
+                           "group":{"washer":"O(2)","nut":"D6"}.get(kind,"C6")}})
+        return result
+
+    def _fit_mode(self,T,views,assignment,modes,plane,calibration_covariance,vertices,part,held_centre):
+            kind=part["kind"]
+            start=T.copy()
+            radius=self.sensor["radius"]
+            # RMS log-coordinate of a Haar-uniform rotation; E(theta^2)=pi^2/3+2.
+            sigma=np.r_[np.tile(self.table_size.max()/np.sqrt(12),3),np.tile(np.sqrt((np.pi**2/3+2)/3),3)]
+            converged=True
+            previous=None
+            # Reassociate contours until their pixel locations stop moving at sensor precision.
+            # A bounded evaluation budget returns an explicitly unconverged estimate on cycles.
+            for _ in range(12):
+                contours={}
+                for v in views:
+                    m=modes[v]
+                    support=support_points(vertices,np.linalg.solve(m.T,T),m.K)
+                    if support is not None:
+                        local,uv,n=support
+                        observed,score=peaks(m.grad,uv,n,radius)
+                        contours[v]=(local,n,observed,score)
+                def residual(x, shared=None):
+                    P=retract(T,x);out=[]
+                    dc=np.zeros(15) if shared is None else shared
+                    delta=np.r_[P[:3,3]-start[:3,3],Rotation.from_matrix(P[:3,:3]@start[:3,:3].T).as_rotvec()]
+                    out.append(delta/sigma)
+                    if len(views)==1 and held_centre is None:
+                        pl=plane+dc[12:15]
+                        contact=(P[:3,3]+(vertices@P[:3,:3].T)[np.argmin((vertices@P[:3,:3].T)[:,2])])
+                        out.append(np.atleast_1d((contact[2]-pl[2]-pl[:2]@contact[:2])/(self.scene_height/np.sqrt(12))))
+                    for v,i in assignment.items():
+                        m=modes[v]
+                        dcam=dc[:6] if v=="left" else dc[6:12]
+                        if m.shared_rotation is not None:
+                            dcam=(dcam.reshape(2,3)@m.shared_rotation.T).ravel()
+                        cam=m.T if v=="wrist" else retract(m.T,dcam)
+                        uv,front=project_points(P[None,:3,3],cam,m.K)
+                        confidence=m.classes[i].max()
+                        out.append(self.center.residual(uv-m.uv[i],np.atleast_1d(confidence),front,640*360)[0].ravel())
+                        if kind=="bolt":
+                            dist=np.array([part["length"]/2,-(part["length"]+part["head_height"])/2])
+                            uv,front=project_points(dist[:,None]*P[:3,0]+P[:3,3],cam,m.K)
+                            out.append(self.center.residual(uv-m.endpoints[i],np.repeat(confidence,2),
+                                                            front,640*360)[0].ravel())
+                        if v in contours:
+                            local,n,obs,score=contours[v]
+                            uv,front=project_points(local@P[:3,:3].T+P[:3,3],cam,m.K)
+                            r,_=self.edge.residual(((uv-obs)*n).sum(1)[:,None],score,front,2*radius+1)
+                            out.append(r.ravel()/np.sqrt(1+(len(r)-1)*self.sensor["part_rho"]))
+                    return np.concatenate(out)
+                # Compute bound, accounted for: a fit stopped here is unconverged and its covariance
+                # keeps the unresolved Newton step and trust-region drift (below).
+                fit=least_squares(residual,np.zeros(6),max_nfev=24)
+                T=retract(T,fit.x)
+                pixels=np.concatenate([c[2].ravel() for c in contours.values()]) if contours else np.zeros(1)
+                converged=(fit.success and previous is not None and previous.shape==pixels.shape and
+                           np.max(abs(previous-pixels))<=self.edge.sigma_px)
+                previous=pixels
+                if converged or not fit.success: break
+            # Local tangent, conditional information and implicit derivative wrt shared calibration.
+            B=np.eye(6)
+            if kind=="washer":
+                B=B[:,:5].copy()
+                B[3:,3:]=T[:3,:2]
+            J=approx_derivative(residual,np.zeros(6))@B
+            inv=B@np.linalg.pinv(J)
+            G=-inv@approx_derivative(lambda s:residual(np.zeros(6),s),np.zeros(15))
+            C=inv@inv.T
+            if not converged:
+                # Unresolved optimization bias: local Newton correction plus the final trust-region step.
+                step=inv@residual(np.zeros(6))
+                drift=B@(B.T@fit.x)
+                C=C*(1+2*fit.cost/max(1,J.shape[0]-J.shape[1]))+np.outer(step,step)+np.outer(drift,drift)
+            area=[]
+            for v in views:
+                m=modes[v]; support=support_points(vertices,np.linalg.solve(m.T,T),m.K)
+                if support is not None:
+                    area.append(cv2.contourArea(cv2.convexHull(support[1].astype("f"))))
+            log_volume=.5*np.linalg.slogdet(B.T@(inv@inv.T)@B)[1]
+            return dict(pose=T.tolist(),covariance=(C+G@calibration_covariance@G.T).tolist(),
+                        shared_covariance=(G@calibration_covariance@G.T).tolist(),
+                        shared_jacobian=G.tolist(),log_mass=float(-fit.cost+log_volume),
+                        converged=bool(converged),area_px=float(np.mean(area)) if area else 0.)

@@ -1,0 +1,171 @@
+"""Observation-fed scene provider for the hybrid runtime.
+
+The provider consumes only the policy observation boundary (RGB, joint encoders and gripper
+opening). It uses Track A's joint multi-view CAD fit and returns the small Symskill scene contract.
+The asynchronous update is deliberate: control may use the newest completed posterior while the
+camera measurement for a newer exposure is still being computed.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import cv2
+
+from brain.symskill.invention import class_model
+from brain.symskill.scene import Scene, SceneObject, TablePlane
+from brain.types import PoseSE3
+
+VIEWS = ("left", "right", "wrist")
+
+
+def default_weights_root() -> Path:
+    return (Path.home() / ".cache/huggingface/hub/models--azarath-faisal--reality-check-brain-weights"
+            / "snapshots/8561eea0c3a344dfbe0c4e2542c827af8ff00b45")
+
+
+class ObservationSceneProvider:
+    """Newest completed camera-derived scene posterior for one task's expected parts."""
+
+    def __init__(self, task_parts, weights: Path | None = None, assets: Path | None = None):
+        from brain.symskill import cell  # noqa: PLC0415
+        cell.import_engine()
+        from brain.perception.joint_multicam_fusion import MultiCamPerception  # noqa: PLC0415
+        from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
+
+        self.part_types = {p.name: p.part.part_id for p in task_parts}
+        self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
+        # Occlusion masks use GL and therefore must be captured on the control thread. The worker
+        # gets these arrays and never touches GL itself, so camera rendering and CNN/CAD fitting overlap safely.
+        from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
+        self.occlusion_ref = ArmReference()
+        cov = np.array(json.loads(Path("brain/perception/calibration_systematic.json").read_text())["covariance"])
+        # The fixed camera rig and table plane are calibration/survey data. Fixture and part poses are
+        # still estimated from RGB; no engine object state enters this fit.
+        self.calibration = RGBFit(dict(self.perception.ref.nominal), np.zeros(3), {}, cov,
+                                  np.ones(15), [], {})
+        self._lock = threading.Lock()
+        self._latest_scene = None
+        self._latest_raw = None
+        self._worker = None
+        self._closed = False
+        self.update_count = 0
+        self.last_update_wall_s = 0.0
+
+    def _convert(self, viability) -> Scene:
+        from brain.symskill.cell import base_z, table_top_z_base  # noqa: PLC0415
+
+        by_type: dict[str, list] = {}
+        fixture_obj = None
+        for obj in viability.objects:
+            if obj.id == "fixture":
+                fixture_obj = obj
+            else:
+                by_type.setdefault(obj.id.split(":", 1)[0], []).append(obj)
+        out = []
+        for name, type_id in self.part_types.items():
+            candidates = by_type.get(type_id, [])
+            if not candidates:
+                continue
+            best = max(candidates, key=lambda o: float(o.existence_probability))
+            T = best.pose.to_matrix().copy()
+            T[2, 3] -= base_z()
+            cm = class_model(type_id)
+            out.append(SceneObject(name, type_id, PoseSE3.from_matrix(T), np.asarray(best.pose_covariance),
+                                   {type_id: 1.0},
+                                   {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order,
+                                    "flip": cm.flip}))
+        if fixture_obj is None:
+            raise ValueError("camera-derived scene lacks the fixture object")
+        Tf = fixture_obj.pose.to_matrix().copy()
+        Tf[2, 3] -= base_z()
+        out.append(SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tf),
+                               np.asarray(fixture_obj.pose_covariance), {"fixture": 1.0}, {"family": "C1"}))
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
+        return Scene(tuple(out), table, dict(viability.timestamps))
+
+    def _measure(self, packed):
+        from brain.perception.scene_contract import Exposure  # noqa: PLC0415
+
+        bundle = []
+        for view in VIEWS:
+            K, _ = self.perception.ref.camera(view)
+            rgb, q, opening, timestamp = packed[view]
+            bundle.append(Exposure(view, rgb, K, q, opening, timestamp))
+        t0 = time.time()
+        record, arrays = self.perception.raw_scene(bundle, self.calibration, int(packed["episode"]),
+                                                   occluders=packed["occluders"])
+        scene = self._convert(self.perception.publish(record, arrays))
+        return scene, time.time() - t0
+
+    def _capture_occluders(self, obs):
+        out = {}
+        q = np.asarray(obs.joint_pos, dtype=float)
+        for view in VIEWS:
+            self.occlusion_ref.set_joints(q, float(obs.gripper))
+            z, _ = self.occlusion_ref.render(view, self.calibration.side)
+            K, _ = self.occlusion_ref.camera(view)
+            out[view] = cv2.warpPerspective(z, K @ np.linalg.inv(K), (640, 360), flags=cv2.INTER_NEAREST)
+        return out
+
+    def _pack(self, obs, episode: int, timestamp: float):
+        packed = {view: (np.array(obs.images[view], copy=True), np.array(obs.joint_pos, copy=True),
+                         float(obs.gripper), float(timestamp)) for view in VIEWS}
+        packed["episode"] = int(episode)
+        packed["occluders"] = self._capture_occluders(obs)
+        return packed
+
+    def update(self, obs, episode: int, timestamp: float, *, block: bool = False) -> None:
+        """Submit one observation. The first measurement blocks; later measurements are asynchronous."""
+        if self._closed:
+            return
+        with self._lock:
+            if self._latest_scene is None:
+                block = True
+            running = self._worker is not None and self._worker.is_alive()
+        if not block and running:
+            return
+        packed = self._pack(obs, episode, timestamp)
+        if block:
+            scene, elapsed = self._measure(packed)
+            with self._lock:
+                self._latest_scene = scene
+                self._latest_raw = packed
+                self.update_count += 1
+                self.last_update_wall_s = elapsed
+            return
+        if running:
+            return
+
+        def work():
+            try:
+                scene, elapsed = self._measure(packed)
+                with self._lock:
+                    self._latest_scene = scene
+                    self._latest_raw = packed
+                    self.update_count += 1
+                    self.last_update_wall_s = elapsed
+            except Exception:
+                # Perception may miss or fail a frame. Keeping the previous posterior is the honest
+                # asynchronous-sensor behaviour; the next exposure can recover.
+                pass
+
+        self._worker = threading.Thread(target=work, name="observed-scene", daemon=True)
+        self._worker.start()
+
+    def scene(self) -> Scene:
+        with self._lock:
+            if self._latest_scene is None:
+                raise RuntimeError("no completed camera-derived scene yet")
+            return self._latest_scene
+
+    def close(self) -> None:
+        self._closed = True
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        self.perception.close()
+        self.occlusion_ref.close()
