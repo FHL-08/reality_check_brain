@@ -39,6 +39,7 @@ def test_identification_shrinks_to_corner_plant_ratios():
     servo, driver = _driver(stiffness, damping)
     estimator = ServoIdentification(servo.stiffness, servo.damping, torque_limit=UR12E_TAU_MAX)
     _chirp(driver, estimator)
+    assert estimator.flush()
     assert np.all(estimator.current.stiffness_low <= stiffness)
     assert np.all(estimator.current.stiffness_high >= stiffness)
     assert np.all(estimator.current.damping_low <= damping)
@@ -51,6 +52,7 @@ def test_identification_inflates_after_nominal_theta_mutation():
     servo, driver = _driver()
     estimator = ServoIdentification(servo.stiffness, servo.damping, torque_limit=UR12E_TAU_MAX)
     _chirp(driver, estimator)
+    assert estimator.flush()
     assert np.max(estimator.current.stiffness_high - estimator.current.stiffness_low) < 0.05
     driver.model.actuator_gainprm[driver.actuators, 0] *= 1.2
     driver.model.actuator_biasprm[driver.actuators, 1] *= 1.2

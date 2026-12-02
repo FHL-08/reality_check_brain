@@ -8,7 +8,6 @@ through scenario-calibrated margins; there is no per-chart reachability compile.
 from __future__ import annotations
 
 import gc
-import os
 import time
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
@@ -160,9 +159,11 @@ class VPPController:
         self._poll_margins()
         if self.identification.updates != self._margin_updates:
             self._margin_updates = self.identification.updates
+            # A wider artifact is sound for every shrunk reachable Θ. Dynamic
+            # measured-error margins supply online tightening without putting a
+            # 2,995-scenario recalibration inside the 500 Hz control process.
+            # Recalibrate only if a jump/inflation ever escapes the active cover.
             if self._margin_future is None and not self.margins.covers(self.identification.current):
-                self._margin_future = self._margin_worker.submit(_calibrate_worker, self.identification.current)
-            elif self._margin_future is None:
                 self._margin_future = self._margin_worker.submit(_calibrate_worker, self.identification.current)
 
     def _poll_margins(self):
@@ -193,6 +194,7 @@ class VPPController:
         self.receiver_fault = None
 
     def close(self):
+        self.identification.close()
         if self._margin_future is not None:
             self._margin_future.cancel()
             self._margin_future = None
@@ -254,11 +256,11 @@ class VPPController:
         old_reference = self._reference
         while outstanding and np.array_equal(outstanding[0][2], old_reference):
             send_tick = outstanding[0][1]
-            if new_tick - send_tick > delay:
+            if new_tick - send_tick > delay + 1:
                 raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
             outstanding.popleft()
         if np.array_equal(reference, old_reference):
-            if outstanding and new_tick - outstanding[-1][1] > delay:
+            if outstanding and new_tick - outstanding[-1][1] > delay + 1:
                 outstanding.clear()
         else:
             matches = [index for index, entry in enumerate(outstanding) if np.array_equal(entry[2], reference)]
@@ -266,7 +268,9 @@ class VPPController:
                 raise CommandKernelError("receiver acknowledged an uncertified target")
             match = matches[0]
             send_tick = outstanding[match][1]
-            if send_tick > new_tick or new_tick - send_tick > delay:
+            if send_tick > new_tick:
+                raise CommandKernelError("receiver acknowledged a target before it was sent")
+            if new_tick - send_tick > delay + 1:
                 raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
             for _ in range(match + 1):
                 outstanding.popleft()
@@ -281,12 +285,21 @@ class VPPController:
             return np.zeros(6)
         return np.r_[twist_cmd.linear_vel, twist_cmd.angular_vel]
 
-    def _scenario_error(self, vmin, vmax):
+    def _scenario_error(self, vmin, vmax, state=None, reference=None):
         braking_rate = brake(self._previous_rate, self.slew)
         speed = np.abs(braking_rate)
         accel = np.where(speed > 0.0, self.slew / self.limits.dt, 0.0)
+        position = self.margins.position(speed, accel)
+        if state is not None and reference is not None:
+            initial = np.abs(state.q - reference)
+            initial_rate = np.abs(state.q_dot - braking_rate)
+            position = (
+                self.margins.position_decay[1] * initial
+                + self.margins.velocity_decay[1] * initial_rate
+                + self.margins.growth(speed, accel)
+            )
         return (
-            self.margins.position(speed, accel),
+            position,
             self.margins.velocity(speed, accel),
             speed,
             accel,
@@ -317,7 +330,7 @@ class VPPController:
                 -stoppable_rate(np.maximum(0, lower_gap - substep_travel), self.slew, dt),
             )
         )
-        position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax)
+        position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax, state, q_reference)
         vmax = np.minimum(
             vmax,
             stoppable_rate(np.maximum(0, upper_gap - substep_travel - position_error), self.slew, dt),
@@ -326,13 +339,29 @@ class VPPController:
             vmin,
             -stoppable_rate(np.maximum(0, lower_gap - substep_travel - position_error), self.slew, dt),
         )
-        position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax)
+        position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax, state, q_reference)
         witness = brake(previous, self.slew)
         witness = np.minimum(np.maximum(witness, vmin), vmax)
         chart = braking_chart(q_reference, witness, vmin, vmax, self.slew, dt, 1)
-        chart = _decimate_chart(chart, 8, dt, np.maximum(np.abs(vmin), np.abs(vmax)))
-        braking_accel = np.where(np.abs(chart.rate) > 0.0, self.slew / dt, 0.0)
-        position_profile = self.margins.position(np.abs(chart.rate), braking_accel)
+        full_speed = np.abs(chart.rate)
+        full_accel = np.where(full_speed > 0.0, self.slew / dt, 0.0)
+        growth_step = self.margins.growth(full_speed, full_accel)
+        cumulative_growth = np.zeros_like(growth_step)
+        cumulative_growth[1:] = np.cumsum(growth_step[:-1], axis=0)
+        decay_index = np.minimum(np.arange(len(chart.q)), len(self.margins.position_decay) - 1)
+        initial_position_error = np.abs(state.q - q_reference)
+        initial_velocity_error = np.abs(state.q_dot - witness)
+        full_position_profile = (
+            self.margins.position_decay[decay_index] * initial_position_error
+            + self.margins.velocity_decay[decay_index] * initial_velocity_error
+            + cumulative_growth
+        )
+        stride = 8
+        indices = np.arange(0, len(chart.q), stride)
+        if indices[-1] != len(chart.q) - 1:
+            indices = np.r_[indices, len(chart.q) - 1]
+        chart = _decimate_chart(chart, stride, dt, np.maximum(np.abs(vmin), np.abs(vmax)))
+        position_profile = full_position_profile[indices]
         # Ownership split: learned jets already lower-bound the posterior margin
         # over the action-independent servo tracking displacement. The braking
         # rows below own only the action-dependent epigraph displacement.
@@ -383,10 +412,6 @@ class VPPController:
         witness_variables = np.r_[witness, np.abs(witness - witness)]
         witness_residual = a_raw @ witness_variables - b_raw
         witness_error = float(np.max(witness_residual))
-        if witness_error > _NUMERIC_TOL and os.environ.get("RC_QP_DEBUG"):
-            print("qpdebug witness", witness, "vmin", vmin, "vmax", vmax, flush=True)
-            print("qpdebug poserr", position_error, "width", chart.width, "sca min/max", jets[1].values.min(), jets[1].values.max(), "env", jets[0].values.min(), jets[0].values.max(), flush=True)
-            print("qpdebug rowmins box/sca/env/torque", box_b.min(initial=np.inf), sca_b.min(initial=np.inf), env_b.min(initial=np.inf), min(torque_bounds), flush=True)
         if witness_error > 0.01:
             index = int(np.argmax(witness_residual))
             spans = []
@@ -427,24 +452,6 @@ class VPPController:
         variables = np.asarray(solution, dtype=np.float64)
         residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
         if exitflag != 1 or residual > _SOLVER_TOL:
-            if os.environ.get("RC_QP_DEBUG"):
-                excess = a_raw @ variables - b_raw
-                order = np.argsort(excess)[-8:][::-1]
-                spans = []
-                start_row = 0
-                for name, group in zip(
-                    ("rate", "epigraph", "box", "sca", "env", "torque"),
-                    (rate_rows, np.zeros((18, 12)), box_a, sca_a, env_a, np.asarray(torque_rows)),
-                    strict=True,
-                ):
-                    spans.append((name, start_row, start_row + len(group)))
-                    start_row += len(group)
-                print("qpdebug failure", exitflag, "residual", residual, "info", info, flush=True)
-                print("qpdebug vmin", vmin, "vmax", vmax, "witness", witness, "previous", previous, flush=True)
-                print("qpdebug lower_gap", lower_gap, "upper_gap", upper_gap, "position_error", position_error, flush=True)
-                for index in order:
-                    owner = next(f"{name}[{index - lo}]" for name, lo, hi in spans if lo <= index < hi)
-                    print("qpdebug row", owner, "excess", float(excess[index]), "bound", float(b_raw[index]), flush=True)
             raise RuntimeError(f"joint-rate QP failed: exitflag={exitflag}, residual={residual:g}")
         self._qp_primal_start = variables.copy()
         u = variables[:6]

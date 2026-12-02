@@ -133,18 +133,25 @@ def _batch_ur_chain(kin: UR12eDQKinematics, angles: np.ndarray):
 
 
 def box_geometry_fast(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarray):
-    """Vectorized equivalent of box_geometry for the seven hard-box bodies."""
-    points, origins, axes = _batch_ur_chain(kin, angles)
-    count = np.r_[np.arange(1, 7), 6]
+    """Vectorized equivalent of box_geometry for the configured hard-box bodies."""
+    all_points, origins, axes = _batch_ur_chain(kin, angles)
+    canonical = (
+        "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
+        "wrist_2_link", "wrist_3_link", "tool0",
+    )
+    body_index = np.array([canonical.index(name) for name in limits.box_bodies])
+    all_count = np.r_[np.arange(1, 7), 6]
+    count = all_count[body_index]
+    points = all_points[:, body_index]
     displaced = (points - kin.base_pos)[:, :, limits.box_axes]
     margins = limits.box_signs * (displaced - limits.box_bounds)
-    gradients = np.zeros((len(angles), 7, 5, 6))
-    for body in range(7):
-        active = np.arange(6) < count[body]
-        lever = points[:, body, None, :] - origins
+    gradients = np.zeros((len(angles), len(body_index), len(limits.box_axes), 6))
+    for output_body, source_body in enumerate(body_index):
+        active = np.arange(6) < count[output_body]
+        lever = points[:, output_body, None, :] - origins
         linear = np.cross(axes, lever)
         linear[:, ~active] = 0.0
-        gradients[:, body] = limits.box_signs[None, :, None] * linear.transpose(0, 2, 1)[:, limits.box_axes]
+        gradients[:, output_body] = limits.box_signs[None, :, None] * linear.transpose(0, 2, 1)[:, limits.box_axes]
     return margins, gradients, count
 
 

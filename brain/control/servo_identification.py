@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_context
+import copy
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -9,6 +12,27 @@ from scipy.optimize import linprog
 
 from brain.control.servo_uncertainty import ServoUncertaintySet
 from brain.control.ur_servo import UR_SERVO_DT
+
+
+def _identification_ready():
+    return True
+
+
+def _identification_update_worker(clone, now):
+    return clone.update_and_result(now)
+
+
+def _identification_dispatch(owner, now, jump_count):
+    if owner.jump_count != jump_count:
+        return False, owner.current
+    clone = copy.copy(owner)
+    clone.strips = [list(joint) for joint in owner.strips]
+    clone.current = owner.current
+    clone.current_time = owner.current_time
+    clone._update_worker = None
+    clone._update_future = None
+    clone._dispatch_worker = None
+    return owner._update_worker.submit(_identification_update_worker, clone, now).result()
 
 
 @dataclass
@@ -34,7 +58,7 @@ class ServoIdentification:
     reference_error: float = 0.0
     drift_ratio_per_s: float = 0.001
     jump_ratio: float = 0.01
-    min_new_samples: int = 100
+    min_new_samples: int = 500
     torque_limit: np.ndarray | None = None
 
     def __post_init__(self) -> None:
@@ -69,6 +93,13 @@ class ServoIdentification:
         self._synthetic_tick = 0
         self.evidence_time = 0.0
         self.current_time = 0.0
+        self.max_strips_per_joint = 32
+        self._dispatch_worker = ThreadPoolExecutor(max_workers=1)
+        self._update_worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("fork"))
+        # Start the worker outside the control loop; first use must not be a tick spike.
+        self._update_worker.submit(_identification_ready).result()
+        self._update_future = None
+        self._update_jump_count = 0
 
     def _strip_width(self, joint: int) -> float:
         stiffness = self.prior.stiffness_high[joint] * self.nominal_stiffness[joint]
@@ -116,13 +147,84 @@ class ServoIdentification:
             if unsaturated[joint]:
                 width = self._strip_width(joint)
                 self.strips[joint].append((float(x[joint, 0]), float(x[joint, 1]), float(torque[joint]), width, time_s))
+                if len(self.strips[joint]) > self.max_strips_per_joint:
+                    del self.strips[joint][:len(self.strips[joint]) - self.max_strips_per_joint]
         self.samples += 1
         self.pending += 1
         self.evidence_time = max(self.evidence_time, time_s)
         if self.pending >= self.min_new_samples:
-            self.pending = 0
-            self.update(time_s)
+            self._schedule_update(time_s)
+        self._poll_update()
         return True
+
+    def _schedule_update(self, now: float) -> None:
+        if self._update_future is not None:
+            return
+        self.pending = 0
+        self._update_jump_count = self.jump_count
+        self._update_future = self._dispatch_worker.submit(
+            _identification_dispatch, self, now, self._update_jump_count
+        )
+
+    def update_and_result(self, now=None):
+        changed = self.update(now)
+        return changed, self.current
+
+    def _poll_update(self) -> None:
+        if self._update_future is None or not self._update_future.done():
+            return
+        future = self._update_future
+        self._update_future = None
+        try:
+            changed, candidate = future.result()
+        except Exception:
+            return
+        # Stale pre-jump evidence must never constrain the post-jump plant.
+        if not changed or self.jump_count != self._update_jump_count:
+            return
+        try:
+            intersected = ServoUncertaintySet(
+                np.maximum(self.current.stiffness_low, candidate.stiffness_low),
+                np.minimum(self.current.stiffness_high, candidate.stiffness_high),
+                np.maximum(self.current.damping_low, candidate.damping_low),
+                np.minimum(self.current.damping_high, candidate.damping_high),
+                min(self.current.delay_ticks, candidate.delay_ticks),
+                max(self.current.inflation, candidate.inflation),
+                self.drift_ratio_per_s, self.jump_ratio,
+            )
+        except ValueError:
+            return
+        if (
+            np.any(intersected.stiffness_low > self.current.stiffness_low)
+            or np.any(intersected.stiffness_high < self.current.stiffness_high)
+            or np.any(intersected.damping_low > self.current.damping_low)
+            or np.any(intersected.damping_high < self.current.damping_high)
+        ):
+            self.current = intersected
+            newest = max((strip[-1] for joint in self.strips for strip in joint), default=self.current_time)
+            self.current_time = newest
+            self.updates += 1
+
+    def flush(self, timeout: float = 30.0) -> bool:
+        """Block until any in-flight identification update is applied.
+
+        Async identification is the control-loop contract; synchronous callers
+        (tests, offline analysis) use flush to wait for the result."""
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while self._update_future is not None:
+            self._poll_update()
+            if self._update_future is None:
+                break
+            if _time.monotonic() > deadline:
+                return False
+            _time.sleep(0.005)
+        self._poll_update()
+        return True
+
+    def close(self) -> None:
+        self._dispatch_worker.shutdown(wait=False, cancel_futures=True)
+        self._update_worker.shutdown(wait=False, cancel_futures=True)
 
     def _prediction_interval(self, x, parameters=None):
         parameters = self.current if parameters is None else parameters

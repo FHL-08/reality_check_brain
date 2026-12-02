@@ -22,6 +22,8 @@ MARGIN_PATH = Path(__file__).with_name("models") / "servo_scenario_margins.npz"
 SPEED_EDGES = np.array([0.0, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2])
 ACCEL_EDGES = np.array([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0])
 PROFILE_TICKS = 750
+DECAY_TICKS = 128
+ERROR_VELOCITY_TIME = 0.1
 MAX_PAYLOAD_MASS = 0.065
 
 
@@ -49,6 +51,9 @@ class ScenarioMargins:
     position_table: np.ndarray
     velocity_table: np.ndarray
     torque_table: np.ndarray
+    growth_table: np.ndarray
+    position_decay: np.ndarray
+    velocity_decay: np.ndarray
     delay_ticks: int
     stiffness_low: np.ndarray
     stiffness_high: np.ndarray
@@ -87,6 +92,9 @@ class ScenarioMargins:
     def torque(self, speed, accel):
         return self._lookup(self.torque_base, self.torque_speed, self.torque_accel, speed, accel)
 
+    def growth(self, speed, accel):
+        return self._table_lookup(self.growth_table, speed, accel)
+
     def save(self, path=MARGIN_PATH):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,36 +118,66 @@ class ScenarioMargins:
             if value.shape != (6,) or not np.isfinite(value).all() or np.any(value < 0):
                 raise ValueError(f"scenario margin {name} requires six finite nonnegative coefficients")
         table_shape = (len(SPEED_EDGES), len(ACCEL_EDGES), 6)
-        for name in ("position_table", "velocity_table", "torque_table"):
+        for name in ("position_table", "velocity_table", "torque_table", "growth_table"):
             value = np.asarray(getattr(self, name))
             if value.shape != table_shape or not np.isfinite(value).all() or np.any(value < 0):
                 raise ValueError(f"scenario margin {name} requires a nonnegative {table_shape} table")
+        for name in ("position_decay", "velocity_decay"):
+            value = np.asarray(getattr(self, name))
+            if value.shape != (DECAY_TICKS, 6) or not np.isfinite(value).all() or np.any(value < 0):
+                raise ValueError(f"scenario margin {name} requires a nonnegative {(DECAY_TICKS, 6)} table")
 
 
 def _target_profile(rng, ticks=PROFILE_TICKS):
-    """Bounded smooth position profile with rest starts, reversals and braking."""
-    from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
+    """Bounded trapezoidal command profiles with rest, braking and reversal.
+
+    The controller's braking family is piecewise-constant acceleration in each
+    joint. Random sinusoids are not representative: they create speed-dependent
+    memory that an instantaneous speed/acceleration lookup cannot attribute.
+    """
+    from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX, UR12E_Q_DOT_MAX
     from rc_engine.embodiment import HOME_Q
 
-    t = np.arange(ticks) * UR_SERVO_DT
     home = np.asarray(HOME_Q, dtype=float)
-    target = np.repeat(home[None, :], ticks, axis=0)
-    # Periodic joint excursions keep every commanded reference inside the
-    # controller-admissible joint interior. Amplitude ramps produce genuine
-    # start-from-rest and braking phases without discontinuities.
-    def smoothstep(x, span):
-        z = np.clip(x / span, 0.0, 1.0)
-        return z * z * (3.0 - 2.0 * z)
-    ramp = smoothstep(t, 0.30) * smoothstep(t[-1] - t, 0.34)
+    velocity = np.zeros((ticks, 6))
+    acceleration = np.zeros_like(velocity)
+    active_count = int(rng.integers(2, 5))
+    active_joints = set(rng.choice(6, size=active_count, replace=False).tolist())
     for joint in range(6):
-        amplitude = rng.uniform(0.035, 0.16)
-        frequency = rng.uniform(2.0, 8.0)
-        frequency = min(frequency, np.sqrt(0.85 * UR12E_Q_DDOT_MAX[joint] / amplitude))
-        phase = rng.uniform(-np.pi, np.pi)
-        target[:, joint] += amplitude * np.sin(frequency * t + phase) * ramp
-    rates = np.diff(target, axis=0, prepend=target[:1]) / UR_SERVO_DT
+        tick = 0
+        direction = -1.0 if rng.uniform() < 0.5 else 1.0
+        if joint not in active_joints:
+            continue
+        while tick < ticks - 80:
+            peak = float(np.exp(rng.uniform(np.log(0.025), np.log(0.25 * UR12E_Q_DOT_MAX[joint]))))
+            accel = float(rng.uniform(0.10, 0.50) * UR12E_Q_DDOT_MAX[joint])
+            ramp = max(1, int(np.ceil(peak / (accel * UR_SERVO_DT))))
+            coast = int(rng.integers(5, 60))
+            length = 2 * ramp + coast
+            if tick + length + 40 >= ticks:
+                break
+            actual_accel = peak / (ramp * UR_SERVO_DT)
+            first = slice(tick, tick + ramp)
+            acceleration[first, joint] = direction * actual_accel
+            velocity[first, joint] = direction * actual_accel * (np.arange(1, ramp + 1) * UR_SERVO_DT)
+            coast_slice = slice(tick + ramp, tick + ramp + coast)
+            velocity[coast_slice, joint] = direction * peak
+            down = slice(tick + ramp + coast, tick + length)
+            acceleration[down, joint] = -direction * actual_accel
+            velocity[down, joint] = direction * np.maximum(
+                0.0, peak - actual_accel * (np.arange(1, ramp + 1) * UR_SERVO_DT)
+            )
+            tick += length
+            # Sometimes the next triangle begins immediately, producing a true
+            # reversal through zero speed; sometimes the axis rests first.
+            tick += int(rng.integers(0, 35))
+            direction = -direction
+    target = np.repeat(home[None, :], ticks, axis=0)
+    target[1:] += np.cumsum(velocity[1:], axis=0) * UR_SERVO_DT
+    rates = velocity.copy()
     rates[0] = 0.0
-    return target, rates
+    acceleration[0] = 0.0
+    return target, rates, acceleration
 
 
 def _bin_index(values, edges):
@@ -222,16 +260,17 @@ def _simulate_one(args):
         mujoco.mj_step(model, data)
 
     rng = np.random.default_rng(profile_seed)
-    targets, rates = _target_profile(rng)
+    targets, rates, command_accelerations = _target_profile(rng)
     target = np.asarray(HOME_Q, dtype=float).copy()
     queue = [target.copy() for _ in range(delay)]
-    previous_rate = np.zeros(6)
     ns, na = len(SPEED_EDGES), len(ACCEL_EDGES)
     pos = np.zeros((ns, na, 6))
     vel = np.zeros_like(pos)
     torque = np.zeros_like(pos)
+    growth = np.zeros_like(pos)
     counts = np.zeros((ns, na), dtype=np.int32)
-    for target, rate in zip(targets, rates, strict=True):
+    previous_error = np.abs(np.asarray(HOME_Q, dtype=float) - data.qpos[qadr])
+    for target, rate, command_accel in zip(targets, rates, command_accelerations, strict=True):
         queue.append(target.copy())
         applied = queue.pop(0) if delay else target.copy()
         data.ctrl[actuators] = applied
@@ -239,7 +278,7 @@ def _simulate_one(args):
         q = data.qpos[qadr]
         qdot = data.qvel[dofs]
         tau = np.abs(data.actuator_force[actuators])
-        accel = np.abs(rate - previous_rate) / UR_SERVO_DT
+        accel = np.abs(command_accel)
         speed = np.abs(rate)
         error = np.abs(applied - q)
         velocity_error = np.abs(qdot - rate)
@@ -249,9 +288,31 @@ def _simulate_one(args):
             pos[si, ai, joint] = max(pos[si, ai, joint], error[joint])
             vel[si, ai, joint] = max(vel[si, ai, joint], velocity_error[joint])
             torque[si, ai, joint] = max(torque[si, ai, joint], tau[joint])
+            growth[si, ai, joint] = max(growth[si, ai, joint], error[joint] - previous_error[joint], 0.0)
             counts[si, ai] += 1
-        previous_rate = rate.copy()
-    return pos, vel, torque, counts
+        previous_error = error.copy()
+
+    # Dedicated homogeneous probes. Fixed finite perturbations avoid division
+    # noise and include coupling/parameter effects; statistical linearity is
+    # conservative for the small measured errors admitted by the controller.
+    position_decay = np.zeros((DECAY_TICKS, 6))
+    velocity_decay = np.zeros_like(position_decay)
+    signs = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    for mode in ("position", "velocity"):
+        probe = mujoco.MjData(model)
+        probe.qpos[qadr] = HOME_Q
+        probe.ctrl[actuators] = HOME_Q
+        amplitude = 0.02 if mode == "position" else 0.2
+        if mode == "position":
+            probe.qpos[qadr] += signs * amplitude
+        else:
+            probe.qvel[dofs] += signs * amplitude
+        output = position_decay if mode == "position" else velocity_decay
+        for tick in range(DECAY_TICKS):
+            probe.ctrl[actuators] = HOME_Q
+            mujoco.mj_step(model, probe)
+            output[tick] = np.abs(HOME_Q - probe.qpos[qadr]) / amplitude
+    return pos, vel, torque, counts, growth, position_decay, velocity_decay
 
 
 def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
@@ -332,12 +393,18 @@ def calibrate_scenario_margins(
     pos = np.zeros((ns, na, 6))
     vel = np.zeros_like(pos)
     torque = np.zeros_like(pos)
+    growth = np.zeros_like(pos)
+    position_decay = np.zeros((DECAY_TICKS, 6))
+    velocity_decay = np.zeros_like(position_decay)
     counts = np.zeros((ns, na), dtype=np.int64)
     with Pool(workers, initializer=_scenario_worker_init) as pool:
-        for p, v, t, c in pool.imap_unordered(_simulate_one, draws, chunksize=8):
+        for p, v, t, c, g, dp, dv in pool.imap_unordered(_simulate_one, draws, chunksize=8):
             pos = np.maximum(pos, p)
             vel = np.maximum(vel, v)
             torque = np.maximum(torque, t)
+            growth = np.maximum(growth, g)
+            position_decay = np.maximum(position_decay, dp)
+            velocity_decay = np.maximum(velocity_decay, dv)
             counts += c
     pb, ps, pa = _fit_envelope(pos, counts)
     vb, vs, va = _fit_envelope(vel, counts)
@@ -353,11 +420,13 @@ def calibrate_scenario_margins(
         return np.maximum.accumulate(np.maximum.accumulate(table, axis=0), axis=1)
 
     margins = ScenarioMargins(
-        sample_count=len(draws), epsilon=float(epsilon), beta=float(beta),
+        sample_count=int(uniform_samples), epsilon=float(epsilon), beta=float(beta),
         position_base=pb, position_speed=ps, position_accel=pa,
         velocity_base=vb, velocity_speed=vs, velocity_accel=va,
         torque_base=tb, torque_speed=ts, torque_accel=ta,
         position_table=filled(pos), velocity_table=filled(vel), torque_table=filled(torque),
+        growth_table=filled(growth), position_decay=position_decay,
+        velocity_decay=velocity_decay,
         delay_ticks=uncertainty.delay_ticks,
         stiffness_low=uncertainty.stiffness_low.copy(), stiffness_high=uncertainty.stiffness_high.copy(),
         damping_low=uncertainty.damping_low.copy(), damping_high=uncertainty.damping_high.copy(),
