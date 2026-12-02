@@ -23,7 +23,7 @@ CROP_XYWH = (192, 40, 256, 320)  # x, y, width, height in the 640x360 wrist imag
 TRANS_MEAN = np.array([0.0, 0.0, 0.134], dtype=np.float32)
 TRANS_SCALE = np.array([0.020, 0.010, 0.012], dtype=np.float32)
 OUT_DIM = 6 + 3 + 2 + 2 + 6
-BACKBONE_SCALE = 1.5
+BACKBONE_SCALE = 1.5  # legacy default; trained checkpoints record their own scale
 
 
 def conv(a, b, stride=1):
@@ -106,8 +106,8 @@ def normalise_crop(rgb):
     return ((x - mean) / std)[None]
 
 
-def backbone_patch_tokens(backbone, image):
-    x = F.interpolate(image, scale_factor=BACKBONE_SCALE, mode="bilinear", align_corners=False)
+def backbone_patch_tokens(backbone, image, scale=BACKBONE_SCALE):
+    x = F.interpolate(image, scale_factor=float(scale), mode="bilinear", align_corners=False)
     out = backbone(pixel_values=x, output_hidden_states=True)
     cfg = backbone.config
     skip = 1 + getattr(cfg, "num_register_tokens", 0)
@@ -167,6 +167,7 @@ class HeldPosePrior:
         self.head.load_state_dict(load_file(str(root / "held_head.safetensors")), strict=True)
         cal = json.loads((root / "calibration.json").read_text()) if (root / "calibration.json").exists() else {}
         self.sigma_scale = float(cal.get("sigma_scale", 1.0))
+        self.backbone_scale = float(self.cfg.get("backbone_scale", BACKBONE_SCALE))
 
     @torch.inference_mode()
     def infer(self, rgb, opening: float, family: str):
@@ -176,7 +177,7 @@ class HeldPosePrior:
         opening_t = torch.tensor([float(opening)], device=self.device)
         family_t = torch.tensor([0 if family == "bolt" else 1], device=self.device)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-            out = self.head(backbone_patch_tokens(self.backbone, x), x, opening_t, family_t)
+            out = self.head(backbone_patch_tokens(self.backbone, x, self.backbone_scale), x, opening_t, family_t)
         Rcanon = out["R"][0].float().cpu().numpy()
         trans = out["trans"][0].float().cpu().numpy()
         direction_p = out["dir_logits"][0].float().softmax(0).cpu().numpy()

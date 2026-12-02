@@ -219,11 +219,14 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
             if endpoints is not None and endpoint_offsets is not None:
                 world = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
                 pred, front = project_points(world, e.T, e.K)
-                r = (pred - np.asarray(endpoints)) / 24.0
+                r = (pred - np.asarray(endpoints)) / 48.0
                 r[~front] = 8.0
                 out.append(r.ravel())
         return np.concatenate(out)
 
+    if max_nfev <= 0:
+        return {"T_hand_object": np.asarray(T_prior).copy(), "correction": np.zeros(6), "nfev": 0,
+                "cost": float(np.sum(residual(np.zeros(6)) ** 2)), "covariance": None}
     fit = least_squares(residual, np.zeros(6), method="lm", x_scale="jac", max_nfev=max_nfev)
     T = retract_hand_pose(T_prior, fit.x)
     covariance = None
