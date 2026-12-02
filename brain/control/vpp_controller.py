@@ -23,6 +23,7 @@ from brain.control.hard_barrier import box_geometry
 from brain.control.payload_bounds import rigid_payload_bounds
 from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_chart import ServoJChart, servo_chart_rows, speed_enclosure
+from brain.control.servo_energy import warm_grouped_step_compiler
 from brain.control.servo_filter import ServoEstimate
 from brain.control.servo_identification import ServoIdentification
 from brain.control.servo_recovery import certify_relative_degree_two_recovery
@@ -75,6 +76,7 @@ def _init_refresh(kin, servo, model_paths, cpu, disturbance):
     global _worker
     if cpu is not None:
         os.sched_setaffinity(0, {cpu})
+    warm_grouped_step_compiler()
     laws = {held: ServoSafety(*paths) for held, paths in model_paths.items()}
     _worker = _ChartCompiler(kin, servo, laws, disturbance)
 
@@ -237,6 +239,9 @@ class _ChartCompiler:
 
     def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None):
         started = time.perf_counter()
+        debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
+        if debug_timing:
+            print(f"chart prepare entry refresh_ticks={ticks} landing={landing is not None}", flush=True)
         servo, tool = self.servo, self.tool
         local = tool.local(q)
         objective = self.kin.jacobian(q) / self.scale[:, None]
@@ -274,13 +279,19 @@ class _ChartCompiler:
 
         def candidate(samples):
             nonlocal reason
+            candidate_started = time.perf_counter()
+            if debug_timing:
+                print(f"chart candidate start samples={samples} refresh_ticks={ticks}", flush=True)
             try:
                 chart = ServoJChart(local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
                                     self.disturbance, ticks, self.payload, entry_radius=entry_radius,
                                     reference_rate=reference_rate, servo_uncertainty=servo_uncertainty,
-                                    monotone_target=recovery_direction is not None)
+                                    monotone_target=recovery_direction is not None,
+                                    mass_uncertainty_width=search_mass_width)
             except (ValueError, np.linalg.LinAlgError) as error:
                 reason = str(error)
+                if debug_timing:
+                    print(f"chart candidate fail samples={samples} stage=construct reason={reason}", flush=True)
                 return None
             jets = law.jets(compiled, q[None], chart.joint_width[None])
             chart.reference_rate = reference_rate
@@ -289,6 +300,8 @@ class _ChartCompiler:
             )
             if recovery_reason is not None and any(jet.values.min(initial=np.inf) < 0 for jet in jets):
                 reason = "recovery certificate: " + recovery_reason
+                if debug_timing:
+                    print(f"chart candidate fail samples={samples} stage=recovery reason={reason}", flush=True)
                 return None
             speeds, limits, chart.levers = speed_enclosure(self.kin, self.limits, q, chart.joint_width)
             rows = servo_chart_rows(chart, self.kin, self.limits, tool.force_low, tool.force_high, speeds, limits, *jets)
@@ -298,14 +311,19 @@ class _ChartCompiler:
                     "hard hold rows: {kind} row {row} {label} step {step} excess {excess:.6g} "
                     "limit {limit:.6g} nominal {nominal:.6g} tube {tube:.6g}".format(**detail)
                 )
+                if debug_timing:
+                    print(f"chart candidate fail samples={samples} stage=hold reason={reason}", flush=True)
                 return None
             margins = np.array([jet.values.min(initial=np.inf) for jet in jets] +
                                [box_geometry(self.kin, self.limits, q[None])[0].min()])
+            if debug_timing:
+                print(f"chart candidate samples={samples} refresh_ticks={ticks} horizon={chart.horizon} seconds={time.perf_counter() - candidate_started:.6f}", flush=True)
             return chart, rows, margins
 
         # Track the largest useful box online. At a warm handoff try
         # one more actuator sample than the preceding enclosure.
         probe = upper if self.reference_samples is None else min(upper, self.reference_samples + 1)
+        search_mass_width = np.maximum(entry_width, direction * probe)
         best = candidate(probe)
         chosen = probe
         if best is None:
@@ -329,6 +347,8 @@ class _ChartCompiler:
         chart, rows, margins = best
         chart.attach(rows)
         finished = time.perf_counter()
+        if debug_timing:
+            print(f"chart prepare exit samples={chosen} refresh_ticks={ticks} horizon={chart.horizon} seconds={finished - started:.6f}", flush=True)
         return PreparedChart(chart, tracking, margins, finished - started, finished)
 
 
@@ -597,6 +617,8 @@ class VPPController:
     def _poll_refresh(self, state, twist):
         now = time.perf_counter()
         if self._pending is not None and self._pending.done():
+            if os.environ.get("RC_CHART_TIMING"):
+                print(f"chart done tick={self._tick} wall={(now - self._sent):.6f}", flush=True)
             prepared = self._pending.result()
             self._pending = None
             self._latency.append((now, now - self._sent))
@@ -632,10 +654,17 @@ class VPPController:
             relative = np.r_[state.q - ref - midpoint, self.limits.dt * state.q_dot]
             center_shift = (transition @ relative - relative) / 2
             radius = self.chart.handoff_radius(state.q, state.q_dot, landing, ticks, midpoint, center_shift)
+            if os.environ.get("RC_CHART_TIMING"):
+                print("handoff radius maxima state={:.6g} radius={:.6g} landing={:.6g} midpoint={:.6g} shift={:.6g} rpos={} rvel={}".format(
+                    float(np.max(self.chart.state_width)), float(np.max(radius)), float(np.max(landing)),
+                    float(np.max(np.abs(midpoint))), float(np.max(np.abs(center_shift))),
+                    np.array2string(radius[:6], precision=4), np.array2string(radius[6:], precision=4)), flush=True)
             self._landing = ref + midpoint, landing
             self._sent = now
             self._refresh_deadline = self._tick + ticks
             self._deadline_wall = now + ticks * self.limits.dt
+            if os.environ.get("RC_CHART_TIMING"):
+                print(f"chart submit tick={self._tick} ticks={ticks} elapsed={self.chart.elapsed} horizon={self.chart.horizon}", flush=True)
             self._pending = self._worker.submit(
                 _prepare_worker, state.q + center_shift[:6], state.q_dot + center_shift[6:] / self.limits.dt,
                 ref + midpoint, radius, ticks, twist, self._scene.context, landing,

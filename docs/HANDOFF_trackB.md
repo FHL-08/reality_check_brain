@@ -218,3 +218,15 @@ Measured exact results:
 New measured scheduler issue: control QP itself is only `0.05-0.08 ms` and total solve step about `0.6-0.8 ms`, yet harness commands start `2.5-3.5 ms` after target actuator boundaries under 4 compile threads. MuJoCo physics/catchup runs in the same busy-wait Python thread, so compile contention creates backlog. With 2 threads compile rises to `1.09 s` and backlog worsens. This is harness/control-core scheduling, not proof cost or QP cost.
 
 Next decision: either isolate compile threads/control core correctly or treat wall-clock scheduling separately from logical plant/receiver correctness. Do not weaken certificate deadlines. First measure whether first handoff at roughly logical tick 308 succeeds in `/tmp/handoff_probe.log`.
+
+## Exact compile/handoff progress checkpoint
+
+Measured after worker warmup and width-superset coefficient reuse:
+
+- One-time torch JIT warmup moved to refresh-worker initialization. Bootstrap chart latency fell from about 2.9 s to 0.35-0.44 s.
+- Width-search candidates previously recomputed the full 4096-vertex convolution because the dense mass interval depends on candidate width. `ServoJChart` now accepts a search-width superset for mass uncertainty; smaller candidates use the same conservative mass interval and hit the coefficient cache. First refresh now returns: three width candidates in 0.467 s.
+- The handoff compile path is therefore no longer the first blocker.
+- New measured certificate blocker: actuator-torque rows reject every handoff width. Bootstrap tube position radius is 0.0141 rad with zero entry radius. A handoff entry radius of 0.0209 rad becomes tube radius 0.1057 rad and torque uncertainty width about 656 Nm. Nominal exact homogeneous propagation of the same entry box peaks at only 0.0231 rad. The energy-projection conversion is 4-5x more conservative and is the next proof-level repair.
+- The required sound repair is short-prefix vertex-exact homogeneous propagation, then componentwise minimum with the existing energy projection. Do not replace the robust proof by nominal propagation.
+- A separate tiny solver residual (`2.7e-08`) can still terminate an episode before target issue. Do not solve it by widening `_NUMERIC_TOL`; enforce/projective backoff in the same QP witness logic.
+- Debug timing prints are opt-in through `RC_CHART_TIMING=1` and have no default cost.

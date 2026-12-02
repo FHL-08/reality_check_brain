@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import itertools
 import os
+import time
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 from scipy.linalg import eigh
 
 from brain.control.ur_servo import UR_SERVO_DT
@@ -342,32 +344,28 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
             target_positive = backend.zeros_like(target_sum)
             target_negative = backend.zeros_like(target_sum)
             torque_sum = backend.zeros_like(moving_target)
-            scratch = backend.empty_like(moving_target)
-            zero = backend.zeros_like(target_sum[:, :1, :1, :1])
             target_steps, torque_steps, nominal_steps = [], [], []
+            step_backend = _grouped_step_backend(monotone_target, horizon >= 100)
             for _step in range(horizon):
-                target_impulse = (moving_target.reshape(nd, 12, 6, ns)
-                                  - nominal_target[None, :, :, None])
                 if monotone_target:
-                    target_positive += backend.maximum(target_impulse, zero)
-                    target_negative += backend.minimum(target_impulse, zero)
-                    target_bound = backend.maximum(target_positive, -target_negative)
+                    (
+                        moving_target, target_positive, target_negative, torque_sum,
+                        nominal_target, nominal_sum, target_reduced, torque_reduced, nominal_reduced,
+                    ) = step_backend(
+                        moving_target, target_positive, target_negative, torque_sum,
+                        nominal_target, nominal_sum, gain_b, kscale, dscale, inverse_scale, a0_b,
+                    )
                 else:
-                    target_sum += backend.abs(target_impulse)
-                    target_bound = target_sum
-                torque_sum += backend.abs(moving_target * inverse_scale)
-                target_steps.append(target_bound.amax(dim=3))
-                torque_steps.append(torque_sum.reshape(nd, 12, 6, ns).amax(dim=3))
-                nominal_sum += nominal_target
-                nominal_steps.append(backend.abs(nominal_sum))
-                x1, x2 = moving_target[:, :6, :], moving_target[:, 6:, :]
-                z = x1 * kscale + x2 * dscale
-                w = backend.bmm(gain_b, z)
-                y2 = x2 - w
-                scratch[:, :6, :] = x1 + y2
-                scratch[:, 6:, :] = y2
-                moving_target, scratch = scratch, moving_target
-                nominal_target = a0_b @ nominal_target
+                    (
+                        moving_target, target_sum, torque_sum,
+                        nominal_target, nominal_sum, target_reduced, torque_reduced, nominal_reduced,
+                    ) = step_backend(
+                        moving_target, target_sum, torque_sum, nominal_target, nominal_sum,
+                        gain_b, kscale, dscale, inverse_scale, a0_b,
+                    )
+                target_steps.append(target_reduced)
+                torque_steps.append(torque_reduced)
+                nominal_steps.append(nominal_reduced)
             return (
                 backend.stack(target_steps).amax(dim=1).numpy(),
                 backend.stack(torque_steps).amax(dim=1).numpy(),
@@ -450,9 +448,17 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
             nominal_target = a0 @ nominal_target
         return target_steps, torque_steps, nominal_steps
 
-    for dense_mass in mass_cases:
+    debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
+    for mass_index, dense_mass in enumerate(mass_cases):
+        if debug_timing:
+            print(f"tube mass case {mass_index} blocks start horizon={horizon}", flush=True)
         gain, target = _dense_servo_blocks(dense_mass, stiffness_rows, damping_rows, dt)
+        if debug_timing:
+            print(f"tube mass case {mass_index} recurrence start horizon={horizon}", flush=True)
+        recurrence_started = time.perf_counter()
         target_steps, torque_steps, nominal_steps = accumulate_backend(torch, dense_mass, gain, target)
+        if debug_timing:
+            print(f"tube mass case {mass_index} recurrence end horizon={horizon} seconds={time.perf_counter() - recurrence_started:.6f}", flush=True)
         target_series = np.maximum(target_series, target_steps)
         torque_series = np.maximum(torque_series, torque_steps)
         nominal_series = np.maximum(nominal_series, nominal_steps)
@@ -461,6 +467,87 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     _IMPULSE_CACHE.clear()  # one bounded worker cache entry; old posture/mass boxes are dead memory
     _IMPULSE_CACHE[key] = result
     return result
+
+
+def _grouped_step(moving, target_sum, torque_sum, nominal_target, nominal_sum,
+                  gain, kscale, dscale, inverse_scale, a0):
+    """One exact grouped recurrence step for arbitrary-sign target inputs."""
+    diff = moving.reshape(moving.shape[0], 12, 6, 64) - nominal_target[None, :, :, None]
+    target_sum = target_sum + torch.abs(diff)
+    torque_sum = torque_sum + torch.abs(moving * inverse_scale)
+    target_reduced = target_sum.amax(dim=3)
+    torque_reduced = torque_sum.reshape(moving.shape[0], 12, 6, 64).amax(dim=3)
+    nominal_sum = nominal_sum + nominal_target
+    nominal_reduced = torch.abs(nominal_sum)
+    x1, x2 = moving[:, :6, :], moving[:, 6:, :]
+    z = x1 * kscale + x2 * dscale
+    w = torch.bmm(gain, z)
+    y2 = x2 - w
+    moving = torch.cat((x1 + y2, y2), dim=1)
+    nominal_target = a0 @ nominal_target
+    return moving, target_sum, torque_sum, nominal_target, nominal_sum, target_reduced, torque_reduced, nominal_reduced
+
+
+def _grouped_step_monotone(moving, positive_sum, negative_sum, torque_sum,
+                           nominal_target, nominal_sum, gain, kscale, dscale,
+                           inverse_scale, a0):
+    """One exact grouped recurrence step for one-sided target inputs."""
+    diff = moving.reshape(moving.shape[0], 12, 6, 64) - nominal_target[None, :, :, None]
+    positive_sum = positive_sum + torch.clamp_min(diff, 0.0)
+    negative_sum = negative_sum + torch.clamp_max(diff, 0.0)
+    target_sum = torch.maximum(positive_sum, -negative_sum)
+    torque_sum = torque_sum + torch.abs(moving * inverse_scale)
+    target_reduced = target_sum.amax(dim=3)
+    torque_reduced = torque_sum.reshape(moving.shape[0], 12, 6, 64).amax(dim=3)
+    nominal_sum = nominal_sum + nominal_target
+    nominal_reduced = torch.abs(nominal_sum)
+    x1, x2 = moving[:, :6, :], moving[:, 6:, :]
+    z = x1 * kscale + x2 * dscale
+    w = torch.bmm(gain, z)
+    y2 = x2 - w
+    moving = torch.cat((x1 + y2, y2), dim=1)
+    nominal_target = a0 @ nominal_target
+    return moving, positive_sum, negative_sum, torque_sum, nominal_target, nominal_sum, target_reduced, torque_reduced, nominal_reduced
+
+
+_COMPILED_GROUPED_STEPS = {}
+
+
+def _grouped_step_backend(monotone: bool, compile_step: bool):
+    key = bool(monotone)
+    if not compile_step:
+        return _grouped_step_monotone if monotone else _grouped_step
+    if key not in _COMPILED_GROUPED_STEPS:
+        source = _grouped_step_monotone if monotone else _grouped_step
+        _COMPILED_GROUPED_STEPS[key] = torch.compile(source, mode="max-autotune-no-cudagraphs")
+    return _COMPILED_GROUPED_STEPS[key]
+
+
+def warm_grouped_step_compiler():
+    """Compile worker kernels once during refresh-worker initialization.
+
+    Torch compilation is a one-time code-generation cost, not chart latency.
+    Counting it in the first measured refresh otherwise inflates the next
+    chart horizon, which then requires an even longer certificate.
+    """
+    nd, ns = 64, 64
+    moving = torch.zeros((nd, 12, 6 * ns), dtype=torch.float32)
+    target_sum = torch.zeros((nd, 12, 6, ns), dtype=torch.float32)
+    torque_sum = torch.zeros_like(moving)
+    nominal_target = torch.zeros((12, 6), dtype=torch.float32)
+    nominal_sum = torch.zeros_like(nominal_target)
+    gain = torch.zeros((nd, 6, 6), dtype=torch.float32)
+    scale = torch.zeros((nd, 6, 6 * ns), dtype=torch.float32)
+    inverse = torch.zeros((nd, 12, 6 * ns), dtype=torch.float32)
+    a0 = torch.eye(12, dtype=torch.float32)
+    for monotone in (False, True):
+        step = _grouped_step_backend(monotone, True)
+        if monotone:
+            step(moving, target_sum, target_sum.clone(), torque_sum, nominal_target,
+                 nominal_sum, gain, scale, scale, inverse, a0)
+        else:
+            step(moving, target_sum, torque_sum, nominal_target, nominal_sum,
+                 gain, scale, scale, inverse, a0)
 
 
 def AffineServoImport(*args, **kwargs):
@@ -519,6 +606,9 @@ def certify_lifted_impulse_tube(
     mass_floor = 0.1
     mass_ceiling = float(np.linalg.eigvalsh(mass)[-1] + max(0.0, mass_radius))
     mass_low_matrix = mass_floor * np.eye(6)
+    debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
+    if debug_timing:
+        print(f"tube entry horizon={horizon}", flush=True)
     certificate = certify_servo_energy(
         mass_low_matrix, stiffness, damping, uncertainty,
         reference_rate=reference_rate, dt=dt,
@@ -534,9 +624,13 @@ def certify_lifted_impulse_tube(
     center_d = (uncertainty.damping_low + uncertainty.damping_high) / 2
     actual_damping_low = damping * uncertainty.damping_low / center_d
     actual_damping_high = damping * uncertainty.damping_high / center_d
+    if debug_timing:
+        print(f"tube inverse start horizon={horizon}", flush=True)
     inverse_mid, inverse_radius, inverse_contraction = certified_inverse_interval(
         mass, variation, actual_damping_low, actual_damping_high, dt,
     )
+    if debug_timing:
+        print(f"tube inverse end horizon={horizon}", flush=True)
     positive = mass + variation
     negative = mass - variation
     lowest = float(np.linalg.eigvalsh(negative)[0])
@@ -608,8 +702,12 @@ def certify_lifted_impulse_tube(
         np.max(stiffness_high) * np.sum(initial_position * initial_position)
         + (mass_ceiling / dt**2) * np.sum(initial_velocity_state * initial_velocity_state)
     ))
+    if debug_timing and entry_energy > 0:
+        print(f"tube nominal entry posmax={float(np.max(entry_series[:, :6])):.6g} velmax={float(np.max(entry_series[:, 6:])):.6g}", flush=True)
     if entry_energy > 0:
         ratio = float(np.sqrt(certificate.worst_vertex_energy_ratio))
+        if debug_timing:
+            print(f"tube entry energy={entry_energy:.6g} ratio={ratio:.8g} ipos={np.array2string(initial_position, precision=4)} ivel={np.array2string(initial_velocity_state, precision=4)}", flush=True)
         steps = np.arange(impulse_horizon + 1)
         decay = ratio ** steps
         dwell_jump = dwell_inflation * jump_inflation

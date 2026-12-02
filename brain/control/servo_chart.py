@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import os
+
 import numpy as np
 from scipy.linalg import cholesky, solve_discrete_lyapunov
 
@@ -113,7 +115,7 @@ class ServoJChart:
         self, inertia, servo, q, velocity, reference, reference_width,
         external_torque, refresh_ticks, payload=None, *, entry_radius=None, reference_rate=None,
         servo_uncertainty: ServoUncertaintySet | None = None,
-        monotone_target: bool = False,
+        monotone_target: bool = False, mass_uncertainty_width=None,
     ) -> None:
         if refresh_ticks < 1:
             raise ValueError("servoJ chart requires a positive refresh interval")
@@ -154,7 +156,10 @@ class ServoJChart:
         # mass spectral interval. Coriolis forces are energy-neutral in the
         # mechanical plant; remaining matched inputs are payload gravity and
         # explicitly bounded external torque.
-        mass_variation = inertia.mass_variation(angle_base)
+        mass_width = angle_base if mass_uncertainty_width is None else (
+            equilibrium_offset + np.asarray(mass_uncertainty_width, dtype=float)
+        )
+        mass_variation = inertia.mass_variation(mass_width)
         mass_radius = float(np.linalg.eigvalsh(mass_variation)[-1])
         payload_gravity = np.zeros(6)
         if payload is not None:
@@ -165,6 +170,8 @@ class ServoJChart:
         uncertainty = servo_uncertainty or ServoUncertaintySet(
             np.ones(6), np.ones(6), np.ones(6), np.ones(6), 0,
         )
+        if os.environ.get("RC_CHART_TIMING"):
+            print(f"chart construct tube start refresh={refresh_ticks} widthmax={float(np.max(self.reference_width)):.6g}", flush=True)
         tube = certify_lifted_impulse_tube(
             inertia.mass, mass_radius, self.kp, self.kv, uncertainty,
             horizon=self.horizon,
@@ -175,6 +182,8 @@ class ServoJChart:
             initial_state=np.zeros(12), initial_radius=self.entry_radius,
             delay_ticks=uncertainty.delay_ticks, monotone_target=monotone_target,
         )
+        if os.environ.get("RC_CHART_TIMING"):
+            print("chart construct tube end", flush=True)
         self.energy_tube = tube
         self.mass_variation_matrix = mass_variation
         tube_error = np.column_stack((tube.position_radius, UR_SERVO_DT * tube.velocity_radius))
@@ -185,6 +194,10 @@ class ServoJChart:
         self.servo_torque_width = np.zeros(6) if servo_uncertainty is None else servo_uncertainty.torque_error_width(
             self.nominal_kp, self.nominal_kv, tracking_width, velocity, rate_width,
         )
+        if os.environ.get("RC_CHART_TIMING"):
+            print("chart widths entry={:.6g} tube_pos={:.6g} tube_vel={:.6g} joint={:.6g} torquewidth={:.6g}".format(
+                float(np.max(self.entry_radius)), float(np.max(tube_max[:6])), float(np.max(tube_max[6:])),
+                float(np.max(joint_width)), float(np.max(self.servo_torque_width))), flush=True)
         self.state_width = tube_max
         self.joint_width = joint_width
         self.force = disturbance
