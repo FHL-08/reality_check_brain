@@ -1098,3 +1098,64 @@ def test_perceive_missing_camera_object_is_unobserved_not_key_error():
     assert ("Posture", ("nut", "flat")) not in atoms
     assert ("SeatEmpty", ("hex_m36",)) in atoms
 
+
+
+def test_continuous_upright_observation_requires_two_seconds_and_resets_on_missing():
+    from types import SimpleNamespace
+
+    def upright_T():
+        T = np.eye(4)
+        T[:3, 0] = [0.0, 0.0, -1.0]
+        T[:3, 1] = [0.0, 1.0, 0.0]
+        T[:3, 2] = [1.0, 0.0, 0.0]
+        T[:3, 3] = [0.5, 0.0, 0.04]
+        return T
+
+    class Sim:
+        PERIOD = 0.05
+        stop = None
+
+        def __init__(self):
+            self.t = 0.0
+
+        def time(self):
+            return self.t
+
+        def observation_time(self):
+            return self.t
+
+        def hold(self, _g, dt):
+            self.t += float(dt)
+
+    sim = Sim()
+    h = object.__new__(HybridExecutor)
+    h.sim = sim
+    h.part_pose_world = lambda T: T
+    h.out_of_time = lambda: sim.t > 6.0
+    h.scene_parts = lambda: {"bolt": ("bolt_m16x50", upright_T(), np.zeros((6, 6)))}
+    out = h.observe_continuous_upright("bolt", seconds=2.0)
+    assert out["ok"]
+    assert out["observed_seconds"] >= 2.0
+    assert out["sample_count"] >= 2
+
+    sim = Sim()
+    h.sim = sim
+    h.out_of_time = lambda: sim.t > 6.0
+    h.scene_parts = lambda: ({} if 0.8 < sim.t < 1.0 else
+                             {"bolt": ("bolt_m16x50", upright_T(), np.zeros((6, 6)))})
+    out = h.observe_continuous_upright("bolt", seconds=2.0)
+    assert out["ok"]
+    assert out["reset_count"] > 0
+    assert sim.t > 3.0
+
+
+def test_standing_runtime_does_not_use_engine_goal_or_latched_success():
+    import inspect
+
+    src = inspect.getsource(HybridExecutor.stand_bolt_in_tray)
+    assert "_goal_ok" not in src
+    assert "engine_success" not in src
+    assert "range(3)" not in src
+    assert "0.35" not in src
+    assert "(0.0, 0.002, 0.004" not in src
+

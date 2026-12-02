@@ -1770,6 +1770,68 @@ class HybridExecutor:
         minus = (-math.pi / 2.0 - ang + math.pi) % (2.0 * math.pi) - math.pi
         return float(plus if abs(plus) <= abs(minus) else minus)
 
+    def upright_axis_tolerance(self, part: str) -> float:
+        """Observation-precision bound for judging/correcting the measured bolt shaft axis."""
+        _mid, _T, cov = self.scene_parts()[part]
+        if cov is None or not np.asarray(cov).size:
+            return math.radians(1.0)
+        c = np.asarray(cov, dtype=np.float64)
+        # Shaft tilt is changed by rotations about the two axes perpendicular to the shaft. Two
+        # sigma is the measurement floor; the engine/CAD upright limit remains the outer bound.
+        sigma = math.sqrt(max(float(c[3, 3]), float(c[4, 4]), 0.0))
+        return min(UPRIGHT_TILT_RAD, max(math.radians(0.5), 2.0 * sigma))
+
+    def observe_continuous_upright(self, part: str, seconds: float = 2.0) -> dict:
+        """Observe `seconds` of upright, bounded-motion support, resetting on missing evidence."""
+        desired = np.array([0.0, 0.0, -1.0])
+        tolerance = self.upright_axis_tolerance(part)
+        start_time = None
+        last_obs_time = None
+        last_pos = None
+        samples = 0
+        reset_count = 0
+        max_speed = 0.0
+        while not self.out_of_time():
+            poses = self.scene_parts()
+            obs_time = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else self._sim_time()
+            if last_obs_time is None or obs_time > last_obs_time:
+                if part not in poses:
+                    start_time = None
+                    reset_count += 1
+                else:
+                    T = self.part_pose_world(poses[part][1])
+                    axis = T[:3, 0] / max(float(np.linalg.norm(T[:3, 0])), 1e-9)
+                    tilt = math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired)))))
+                    pos = T[:3, 3].copy()
+                    dt = max(obs_time - last_obs_time, 1e-9) if last_obs_time is not None else 0.0
+                    speed = float(np.linalg.norm(pos - last_pos) / dt) if last_pos is not None and dt > 0 else 0.0
+                    max_speed = max(max_speed, speed)
+                    _mid, _Tmeas, cov = poses[part]
+                    if cov is not None and np.asarray(cov).size:
+                        c = np.asarray(cov, dtype=np.float64)
+                        measurement_speed = 3.0 * math.sqrt(max(float(c[0, 0]), float(c[1, 1]), float(c[2, 2]), 0.0)) / max(dt, 1e-9)
+                    else:
+                        measurement_speed = 0.002 / max(dt, 1e-9)
+                    bounded = speed <= 0.002 + measurement_speed
+                    if tilt <= tolerance and bounded:
+                        if start_time is None:
+                            start_time = obs_time
+                        samples += 1
+                        if samples >= 2 and obs_time - start_time >= seconds:
+                            return {"ok": True, "observed_seconds": obs_time - start_time,
+                                    "sample_count": samples, "reset_count": reset_count,
+                                    "tilt_tolerance": tolerance, "final_tilt": tilt,
+                                    "max_speed": max_speed}
+                    else:
+                        start_time = None
+                        reset_count += 1
+                    last_pos = pos
+                last_obs_time = obs_time
+            self.sim.hold(1.0, self.sim.PERIOD)
+        return {"ok": False, "observed_seconds": 0.0, "sample_count": samples,
+                "reset_count": reset_count, "tilt_tolerance": tolerance,
+                "max_speed": max_speed, "failure": "budget or protective stop before continuous observation"}
+
     def stand_bolt_in_tray(self, part: str) -> dict:
         """Lift a lying bolt, reorient it head-down, release it in the tray, and verify standing.
 
@@ -1806,10 +1868,12 @@ class HybridExecutor:
         desired = np.array([0.0, 0.0, -1.0])
         reorient_moves = []
         axis = self.bolt_axis_world(part)
-        for _ in range(3):
+        tilt_tolerance = self.upright_axis_tolerance(part)
+        previous_tilt = float("inf")
+        while not self.out_of_time():
             axis = self.bolt_axis_world(part)
             tilt = float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired))))))
-            if tilt <= UPRIGHT_TILT_RAD * 0.35:
+            if tilt <= tilt_tolerance:
                 break
             Rcur = self.current_tool_rotation()
             correction, _ = Rotation.align_vectors([desired], [axis])
@@ -1820,10 +1884,15 @@ class HybridExecutor:
                                    "ori_err": move.ori_err, "tilt_before": tilt})
             if not move.ok:
                 break
+            # Iteration count is not the contract. Stop only when the measured correction no
+            # longer improves by a measurement-resolvable amount.
+            if previous_tilt - tilt < 0.25 * tilt_tolerance:
+                break
+            previous_tilt = tilt
         axis = self.bolt_axis_world(part)
         tilt_deg = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired)))))))
         out["reorientation"] = {"axis": axis.tolist(), "tilt_deg": tilt_deg, "moves": reorient_moves,
-                                "measured_vertical": bool(tilt_deg <= math.degrees(UPRIGHT_TILT_RAD))}
+                                "measured_vertical": bool(tilt_deg <= math.degrees(tilt_tolerance))}
         if not out["reorientation"]["measured_vertical"]:
             out["failure"] = "vertical axis not measured"
             self.events.append(out)
@@ -1843,9 +1912,12 @@ class HybridExecutor:
             cp, cR, ctarget, crel = self._standing_bolt_target(part, cand_delta)
             chigh = cp.copy()
             chigh[2] += 0.15
-            clearance, witness = swept_fixture_clearance(
+            rel_cov = self.relative_fixture_covariance(part, poses)
+            chance = chance_swept_fixture_clearance(
                 chigh, cR, cp, cR, fx, fyaw, gap_for_g2f_cmd(close), mid,
-                part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()))
+                part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()), covariance=rel_cov)
+            clearance = -float(chance["probability"]) if not chance["feasible"] else float(chance["clearance"])
+            witness = {"collision_probability": chance["probability"], "chance_eps": chance["eps"]}
             turn_cost = abs((cand_delta + math.pi) % (2.0 * math.pi) - math.pi)
             yaw_choices.append((clearance, -turn_cost, cand_delta, cp, cR, ctarget, crel, witness))
         clearance, _neg_turn, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness = max(yaw_choices)
@@ -1857,24 +1929,56 @@ class HybridExecutor:
         release_offset = 0.0
         release_clearance = clearance
         release_witness = descent_witness
-        offset_trials = []
-        for trial in (0.0, 0.002, 0.004, 0.006, 0.008, 0.010, 0.012):
-            cp = pdest + np.array([0.0, 0.0, trial])
+        rel_cov = self.relative_fixture_covariance(part, poses)
+        tray_spec = FIXTURE_SEATS_LOCAL["tray"]
+        release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
+
+        def offset_chance(offset: float) -> dict:
+            cp = pdest + np.array([0.0, 0.0, offset])
             chigh = cp.copy()
             chigh[2] += 0.15
-            cl, wit = swept_fixture_clearance(
+            return chance_swept_fixture_clearance(
                 chigh, Rdest, cp, Rdest, fx, fyaw, gap_for_g2f_cmd(close), mid,
-                part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()))
-            offset_trials.append({"offset": trial, "clearance": cl})
-            if cl >= 0.0005:
-                release_offset = float(trial)
-                release_clearance = cl
-                release_witness = wit
-                break
-            if cl > release_clearance:
-                release_offset = float(trial)
-                release_clearance = cl
-                release_witness = wit
+                part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()), covariance=rel_cov)
+
+        lo_chance = offset_chance(0.0)
+        hi_chance = offset_chance(release_hi)
+        evaluations = 2
+        if lo_chance["feasible"]:
+            release_offset = 0.0
+            chosen = lo_chance
+        elif not hi_chance["feasible"]:
+            # If no height in the CAD tray bracket satisfies the chance constraint, use the continuous
+            # clearance maximum and let the motion gate reject it honestly rather than snapping to a grid.
+            from scipy.optimize import minimize_scalar  # noqa: PLC0415
+
+            def negative_clearance(z):
+                nonlocal evaluations
+                evaluations += 1
+                return -float(offset_chance(float(z))["clearance"])
+            best = minimize_scalar(negative_clearance, bounds=(0.0, release_hi), method="bounded",
+                                   options={"xatol": 2e-5})
+            release_offset = float(best.x)
+            chosen = offset_chance(release_offset)
+            evaluations += 1
+        else:
+            lo, hi = 0.0, release_hi
+            # Continuous bisection to the measurement-resolvable millimetre scale, not a fixed
+            # 2 mm release grid. Monotone increasing clearance is the tray/pad geometry here.
+            for _ in range(12):
+                mid_offset = 0.5 * (lo + hi)
+                c = offset_chance(mid_offset)
+                evaluations += 1
+                if c["feasible"]:
+                    hi = mid_offset
+                else:
+                    lo = mid_offset
+            release_offset = hi
+            chosen = offset_chance(release_offset)
+            evaluations += 1
+        release_clearance = float(chosen["clearance"])
+        release_witness = {"collision_probability": chosen["probability"], "chance_eps": chosen["eps"]}
+        offset_trials = {"continuous_bracket": [0.0, release_hi], "evaluations": evaluations}
         pdest = pdest + np.array([0.0, 0.0, release_offset])
         high = pdest.copy()
         high[2] += 0.15
@@ -1905,26 +2009,22 @@ class HybridExecutor:
         retreat_p = self.pinch_pos_world().copy()
         retreat_p[2] += 0.12
         retreat = self.move_pinch_checked(retreat_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
-        self.sim.hold(1.0, STANDING_SETTLE_HOLD_S)
+        standing_observation = self.observe_continuous_upright(part, seconds=2.0)
         final_pose = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
         final_axis = self.bolt_axis_world(part)
-        goal = next(g for g in self.sim.env.task.goals if g.part == part and g.seat == "tray")
-        engine_goal = bool(self.sim.env._goal_ok(goal))
-        engine_success = bool(self.sim.success)
         final_tilt = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(final_axis, desired)))))))
         out.update({
             "release": {"pose_before": pose_before.tolist(), "pose_after": pose_after.tolist()},
             "retreat": {"ok": retreat.ok, "reason": retreat.reason},
             "settled_pose": final_pose.tolist(), "settled_axis": final_axis.tolist(),
             "settled_tilt_deg": final_tilt,
-            "engine_goal_ok": engine_goal, "engine_success": engine_success,
+            "standing_observation": standing_observation,
             "protective_stop": self.sim.stop,
-            "settle_hold_s": STANDING_SETTLE_HOLD_S,
             "co_motion_verified": bool(pick.get("co_motion_verified")),
         })
-        out["ok"] = bool(engine_goal and engine_success and self.sim.stop is None and final_tilt <= math.degrees(UPRIGHT_TILT_RAD))
+        out["ok"] = bool(standing_observation.get("ok") and self.sim.stop is None)
         if not out["ok"]:
-            out["failure"] = "engine standing check failed"
+            out["failure"] = "continuous upright observation failed"
         self.events.append(out)
         return out
 
