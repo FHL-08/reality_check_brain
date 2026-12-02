@@ -10,6 +10,8 @@ from pathlib import Path
 
 import cv2
 import math
+import multiprocessing
+import os
 import numpy as np
 import trimesh
 from scipy.optimize import least_squares
@@ -65,6 +67,17 @@ def retained(features, threshold):
     sigma=model["height_sigma"]
     tail=1. if not np.isfinite(threshold) else norm.sf((threshold-features@model["height"])/sigma)
     return expit(features[:,:len(model["peak"])]@model["peak"])*tail
+
+
+_FIT_FORK_STATE = None
+
+
+def _fit_mode_fork_worker(task):
+    """Fit one seed in a forked worker. The fork inherits read-only mode arrays copy-on-write."""
+    self, modes, plane, calibration_covariance, vertices, part, held_centre = _FIT_FORK_STATE
+    label, start, views, assignment = task
+    return label, self._fit_mode(start, views, assignment, modes, plane, calibration_covariance,
+                                 vertices, part, held_centre)
 
 
 def image_modes(frame, maps, T, occluder=None):
@@ -406,8 +419,26 @@ class JointPose:
                     R=Rotation.from_rotvec(sign*tilt*np.cross(T[:3,0],ray)).as_matrix()
                     P=T.copy(); P[:3,:3]=R@T[:3,:3]; seeds.append((label,P))
                     Q=P.copy(); Q[:3,:3]=P[:3,:3]@flip; seeds.append((label+"_flip",Q))
-            fitted=[self._fit_mode(start,views,assignment,modes,plane,calibration_covariance,
-                                   vertices,part,held_centre) for _,start in seeds]
+            tasks=[(label,start.copy(),views,assignment) for label,start in seeds]
+            workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
+            fitted_pairs=None
+            if workers > 1 and len(tasks) > 1 and hasattr(os, "fork"):
+                global _FIT_FORK_STATE
+                _FIT_FORK_STATE=(self,modes,plane,calibration_covariance,vertices,part,held_centre)
+                try:
+                    ctx=multiprocessing.get_context("fork")
+                    with ctx.Pool(processes=min(workers,len(tasks))) as pool:
+                        fitted_pairs=pool.map(_fit_mode_fork_worker,tasks,chunksize=1)
+                except (OSError,RuntimeError,AttributeError,ValueError):
+                    fitted_pairs=None
+                finally:
+                    _FIT_FORK_STATE=None
+            if fitted_pairs is None:
+                fitted_pairs=[(label,self._fit_mode(start,views,assignment,modes,plane,
+                                                    calibration_covariance,vertices,part,held_centre))
+                              for label,start in seeds]
+            fitted_by_label={label:fit for label,fit in fitted_pairs}
+            fitted=[fitted_by_label[label] for label,_ in seeds]
             # Starts reaching the same quotient basin are not separate observations.
             distinct=[]
             for (label,_),fit in sorted(zip(seeds,fitted,strict=True),key=lambda item:-item[1]["log_mass"]):

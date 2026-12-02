@@ -203,7 +203,8 @@ class EngineAdapter(ServoAdapter):
         self.PERIOD = float(CONTROL_DT)
         self.CLAMP = float(JOINT_STEP_CLAMP)
         self.on_step = on_step
-        self.budget_s = float(env.spec.episode_length) * self.PERIOD
+        steps = env.max_steps if getattr(env, "max_steps", None) is not None else env.spec.episode_length
+        self.budget_s = float(steps) * self.PERIOD
         self.q_meas = np.array(env.data.qpos[:6], dtype=np.float64)
         self.g_meas = 1.0
         self.g_cmd = 1.0

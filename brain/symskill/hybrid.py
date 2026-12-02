@@ -8,6 +8,7 @@ object names, seat names, or contact-critical geometry here.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -383,16 +384,14 @@ def sat_convex_clearance(a: dict, b: dict) -> float:
             axis_gap = max(axis_gap, float(amin[i] - bmax[i]))
     if separated:
         return axis_gap
-    axes = list(a["normals"]) + list(b["normals"])
-    crosses = []
-    for ea in a["edges"]:
-        for eb in b["edges"]:
-            cr = np.cross(ea, eb)
-            n = float(np.linalg.norm(cr))
-            if n > 1e-9:
-                crosses.append(cr / n)
-    axes.extend(crosses)
-    A = np.asarray(axes, dtype=np.float64)
+    axes = [np.asarray(a["normals"], dtype=np.float64), np.asarray(b["normals"], dtype=np.float64)]
+    if len(a["edges"]) and len(b["edges"]):
+        crosses = np.cross(a["edges"][:, None, :], b["edges"][None, :, :]).reshape(-1, 3)
+        norms = np.linalg.norm(crosses, axis=1)
+        keep = norms > 1e-9
+        if np.any(keep):
+            axes.append(crosses[keep] / norms[keep, None])
+    A = np.concatenate(axes, axis=0)
     pa = a["vertices"] @ A.T
     pb = b["vertices"] @ A.T
     mina = np.min(pa, axis=0)
@@ -622,7 +621,12 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     part_initial_clearance = None
     part_contact_improved = False
     part_contact_worst = (float("inf"), None)
-    colliders = fixture_colliders_world(fixture_xy, fyaw)
+    colliders = fixture_colliders_local()
+    c, sn = math.cos(float(fyaw)), math.sin(float(fyaw))
+    fixture_R = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+    fixture_t = np.array([float(fixture_xy[0]), float(fixture_xy[1]), 0.0])
+    fixture_inv_R = fixture_R.T
+    fixture_inv_t = -fixture_t @ fixture_R
     if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] in ("nut", "bolt"):
         part_data = part_hull_collision_data(part_class)
     for i, a in enumerate(times):
@@ -645,7 +649,8 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
         for shape, shape_centre in pad_collision_boxes(p, R, gap):
             min_corner_z = float(np.min(shape["vertices"][:, 2]))
             sdf_hint = min(fixture_sdf(q, fixture_xy, fyaw) for q in shape["vertices"])
-            fixture_cl = collision_margin_against_fixture(shape, colliders, sdf_hint)
+            shape_fixture = transform_convex_data(shape, fixture_inv_R, fixture_inv_t)
+            fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
             cl = min(fixture_cl, min_corner_z + TABLE_CONTACT_SLOP_M)
             if cl < best[0]:
                 best = (cl, {"kind": "finger_pad", "point": shape_centre.tolist(), "t": float(a)})
@@ -667,7 +672,8 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
                     min_j = int(j)
             if sdf_hint == float("inf"):
                 sdf_hint = min_z - FIXTURE_TOP_Z
-            fixture_cl = collision_margin_against_fixture(shape, colliders, sdf_hint)
+            shape_fixture = transform_convex_data(shape, fixture_inv_R, fixture_inv_t)
+            fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
             cl = min(fixture_cl, min_z + TABLE_CONTACT_SLOP_M)
             if part_initial_clearance is None:
                 part_initial_clearance = cl
@@ -772,8 +778,12 @@ def relative_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.ndar
     # Roundoff in a covariance difference can produce tiny negative eigenvalues. Clamp only that
     # numerical floor; genuine large negative eigenvalues indicate a bad upstream posterior.
     vals, vecs = np.linalg.eigh(out)
-    if float(vals[0]) < -1e-10:
-        raise ValueError(f"relative pose covariance is not PSD: minimum eigenvalue {vals[0]}")
+    if float(vals[0]) < 0.0:
+        # Published cross-covariance comes from separate object/fixture linearizations. Small negative
+        # eigenvalues are an upstream inconsistency; never discard variance in a safety predicate.
+        # Shift the spectrum just enough to restore PSD structure, which inflates every direction.
+        out = out + (float(-vals[0]) + 1e-15) * np.eye(6)
+    vals, vecs = np.linalg.eigh(0.5 * (out + out.T))
     return (vecs * np.maximum(vals, 0.0)) @ vecs.T
 
 
@@ -801,9 +811,94 @@ def clearance_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.nda
     out[5, :2] = xy_yaw
     out = 0.5 * (out + out.T)
     vals, vecs = np.linalg.eigh(out)
-    if float(vals[0]) < -1e-10:
-        raise ValueError(f"clearance covariance is not PSD: minimum eigenvalue {vals[0]}")
+    if float(vals[0]) < 0.0:
+        out = out + (float(-vals[0]) + 1e-15) * np.eye(6)
+    vals, vecs = np.linalg.eigh(0.5 * (out + out.T))
     return (vecs * np.maximum(vals, 0.0)) @ vecs.T
+
+
+_CHANCE_FORK_FN = None
+
+
+def _chance_fork_worker(delta):
+    return float(_CHANCE_FORK_FN(np.asarray(delta, dtype=np.float64)))
+
+
+def _parallel_chance_evaluations(clearance_fn, deltas: np.ndarray) -> np.ndarray:
+    workers = int(os.environ.get("CHANCE_SAMPLE_WORKERS", "4"))
+    if workers <= 1 or len(deltas) <= 1 or not hasattr(os, "fork"):
+        return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
+    global _CHANCE_FORK_FN
+    _CHANCE_FORK_FN = clearance_fn
+    try:
+        import multiprocessing as mp  # noqa: PLC0415
+
+        ctx = mp.get_context("fork")
+        with ctx.Pool(processes=min(workers, len(deltas))) as pool:
+            return np.asarray(pool.map(_chance_fork_worker, list(deltas), chunksize=1), dtype=np.float64)
+    except (OSError, RuntimeError, AttributeError, ValueError):
+        return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
+    finally:
+        _CHANCE_FORK_FN = None
+
+
+def importance_collision_probability(clearance_fn, covariance: np.ndarray, clearance: float,
+                                     gradient: np.ndarray, samples: int | None = None) -> dict:
+    """Importance-sampled Gaussian collision probability with a normal-confidence upper bound.
+
+    Samples are centred on the linearized dominating collision point. This concentrates the
+    quadrature in the tail that can collide while the exact Gaussian likelihood ratio keeps the
+    estimator unbiased for the nonlinear swept-CAD indicator. Antithetic standard-normal pairs
+    reduce variance. The predicate uses estimate + 4 standard errors, not the raw estimate.
+    """
+    cov = 0.5 * (np.asarray(covariance, dtype=np.float64) + np.asarray(covariance, dtype=np.float64).T)
+    vals, vecs = np.linalg.eigh(cov)
+    vals = np.maximum(vals, 0.0)
+    cov = (vecs * vals) @ vecs.T
+    precision = np.linalg.pinv(cov, rcond=1e-12)
+    grad = np.asarray(gradient, dtype=np.float64)
+    varlin = float(grad @ cov @ grad)
+    if varlin > 1e-18 and clearance > 0.0:
+        mean = -float(clearance) * (cov @ grad) / varlin
+    else:
+        mean = np.zeros(3)
+    chol = vecs @ np.diag(np.sqrt(vals))
+    n = int(samples or os.environ.get("CHANCE_SAMPLES", "64"))
+    n = max(8, n + (n % 2))
+    rng = np.random.default_rng(0xC0FFEE)
+    # Stratified mixture proposal: half nominal-posterior samples, half samples centred on the
+    # linearized dominating collision point. The nominal half covers broad nonlinear collision
+    # regions that a single linear shift misses; the shifted half resolves small tail masses.
+    z0 = rng.standard_normal((n // 4, 3))
+    z0 = np.concatenate([z0, -z0], axis=0)
+    z1 = rng.standard_normal((n // 4, 3))
+    z1 = np.concatenate([z1, -z1], axis=0)
+    deltas = np.concatenate([z0 @ chol.T, mean + z1 @ chol.T], axis=0)
+    values = _parallel_chance_evaluations(clearance_fn, deltas)
+    zero = np.zeros(3)
+    def log_gaussian(x, mu):
+        d = x - mu
+        return -0.5 * np.sum(d * (d @ precision), axis=1)
+    log_f = log_gaussian(deltas, zero)
+    log_q = np.logaddexp(log_gaussian(deltas, zero), log_gaussian(deltas, mean)) - math.log(2.0)
+    log_ratio = log_f - log_q
+    # Strictly the ratio is finite for a nonsingular Gaussian. Clamping only controls roundoff in
+    # nearly singular posteriors; it cannot create a collision because the indicator remains exact.
+    log_ratio = np.clip(log_ratio, -700.0, 700.0)
+    ratio = np.exp(log_ratio)
+    weighted = np.where(values <= 0.0, ratio, 0.0)
+    estimate = float(np.mean(weighted))
+    if len(weighted) > 1:
+        standard_error = float(np.std(weighted, ddof=1) / math.sqrt(len(weighted)))
+    else:
+        standard_error = 0.0
+    upper = min(1.0, estimate + 4.0 * standard_error)
+    if estimate == 0.0 and upper == 0.0:
+        # A zero-frequency tail estimate is evidence, never a proof of exactly zero risk.
+        upper = float(np.finfo(np.float64).eps)
+    return {"estimate": estimate, "upper": upper, "standard_error": standard_error,
+            "samples": int(len(weighted)), "colliding_samples": int(np.sum(values <= 0.0)),
+            "importance_mean": mean}
 
 
 def normal_upper_tail(x: float) -> float:
@@ -849,8 +944,20 @@ def clearance_chance(clearance_fn, covariance: np.ndarray | None,
         dp = np.zeros(3); dp[i] = h
         dm = np.zeros(3); dm[i] = -h
         grad[i] = (float(clearance_fn(dp)) - float(clearance_fn(dm))) / (2.0 * h)
-    probability = linearized_collision_probability(g0, grad, cov3)
+    linear_probability = linearized_collision_probability(g0, grad, cov3)
+    if not np.any(cov3):
+        probability = linear_probability
+        sampling = {"estimate": probability, "upper": probability, "standard_error": 0.0,
+                    "samples": 0, "colliding_samples": int(g0 <= 0.0)}
+    elif g0 <= 0.0:
+        probability = 1.0
+        sampling = {"estimate": 1.0, "upper": 1.0, "standard_error": 0.0,
+                    "samples": 0, "colliding_samples": 1}
+    else:
+        sampling = importance_collision_probability(clearance_fn, cov3, g0, grad)
+        probability = float(sampling["upper"])
     return {"feasible": bool(probability <= eps), "probability": float(probability),
+            "linear_probability": float(linear_probability), "sampling": sampling,
             "clearance": g0, "gradient": grad, "covariance": cov3, "eps": float(eps)}
 
 
@@ -2354,11 +2461,56 @@ class HybridExecutor:
             return out
 
         pose_before = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        release_pose = self.pinch_pos_world().copy()
+        release_R = self.current_tool_rotation().copy()
+        open_gap = gap_for_g2f_cmd(1.0)
+        closed_gap = gap_for_g2f_cmd(close)
+        fixture_cov = poses.get("fixture", (None, None, None))[2]
+        open_chance = chance_swept_fixture_clearance(
+            release_pose, release_R, release_pose, release_R, fx, fyaw, closed_gap,
+            covariance=fixture_cov, gap1_m=open_gap)
+        retreat_candidates = []
+        Rfix = rz(fyaw)[:2, :2]
+        for label, local in (("tray_long_positive", [0.0, 1.0]), ("tray_long_negative", [0.0, -1.0]),
+                             ("tray_short_positive", [1.0, 0.0]), ("tray_short_negative", [-1.0, 0.0])):
+            dxy = Rfix @ np.asarray(local, dtype=np.float64)
+            direction = np.array([dxy[0], dxy[1], 0.0])
+            target = release_pose + 0.14 * direction
+            chance = chance_swept_fixture_clearance(
+                release_pose, release_R, target, release_R, fx, fyaw, open_gap,
+                covariance=fixture_cov)
+            clearance, witness = swept_fixture_clearance(
+                release_pose, release_R, target, release_R, fx, fyaw, open_gap)
+            retreat_candidates.append({
+                "label": label, "direction": direction, "target": target, "chance": chance,
+                "clearance": float(clearance), "witness": witness,
+                "score": (bool(chance["feasible"]), -float(chance["probability"]), float(clearance)),
+            })
+        chosen_retreat = max(retreat_candidates, key=lambda c: c["score"])
+        out["release_plan"] = {"strategy": "place_open_lateral_retreat",
+                               "open_collision_probability": open_chance["probability"],
+                               "open_feasible": bool(open_chance["feasible"]),
+                               "candidates": [{"label": c["label"],
+                                               "feasible": bool(c["chance"]["feasible"]),
+                                               "collision_probability": c["chance"]["probability"],
+                                               "clearance": c["clearance"]}
+                                              for c in retreat_candidates],
+                               "chosen": chosen_retreat["label"],
+                               "collision_probability": chosen_retreat["chance"]["probability"],
+                               "clearance": chosen_retreat["clearance"]}
+        if not open_chance["feasible"] or not chosen_retreat["chance"]["feasible"]:
+            out["failure"] = "release collision chance exceeds tolerance"
+            self.events.append(out)
+            return out
         self.hold_gripper(1.0, 0.7)
         pose_after = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
-        retreat_p = self.pinch_pos_world().copy()
-        retreat_p[2] += 0.12
-        retreat = self.move_pinch_checked(retreat_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
+        retreat = self.move_pinch_checked(chosen_retreat["target"], release_R, 1.0, 0.008, 0.08, 0.16)
+        if retreat.ok:
+            lift_p = self.pinch_pos_world().copy()
+            lift_p[2] += 0.12
+            lift = self.move_pinch_checked(lift_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
+            retreat = MoveResult(bool(lift.ok), lift.pos_err, lift.ori_err,
+                                 lift.reason if not lift.ok else retreat.reason)
         standing_observation = self.observe_continuous_upright(part, seconds=2.0)
         final_pose = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
         final_axis = self.bolt_axis_world(part)

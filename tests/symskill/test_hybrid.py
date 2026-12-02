@@ -713,9 +713,11 @@ def test_chance_constraint_uses_collision_tail_and_epsilon():
     wide_cov = cov.copy()
     wide_cov[0, 0] = 0.004 ** 2
     wide = clearance_chance(lambda d: 0.008 - d[0], wide_cov)
-    assert narrow["probability"] == pytest.approx(3.168673532131255e-05, rel=1e-3)
+    assert narrow["linear_probability"] == pytest.approx(3.168673532131255e-05, rel=1e-3)
+    assert narrow["probability"] >= narrow["linear_probability"]
     assert narrow["feasible"]
-    assert wide["probability"] == pytest.approx(0.02275013194817921, rel=1e-3)
+    assert wide["linear_probability"] == pytest.approx(0.02275013194817921, rel=1e-3)
+    assert wide["probability"] >= wide["linear_probability"]
     assert not wide["feasible"]
 
 

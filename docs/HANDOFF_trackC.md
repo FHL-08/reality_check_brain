@@ -345,3 +345,22 @@ Two substantively different latency approaches measured shortfalls:
 - Removing the pre-closure fresh-observation wait: hv05, w07 and w46 all degraded to repeated grasp verification failures, with consistent translation errors near 40 mm (`/tmp/freshgate_val`). The wait is not merely unused camera latency; it also provides post-descent settling before closure. Fully reverted. A shorter explicit mechanical settle may be tested, but must beat the same focused episodes before integration.
 
 Remaining top blocker is latency/verification robustness in multi-part episodes. Even oracle b3/nc_a2/w26 consume 46.75-49.45 s of the 60 s budget, so camera-fed success requires cutting real perception/control time rather than only marginal scheduling.
+
+## 180 s conservative-chance checkpoint in progress
+
+Uncommitted working tree after `964b88d` now contains:
+- evaluation-only episode cap wiring: `--episode-seconds` sets `TabletopEnv.max_steps`, and adapter budget follows that cap without rewriting task specs;
+- exact-vectorized SAT cross-axis evaluation and fixture-local collider reuse. Swept CAD cost on the on02 probe fell from about 1.01 s to 0.109-0.160 s per path evaluation. Negative penetration values are rotation-invariant; positive separating-plane surrogate magnitudes can differ by coordinate frame but collision sign was validated unchanged on overlapping test shapes;
+- fork-parallel independent CAD seed fits. Controlled hv05 initial-fit validation: outputs bitwise identical (translation diff 0, covariance rel diff 0), steady estimate time about 0.79 s serial versus 0.41-0.48 s with 4 fork workers. Two workers are inconsistent because fork-pool creation dominates;
+- importance-sampled nonlinear chance predicate. It uses a stratified nominal+dominating-point Gaussian mixture, exact likelihood ratios, antithetic pairs, parallel swept-CAD samples, and probability = estimate + 4 standard errors. Pure dominating-point sampling measurably failed (sigma 0.022: estimate 0.0007 versus MC 0.204), so it was replaced. Mixture validation at the yaw-sensitive plane: sigma 0.022 estimate 0.280 versus MC 0.204; sigma 0.032 estimate 0.426 versus MC 0.367. Predicate upper bounds are 0.629/0.822 and epsilon remains 0.001;
+- negative eigenvalues in object/fixture relative covariance are now spectrally shifted to PSD by inflation rather than crashing or discarding variance;
+- standing-bolt release planning now chooses a lateral retreat direction using the same swept-CAD chance predicate after place/open, instead of an unexamined vertical first retreat. Descent still must reach that release pose;
+- the hybrid eval harness accepts one tray-standing bolt goal as well as hex-pocket nut goals.
+
+Validation now:
+- focused regression 71/71 passes.
+- oracle hv05 at the working tree: topple and pick succeed, but seating is rejected with collision probability 0.979. Relative xy covariance is about (3.7 mm)^2; this is the intended conservative direction of the sampled chance predicate, not evidence of a crash.
+- camera hv05 currently fails earlier in toppling (`progress stall`) in both fork-fit and serial-fit modes. Forking is therefore not the cause. This appears to be perception/targeting or nondeterministic physical contact, and remains under investigation.
+- standing hv09 oracle still fails before release: descent chance rejection at target pinch z about 33 mm, clearance about -24 mm. The lateral retreat planner is implemented but unreachable until descent geometry is solved.
+
+Do not loosen epsilon or hide uncertainty. Next required measurement: full 180 s table on this exact commit, then decide whether chance-conservative infeasibility or camera targeting is the dominant table blocker.
