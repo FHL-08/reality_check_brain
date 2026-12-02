@@ -401,3 +401,41 @@ Measured on the negative-90° probe before the structural final-boundary failure
 - updates reached 9, but margins never shrank because background recalibration cannot finish in episode time. This is now the primary correctness blocker.
 
 Conclusion: solver-choice blocker is solved. The remaining final-boundary blocker is statistical-margin freshness/conservatism, not active-set solver performance.
+
+## Dynamic-margin architecture checkpoint (commits `9c67c19`, `66dc8b2`)
+
+The static total-error deduction was replaced by measured-error decay plus cumulative scenario-calibrated growth:
+
+- calibration (`brain/control/servo_scenarios.py`) uses trapezoidal start/coast/brake/reversal profiles inside the feasible torque envelope with random active-joint subsets; dedicated fixed-perturbation probes measure homogeneous error decay (~10%/tick; ratio 0.35 by tick 50);
+- artifact now carries per-(speed,accel) growth increments (max ~0.0002-0.0009 rad/tick) plus decay tables;
+- `_scenario_error` computes `position_decay*|q-ref| + velocity_decay*|qdot-brake_rate| + cumulative growth` per braking sample instead of one static worst total error;
+- full 2,995-scenario statistically valid artifact calibrated and committed (`brain/control/models/servo_scenario_margins.npz`);
+- stride-16 decimation completes under dynamic margins but was kept at stride 8 for coverage margin.
+
+Identification moved off the hot path: strips are direction-binned (24 direction bins x 12 magnitude bins per joint, one strip per bin) so smooth tracking no longer collapses to 32 near-duplicate collinear strips; LP intersection runs in a fork process worker through a dispatcher thread. Recalibration only triggers if a jump escapes the active artifact cover.
+
+### Measured results
+
+- negative-90° J1 move completes end-to-end on nominal, soft (0.5,0.5) and delay-2 plants: tick ~3460, final qerr ~0.0079 rad, travel 1.563/1.571 rad, no protective stop, no fault (matrix logs in `/tmp/trackB_stat/matrix2/`). Post-binning re-verify: same completion, `updates 3`.
+- delay receipt bound fixed to `delay+1` (baseline actuation tick plus queued ticks); off-by-one had faulted delay-2.
+- identification now shrinks through normal task motion: J0 stiffness width 1.0 -> 0.047 after 2500 ticks of periodic motion (truth 1.0 bracketed [0.976,1.024]); other joints 0.09-0.22. Before binning, width stayed exactly 1.0 despite updates — recency-capped strips were near-duplicates (corr -0.99999999).
+- 100k-tick continuous probe (`/tmp/trackB_stat/rt100k.py`): survives all 100k ticks, no stop, no error. Timing: p50 2.35 ms, mean 2.56 ms, p99 3.85 ms, p999 9.7 ms, max 67 ms — OVER the 2 ms 500 Hz budget, but measured while 6 pilot processes ran in parallel (load 5-6) and with the pre-binning code. Needs a quiet pinned rerun. Solver itself is <0.1 ms; cost is rows/jets construction (cProfile: box_rows ~0.85 ms/step, learned jets envelope inference the other major block).
+- tests/control: 99 passed, 0 failed. Stale chart-era tests deleted; identification tests use new `flush()` for async contract; box fast-geometry body-selection bug fixed (`limits.box_bodies` was ignored, custom-body rows wrong — production 7-body order unaffected).
+- pilot combined replay (non-RT correctness mode, `/tmp/trackB_stat/pilot/`): nominal-held-boundary 15/25 admitted, all admitted episodes clean (zero env/payload/self contacts across both cases); soft/delay 17/25 admitted.
+- mutants (`scripts/eval_control_faults.py` after pruning entries whose killer tests or injection targets were removed with the chart pipeline): 8 mutants caught by live tests before first stale injection (`object motion support omitted`, target refactored); rerun in progress at handoff time.
+
+### Open acceptance blockers (measured, in priority order)
+
+1. **Step cost vs 500 Hz**: mean ~1.8-2.6 ms/tick depending on load. Dominated by learned-envelope jets inference and box_rows geometry, not the solver. Optimization not started: candidate directions are batching jets across horizon more efficiently, torch thread tuning, fewer braking samples with exact coverage, or caching scene-expanded context.
+2. **soft/delay pilot terminations**: 13x `receiver acknowledged an uncertified target` and 4x `power_w` protective stops at tick 1-2 right after admission (travel ~0.002 rad). power is sum|force*velocity| vs 300 W. Uninvestigated: possibly admission-time catch-up transient under the soft plant, or receipt validation mismodeling delay-queue contents.
+3. **nominal pilot terminations**: 15/15 admitted episodes end `SceneSupportError: gripper aperture left the admitted support` — scene contract strictness, not a collision. Needs scene-binding review (aperture support too tight for actual gripper motion).
+4. **admission refusals** (10/25 nominal, 8/25 soft): residual dominated by raw negative learned margin at boundary-start configurations (e.g. sca -3.95 logit) — NOT servo uncertainty: deduction ~0 at rest, so Θ shrink cannot fix these. Rejection probes show holds complete 280 ticks contact-free, so at least some are conservative rejections. Root question: is the learned envelope too conservative near boundaries, or are those starts genuinely uncertifiable? Unresolved.
+5. admission-probe QP infeasible (`exitflag=-1, residual=114256`) crashed one pilot process before harness caught RuntimeError as termination (fixed in harness; the underlying occasional infeasible admission probe needs row-owner diagnosis — residual that large suggests degenerate input, not margin magnitude).
+6. RT acceptance proper: pinned quiet rerun needed, plus harness caveat — control+MuJoCo share one busy-wait thread in `eval_control_development`, invalidating wall-clock evidence under load. Non-RT correctness mode added to combined replay for exactly this reason.
+
+### Harness state
+
+- `scripts/eval_control_combined_replay.py` now runs `real_time=False` correctness evidence; RuntimeError records termination instead of crashing.
+- solver-failure injection now monkeypatches `vpp.daqp.solve` (was stale `_solver` attribute).
+- `scripts/eval_control_faults.py` pruned of mutants targeting removed chart machinery; some remaining mutants (`servoJ handoff entry radius`, `handoff radius half interval`, `dropped tick`) target dead chart-era code kept alive only by unit tests — interpret results accordingly.
+- probe scripts in `/tmp/trackB_stat/`: `run_move_case.py` (plant matrix), `rt100k.py` (100k timing + Θ widths), `sim_move_path_long.py`.
