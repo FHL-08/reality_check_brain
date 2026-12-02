@@ -572,6 +572,30 @@ def quotient_part_error(measured: np.ndarray, predicted: np.ndarray, part_class:
     return float(np.linalg.norm(err[:3])), rotvec, float(np.linalg.norm(rotvec))
 
 
+def quotient_rotation_distance(Ra: np.ndarray, Rb: np.ndarray, part_class: str) -> float:
+    """Distance between rotations modulo the part's exact CAD symmetry group."""
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+    from brain.perception.pose_distribution import symmetry  # noqa: PLC0415
+
+    kind = PARTS.get(part_class, {}).get("kind", "nut")
+    rel = np.asarray(Ra, dtype=np.float64).T @ np.asarray(Rb, dtype=np.float64)
+    return min(float(Rotation.from_matrix(rel @ S.T).magnitude()) for S in symmetry(kind))
+
+
+def symmetry_medoid_rotation(rotations: list[np.ndarray], part_class: str) -> np.ndarray | None:
+    """Robust rotation fusion under CAD symmetry: the sample with least quotient distance to the rest."""
+    if not rotations:
+        return None
+    Rs = [np.asarray(R, dtype=np.float64) for R in rotations]
+    if len(Rs) == 1:
+        return Rs[0].copy()
+    costs = []
+    for i, Ri in enumerate(Rs):
+        costs.append(sum(quotient_rotation_distance(Ri, Rj, part_class)
+                         for j, Rj in enumerate(Rs) if j != i))
+    return Rs[int(np.argmin(costs))].copy()
+
+
 def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: np.ndarray,
                             fixture_xy: np.ndarray, fyaw: float, gap_m: float,
                             part_class: str | None = None, step_m: float = SWEEP_STEP_M,
@@ -994,6 +1018,53 @@ class HybridExecutor:
         wait = getattr(sim, "wait_for_observation_after", None)
         return True if wait is None else bool(wait(exposure_time))
 
+    @staticmethod
+    def _scene_object(scene, part: str):
+        return next((o for o in scene.objects if o.id == part), None)
+
+    def _posterior_part_measurement(self, scene, part: str, mid: str,
+                                    prediction: np.ndarray | None = None,
+                                    prefer_hand: bool = False):
+        """Pose measurement selected from the object's full table/hand posterior.
+
+        The scene mean is deliberately table-dominated before contact because a wrist-network held
+        hypothesis can appear while the gripper is merely closed near a part. Once a verification
+        lift starts, support "hand" modes become admissible; among them the rigid part-in-tool
+        prediction is the temporal association measurement.
+        """
+        scene_parts = object_poses(scene)
+        if part not in scene_parts:
+            return None
+        _mid, Tbase, cov = scene_parts[part]
+        fallback = (self.part_pose_world(Tbase), cov, {"support": "mean", "weight": 1.0})
+        if not prefer_hand:
+            return fallback
+        obj = self._scene_object(scene, part)
+        modes = list(getattr(obj, "pose_modes", ()) or ()) if obj is not None else []
+        candidates = [m for m in modes if m.get("support") == "hand"]
+        if not candidates:
+            return fallback
+
+        def cost(mode) -> float:
+            Tmode = self.part_pose_world(np.asarray(mode["pose"], dtype=np.float64))
+            weight = max(float(mode.get("weight", 1e-12)), 1e-12)
+            if prediction is None:
+                return -2.0 * math.log(weight)
+            _terr, rotvec, _rerr = quotient_part_error(Tmode, prediction, mid)
+            err = np.r_[Tmode[:3, 3] - prediction[:3, 3], rotvec]
+            C = np.asarray(mode.get("covariance", cov), dtype=np.float64)
+            if C.shape != (6, 6) or not np.all(np.isfinite(C)):
+                C = np.asarray(cov, dtype=np.float64)
+            C = (C + C.T) / 2.0 + 1e-12 * np.eye(6)
+            return float(err @ np.linalg.pinv(C) @ err - 2.0 * math.log(weight))
+
+        mode = min(candidates, key=cost)
+        Tmode = self.part_pose_world(np.asarray(mode["pose"], dtype=np.float64))
+        mcov = np.asarray(mode.get("covariance", cov), dtype=np.float64)
+        if mcov.shape != (6, 6) or not np.all(np.isfinite(mcov)):
+            mcov = cov
+        return Tmode, mcov, mode
+
     def start_grasp_tracking(self, part: str) -> bool:
         """Capture the measured part-in-tool transform before a verification lift."""
         scene, Ttool = self.observed_scene_and_tool_pose()
@@ -1029,12 +1100,21 @@ class HybridExecutor:
             tr["stamp"] = stamp
             return
         mid = scene_parts[part][0]
-        Tpart = self.part_pose_world(scene_parts[part][1])
         pred = Ttool @ tr["rel"]
+        prefer_hand = float(tr.get("motion_start_time", 0.0)) > 0.0
+        measured = self._posterior_part_measurement(scene, part, mid, prediction=pred,
+                                                    prefer_hand=prefer_hand)
+        if measured is None:
+            tr["stamp"] = stamp
+            return
+        Tpart, measurement_cov, mode = measured
         terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
                               "part_pose": Tpart.copy(), "tool_pose": Ttool.copy(),
+                              "measurement_covariance": np.asarray(measurement_cov).copy(),
+                              "mode_support": mode.get("support"), "mode_label": mode.get("label"),
+                              "mode_source": mode.get("source_id"),
                               "exposure_time": float(self.sim.observation_time())})
         tr["stamp"] = stamp
 
@@ -1066,7 +1146,9 @@ class HybridExecutor:
     def support_separation_m(self, part: str) -> float:
         """Observed clearance of the lowest hull point above the highest possible fixture support."""
         mid, T, _cov = self.scene_parts()[part]
-        Tw = self.part_pose_world(T)
+        Tw = self.tracked_part_pose_world(part)
+        if Tw is None:
+            Tw = self.part_pose_world(T)
         pts = part_hull_points(mid) @ Tw[:3, :3].T + Tw[:3, 3]
         return float(np.min(pts[:, 2])) - FIXTURE_TOP_Z
 
@@ -1094,7 +1176,12 @@ class HybridExecutor:
             self.grasp_evidence[part] = {"verified": False, "sample_count": len(samples),
                                          "failure": "part unobserved"}
             return False
-        _mid, _T, cov = parts[part]
+        _mid, _T, scene_cov = parts[part]
+        measurement_covs = [np.asarray(x["measurement_covariance"], dtype=np.float64)
+                            for x in samples
+                            if isinstance(x, dict) and "measurement_covariance" in x
+                            and np.asarray(x["measurement_covariance"]).shape == (6, 6)]
+        cov = (sum(measurement_covs) / len(measurement_covs)) if measurement_covs else scene_cov
         pos_tol = max(0.010, grasp_pose_slack_m(cov))
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
@@ -1104,19 +1191,31 @@ class HybridExecutor:
             fused_rotvec = np.median([x["rotvec"] for x in samples], axis=0)
             mean_rerr = float(np.linalg.norm(fused_rotvec))
             mean_terr = float(np.linalg.norm(fused_translation))
+            translation_errors = [float(x["terr"]) for x in samples]
+            rotation_errors = [float(x["rerr"]) for x in samples]
             # The pre-closure transform is only the initial attachment measurement. During-lift
             # co-motion exposures provide independent part-in-tool transforms; their median corrects
-            # millimetre-scale static-pose bias before precision insertion. Rotation stays anchored
-            # to the less-occluded pre-closure measurement until symmetry-aware rotation fusion exists.
+            # millimetre-scale static-pose bias before precision insertion. Rotation is fused by a
+            # symmetry-aware medoid without treating hex/flip aliases as motion. Verification still
+            # compares those exposures with the pre-closure attachment: a constant transform offset
+            # can be a false held hypothesis, so transform self-consistency alone is not evidence.
             rel_samples=[np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in samples
                             if "tool_pose" in x and "part_pose" in x]
             if rel_samples and "rel" in tr:
                 tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
+                rel_rotations = [x[:3, :3] for x in rel_samples]
+                fused_rotation = symmetry_medoid_rotation(rel_rotations, _mid)
+                if fused_rotation is not None:
+                    tr["rel"][:3, :3] = fused_rotation
+                    distances = [quotient_rotation_distance(fused_rotation, R, _mid) for R in rel_rotations]
+                    tr["rel_rotation_spread"] = float(max(distances, default=0.0))
                 tr["rel_translation_spread"] = np.cov(np.array([x[:3, 3] for x in rel_samples]).T).tolist()
                 tr["rel_translation_sample_count"] = len(rel_samples)
         else:
             mean_terr = float(np.median([x[0] for x in samples]))
             mean_rerr = float(np.median([x[1] for x in samples]))
+            translation_errors = [float(x[0]) for x in samples]
+            rotation_errors = [float(x[1]) for x in samples]
         if cov is None or not np.asarray(cov).size:
             measurement_margin = POSE_MARGIN_M
         else:
@@ -1126,19 +1225,40 @@ class HybridExecutor:
                       + 1.25 * measurement_margin / math.sqrt(len(samples)))
         final_good = mean_terr <= pos_tol and mean_rerr <= rot_tol
         separated = self.support_separation_m(part) > grasp_pose_slack_m(cov)
-        ok = separated and final_good
+        # Aperture is independent proprioceptive evidence. A wrist false positive can co-move with
+        # an empty hand, but a fully closed empty gripper cannot contain the measured part width.
+        aperture_consistent = True
+        measured_gap = None
+        aperture_width = None
+        sim = getattr(self, "sim", None)
+        if sim is not None and hasattr(sim, "gripper") and isinstance(tr.get("rel"), np.ndarray):
+            try:
+                Rpart = self.current_tool_rotation() @ tr["rel"][:3, :3]
+                axis = self.current_tool_rotation()[:, 0]
+                proj = (part_hull_points(_mid) @ Rpart.T) @ axis
+                aperture_width = float(np.max(proj) - np.min(proj))
+                measured_gap = gap_for_g2f_cmd(float(sim.gripper()))
+                slack = aperture_slack_m(cov)
+                aperture_consistent = (aperture_width - GRASP_CONTACT_COMPRESSION_M - slack
+                                       <= measured_gap <= aperture_width + slack)
+            except (AttributeError, TypeError, ValueError):
+                aperture_consistent = True
+        ok = separated and final_good and aperture_consistent
         self.grasp_evidence[part] = {"verified": bool(ok), "rel": tr["rel"].copy(),
                                      "support_separation": self.support_separation_m(part),
                                      "co_motion_fraction": (1.0 if final_good else 0.0),
+                                     "aperture_consistent": aperture_consistent,
+                                     "measured_aperture_gap": measured_gap,
+                                     "aperture_part_width": aperture_width,
                                      "sample_count": len(samples),
-                                     "max_translation_error": max((x["terr"] if isinstance(x, dict) else x[0] for x in samples), default=float("inf")),
-                                     "max_rotation_error": max((x["rerr"] if isinstance(x, dict) else x[1] for x in samples), default=float("inf")),
+                                     "max_translation_error": max(translation_errors, default=float("inf")),
+                                     "max_rotation_error": max(rotation_errors, default=float("inf")),
                                      "fused_translation_error": mean_terr,
                                      "fused_rotation_error": mean_rerr,
                                      "rel_translation_spread": tr.get("rel_translation_spread"),
                                      "rel_translation_sample_count": tr.get("rel_translation_sample_count", 0),
-                                     "last_translation_error": samples[-1]["terr"] if isinstance(samples[-1], dict) else samples[-1][0],
-                                     "last_rotation_error": samples[-1]["rerr"] if isinstance(samples[-1], dict) else samples[-1][1],
+                                     "last_translation_error": translation_errors[-1] if translation_errors else float("inf"),
+                                     "last_rotation_error": rotation_errors[-1] if rotation_errors else float("inf"),
                                      "position_tolerance": pos_tol, "rotation_tolerance": rot_tol}
         tr["active"] = False
         return bool(ok)
@@ -1163,8 +1283,13 @@ class HybridExecutor:
                 ev["verified"] = False
                 return False
             mid, _Tpart_scene, cov = scene_parts[part]
-            Tpart = self.part_pose_world(scene_parts[part][1])
             pred = Ttool @ ev["rel"]
+            measured = self._posterior_part_measurement(scene, part, mid, prediction=pred,
+                                                        prefer_hand=True)
+            if measured is None:
+                ev["verified"] = False
+                return False
+            Tpart, cov, _mode = measured
         terr, _rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         ok = terr <= max(0.012, grasp_pose_slack_m(cov)) and rerr <= 0.55
         if not ok:
@@ -1320,8 +1445,19 @@ class HybridExecutor:
         return self.move_pinch(p_world, R_tool, gripper, pos_tol, ori_tol, max_lin, max_ang,
                                collision_context=collision_context)
 
-    def hold_gripper(self, g: float, seconds: float) -> None:
-        self.sim.hold(g, seconds)
+    def hold_gripper(self, g: float, seconds: float, until=None) -> None:
+        if until is None:
+            self.sim.hold(g, seconds)
+        else:
+            self.sim.hold(g, seconds, until=until)
+
+    def open_gripper_for_regrasp(self) -> bool:
+        """Open until the measured jaws are wide, then wait for an exposure using that state."""
+        self.hold_gripper(1.0, 1.2, until=lambda: float(self.sim.gripper()) >= 0.8)
+        opened_at = self._sim_time()
+        opened = float(self.sim.gripper()) >= 0.8
+        fresh = self._wait_for_observation_after(opened_at + 1e-9)
+        return bool(opened and fresh)
 
     def scene_parts(self) -> dict:
         return object_poses(self.sim.scene())
@@ -1406,7 +1542,7 @@ class HybridExecutor:
         self.grasp_yaw = float(yaw)
         width = float(spec["across_flats"])
         preopen = g2f_cmd_for_gap(width + 0.024)
-        close = g2f_cmd_for_gap(max(0.004, width - 0.0075))
+        close = g2f_cmd_for_gap(max(0.004, width - GRASP_CONTACT_COMPRESSION_M))
         z0 = float(center[2])
         if not self.move_pinch_checked(center + [0.0, 0.0, 0.15], R, preopen, 0.004, 0.08, 0.28,
                                        uncertainty_cov=rel_cov).ok:
@@ -1448,7 +1584,8 @@ class HybridExecutor:
                                 "failure": "no fresh observation while lifted", "lift_end": lift_end})
             return False
         T2 = self.scene_parts()[part][1]
-        z1 = float(self._world_pos(T2)[2])
+        tracked_pose = self.tracked_part_pose_world(part)
+        z1 = float(tracked_pose[2, 3] if tracked_pose is not None else self._world_pos(T2)[2])
         displaced = z1 > z0 + 0.025
         attached = self.verify_grasp_co_motion(part)
         ok = bool(displaced and attached)
@@ -1466,7 +1603,17 @@ class HybridExecutor:
                             "grasp_position_tolerance": evidence.get("position_tolerance"),
                             "grasp_rotation_tolerance": evidence.get("rotation_tolerance"),
                             "grasp_rel_translation": (evidence.get("rel")[:3, 3].tolist()
-                                                       if evidence.get("rel") is not None else None)})
+                                                       if evidence.get("rel") is not None else None),
+                            "grasp_aperture_consistent": evidence.get("aperture_consistent"),
+                            "grasp_measured_aperture_gap": evidence.get("measured_aperture_gap"),
+                            "grasp_aperture_part_width": evidence.get("aperture_part_width")})
+        if not ok:
+            # A failed verification is not a usable grasp. Open at the safe lifted pose so the
+            # symbolic state becomes observable again and the next plan can make one bounded retry.
+            # The wrist held tracker resets only after the measured opening exceeds its gate, so
+            # recovery needs both the proprioceptive opening and one exposure in that state.
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "regrasp_observation_ready": self.open_gripper_for_regrasp()})
         return ok
 
     def grasp_part_offset_world(self, part: str, R_tool: np.ndarray) -> np.ndarray:
@@ -1498,7 +1645,11 @@ class HybridExecutor:
         base = self.grasp_yaw if self.grasp_yaw is not None else preferred
         base = min((preferred + k * math.pi / 3.0 for k in range(-3, 4)),
                    key=lambda y: abs((y - base + math.pi) % (2 * math.pi) - math.pi))
-        yaw = seat_tool_yaw_for_measured_nut(poses[part][1], fyaw, base)
+        Tmeasured = poses[part][1]
+        tracked = self.tracked_part_pose_world(part)
+        if tracked is not None:
+            Tmeasured = tracked
+        yaw = seat_tool_yaw_for_measured_nut(Tmeasured, fyaw, base)
         R = R_down_with_yaw(yaw)
         close = self.sim.gripper()
         tr = getattr(self, "grasp_tracking", {}).get(part)
@@ -2189,6 +2340,7 @@ UPRIGHT_TILT_RAD = math.radians(10.0)
 STANDING_SETTLE_HOLD_S = 2.2
 APERTURE_INTERPRETATION_ALLOWANCE_M = 0.001
 APERTURE_CALIBRATION_ALLOWANCE_M = 0.001
+GRASP_CONTACT_COMPRESSION_M = 0.0075  # compliant-pad/object indentation already used by the close target
 PINCH_POSE_ALLOWANCE_M = 0.002  # measured servo/pinch positioning allowance; see design constants audit
 
 
@@ -2355,18 +2507,22 @@ class HybridSymbolicExecutor:
         if part not in poses:
             return False
         mid, T, cov = poses[part]
+        tracked_fn = getattr(self.driver, "tracked_part_pose_world", None)
+        tracked = tracked_fn(part) if tracked_fn is not None else None
+        evidence = getattr(self.driver, "grasp_evidence", {}).get(part, {})
+        use_tracked = bool(evidence.get("verified")) and tracked is not None
         # Width along the actual finger-opening axis, from the oriented collision hull and CAD
         # manifest geometry. Hex width varies between across-flats and corner-corner diameter.
-        Rpart = T[:3, :3]
+        Rpart = tracked[:3, :3] if use_tracked else T[:3, :3]
         axis = self.driver.current_tool_rotation()[:, 0]
         proj = (part_hull_points(mid) @ Rpart.T) @ axis
         width = float(np.max(proj) - np.min(proj))
         measured_cmd = float(self.sim.gripper())
         gap = gap_for_g2f_cmd(measured_cmd)
         slack = aperture_slack_m(cov)
-        if gap > width + slack:
+        if not (width - GRASP_CONTACT_COMPRESSION_M - slack <= gap <= width + slack):
             return False
-        centre = self.driver._world_pos(T)
+        centre = tracked[:3, 3] if use_tracked else self.driver._world_pos(T)
         pinch = self.driver.pinch_pos_world()
         pose_slack = grasp_pose_slack_m(cov)
         xy_close = float(np.linalg.norm(centre[:2] - pinch[:2])) <= pose_slack
@@ -2517,7 +2673,9 @@ class HybridSymbolicExecutor:
         from brain.symskill.planner import ground, plan  # noqa: PLC0415
 
         goal = self.goal_atoms()
-        failed_in_state: set[tuple] = set()
+        failed_in_state: dict[tuple, int] = {}
+        retryable_verification_failures: set[tuple] = set()
+        verification_retry_used: set[str] = set()
         while not self.driver.out_of_time():
             atoms = self.perceive()
             if goal <= atoms:
@@ -2545,7 +2703,10 @@ class HybridSymbolicExecutor:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events, "failure": "no hybrid plan"}
             act = p[0]
-            if self._failure_geometry_key(act, atoms) in failed_in_state:
+            failure_key = self._failure_geometry_key(act, atoms)
+            failure_count = failed_in_state.get(failure_key, 0)
+            retry_limit = 2 if failure_key in retryable_verification_failures else 1
+            if failure_count >= retry_limit:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events, "failure": "same motion geometry already failed"}
             rec = {"t": round(self.sim.time() - self.driver.t0, 2), "action": str(act), "plan_len": len(p)}
@@ -2553,8 +2714,15 @@ class HybridSymbolicExecutor:
             ok = self.execute_action(act)
             rec["result"] = "done" if ok else "failed"
             if not ok:
-                # Failure belongs to the measured state that produced it. A later perceptual
-                # change replans the same schema instead of excluding it forever.
-                failed_in_state.add(self._failure_geometry_key(act, atoms))
+                # Failure belongs to the measured state that produced it. A grasp-verification
+                # failure is partly stochastic contact, so it earns exactly one same-geometry retry;
+                # other failures remain single-shot unless perception changes the geometry.
+                failed_in_state[failure_key] = failure_count + 1
+                last = self.driver.events[-1] if self.driver.events else {}
+                if (act.op.name == "pick_flat_nut" and last.get("primitive") == "pick_flat_nut"
+                        and "co_motion_verified" in last and not last.get("ok", True)
+                        and part not in verification_retry_used):
+                    retryable_verification_failures.add(failure_key)
+                    verification_retry_used.add(part)
         return {"success": False, "atoms": self.perceive(), "actions": self.actions,
                 "events": self.driver.events, "failure": "budget or protective stop"}

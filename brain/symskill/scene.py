@@ -47,6 +47,7 @@ class SceneObject:
     pose_covariance: np.ndarray
     class_distribution: dict
     symmetry_modes: dict
+    pose_modes: tuple = ()
 
 
 @dataclass(frozen=True)

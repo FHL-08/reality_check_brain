@@ -28,6 +28,7 @@ from brain.symskill.hybrid import (
     HybridExecutor,
     HybridSymbolicExecutor,
     MoveResult, quotient_part_error, nearest_hex_yaw,
+    part_hull_points, g2f_cmd_for_gap, GRASP_CONTACT_COMPRESSION_M,
 )
 from brain.symskill.planner import ground, plan
 
@@ -1202,3 +1203,128 @@ def test_standing_runtime_does_not_use_engine_goal_or_latched_success():
     assert "0.35" not in src
     assert "(0.0, 0.002, 0.004" not in src
 
+
+
+def test_symmetry_medoid_rotation_treats_nut_flip_as_alias_not_motion():
+    from scipy.spatial.transform import Rotation
+
+    from brain.symskill.hybrid import quotient_rotation_distance, symmetry_medoid_rotation
+
+    base = Rotation.from_euler("z", 0.2).as_matrix()
+    flip_alias = base @ Rotation.from_euler("x", math.pi).as_matrix()
+    shifted = base @ Rotation.from_euler("x", 0.45).as_matrix()
+    assert quotient_rotation_distance(base, flip_alias, "nut_m36") == pytest.approx(0.0, abs=1e-9)
+    fused = symmetry_medoid_rotation([base, flip_alias, shifted], "nut_m36")
+    assert quotient_rotation_distance(fused, base, "nut_m36") == pytest.approx(0.0, abs=1e-9)
+
+
+def test_posterior_measurement_prefers_hand_mode_only_after_lift_start():
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    table_pose = np.eye(4)
+    table_pose[:3, 3] = [0.6, -0.4, 0.01]
+    hand_pose = np.eye(4)
+    hand_pose[:3, 3] = [0.61, -0.39, 0.17]
+    hand_mode = {"support": "hand", "weight": 1.0, "pose": hand_pose, "covariance": np.eye(6)}
+    obj = SceneObject("nut", "nut_m36", PoseSE3.from_matrix(table_pose), np.eye(6),
+                      {"nut_m36": 1.0}, {}, (hand_mode,))
+    scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    h = object.__new__(HybridExecutor)
+    mean = h._posterior_part_measurement(scene, "nut", "nut_m36", prefer_hand=False)
+    hand = h._posterior_part_measurement(scene, "nut", "nut_m36", prefer_hand=True)
+    assert mean[0][2, 3] == pytest.approx(hand[0][2, 3] - 0.16)
+    assert hand[2]["support"] == "hand"
+
+
+def test_observed_scene_conversion_keeps_table_mean_and_carries_hand_posterior():
+    from types import SimpleNamespace
+
+    from brain.symskill.cell import base_z
+    from brain.symskill.observed_scene import ObservationSceneProvider
+    from brain.types import PoseSE3
+
+    def obj(object_id, z, modes, existence):
+        T = np.eye(4)
+        T[:3, 3] = [0.6, -0.4, z]
+        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=np.eye(6),
+                               existence_probability=existence, pose_modes=modes)
+
+    table_mode = {"support": "table", "weight": 1.0, "pose": np.eye(4), "covariance": np.eye(6)}
+    table_mode["pose"][:3, 3] = [0.6, -0.4, base_z() + 0.01]
+    hand_mode = {"support": "hand", "weight": 1.0, "pose": np.eye(4), "covariance": np.eye(6)}
+    hand_mode["pose"][:3, 3] = [0.6, -0.4, base_z() + 0.17]
+    fixture_T = np.eye(4)
+    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
+                              pose_covariance=np.eye(6), existence_probability=1.0, pose_modes=())
+    viability = SimpleNamespace(
+        objects=(obj("nut_m30:1", base_z() + 0.01, (table_mode,), 1.0),
+                 obj("nut_m30:2", base_z() + 0.17, (hand_mode,), 0.998), fixture),
+        held_parts=(SimpleNamespace(object_id="nut_m30:2", probability=1.0),),
+        cross_covariance={}, timestamps={})
+    provider = object.__new__(ObservationSceneProvider)
+    provider.part_types = {"nut": "nut_m30"}
+    scene = provider._convert(viability)
+    nut = next(o for o in scene.objects if o.id == "nut")
+    assert nut.pose.to_matrix()[2, 3] == pytest.approx(0.01)
+    assert {m["support"] for m in nut.pose_modes} == {"table", "hand"}
+    hand = next(m for m in nut.pose_modes if m["support"] == "hand")
+    assert hand["pose"][2, 3] == pytest.approx(0.17)
+    assert hand["source_held_probability"] == pytest.approx(1.0)
+
+
+def test_grasp_co_motion_fuses_small_rotation_correction_under_strict_verification():
+    from scipy.spatial.transform import Rotation
+
+    from brain.symskill.hybrid import quotient_rotation_distance
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_evidence = {}
+    cov = np.zeros((6, 6))
+    h.scene_parts = lambda: {"nut": ("nut_m36", np.eye(4), cov)}
+    h.support_separation_m = lambda _part: 0.05
+    rel_true = np.eye(4)
+    rel_true[:3, :3] = Rotation.from_euler("x", 0.08).as_matrix()
+    rel_true[:3, 3] = [0.001, -0.002, 0.003]
+    samples = []
+    for i in range(3):
+        Ttool = np.eye(4)
+        Ttool[:3, :3] = Rotation.from_euler("z", 0.15 * i).as_matrix()
+        Ttool[:3, 3] = [0.01 * i, 0.0, 0.05 * i]
+        Tpart = Ttool @ rel_true
+        samples.append({"translation": np.full(3, 0.001), "rotvec": np.array([0.08, 0.0, 0.0]),
+                        "terr": 0.002, "rerr": 0.08,
+                        "part_pose": Tpart, "tool_pose": Ttool, "exposure_time": float(i + 1)})
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": samples, "active": True}}
+    assert h.verify_grasp_co_motion("nut")
+    evidence = h.grasp_evidence["nut"]
+    assert evidence["fused_rotation_error"] == pytest.approx(0.08)
+    assert quotient_rotation_distance(evidence["rel"][:3, :3], rel_true[:3, :3], "nut_m36") == pytest.approx(0.0, abs=1e-8)
+    assert evidence["rel"][:3, 3] == pytest.approx(rel_true[:3, 3])
+
+
+def test_grasp_co_motion_rejects_empty_aperture_false_positive():
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_evidence = {}
+    T = np.eye(4)
+    T[2, 3] = 0.20
+    cov = np.zeros((6, 6))
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, cov)}
+    h.support_separation_m = lambda _part: 0.05
+    h.current_tool_rotation = lambda: np.eye(3)
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.001, 0.01)], "active": True}}
+    h.sim = SimpleNamespace(gripper=lambda: 0.0)
+
+    assert not h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["aperture_consistent"] is False
+
+    pts = part_hull_points("nut_m36")
+    width = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+    close_cmd = g2f_cmd_for_gap(width - 0.5 * GRASP_CONTACT_COMPRESSION_M)
+    h.sim = SimpleNamespace(gripper=lambda: close_cmd)
+    h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.001, 0.01)], "active": True}}
+    assert h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["aperture_consistent"] is True

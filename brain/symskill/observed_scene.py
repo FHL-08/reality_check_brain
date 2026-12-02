@@ -73,19 +73,40 @@ class ObservationSceneProvider:
                 by_type.setdefault(obj.id.split(":", 1)[0], []).append(obj)
         out = []
         source_names = {"fixture": "fixture"}
+        held_probability = {h.object_id: float(h.probability) for h in viability.held_parts}
         for name, type_id in self.part_types.items():
             candidates = by_type.get(type_id, [])
             if not candidates:
                 continue
-            best = max(candidates, key=lambda o: float(o.existence_probability))
+
+            def table_mass(obj):
+                return sum(float(m.get("weight", 0.0)) for m in getattr(obj, "pose_modes", ())
+                           if m.get("support") == "table")
+
+            # A wrist-held duplicate can be a false positive before the grasp. The table-supported
+            # interpretation remains the mean until the executor observes lift co-motion; the full
+            # mixture below carries the hand alternative forward for that temporal association.
+            best = max(candidates, key=lambda o: (table_mass(o), float(o.existence_probability)))
             source_names[best.id] = name
             T = best.pose.to_matrix().copy()
             T[2, 3] -= base_z()
+            modes = []
+            for candidate in candidates:
+                for mode in getattr(candidate, "pose_modes", ()):
+                    m = dict(mode)
+                    P = np.asarray(m["pose"], dtype=np.float64).copy()
+                    P[2, 3] -= base_z()
+                    m["pose"] = P
+                    m["source_id"] = candidate.id
+                    m["source_existence"] = float(candidate.existence_probability)
+                    m["source_held_probability"] = held_probability.get(candidate.id, 0.0)
+                    modes.append(m)
+            modes.sort(key=lambda m: -float(m.get("weight", 0.0)))
             cm = class_model(type_id)
             out.append(SceneObject(name, type_id, PoseSE3.from_matrix(T), np.asarray(best.pose_covariance),
                                    {type_id: 1.0},
                                    {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order,
-                                    "flip": cm.flip}))
+                                    "flip": cm.flip}, tuple(modes)))
         if fixture_obj is None:
             raise ValueError("camera-derived scene lacks the fixture object")
         Tf = fixture_obj.pose.to_matrix().copy()

@@ -266,3 +266,24 @@ Latency root evidence: numerical Jacobians dominate CAD fitting. Current profile
 Camera c0 complete: 6/14 engine+symbolic successes: w07, gp04, nc_f1, hv05, nc_f2, w50. Oracle c0: 14/14. Camera failures: b3/nc_a2 budget after first nut; w26 wrong held hypothesis after stale topple; on02 grasp translation 13.7 mm; w46/nc_f3/hv17/hv18 no hybrid plan, commonly freshness/association. Detailed JSON `/tmp/camera_lean_c0`, oracle `/tmp/oracle_lean_c0`.
 
 Standing chance probe: release-height bracket 0-18 mm has clearance about -30 mm everywhere, while high corridor +51 mm. Gradient zero because collision is not fixture xy/yaw-sensitive. Likely gripper/camera envelope cannot enter tray in current vertical-release strategy; bracket cap is geometrically unjustified. Next approach must use collision-aware release/reorientation geometry, not loosen epsilon or dwell requirements.
+
+## Posterior/grasp recovery checkpoint in progress
+
+Uncommitted working tree after `27a9106` contains posterior-preserving grasp tracking:
+- `SceneObject.pose_modes` now carries table and hand alternatives through the Symskill conversion.
+- pre-grasp means remain table-dominated; after lift motion starts, grasp tracking temporally associates hand-supported modes with the rigid part-in-tool prediction.
+- co-motion verification uses the selected measurement covariance rather than stale table-ghost covariance.
+- rotation fusion uses a symmetry-aware medoid, but pass/fail still compares against the pre-closure attachment. This strict check is deliberate: hv17 truth probing showed an empty-hand false positive can be self-consistent while the real object remains on the table.
+- aperture evidence is recorded and checked, but it is weak in this gripper because compliant-pad closure can reach the same position target whether empty or blocked. Do not treat aperture alone as decisive.
+- failed pick verification now opens until measured opening exceeds the wrist-held tracker gate and waits for a fresh exposure. This fixes the previous immediate `no hybrid plan` state.
+
+Validation so far:
+- 69 focused tests pass.
+- w46 `/tmp/w46_post_aperture.json`: engine+symbolic success, 41.7 s.
+- on02 `/tmp/on02_held_truth.json`: engine+symbolic success, 43.55 s. Truth probe shows the selected hand mode is accurate after the real lift: median error about 6.0 mm total, 3.9 mm xy, +4.8 mm z bias, 0.056 rad rotation. Before closure it is a false positive and must not be trusted.
+- hv17 `/tmp/hv17_regrasp.json`: recovery now replans and retries, but all grasp attempts fail verification and the episode consumes the full budget. Final posture becomes on_edge. This is no longer a planner deadlock; it is a physical grasp/perception verification failure.
+- hv17 truth probe `/tmp/hv17_held_truth.json`: in that run the real small nut never left the table (z stayed 12.7 mm) while the wrist network hallucinated lifted poses. Strict pre-closure co-motion comparison correctly rejected it. Static pregrasp position was accurate to about 1-2 mm; best orientation error was about 0.05-0.18 rad depending exposure.
+
+Monte-Carlo yaw note: `/tmp/mc_yaw_chance.out` shows the nominal successful on02 descent has +4.38 mm swept clearance and zero yaw sensitivity because the active constraint is not a pocket wall. A deeper scan `/tmp/scan_yaw_depth.out` is being used to find a yaw-sensitive swept-CAD regime before judging the linearized chance model.
+
+Next: verification failure now earns exactly one recovery retry per part, even if perception jitter changes the quantized retry geometry. Run the same 14-case camera table with exactly 3 workers. Do not edit source while that table is starting processes.
