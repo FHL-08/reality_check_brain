@@ -208,7 +208,7 @@ def test_qp_residual_failure_returns_certified_hold(controller, monkeypatch):
     assert command.safety.slack < 1e-8
 
 
-def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeypatch):
+def test_qp_solver_exception_is_a_surfaced_defect(controller, monkeypatch):
     ctl = controller
     q = CELL_HOME_Q.copy()
     chart = ServoJChart(
@@ -230,14 +230,11 @@ def test_qp_solver_exception_returns_certified_hold_at_speed(controller, monkeyp
 
     monkeypatch.setattr(ctl, "_solver", broken)
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
-    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "solver crash"))
-    np.testing.assert_array_equal(command.q_dot_cmd, np.zeros(6))
-    np.testing.assert_array_equal(command.q_cmd, q)
-    assert command.safety.solver_status.startswith("RuntimeError;alpha=")
-    assert command.safety.slack == 0.0
+    with pytest.raises(vpp.CommandKernelError, match="admission solve failed"):
+        ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "solver crash"))
 
 
-def test_uncertainty_inflation_invalidates_old_narrow_chart(controller):
+def test_uncertainty_inflation_surfaces_old_narrow_chart_defect(controller):
     ctl = controller
     q = CELL_HOME_Q.copy()
     chart = SimpleNamespace(servo_uncertainty=SimpleNamespace(covers=lambda _reachable: False))
@@ -258,9 +255,8 @@ def test_uncertainty_inflation_invalidates_old_narrow_chart(controller):
     ctl._last_sent = q.copy()
     ctl._tracking = np.zeros((6, 6)), np.eye(6)
     ctl._margins = np.zeros(3)
-    command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "invalidated chart"))
-    assert command.safety.slack == 0.0
-    assert np.max(np.abs(command.q_dot_cmd)) == 0.0
+    with pytest.raises(vpp.CommandKernelError, match="does not cover"):
+        ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "invalidated chart"))
 
 
 def test_refresh_dispatch_keeps_identified_nominal_payload(controller, monkeypatch):

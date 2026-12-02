@@ -545,9 +545,7 @@ class VPPController:
                         if proposed_rate.shape == (6,) and np.isfinite(proposed_rate).all() else witness)
             solver_status = str(result.status)
         except (ValueError, RuntimeError, FloatingPointError, CommandKernelError) as error:
-            solve_ms = (time.perf_counter() - started) * 1000
-            proposal = witness
-            solver_status = type(error).__name__
+            raise CommandKernelError(f"servoJ admission solve failed: {error}") from error
         proposal_excess = a @ proposal - b - _NUMERIC_TOL
         direction = proposal_excess - witness_excess
         limiting = direction > 0
