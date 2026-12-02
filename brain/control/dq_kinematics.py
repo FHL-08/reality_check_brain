@@ -246,6 +246,36 @@ class UR12eDQKinematics:
     def _tcp_dq(self, offset: Sequence[float]) -> np.ndarray:
         return dq_from_pos_quat_xyzw(offset, self._tcp_quat)
 
+    def _fast_chain(self, q: Sequence[float] | np.ndarray):
+        """Matrix forward pass returning tool0 pose, joint origins and joint axes."""
+        sample = np.asarray(q, dtype=np.float64)
+        transform = np.array(
+            [[-1.0, 0.0, 0.0, self.base_pos[0]],
+             [0.0, -1.0, 0.0, self.base_pos[1]],
+             [0.0, 0.0, 1.0, self.base_pos[2]],
+             [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        origins = np.empty((6, 3))
+        axes = np.empty((6, 3))
+        for joint, (angle, d, a, alpha) in enumerate(
+            zip(sample, UR12E_DH_D, UR12E_DH_A, UR12E_DH_ALPHA, strict=True)
+        ):
+            ct, st = math.cos(angle), math.sin(angle)
+            ca, sa = math.cos(alpha), math.sin(alpha)
+            local = np.array(
+                [[ct, -st * ca, st * sa, a * ct],
+                 [st, ct * ca, -ct * sa, a * st],
+                 [0.0, sa, ca, d],
+                 [0.0, 0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            transform = transform @ local
+            rotation = transform[:3, :3]
+            origins[joint] = transform[:3, 3] - a * rotation[:, 0]
+            axes[joint] = (rotation @ _rx(-alpha))[:, 2]
+        return transform[:3, 3], transform[:3, :3], origins, axes
+
     def fk_dq(
         self,
         q: Sequence[float] | np.ndarray,
@@ -265,8 +295,10 @@ class UR12eDQKinematics:
         q: Sequence[float] | np.ndarray,
         tcp_offset: Sequence[float] | np.ndarray | None = None,
     ) -> PoseSE3:
-        offset = self.tcp_offset if tcp_offset is None else tcp_offset
-        return dq_to_pose(self.fk_dq(q, offset))
+        off = self.tcp_offset if tcp_offset is None else np.asarray(tcp_offset, dtype=np.float64)
+        point, rotation, _origins, _axes = self._fast_chain(q)
+        pose_rotation = rotation @ _rz(self.tcp_yaw)
+        return PoseSE3.from_pos_rot(point + rotation @ off, pose_rotation)
 
     def official_tool_frames(self, q: Sequence[float] | np.ndarray) -> dict[str, PoseSE3]:
         """Calibrated rigid frames. The wrist camera uses MuJoCo/GL optical axes."""
@@ -327,10 +359,9 @@ class UR12eDQKinematics:
         tcp_offset: Sequence[float] | np.ndarray | None = None,
     ) -> np.ndarray:
         """World-frame geometric Jacobian mapping joint rates to [TCP linear, angular]."""
-        off = self.tcp_offset if tcp_offset is None else np.asarray(tcp_offset)
-        frames, origins, axes = self.fk_chain(q)
-        p, R = frames["tool0"]
-        return np.vstack((self.link_point_jacobian(origins, axes, 6, p + R @ off), axes.T))
+        off = self.tcp_offset if tcp_offset is None else np.asarray(tcp_offset, dtype=np.float64)
+        point, rotation, origins, axes = self._fast_chain(q)
+        return np.vstack((self.link_point_jacobian(origins, axes, 6, point + rotation @ off), axes.T))
 
     def link_point_jacobian(
         self,

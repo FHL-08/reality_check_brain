@@ -304,9 +304,36 @@ class ServoSafety:
 
     def jets(self, compiled, q, width):
         result = []
+        cache = getattr(self, "_batch_cache", None)
+        if cache is None:
+            cache = self._batch_cache = {}
         for kind, context, radius, uncertainty, cut in compiled:
-            jets = self.models[kind].jets(np.repeat(q, len(context), 0), context,
-                                         np.repeat(width, len(context), 0), radius,
-                                         context_uncertainty=uncertainty)
-            result.append(MarginJets(jets.values - cut, jets.gradients, jets.hessians))
+            count = len(context)
+            key = (id(compiled), len(q), kind)
+            expanded = cache.get(key)
+            if expanded is None:
+                tiled_context = np.tile(context, (len(q), 1))
+                if np.ndim(radius) >= 2 and np.shape(radius)[0] == count:
+                    tiled_radius = np.tile(radius, (len(q),) + (1,) * (np.ndim(radius) - 1))
+                else:
+                    tiled_radius = radius
+                tiled_uncertainty = None
+                if uncertainty is not None:
+                    covariance, remainder = uncertainty
+                    if np.ndim(covariance) == 3 and np.shape(covariance)[0] == count:
+                        covariance = np.tile(covariance, (len(q), 1, 1))
+                    if np.ndim(remainder) >= 2 and np.shape(remainder)[0] == count:
+                        remainder = np.tile(remainder, (len(q),) + (1,) * (np.ndim(remainder) - 1))
+                    tiled_uncertainty = (covariance, remainder)
+                tiled_cut = np.tile(cut, len(q)) if np.ndim(cut) and len(cut) == count else cut
+                expanded = tiled_context, tiled_radius, tiled_uncertainty, tiled_cut
+                if len(cache) > 32:
+                    cache.clear()
+                cache[key] = expanded
+            tiled_context, tiled_radius, tiled_uncertainty, tiled_cut = expanded
+            repeated_q = np.repeat(q, count, 0)
+            repeated_width = np.repeat(width, count, 0)
+            jets = self.models[kind].jets(repeated_q, tiled_context, repeated_width, tiled_radius,
+                                         context_uncertainty=tiled_uncertainty)
+            result.append(MarginJets(jets.values - tiled_cut, jets.gradients, jets.hessians))
         return tuple(result)

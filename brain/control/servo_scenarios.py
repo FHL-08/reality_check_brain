@@ -1,0 +1,383 @@
+"""Scenario-calibrated servo tracking and torque margins.
+
+The certificate data are statistical, not a worst-case proof: closed-loop
+MuJoCo servo scenarios sample the certified parameter box, and the calibrated
+margin is an order-statistic envelope of those samples.
+"""
+
+from __future__ import annotations
+
+import itertools
+import os
+from dataclasses import dataclass
+from multiprocessing import Pool, cpu_count
+from pathlib import Path
+
+import numpy as np
+
+from brain.control.servo_uncertainty import ServoUncertaintySet
+from brain.control.ur_servo import UR_SERVO_DT
+
+MARGIN_PATH = Path(__file__).with_name("models") / "servo_scenario_margins.npz"
+SPEED_EDGES = np.array([0.0, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2])
+ACCEL_EDGES = np.array([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0])
+PROFILE_TICKS = 750
+MAX_PAYLOAD_MASS = 0.065
+
+
+def required_order_statistic_samples(epsilon=1e-3, beta=0.05) -> int:
+    """N for the maximum of N iid samples as a distribution-free 1-eps quantile."""
+    if not 0 < epsilon < 1 or not 0 < beta < 1:
+        raise ValueError("epsilon and beta must lie in (0, 1)")
+    return int(np.ceil(np.log(beta) / np.log1p(-epsilon)))
+
+
+@dataclass(frozen=True)
+class ScenarioMargins:
+    sample_count: int
+    epsilon: float
+    beta: float
+    position_base: np.ndarray
+    position_speed: np.ndarray
+    position_accel: np.ndarray
+    velocity_base: np.ndarray
+    velocity_speed: np.ndarray
+    velocity_accel: np.ndarray
+    torque_base: np.ndarray
+    torque_speed: np.ndarray
+    torque_accel: np.ndarray
+    position_table: np.ndarray
+    velocity_table: np.ndarray
+    torque_table: np.ndarray
+    delay_ticks: int
+    stiffness_low: np.ndarray
+    stiffness_high: np.ndarray
+    damping_low: np.ndarray
+    damping_high: np.ndarray
+
+    def covers(self, uncertainty: ServoUncertaintySet) -> bool:
+        return bool(
+            np.all(self.stiffness_low <= uncertainty.stiffness_low)
+            and np.all(self.stiffness_high >= uncertainty.stiffness_high)
+            and np.all(self.damping_low <= uncertainty.damping_low)
+            and np.all(self.damping_high >= uncertainty.damping_high)
+            and self.delay_ticks >= uncertainty.delay_ticks
+        )
+
+    @staticmethod
+    def _lookup(base, speed_coeff, accel_coeff, speed, accel):
+        return base + speed_coeff * np.asarray(speed) + accel_coeff * np.asarray(accel)
+
+    @staticmethod
+    def _table_lookup(table, speed, accel):
+        speed, accel = np.broadcast_arrays(np.asarray(speed, dtype=float), np.asarray(accel, dtype=float))
+        si = np.clip(np.searchsorted(SPEED_EDGES, speed, side="right") - 1, 0, len(SPEED_EDGES) - 1)
+        ai = np.clip(np.searchsorted(ACCEL_EDGES, accel, side="right") - 1, 0, len(ACCEL_EDGES) - 1)
+        if speed.shape and speed.shape[-1] == 6:
+            joints = np.arange(6)
+            return table[si, ai, joints]
+        return table[si, ai]
+
+    def position(self, speed, accel):
+        return self._table_lookup(self.position_table, speed, accel)
+
+    def velocity(self, speed, accel):
+        return self._table_lookup(self.velocity_table, speed, accel)
+
+    def torque(self, speed, accel):
+        return self._lookup(self.torque_base, self.torque_speed, self.torque_accel, speed, accel)
+
+    def save(self, path=MARGIN_PATH):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(path, **self.__dict__)
+
+    @classmethod
+    def load(cls, path=MARGIN_PATH) -> "ScenarioMargins":
+        data = np.load(path)
+        return cls(**{name: data[name] for name in data.files})
+
+    def validate(self, minimum_samples=None) -> None:
+        need = required_order_statistic_samples(self.epsilon, self.beta) if minimum_samples is None else int(minimum_samples)
+        if self.sample_count < need:
+            raise ValueError(f"scenario margin sample count {self.sample_count} below required {need}")
+        for name in (
+            "position_base", "position_speed", "position_accel",
+            "velocity_base", "velocity_speed", "velocity_accel",
+            "torque_base", "torque_speed", "torque_accel",
+        ):
+            value = np.asarray(getattr(self, name))
+            if value.shape != (6,) or not np.isfinite(value).all() or np.any(value < 0):
+                raise ValueError(f"scenario margin {name} requires six finite nonnegative coefficients")
+        table_shape = (len(SPEED_EDGES), len(ACCEL_EDGES), 6)
+        for name in ("position_table", "velocity_table", "torque_table"):
+            value = np.asarray(getattr(self, name))
+            if value.shape != table_shape or not np.isfinite(value).all() or np.any(value < 0):
+                raise ValueError(f"scenario margin {name} requires a nonnegative {table_shape} table")
+
+
+def _target_profile(rng, ticks=PROFILE_TICKS):
+    """Bounded smooth position profile with rest starts, reversals and braking."""
+    from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
+    from rc_engine.embodiment import HOME_Q
+
+    t = np.arange(ticks) * UR_SERVO_DT
+    home = np.asarray(HOME_Q, dtype=float)
+    target = np.repeat(home[None, :], ticks, axis=0)
+    # Periodic joint excursions keep every commanded reference inside the
+    # controller-admissible joint interior. Amplitude ramps produce genuine
+    # start-from-rest and braking phases without discontinuities.
+    def smoothstep(x, span):
+        z = np.clip(x / span, 0.0, 1.0)
+        return z * z * (3.0 - 2.0 * z)
+    ramp = smoothstep(t, 0.30) * smoothstep(t[-1] - t, 0.34)
+    for joint in range(6):
+        amplitude = rng.uniform(0.035, 0.16)
+        frequency = rng.uniform(2.0, 8.0)
+        frequency = min(frequency, np.sqrt(0.85 * UR12E_Q_DDOT_MAX[joint] / amplitude))
+        phase = rng.uniform(-np.pi, np.pi)
+        target[:, joint] += amplitude * np.sin(frequency * t + phase) * ramp
+    rates = np.diff(target, axis=0, prepend=target[:1]) / UR_SERVO_DT
+    rates[0] = 0.0
+    return target, rates
+
+
+def _bin_index(values, edges):
+    return np.clip(np.searchsorted(edges, values, side="right") - 1, 0, len(edges) - 1)
+
+
+_WORKER_CELL = None
+
+
+def _scenario_worker_init():
+    """Compile the scenario cell once per pool worker."""
+    global _WORKER_CELL
+    import mujoco
+
+    from brain.control.engine_limits import engine_limits
+    engine_limits()
+    from rc_engine.embodiment import HOME_Q, robot_spec
+    from brain.control.ur_servo import ServoJ
+
+    spec = robot_spec()
+    spec.body("base_link").pos = [0.0, 0.0, 0.187]
+    model = spec.compile()
+    servo = ServoJ.cell_model()
+    joints = np.array([model.joint(name).id for name in (
+        "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+        "wrist_1_joint", "wrist_2_joint", "wrist_3_joint",
+    )])
+    qadr = model.jnt_qposadr[joints]
+    dofs = model.jnt_dofadr[joints]
+    transmissions = model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT
+    actuators = np.array([
+        np.flatnonzero(transmissions & (model.actuator_trnid[:, 0] == joint)).item() for joint in joints
+    ])
+    servo.configure_actuators(model, actuators)
+    mount = model.body("gripper/base_mount").id
+    _WORKER_CELL = {
+        "mujoco": mujoco,
+        "model": model,
+        "joints": joints,
+        "qadr": qadr,
+        "dofs": dofs,
+        "actuators": actuators,
+        "mount": mount,
+        "base_gain": model.actuator_gainprm[actuators].copy(),
+        "base_bias": model.actuator_biasprm[actuators].copy(),
+        "base_mass": float(model.body_mass[mount]),
+        "base_inertia": model.body_inertia[mount].copy(),
+        "home": HOME_Q,
+    }
+
+
+def _simulate_one(args):
+    stiffness_ratio, damping_ratio, delay, payload_ratio, profile_seed = args
+    if _WORKER_CELL is None:
+        _scenario_worker_init()
+    cell = _WORKER_CELL
+    mujoco = cell["mujoco"]
+    model = cell["model"]
+    data = mujoco.MjData(model)
+    joints = cell["joints"]
+    qadr = cell["qadr"]
+    dofs = cell["dofs"]
+    actuators = cell["actuators"]
+    stiffness_scale = np.asarray(stiffness_ratio)
+    damping_scale = np.asarray(damping_ratio)
+    model.actuator_gainprm[actuators] = cell["base_gain"]
+    model.actuator_biasprm[actuators] = cell["base_bias"]
+    model.actuator_gainprm[actuators, 0] *= stiffness_scale
+    model.actuator_biasprm[actuators, 1] *= stiffness_scale
+    model.actuator_biasprm[actuators, 2] *= damping_scale
+    mount = cell["mount"]
+    extra = payload_ratio * MAX_PAYLOAD_MASS
+    model.body_mass[mount] = cell["base_mass"] + extra
+    model.body_inertia[mount] = cell["base_inertia"] + extra * 1e-4
+
+    HOME_Q = cell["home"]
+    data.qpos[qadr] = HOME_Q
+    data.ctrl[actuators] = HOME_Q
+    for _ in range(100):
+        mujoco.mj_step(model, data)
+
+    rng = np.random.default_rng(profile_seed)
+    targets, rates = _target_profile(rng)
+    target = np.asarray(HOME_Q, dtype=float).copy()
+    queue = [target.copy() for _ in range(delay)]
+    previous_rate = np.zeros(6)
+    ns, na = len(SPEED_EDGES), len(ACCEL_EDGES)
+    pos = np.zeros((ns, na, 6))
+    vel = np.zeros_like(pos)
+    torque = np.zeros_like(pos)
+    counts = np.zeros((ns, na), dtype=np.int32)
+    for target, rate in zip(targets, rates, strict=True):
+        queue.append(target.copy())
+        applied = queue.pop(0) if delay else target.copy()
+        data.ctrl[actuators] = applied
+        mujoco.mj_step(model, data)
+        q = data.qpos[qadr]
+        qdot = data.qvel[dofs]
+        tau = np.abs(data.actuator_force[actuators])
+        accel = np.abs(rate - previous_rate) / UR_SERVO_DT
+        speed = np.abs(rate)
+        error = np.abs(applied - q)
+        velocity_error = np.abs(qdot - rate)
+        for joint in range(6):
+            si = _bin_index(speed[joint], SPEED_EDGES)
+            ai = _bin_index(accel[joint], ACCEL_EDGES)
+            pos[si, ai, joint] = max(pos[si, ai, joint], error[joint])
+            vel[si, ai, joint] = max(vel[si, ai, joint], velocity_error[joint])
+            torque[si, ai, joint] = max(torque[si, ai, joint], tau[joint])
+            counts[si, ai] += 1
+        previous_rate = rate.copy()
+    return pos, vel, torque, counts
+
+
+def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
+    rng = np.random.default_rng(seed)
+    draws = []
+    for index in range(uniform_count):
+        k = rng.uniform(uncertainty.stiffness_low, uncertainty.stiffness_high)
+        d = rng.uniform(uncertainty.damping_low, uncertainty.damping_high)
+        delay = int(rng.integers(0, uncertainty.delay_ticks + 1))
+        payload = float(rng.uniform())
+        draws.append((k, d, delay, payload, seed + 1009 * index))
+    if include_vertices:
+        # The continuous box vertices plus both delay/payload endpoints. This is
+        # expensive offline evidence, but it is never a runtime cost.
+        for bits in itertools.product((0, 1), repeat=12):
+            k = np.where(bits[:6], uncertainty.stiffness_high, uncertainty.stiffness_low)
+            d = np.where(bits[6:], uncertainty.damping_high, uncertainty.damping_low)
+            for delay in (0, uncertainty.delay_ticks):
+                for payload in (0.0, 1.0):
+                    draws.append((k.copy(), d.copy(), int(delay), payload, seed + 500_000 + len(draws)))
+    return draws
+
+
+def _fit_envelope(bin_values, counts):
+    """Fit the tightest positive affine envelope covering scenario-maximum bins."""
+    from scipy.optimize import linprog
+
+    values = np.where((counts > 0)[..., None], bin_values, 0.0)
+    speed_upper = np.r_[SPEED_EDGES[1:], 4.0][:, None]
+    accel_upper = np.r_[ACCEL_EDGES[1:], 20.0][None, :]
+    active = counts > 0
+    speed_rows = np.broadcast_to(speed_upper[..., None], values.shape)
+    accel_rows = np.broadcast_to(accel_upper[..., None], values.shape)
+    out_base = np.zeros(6)
+    out_speed = np.zeros(6)
+    out_accel = np.zeros(6)
+    for joint in range(6):
+        rows = active.reshape(-1)
+        b = values[..., joint].reshape(-1)[rows]
+        if len(b) == 0 or float(b.max()) == 0.0:
+            continue
+        a_s = speed_rows[..., joint].reshape(-1)[rows]
+        a_a = accel_rows[..., joint].reshape(-1)[rows]
+        # Variables are [base, speed coefficient, acceleration coefficient].
+        # The objective prices the coefficients at representative command levels;
+        # feasibility is the certificate condition, not least-squares fit quality.
+        A = -np.column_stack((np.ones_like(a_s), a_s, a_a))
+        result = linprog(
+            np.array([1.0, 0.5, 2.0]), A_ub=A, b_ub=-b,
+            bounds=[(0.0, None), (0.0, None), (0.0, None)], method="highs",
+        )
+        if not result.success:
+            raise RuntimeError(f"scenario affine envelope LP failed for joint {joint}: {result.message}")
+        out_base[joint], out_speed[joint], out_accel[joint] = result.x
+    return out_base, out_speed, out_accel
+
+
+def calibrate_scenario_margins(
+    uncertainty=None,
+    *,
+    epsilon=1e-3,
+    beta=0.05,
+    uniform_samples=None,
+    seed=20261202,
+    workers=4,
+    include_vertices=True,
+    output=MARGIN_PATH,
+) -> ScenarioMargins:
+    """Run the MuJoCo scenario library and write its small affine envelope."""
+    uncertainty = ServoUncertaintySet.wide_assumption() if uncertainty is None else uncertainty
+    need = required_order_statistic_samples(epsilon, beta)
+    uniform_samples = need if uniform_samples is None else int(uniform_samples)
+    if uniform_samples < 1:
+        raise ValueError("scenario calibration requires at least one uniform sample")
+    workers = max(1, min(4, int(workers), cpu_count()))
+    draws = _parameter_draws(uncertainty, uniform_samples, seed, include_vertices)
+    ns, na = len(SPEED_EDGES), len(ACCEL_EDGES)
+    pos = np.zeros((ns, na, 6))
+    vel = np.zeros_like(pos)
+    torque = np.zeros_like(pos)
+    counts = np.zeros((ns, na), dtype=np.int64)
+    with Pool(workers, initializer=_scenario_worker_init) as pool:
+        for p, v, t, c in pool.imap_unordered(_simulate_one, draws, chunksize=8):
+            pos = np.maximum(pos, p)
+            vel = np.maximum(vel, v)
+            torque = np.maximum(torque, t)
+            counts += c
+    pb, ps, pa = _fit_envelope(pos, counts)
+    vb, vs, va = _fit_envelope(vel, counts)
+    tb, ts, ta = _fit_envelope(torque, counts)
+    # The affine torque fit has no physical reason to vanish at rest: gravity
+    # and payload wrench are configuration-dependent static torques. Use the
+    # low-speed/low-acceleration scenario evidence as a floor for the intercept.
+    tb = np.maximum(tb, torque[:2, :2].max(axis=(0, 1)))
+
+    def filled(table):
+        # Empty bins inherit the largest lower-speed/lower-acceleration evidence.
+        # This monotone fill avoids treating missing evidence as zero error.
+        return np.maximum.accumulate(np.maximum.accumulate(table, axis=0), axis=1)
+
+    margins = ScenarioMargins(
+        sample_count=len(draws), epsilon=float(epsilon), beta=float(beta),
+        position_base=pb, position_speed=ps, position_accel=pa,
+        velocity_base=vb, velocity_speed=vs, velocity_accel=va,
+        torque_base=tb, torque_speed=ts, torque_accel=ta,
+        position_table=filled(pos), velocity_table=filled(vel), torque_table=filled(torque),
+        delay_ticks=uncertainty.delay_ticks,
+        stiffness_low=uncertainty.stiffness_low.copy(), stiffness_high=uncertainty.stiffness_high.copy(),
+        damping_low=uncertainty.damping_low.copy(), damping_high=uncertainty.damping_high.copy(),
+    )
+    margins.validate(minimum_samples=1)
+    if output is not None:
+        margins.save(output)
+    return margins
+
+
+def load_or_calibrate(uncertainty, *, background=False):
+    """Load a compatible margin artifact; recalibrate only when none exists."""
+    try:
+        margins = ScenarioMargins.load()
+        margins.validate()
+        if margins.covers(uncertainty):
+            return margins
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
+    # First-use generation is deliberately synchronous: without the statistical
+    # margin there is no certificate at all. Later Θ shrinks use a background
+    # recalibration owner in the controller and keep the wider artifact active.
+    return calibrate_scenario_margins(uncertainty, workers=min(4, cpu_count()))

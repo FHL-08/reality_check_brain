@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_D, UR12eDQKinematics
+from brain.control.dq_kinematics import UR12E_DH_A, UR12E_DH_ALPHA, UR12E_DH_D, UR12eDQKinematics
 from brain.control.engine_limits import EngineLimits
 
 
@@ -61,9 +61,11 @@ def box_rows(
     limits: EngineLimits,
     chart: BrakingChart,
     anchor: np.ndarray,
+    fixed_error: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Hard kernel rows over [u, t] with t >= |u - anchor|, in <= form."""
-    g, grad, joint_count = box_geometry(kin, limits, chart.q)
+    g, grad, joint_count = box_geometry_fast(kin, limits, chart.q)
+    fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
     scale = chart.q_slope[:, None, None, :]
     radius = chart.q_radius[:, None, None, :]
     length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()
@@ -72,8 +74,78 @@ def box_rows(
     curvature = 0.5 * length * (max_slope @ chart.width)[..., None] * max_slope
     slope = grad * scale
     error = np.abs(grad) * radius + curvature
-    keep = g < (np.abs(slope) + error) @ chart.width
-    return np.column_stack((-slope[keep], error[keep])), (g - slope @ anchor)[keep], float(g.min())
+    # Tracking error is an action-independent displacement around every
+    # nominal braking pose. Charge its first-order term exactly and use the
+    # maximum action displacement for the cross curvature, which is
+    # conservative for smaller commands.
+    if fixed.ndim == 1:
+        fixed_linear = np.einsum("...j,j->...", np.abs(grad), fixed)
+    else:
+        fixed_linear = np.sum(np.abs(grad) * fixed[:, None, None, :], axis=-1)
+    fixed_total = float(np.sum(np.abs(fixed), axis=-1).max(initial=0.0)) if fixed.ndim > 1 else float(np.sum(np.abs(fixed)))
+    # The action-dependent part of z^T H e is linear in each epigraph
+    # variable because |z_i| <= max_slope_i t_i. Charging it as a constant
+    # would reject even the zero-deviation braking witness.
+    deduction = fixed_linear
+    keep = g < (np.abs(slope) + error) @ chart.width + deduction
+    return (np.column_stack((-slope[keep], error[keep])),
+            (g - deduction - slope @ anchor)[keep], float(g.min()))
+
+
+def _batch_ur_chain(kin: UR12eDQKinematics, angles: np.ndarray):
+    """Vectorized standard-DH link origins, axes and safety-body points."""
+    q = np.asarray(angles, dtype=float)
+    n = len(q)
+    c, s = np.cos(q), np.sin(q)
+    base = np.array([[-1.0, 0.0, 0.0, kin.base_pos[0]],
+                     [0.0, -1.0, 0.0, kin.base_pos[1]],
+                     [0.0, 0.0, 1.0, kin.base_pos[2]],
+                     [0.0, 0.0, 0.0, 1.0]])
+    transforms = np.repeat(base[None], n, axis=0)
+    origins = np.empty((n, 6, 3))
+    axes = np.empty((n, 6, 3))
+    link_points = np.empty((n, 7, 3))
+    eye = np.eye(4)
+    for joint, (d, a, alpha) in enumerate(zip(UR12E_DH_D, UR12E_DH_A, UR12E_DH_ALPHA, strict=True)):
+        ca, sa = np.cos(alpha), np.sin(alpha)
+        local = np.repeat(eye[None], n, axis=0)
+        ct, st = c[:, joint], s[:, joint]
+        local[:, 0, 0] = ct
+        local[:, 0, 1] = -st * ca
+        local[:, 0, 2] = st * sa
+        local[:, 0, 3] = a * ct
+        local[:, 1, 0] = st
+        local[:, 1, 1] = ct * ca
+        local[:, 1, 2] = -ct * sa
+        local[:, 1, 3] = a * st
+        local[:, 2, 1] = sa
+        local[:, 2, 2] = ca
+        local[:, 2, 3] = d
+        transforms = transforms @ local
+        rotation = transforms[:, :3, :3]
+        point = transforms[:, :3, 3]
+        origins[:, joint] = point - a * rotation[:, :, 0]
+        link_rotation = rotation @ np.array([[1.0, 0.0, 0.0], [0.0, ca, sa], [0.0, -sa, ca]])
+        axes[:, joint] = link_rotation[:, :, 2]
+        link_points[:, joint] = origins[:, joint]
+    link_points[:, 6] = transforms[:, :3, 3]
+    return link_points, origins, axes
+
+
+def box_geometry_fast(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarray):
+    """Vectorized equivalent of box_geometry for the seven hard-box bodies."""
+    points, origins, axes = _batch_ur_chain(kin, angles)
+    count = np.r_[np.arange(1, 7), 6]
+    displaced = (points - kin.base_pos)[:, :, limits.box_axes]
+    margins = limits.box_signs * (displaced - limits.box_bounds)
+    gradients = np.zeros((len(angles), 7, 5, 6))
+    for body in range(7):
+        active = np.arange(6) < count[body]
+        lever = points[:, body, None, :] - origins
+        linear = np.cross(axes, lever)
+        linear[:, ~active] = 0.0
+        gradients[:, body] = limits.box_signs[None, :, None] * linear.transpose(0, 2, 1)[:, limits.box_axes]
+    return margins, gradients, count
 
 
 def box_geometry(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarray):
@@ -95,9 +167,14 @@ def box_geometry(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarra
     return np.asarray(margins)[index], np.asarray(gradients)[index], joint_count
 
 
-def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray, fixed_error: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Apply interval chain-rule and certified Hessian remainder to learned margins."""
     count = len(jets.values) // len(chart.q)
+    fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
+    if fixed.ndim == 2:
+        if len(fixed) != len(chart.q):
+            raise ValueError("per-sample scenario error must match braking chart length")
+        fixed = np.repeat(fixed, count, axis=0)
     scale = np.repeat(chart.q_slope, count, axis=0)
     radius = np.repeat(chart.q_radius, count, axis=0)
     max_slope = scale + radius
@@ -106,5 +183,12 @@ def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray) -> tuple[np.ndar
     grad = jets.gradients
     penalty = np.abs(grad) * radius + curvature
     normal = grad * scale
-    keep = jets.values < (np.abs(normal) + penalty) @ chart.width
-    return np.column_stack((-normal[keep], penalty[keep])), (jets.values - normal @ anchor)[keep]
+    fixed_linear = np.sum(np.abs(grad) * fixed, axis=1) if fixed.ndim == 2 else np.abs(grad) @ fixed
+    # For symmetric Hessian bounds, (z+e)^T H (z+e)/2 expands to
+    # z^T H z/2 + z^T H e + e^T H e/2. Since |z_i| <= max_slope_i t_i,
+    # the cross term is an epigraph coefficient, not a constant charge at
+    # the zero-deviation witness.
+    deduction = fixed_linear
+    keep = jets.values < (np.abs(normal) + penalty) @ chart.width + deduction
+    return (np.column_stack((-normal[keep], penalty[keep])),
+            (jets.values - deduction - normal @ anchor)[keep])

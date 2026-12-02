@@ -328,3 +328,53 @@ Measured interpretation:
 4. Two measured approaches now have shortfalls on this blocking item: reactive compile-lead/rate scaling fails because active motion is already too fast; fixed pipeline horizons plus lazy exact-proof cost reduction still fail wide-Θ successor rows and/or finish after the measured episode. A chainability-aware candidate proof remains unimplemented.
 
 Full control gate after the final production cleanup: `111 passed`.
+
+## Statistical direct-QP debugging checkpoint (uncommitted)
+
+Measured facts from the direct scenario-QP implementation:
+
+1. Cross tracking-error curvature was incorrectly charged as a constant using maximum action displacement. Even the zero-deviation braking witness paid another possible action's displacement. Correct algebra: because `|z_i| <= max_slope_i t_i`, the `z^T H e` cross term belongs in epigraph coefficients; only `e^T H e/2` and `|grad|e` are constant. This reduced the nominal-move witness residual from about `0.0273` to `0.0221` but did not pass.
+2. The first free-space probe itself was defective: it computed orientation error but commanded zero angular velocity. It now commands clipped orientation feedback. This did not remove the blocker.
+3. Exact row capture at tick 227 showed position error vector `[0.0104, 0.0127, 0.0212, 0.0506, 0.1206, 0.0827]`. The lookup was using maximum rates available in the action box, not the braking/profile command. A braking-rate lookup reduced but did not remove failure.
+4. At the failing row the learned environment value was about `1.943`; first-order tracking deduction was about `0.921`, while fixed quadratic Taylor deduction was about `1.048`. The quadratic term is roughly half the total deduction.
+5. Removing the fixed-action witness gate does not help: Clarabel itself becomes `PrimalInfeasible` at the same tick. This is not merely an overstrict witness comparison.
+6. A statistical first-order-only tracking deduction experiment is running. It is an experiment, not an accepted soundness decision. The owner requirement says the learned posterior bound remains sound, so do not silently adopt first-order truncation without explicit statistical justification/evidence.
+7. `_scenario_error` is currently experimental and uses braking rate plus braking slew, not the action-box maximum. This is not yet a settled certificate design.
+8. The artifact `brain/control/models/servo_scenario_margins.npz` is not trustworthy as final evidence: its position coefficients were manually staged (`base=.001`, speed about `.1`, accel=0) while velocity/torque rows came from a large calibration. Do not use it for final acceptance until calibration generation and fitting are fixed and rerun.
+9. Background Θ-shrink recalibration is not yet credible: the worker runs the full vertex-heavy calibration and cannot complete within the episode. Identification may update (`updates 2`) without usable shrunk margins.
+10. Runtime improved to roughly `3-5 ms` mean in probes but remains above the 2 ms actuator cadence. Correctness remains first.
+
+## Corrected-probe progress checkpoint (uncommitted)
+
+Measured after table lookup, torque-fit and probe repairs:
+
+1. The original free-space probe was not a valid 90° J1 task. Its straight Cartesian final-pose feedback drove large wrist motions and entered a configuration-dependent failure near 0.5 rad of travel. A joint-space interpolation probe is now `/tmp/trackB_stat/sim_move_path.py`.
+2. Corrected scenario calibration is much faster after per-worker MuJoCo model reuse: 2,995 uniform scenarios in about 42-48 s with 4 workers. Vertex augmentation is still not included in the current artifact.
+3. Calibration defects fixed: bin counts were diagonal/wrong; bin lower edges were incorrectly treated as upper amplitudes; the initial settle state no longer gets teleported back to `HOME_Q`; table lookup now indexes the joint dimension correctly; zero-speed braking no longer receives nonzero braking acceleration.
+4. Position/velocity lookup is now a binned scenario table, as the owner explicitly allowed. Torque remains affine because the QP needs linear torque rows.
+5. Torque affine fitting had a severe objective bug: static gravity torque was over-penalized at the intercept and reappeared as acceleration coefficients up to 100 Nm per rad/s², making even slow motion impossible. Cost `[1, .5, 2]` produces plausible coefficients. Artifact coefficients were refit without rerunning scenarios.
+6. With the corrected joint-space probe and 10 ms solver limit, nominal plant travel reached 0.878 rad of the 1.571 rad move before `PrimalInfeasible` at tick 1532. No protective stop or receiver fault occurred. With the production 1.5 ms solver limit it reached only 0.174 rad before `MaxTime` with nonzero residual.
+7. Solver mean remains about 3.8-4.1 ms per control step in this probe, still above the 2 ms actuator cadence. Correctness is not done; RT is not done.
+8. Current runtime margin table is statistically wide and memoryless-conservative: even the lowest speed/accel bin is about 0.05-0.06 rad per joint under wide Θ. Do not interpret boundary performance yet.
+
+Critical probe correction: positive +90° J1 is not a free-space move in this cell. Exact hard-box kinematics cross the left plane near +65° and reach about -0.077 m at +90°. Negative -90° remains inside, with minimum hard-box margin about 0.069 m. Use negative -90° for acceptance motion unless the owner explicitly asks for the impossible positive direction.
+
+## Live implementation state (read before continuing)
+
+Current dirty tree intentionally contains the direct statistical QP rewrite. No checkpoint commit yet. Important caveats:
+
+- `brain/control/hard_barrier.py` currently uses FIRST-ORDER-ONLY fixed tracking-error deduction for both hard-box and learned rows. This is an experiment required for usefulness, not yet statistically justified. The earlier exact Hessian cross-term algebra was corrected, then the quadratic/cross tracking terms were removed entirely as a test. Do not present this as sound yet.
+- `brain/control/vpp_controller.py` currently uses braking-rate scenario lookup. It builds per-sample `position_profile` from braking chart rates and passes that into rows. Solver limit is production 1.5 ms again; the 10 ms test was temporary and reverted.
+- `brain/control/servo_scenarios.py` now writes position/velocity/torque tables plus affine torque coefficients. Current artifact is a 2,995-uniform-sample artifact, no vertex augmentation. It was generated with corrected worker reuse and then coefficients were refit in place. It is still development evidence, not final acceptance evidence.
+- The artifact file currently restored to wide margins after a scaled proxy experiment. Do not accidentally commit the scaled proxy; backup restore already happened.
+- Positive +90° J1 is physically impossible in the cell safety box. Use negative -90°. `/tmp/trackB_stat/sim_move_path.py` now uses negative direction.
+- Valid negative-path evidence with wide margins: travel reached 1.417/1.571 rad before `PrimalInfeasible` at tick 2359 near the exact joint boundary. No protective stop or receiver fault. This is the best current nominal evidence.
+- Scaled-margin proxy (30% position/velocity) is inconclusive: it hit `MaxTime` at tick 826 with residual 0.188 under the production 1.5 ms limit. It does not prove or disprove final-boundary feasibility.
+- Runtime is now a primary blocker: total step mean about 4.8-5.8 ms and p99 can exceed 20 ms. `MaxTime` sometimes kills otherwise feasible steps. Profile before tuning; do not merely raise the production time limit.
+- Background margin recalibration still too slow for episodes and executor shutdown can leave spawned calibration workers running until completion. Needs redesign/fix.
+
+Major ownership fix now applied: learned posterior jets receive only the action-independent servo tracking-error width (`position_profile`); braking rows own only the action-dependent epigraph displacement. Previously runtime passed action+servo width into jets and then deducted servo error again in learned rows, double-counting. Hard-box exact rows still deduct servo error explicitly because they have no learned envelope. This is the correct original ownership pattern: formal/statistical tube width belongs to jets, action width belongs to rows.
+
+Solver/runtime investigation update: exact fast matrix FK/Jacobian now replaces the dual-quaternion hot path and is numerically validated (pose max error about 1.5e-15, linear Jacobian finite-difference error about 2.1e-9). Stride-16 chart decimation halves average cost but causes early MaxTime and was reverted to stride 8. Clarabel tolerance was relaxed from sqrt(eps) to 1e-6; this did not remove intermittent MaxTime failures. Corrected jets/rows ownership alone also did not remove them. Current failures must be classified by row family before further margin tuning; `RC_QP_DEBUG=1` now prints top violated row owners when the solver result is rejected.
+
+Latest debug evidence (`/tmp/trackB_stat/move_path_debugrows.log`): with corrected ownership, fast kinematics, stride 8 and 1e-6 solver tolerance, a MaxTime rejection occurred at tick 124 with residual only 0.00307. Top excesses are epigraph rows 12-17 (about 0.0015-0.0031) and rate row 0 (0.00093); no hard-box, learned environment/self-collision, or torque row appears in the top violations. This indicates solver convergence/conditioning near active rate-epigraph constraints, not yet a measured safety-margin infeasibility. Next step: inspect exact vmin/vmax/witness at that tick, then either make the QP better conditioned/warm-started or account explicitly for a small certified solver slack. Do not merely ignore nonzero residual.
