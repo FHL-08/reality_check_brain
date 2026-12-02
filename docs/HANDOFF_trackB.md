@@ -271,3 +271,31 @@ Measured remaining structural shortfall:
 4. Wall-clock harness evidence is not RT acceptance: control and MuJoCo share one busy-wait Python thread, causing receiver delay faults unrelated to QP cost. A valid RT harness needs separated actuator/control scheduling.
 
 Next technical move: search certified reference rate downward inside chart preparation when even zero-width candidates fail. Use the widest/highest-rate cache as a conservative superset for lower-rate retries. Then re-measure free-space handoff, ordinary-motion Θ shrinkage, and boundary admission.
+
+## Compile fixed point and first wall-clock handoffs
+
+Implemented after `5e612ce`:
+
+- Bootstrap admission now uses pre-motion calibration compiles to find a measured fixed point of compile time and certified prefix length. No actuator tick executes during calibration. The first handoff horizon can therefore reuse the cached bootstrap series instead of amplifying horizon length on every refresh.
+- Preferred rate is scaled by measured compile lead in ticks. This is performance shaping only; every candidate still passes the same certificate rows. If even zero width fails, chart preparation recursively halves rate and re-certifies.
+- Refresh worker CPU affinity accepts a set. Measurement probes pin control to core 8 and compilation to cores 9-12. Production defaults remain unpinned.
+- Runtime reachable-parameter coverage now uses the same stable certified Θ boundary as chart compilation. Drift/jump remain charged in tube inflation. The prior `current_at` runtime check contradicted that design and falsely invalidated charts after estimator motion.
+- Four torch recurrence threads are restored. Two threads were experiment residue and made compile cost per horizon tick exceed one actuator tick, so no compile/prefix fixed point existed.
+
+Measured logical pinned probe:
+
+- calibration compiles: 1.10, 1.66, 1.86, 1.99, 2.21, 2.18 s; final bootstrap horizon 2009 ticks;
+- first handoff candidate compiled in 26.9 ms from cache;
+- five chart handoffs occurred before the old `current_at` coverage defect terminated the episode;
+- estimator reached 2 updates and joint0 stiffness narrowed to about `[0.858,1.142]`, damping `[0.825,1.175]`;
+- full control gate: `111 passed`.
+
+Measured true wall-clock pinned probe:
+
+- episode completed 1201/1201 ticks with zero protective stop/violation;
+- seven chart handoffs occurred;
+- cache-hit compile times were typically 18-27 ms;
+- control attempts were only 345/1201 because MuJoCo physics and control share one busy-wait thread; 339 commands were overwritten/dropped by the receiver contract. This is useful handoff evidence but not RT acceptance evidence;
+- travel was only 4.96e-5 rad and estimator did not shrink in wall mode due that starvation. Logical mode remains necessary for identification flow; final RT evidence still requires a harness whose physics can meet the actuator clock or a separated plant.
+
+Remaining measured performance defect: once cache-hit lead falls to about 40 ticks, rate scale `1/ticks` still allows enough target motion for handoff entry radius to grow to about 0.01 rad under wide Θ. Some successors then fail actuator torque (`156.8` vs `150`) or Cartesian speed (`0.774` vs `0.6`). Rate reduction is reactive for the next chart and cannot undo motion already made by the active chart. The correct next proof-level repair is chainability-aware rate/width selection: a candidate should certify not only itself but a zero-width/small successor at its predicted handoff error, using cached coefficients. Do not merely hand-tune another fixed rate divisor.

@@ -344,7 +344,7 @@ def _homogeneous_vertex_powers(mass_cases, stiffness, damping, uncertainty, step
     result[0] = np.eye(12, dtype=np.float32)
     try:
         import torch as backend
-        backend.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "2")), len(os.sched_getaffinity(0)))))
+        backend.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
     except Exception:
         backend = None
     debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
@@ -450,7 +450,7 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     total = 0
     try:
         import torch
-        torch.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "2")), len(os.sched_getaffinity(0)))))
+        torch.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
     except Exception:
         torch = None
 

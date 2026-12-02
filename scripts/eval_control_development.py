@@ -148,11 +148,12 @@ class ProductionVisits:
     refresh_ticks = episode_ticks[1]  # Compatibility with the older label callback.
 
     def __init__(self, held, *, drop_every=43, servo_stiffness_scale=None, servo_damping_scale=None, actuator_delay_ticks=0,
-                 control_cpu=None, refresh_cpu=None):
+                 control_cpu=None, refresh_cpu=None, refresh_cpus=None):
         self.held = held
         self.drop_every = drop_every
         self.control_cpu = control_cpu
         self.refresh_cpu = refresh_cpu
+        self.refresh_cpus = refresh_cpus
         self.servo_stiffness_scale = servo_stiffness_scale
         self.servo_damping_scale = servo_damping_scale
         self.actuator_delay_ticks = actuator_delay_ticks
@@ -199,7 +200,10 @@ class ProductionVisits:
             # its frozen scene before any command.
             self.control.reset()
         else:
-            self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu)
+            self.control = VPPController(
+                self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu,
+                refresh_cpus=self.refresh_cpus,
+            )
         self.driver = MujocoURDriver(
             model, data, part_bodies, self.servo, kinematics=self.kin,
             rigid_payload_body=None if carried is None else carried[2],

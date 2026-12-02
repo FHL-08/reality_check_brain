@@ -76,7 +76,8 @@ _worker = None
 def _init_refresh(kin, servo, model_paths, cpu, disturbance):
     global _worker
     if cpu is not None:
-        os.sched_setaffinity(0, {cpu})
+        cpus = {cpu} if isinstance(cpu, int) else set(cpu)
+        os.sched_setaffinity(0, cpus)
     warm_grouped_step_compiler()
     laws = {held: ServoSafety(*paths) for held, paths in model_paths.items()}
     _worker = _ChartCompiler(kin, servo, laws, disturbance)
@@ -238,7 +239,7 @@ class _ChartCompiler:
                                              nominal=nominal is not None)
         return time.perf_counter() - start
 
-    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None):
+    def prepare(self, q, velocity, reference, entry_radius, ticks, twist, compiled, landing=None, servo_uncertainty=None, rate_scale=1.0):
         started = time.perf_counter()
         debug_timing = bool(os.environ.get("RC_CHART_TIMING"))
         if debug_timing:
@@ -256,7 +257,7 @@ class _ChartCompiler:
         inertia_cell_width[1:] = 0.5 * _INERTIA_CELL
         objective = self.kin.jacobian(q) / self.scale[:, None]
         tracking = objective.T / self.scale, objective.T @ objective + self.ridge
-        preferred = np.linalg.solve(tracking[1], tracking[0] @ twist)
+        preferred = rate_scale * np.linalg.solve(tracking[1], tracking[0] @ twist)
         # Cover the next chart's construction and the subsequent handoff.
         # Extra travel past those two measured windows slows certification
         # and increases the interval remainder without increasing throughput.
@@ -351,6 +352,11 @@ class _ChartCompiler:
                 lo, hi = (1 if initial_negative else 0), chosen
                 best = candidate(lo)
                 if best is None:
+                    if rate_scale > 1e-5:
+                        return self.prepare(
+                            q, velocity, reference, entry_radius, ticks, twist,
+                            compiled, landing, servo_uncertainty, 0.5 * rate_scale,
+                        )
                     return CommandKernelError(f"no chart certifies the current held reference: {reason}")
                 while hi - lo > 1:
                     middle = (lo + hi) // 2
@@ -390,7 +396,7 @@ class VPPController:
     """Track a twist relative to the receiver's acknowledged servoJ target."""
 
     def __init__(self, kinematics=None, *, servoj=None, refresh_cpu=None,
-                 disturbance_torque=None,
+                 refresh_cpus=None, disturbance_torque=None,
                  sca_model_path=DEFAULT_SCA_ENVELOPE_PATH, env_model_path=DEFAULT_ENV_ENVELOPE_PATH):
         # The control process allocates no cyclic objects in its steady-state
         # receipt/QP path. Freeze import-time objects and stop cyclic GC there;
@@ -415,7 +421,9 @@ class VPPController:
                 raise ValueError("disturbance envelope requires six finite nonnegative efforts")
         self._worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
                                            initializer=_init_refresh,
-                                           initargs=(self.kin, self.servo, model_paths, refresh_cpu, disturbance_torque))
+                                           initargs=(self.kin, self.servo, model_paths,
+                                                     refresh_cpus if refresh_cpus is not None else refresh_cpu,
+                                                     disturbance_torque))
         self.identification = ServoIdentification(self.servo.stiffness, self.servo.damping, torque_limit=UR12E_TAU_MAX)
         self.settings = clarabel.DefaultSettings()
         self.settings.verbose = False
@@ -498,11 +506,40 @@ class VPPController:
         self._outstanding.clear()
         self._stamp = state.timestamp
         bootstrap_ticks = int(np.ceil(self._ipc_s / self.limits.dt)) + 1
+        twist = self._twist(twist_cmd)
         bootstrap = self._worker.submit(_prepare_worker, state.q, state.q_dot, reference, None, bootstrap_ticks,
-                                        self._twist(twist_cmd), self._scene.context, None,
+                                        twist, self._scene.context, None,
                                         self.identification.current).result()
         if isinstance(bootstrap, CommandKernelError):
             raise bootstrap
+        # No actuator tick has executed during synchronous admission. Use
+        # calibration compiles to find a fixed point of compile time and
+        # certified prefix length. If compilation of horizon H takes T, the
+        # bootstrap horizon must cover T plus the servo lookahead. Iterating
+        # that measured bound avoids the previous positive-feedback case in
+        # which the first handoff needed a longer horizon than the cached
+        # bootstrap series. The rate scale is likewise derived from the compile
+        # lead: target motion during one compile interval is at most one
+        # actuator tick of ordinary motion. This affects performance only;
+        # every candidate still passes the same exact certificate rows.
+        calibrated_ticks = int(np.ceil((bootstrap.seconds + self._ipc_s) / self.limits.dt)) + 1
+        cold_compile_s = bootstrap.seconds + self._ipc_s
+        for _calibration in range(6):
+            rate_scale = min(1.0, 1.0 / max(1, calibrated_ticks))
+            recalibrated = self._worker.submit(
+                _prepare_worker, state.q, state.q_dot, reference, None,
+                calibrated_ticks, twist, self._scene.context, None,
+                self.identification.current, rate_scale,
+            ).result()
+            if isinstance(recalibrated, CommandKernelError):
+                raise recalibrated
+            bootstrap = recalibrated
+            cold_compile_s = recalibrated.seconds + self._ipc_s
+            measured_ticks = int(np.ceil(cold_compile_s / self.limits.dt)) + 1
+            if measured_ticks <= calibrated_ticks:
+                break
+            calibrated_ticks = measured_ticks
+
         if not self._admit(bootstrap, state, reference):
             reasons = "+".join(sorted(self.refresh_rejections)) or "unspecified admission failure"
             raise CommandKernelError(f"initial servoJ chart cannot certify the held reference: {reasons}")
@@ -512,7 +549,7 @@ class VPPController:
         # the first lead would incorrectly mark the first unavoidable mass/Θ
         # cache miss late. Exact-horizon caching prevents this cold lead from
         # amplifying the next horizon geometrically.
-        self._latency.append((time.perf_counter(), bootstrap.seconds + self._ipc_s))
+        self._latency.append((time.perf_counter(), cold_compile_s))
         self.refresh_times.append(bootstrap.seconds * 1000)
         self._pairs = frozenset(allowed_contact_pairs)
 
@@ -699,6 +736,12 @@ class VPPController:
                 # the tube inflation factors; adding current_at here would
                 # double-count them and defeat reuse between estimator updates.
                 self.identification.current,
+                # A chart must remain chainable while its replacement is
+                # compiled. Limiting preferred rate by the measured compile
+                # lead keeps target motion during that interval at the scale
+                # of one actuator tick; the exact certificate rows still decide
+                # the admissible width and may reduce rate further.
+                min(1.0, 1.0 / max(1, ticks)),
             )
 
     def _solver(self, hessian, linear, a, b, fixed=None):
@@ -756,8 +799,9 @@ class VPPController:
     def _solve_chart(self, state, twist_cmd):
         chart = self.chart
         dt, reference = self.limits.dt, self._reference
-        reachable = self.identification.current_at(self._coverage_time(state))
-        covered = chart.servo_uncertainty is not None and chart.servo_uncertainty.covers(reachable)
+        covered = chart.servo_uncertainty is not None and chart.servo_uncertainty.covers(
+            self.identification.current
+        )
         estimate = ServoEstimate(reference, self._previous_rate, state.q - reference, state.q_dot - self._previous_rate)
         boxes = (self._landing,) if self._pending is not None and self._tick < self._refresh_deadline else ()
         a, b = chart.matrices(
