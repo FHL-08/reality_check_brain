@@ -464,3 +464,12 @@ Measured pilot state after fixes 1+2 (fix 3 validation running at handoff time):
 4. step-cost optimization toward 500 Hz: batch jets evaluation, torch threading, exact-coverage sample reduction;
 5. ~300-episode pilot at the final configuration for the false-viable rate (d);
 6. investigate the deterministic admission-probe infeasible QP row ownership.
+
+## Final session validation (commit `3318088`+)
+
+Full pilot rerun with all three interface fixes, 6 shards x 5 episodes x 2 cases, all exit 0:
+
+- nominal-held-boundary: 17/30 admitted, **all 17 completed**, zero protective stops, zero environment/payload/self-collision episodes.
+- soft-underdamped-delay-held-boundary: 20/30 admitted, **all 20 completed**, same zero-violation result.
+- admission RuntimeError path now records rejections; no harness crashes.
+- identification updates now fire within episodes (fix 3 verified), but `servo_uncertainty` widths still read 1.0 because `ProductionVisits` creates a **fresh controller per episode** (`share_controller=False`): the a2 shrink chain cannot accumulate across episodes in this harness configuration. a2 validation needs a persistent-controller free-space flow or `share_controller=True` with episode ordering that shrinks before boundary approaches. Within one ~420-tick episode only ~1 update fires (min_new_samples 500), so per-episode shrink is inherently limited; whether normal task motion provides enough regressor excitation at 400 ticks is open — the direct probe needed 2500 ticks for width 0.047 on the moving joint.
