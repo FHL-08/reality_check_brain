@@ -287,3 +287,28 @@ Validation so far:
 Monte-Carlo yaw note: `/tmp/mc_yaw_chance.out` shows the nominal successful on02 descent has +4.38 mm swept clearance and zero yaw sensitivity because the active constraint is not a pocket wall. A deeper scan `/tmp/scan_yaw_depth.out` is being used to find a yaw-sensitive swept-CAD regime before judging the linearized chance model.
 
 Next: verification failure now earns exactly one recovery retry per part, even if perception jitter changes the quantized retry geometry. Run the same 14-case camera table with exactly 3 workers. Do not edit source while that table is starting processes.
+
+## Pre-occlusion reference and holding-belief checkpoint
+
+Frozen `9f124f4` camera table finished before this fix: 5/14 full success. Oracle same commit: 14/14.
+- Camera successes: gp04, nc_f1, w07, w46, hv17.
+- hv17 improved and succeeded after posterior-mode recovery.
+- hv05, on02, w50 and hv18 still ended in `no hybrid plan` even when `pick_flat_nut` returned done. Root measured: `_holding_state` compared the part centre directly with the pinch point and rejected the intentional millimetre-scale part-in-tool offset.
+- nc_a2, nc_f2 and w26 still showed large first-attempt co-motion errors. Root measured in `/tmp/hv17_held_truth.json`: the final pre-closure table fit is already occluded. It can have existence 0 and roughly 30 mm position error. The held network itself is accurate modulo hex symmetry after the real lift; the attachment capture, not the wrist measurement, was the largest error source.
+
+Current uncommitted fix:
+- capture the best confidence-weighted table mode before the approach occludes the object;
+- compute the part-in-tool transform at the descended pose from that static visible reference plus encoder FK;
+- use the same reference for grasp centre/yaw/covariance in `pick_flat_nut`;
+- use the verified part-in-tool offset in `_holding_state` instead of requiring the part centre to coincide with the pinch point;
+- use the same pre-occlusion reference for bolt picks.
+
+Validation:
+- 69/69 focused hybrid tests pass.
+- hv05 `/tmp/camera_focus_refhold/hv_05_nut_m36_pocket.json`: full camera-fed success, 42.05 sim s.
+- on02 `/tmp/camera_focus_refhold/on_02_far_nut_to_pocket.json`: full camera-fed success, 42.20 sim s.
+- hv18 focused rerun failed before grasp in `topple_edge_nut` with a progress stall at 11.55 s. This is a separate intermittent topple/perception failure, not evidence against the grasp-reference fix.
+
+Monte-Carlo yaw check so far (`/tmp/mc_yaw_sensitive.out`): at a yaw-sensitive descent plane the linearized chance probability is close at sigma 0.01 rad (0.0079 linear vs 0.0042 MC) but underestimates at sigma 0.022 rad (0.140 vs 0.204) and 0.032 rad (0.223 vs 0.367). First-order yaw propagation misses nonlinear clearance saturation/bias. Do not treat the current yaw chance model as verified.
+
+Next: commit this checkpoint, rerun all 14 camera cases with exactly 3 workers, then attack residual budget latency and the standing-bolt release strategy.

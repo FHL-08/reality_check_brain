@@ -1065,22 +1065,64 @@ class HybridExecutor:
             mcov = cov
         return Tmode, mcov, mode
 
-    def start_grasp_tracking(self, part: str) -> bool:
+    def capture_visible_table_reference(self, part: str):
+        """Best table-supported part measurement while the gripper does not occlude it.
+
+        The final pre-closure camera view is often already occluded by the open jaws. In that view
+        the table fit can collapse to a zero-existence ghost while the wrist network reports a
+        hand-following false positive. Grasp attachment therefore anchors to the newest confident
+        table mode captured before the approach, then uses encoder FK at the descended pose.
+        """
+        try:
+            scene = self.sim.scene()
+            scene_parts = object_poses(scene)
+        except (AttributeError, TypeError):
+            scene = None
+            scene_parts = self.scene_parts()
+        if part not in scene_parts:
+            return None
+        mid, Tbase, cov = scene_parts[part]
+        obj = self._scene_object(scene, part) if scene is not None else None
+        modes = [m for m in (getattr(obj, "pose_modes", ()) or ()) if m.get("support") == "table"] if obj is not None else []
+        if modes:
+            mode = max(modes, key=lambda m: (float(m.get("source_existence", 1.0))
+                                             * float(m.get("weight", 0.0))))
+            Tmeasure = np.asarray(mode.get("pose", Tbase), dtype=np.float64)
+            mcov = np.asarray(mode.get("covariance", cov), dtype=np.float64)
+            if mcov.shape != (6, 6) or not np.all(np.isfinite(mcov)):
+                mcov = cov
+        else:
+            mode = {"support": "mean", "weight": 1.0}
+            Tmeasure = Tbase
+            mcov = cov
+        try:
+            exposure_time = (float(self.sim.observation_time())
+                             if hasattr(self.sim, "observation_time") else self._sim_time())
+        except AttributeError:
+            exposure_time = 0.0
+        return {"mid": mid, "pose": self.part_pose_world(Tmeasure), "covariance": mcov,
+                "mode": dict(mode), "exposure_time": exposure_time}
+
+    def start_grasp_tracking(self, part: str, reference: dict | None = None) -> bool:
         """Capture the measured part-in-tool transform before a verification lift."""
         scene, Ttool = self.observed_scene_and_tool_pose()
         scene_parts = object_poses(scene)
         stamp = self._scene_stamp(scene)
         start_time = (float(self.sim.observation_time())
                       if hasattr(self.sim, "observation_time") else self._sim_time())
-        if part not in scene_parts:
+        if reference is not None:
+            Tpart = np.asarray(reference["pose"], dtype=np.float64)
+        elif part in scene_parts:
+            Tpart = self.part_pose_world(scene_parts[part][1])
+        else:
             self.grasp_tracking[part] = {"samples": [], "active": False, "stamp": stamp,
                                          "start_time": start_time}
             return False
-        Tpart = self.part_pose_world(scene_parts[part][1])
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
                                      "stamp": stamp,
-                                     "start_time": start_time}
+                                     "start_time": start_time,
+                                     "reference": reference}
         return True
 
     def update_grasp_tracking(self, part: str) -> None:
@@ -1508,6 +1550,13 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "part unobserved"})
             return False
         mid, T, cov = poses[part]
+        reference = self.capture_visible_table_reference(part)
+        if reference is not None:
+            T = np.asarray(reference["pose"], dtype=np.float64).copy()
+            T[2, 3] -= BASE_Z
+            cov = np.asarray(reference["covariance"], dtype=np.float64)
+            poses = dict(poses)
+            poses[part] = (mid, T, cov)
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
         center = self._world_pos(T)
@@ -1563,7 +1612,7 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation before gripper closure"})
             return False
-        if not self.start_grasp_tracking(part):
+        if not self.start_grasp_tracking(part, reference=reference):
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "part unobserved at grasp verification"})
             return False
@@ -1894,6 +1943,7 @@ class HybridExecutor:
 
     def pick_flat_bolt_head(self, part: str) -> dict:
         """Vertical-slice bolt pick approach. Returns approach metrics, including minimum pinch height."""
+        reference = self.capture_visible_table_reference(part)
         head, preferred_yaw, width = self.flat_bolt_head_target(part)
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
@@ -1982,7 +2032,7 @@ class HybridExecutor:
             else:
                 bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
                 try:
-                    self.start_grasp_tracking(part)
+                    self.start_grasp_tracking(part, reference=reference)
                     self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
                 except AttributeError:
                     pass
@@ -2525,9 +2575,17 @@ class HybridSymbolicExecutor:
         centre = tracked[:3, 3] if use_tracked else self.driver._world_pos(T)
         pinch = self.driver.pinch_pos_world()
         pose_slack = grasp_pose_slack_m(cov)
-        xy_close = float(np.linalg.norm(centre[:2] - pinch[:2])) <= pose_slack
-        z_close = abs(float(centre[2] - pinch[2])) <= 0.5 * float(PARTS[mid]["thickness"]) + pose_slack
-        if not (xy_close and z_close):
+        rel = evidence.get("rel") if use_tracked else None
+        if isinstance(rel, np.ndarray) and rel.shape == (4, 4):
+            # The pinch point is not the part centre. Compare the centre with the verified
+            # part-in-tool attachment instead of requiring a millimetre-scale offset to vanish.
+            expected = pinch + self.driver.current_tool_rotation() @ rel[:3, 3]
+            pose_close = float(np.linalg.norm(centre - expected)) <= max(0.012, pose_slack)
+        else:
+            xy_close = float(np.linalg.norm(centre[:2] - pinch[:2])) <= pose_slack
+            z_close = abs(float(centre[2] - pinch[2])) <= 0.5 * float(PARTS[mid]["thickness"]) + pose_slack
+            pose_close = xy_close and z_close
+        if not pose_close:
             return False
         # A grasp is believed only after a lift has produced both support separation and rigid
         # part/tool co-motion. Absolute height is not evidence: a nut seated in a deep pocket is high

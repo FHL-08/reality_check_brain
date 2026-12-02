@@ -652,7 +652,7 @@ def test_bolt_pick_requires_observed_displacement_even_when_lift_motion_converge
     h.motion_observer = None
     h.events = []
     h.hold_gripper = lambda *_args: None
-    h.start_grasp_tracking = lambda *_args: None
+    h.start_grasp_tracking = lambda *_args, **_kwargs: None
     h.verify_grasp_co_motion = lambda *_args: False
     h.support_separation_m = lambda *_args: 0.0
     h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
@@ -1328,3 +1328,74 @@ def test_grasp_co_motion_rejects_empty_aperture_false_positive():
     h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.001, 0.01)], "active": True}}
     assert h.verify_grasp_co_motion("nut")
     assert h.grasp_evidence["nut"]["aperture_consistent"] is True
+
+
+def test_visible_table_reference_prefers_confident_table_mode_over_occluded_ghost():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    accurate = np.eye(4)
+    accurate[:3, 3] = [0.6, -0.4, 0.012]
+    ghost = np.eye(4)
+    ghost[:3, 3] = [0.68, -0.39, 0.035]
+    modes = (
+        {"support": "table", "weight": 0.5, "pose": accurate, "covariance": np.eye(6),
+         "source_existence": 1.0, "label": "direct"},
+        {"support": "table", "weight": 1.0, "pose": ghost, "covariance": np.eye(6),
+         "source_existence": 0.0, "label": "direct"},
+    )
+    obj = SceneObject("nut", "nut_m30", PoseSE3.from_matrix(ghost), np.eye(6),
+                      {"nut_m30": 1.0}, {}, modes)
+    table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+    scene = Scene((obj,), table, {"left": 5.0, "right": 5.0, "wrist": 5.0})
+    h = object.__new__(HybridExecutor)
+    h.part_pose_world = lambda T: np.asarray(T)
+    h.sim = SimpleNamespace(scene=lambda: scene, observation_time=lambda: 5.0)
+
+    reference = h.capture_visible_table_reference("nut")
+    assert reference["pose"][:3, 3] == pytest.approx(accurate[:3, 3])
+    assert reference["mode"]["source_existence"] == pytest.approx(1.0)
+
+    h.grasp_tracking = {}
+    h.observed_scene_and_tool_pose = lambda: (scene, np.eye(4))
+    h._scene_stamp = lambda _scene: 5.0
+    h._sim_time = lambda: 5.0
+    assert h.start_grasp_tracking("nut", reference=reference)
+    assert h.grasp_tracking["nut"]["rel"][:3, 3] == pytest.approx(accurate[:3, 3])
+
+
+def test_holding_uses_verified_part_in_tool_offset_not_raw_pinch_centre():
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import PARTS, g2f_cmd_for_gap
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    width = float(PARTS["nut_m36"]["across_flats"])
+    close_cmd = g2f_cmd_for_gap(width - 0.0075)
+    measured_cmd = g2f_cmd_for_gap(width)
+    pinch = np.array([0.6, -0.4, 0.2])
+    offset = np.array([0.0005, 0.004, -0.002])
+    rel = np.eye(4)
+    rel[:3, 3] = offset
+    tracked = np.eye(4)
+    tracked[:3, 3] = pinch + offset
+    scene_T = np.eye(4)
+    scene_T[:3, 3] = tracked[:3, 3]
+
+    def make_driver(centre):
+        Ttracked = tracked.copy()
+        Ttracked[:3, 3] = centre
+        return SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", scene_T, None)},
+                               _world_pos=lambda x: x[:3, 3],
+                               pinch_pos_world=lambda: pinch,
+                               current_tool_rotation=lambda: np.eye(3),
+                               tracked_part_pose_world=lambda _part: Ttracked,
+                               grasp_evidence={"nut": {"verified": True, "rel": rel}},
+                               validate_grasp_attachment=lambda _part: True)
+
+    ex.driver = make_driver(pinch + offset)
+    ex.sim = SimpleNamespace(gripper=lambda: measured_cmd, g_cmd=close_cmd)
+    assert ex._holding_state("nut")
+
+    ex.driver = make_driver(pinch + offset + np.array([0.02, 0.0, 0.0]))
+    assert not ex._holding_state("nut")
