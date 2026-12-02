@@ -9,10 +9,10 @@ from itertools import combinations, product
 from pathlib import Path
 
 import cv2
+import math
 import numpy as np
 import trimesh
 from scipy.optimize import least_squares
-from scipy.optimize._numdiff import approx_derivative
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 from scipy.special import expit, logit, logsumexp, softmax
@@ -85,6 +85,121 @@ def image_modes(frame, maps, T, occluder=None):
     ray/=np.linalg.norm(ray,axis=1,keepdims=True)
     return Modes(frame.K,T,gradients(frame.rgb),uv,hm[:len(PARTS),y,x].T,reg[:,y,x].T,ray,end,occluder,
                  threshold,prob)
+
+
+
+
+def _hat(v):
+    x, y, z = np.asarray(v, dtype=np.float64)
+    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+
+
+def _so3_right_jacobian(x):
+    x = np.asarray(x, dtype=np.float64)
+    theta = float(np.linalg.norm(x))
+    X = _hat(x)
+    if theta < 1e-8:
+        return np.eye(3) - 0.5 * X + (X @ X) / 6.0
+    return (np.eye(3) - ((1.0 - math.cos(theta)) / theta**2) * X
+            + ((theta - math.sin(theta)) / theta**3) * (X @ X))
+
+
+def _so3_left_jacobian(x):
+    x = np.asarray(x, dtype=np.float64)
+    theta = float(np.linalg.norm(x))
+    X = _hat(x)
+    if theta < 1e-8:
+        return np.eye(3) + 0.5 * X + (X @ X) / 6.0
+    return (np.eye(3) + ((1.0 - math.cos(theta)) / theta**2) * X
+            + ((theta - math.sin(theta)) / theta**3) * (X @ X))
+
+
+def _so3_left_jacobian_inverse(x):
+    x = np.asarray(x, dtype=np.float64)
+    theta = float(np.linalg.norm(x))
+    X = _hat(x)
+    if theta < 1e-8:
+        return np.eye(3) - 0.5 * X + (X @ X) / 12.0
+    return (np.eye(3) - 0.5 * X
+            + (1.0 / theta**2 - (1.0 + math.cos(theta)) / (2.0 * theta * math.sin(theta))) * (X @ X))
+
+
+def _projection_jacobian(world, T, K):
+    q = np.asarray(world, dtype=np.float64)
+    p = (q - T[:3, 3]) @ T[:3, :3]
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    px, py, pz = map(float, p)
+    Jc = np.array([[fx / pz, 0.0, -fx * px / pz**2],
+                   [0.0, fy / pz, -fy * py / pz**2]])
+    return Jc @ T[:3, :3].T
+
+
+def _projection_jacobians(world, T, K):
+    world = np.asarray(world, dtype=np.float64)
+    p = (world - T[:3, 3]) @ T[:3, :3]
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    z = p[:, 2]
+    Jc = np.zeros((len(world), 2, 3))
+    Jc[:, 0, 0] = fx / z
+    Jc[:, 1, 1] = fy / z
+    Jc[:, 0, 2] = -fx * p[:, 0] / z**2
+    Jc[:, 1, 2] = -fy * p[:, 1] / z**2
+    return Jc @ T[:3, :3].T
+
+
+def _hat_batch(v):
+    v = np.asarray(v, dtype=np.float64)
+    out = np.zeros((len(v), 3, 3))
+    out[:, 0, 1] = -v[:, 2];out[:, 0, 2] = v[:, 1]
+    out[:, 1, 0] = v[:, 2];out[:, 1, 2] = -v[:, 0]
+    out[:, 2, 0] = -v[:, 1];out[:, 2, 1] = v[:, 0]
+    return out
+
+
+def _projection_correction_jacobians(world, T, K, correction):
+    """Pixel derivative wrt one camera's world-axis retract correction."""
+    world = np.asarray(world, dtype=np.float64)
+    correction = np.asarray(correction, dtype=np.float64)
+    R = T[:3, :3]
+    t = T[:3, 3] + correction[:3]
+    xrot = correction[3:]
+    inverse_rotation = Rotation.from_rotvec(-xrot).as_matrix()
+    cam = retract(T, correction)
+    p = (world - t) @ cam[:3, :3]
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    z = p[:, 2]
+    Jc = np.zeros((len(world), 2, 3))
+    Jc[:, 0, 0] = fx / z
+    Jc[:, 1, 1] = fy / z
+    Jc[:, 0, 2] = -fx * p[:, 0] / z**2
+    Jc[:, 1, 2] = -fy * p[:, 1] / z**2
+    dtranslation = -R.T @ inverse_rotation
+    rotated_rel = (world - t) @ inverse_rotation.T
+    drotation = np.matmul(R.T, _hat_batch(rotated_rel) @ _so3_left_jacobian(-xrot))
+    dpose = np.concatenate((np.broadcast_to(dtranslation, (len(world), 3, 3)), drotation), axis=2)
+    return Jc @ dpose
+
+
+def _landmark_residual(noise, delta, score, in_front, area):
+    """Robust residual, its hit probability, scale, and scale derivative in one evaluation."""
+    square = np.einsum("ij,ij->i", delta, delta)
+    _, peak, tail = noise.terms(score, square, area)
+    hit_log = np.where(in_front, peak + tail, -np.inf)
+    loss = 2 * np.maximum(0.0, np.logaddexp(0.0, peak) - np.logaddexp(0.0, hit_log))
+    ratio = expit(peak) * (noise.dof + noise.dimension) / (noise.dof * noise.sigma_px**2)
+    scale = np.sqrt(np.divide(loss, square, out=ratio.copy(), where=square > 1e-12))
+    residual = delta * scale[:, None]
+    residual[~in_front] = 0
+    residual[~in_front, 0] = np.sqrt(loss[~in_front])
+    active = in_front & np.isfinite(hit_log) & (loss > 0.0) & (square > 1e-12)
+    dloss = ((noise.dof + noise.dimension) * expit(hit_log)
+             / (noise.dof * noise.sigma_px**2 + square))
+    dscale = np.zeros_like(scale)
+    numerator = np.zeros_like(scale)
+    numerator[active] = ((dloss[active] * square[active] - loss[active])
+                         / (2.0 * scale[active] * square[active]**2))
+    dscale[active] = numerator[active]
+    return residual, expit(hit_log), scale, dscale
 
 
 def triangulate(cameras, rays, weights=None):
@@ -330,38 +445,166 @@ class JointPose:
                         local,uv,n=support
                         observed,score=peaks(m.grad,uv,n,radius)
                         contours[v]=(local,n,observed,score)
-                def residual(x, shared=None):
-                    P=retract(T,x);out=[]
+                eval_cache = {}
+
+                def evaluate(x, shared=None, want_shared=False):
+                    P=retract(T,x);out=[];rows=[];shared_rows=[]
                     dc=np.zeros(15) if shared is None else shared
-                    delta=np.r_[P[:3,3]-start[:3,3],Rotation.from_matrix(P[:3,:3]@start[:3,:3].T).as_rotvec()]
+                    prior_rotation=Rotation.from_matrix(P[:3,:3]@start[:3,:3].T).as_rotvec()
+                    delta=np.r_[P[:3,3]-start[:3,3],prior_rotation]
                     out.append(delta/sigma)
+
+                    xrot=np.asarray(x[3:],dtype=np.float64)
+                    if np.linalg.norm(xrot)<1e-12:
+                        rotation_factor=np.eye(3)
+                    else:
+                        rotation_factor=(Rotation.from_rotvec(xrot).as_matrix()
+                                         @_so3_right_jacobian(xrot))
+                    prior_jacobian=np.diag(1.0/sigma)
+                    prior_jacobian[3:,3:]=(_so3_left_jacobian_inverse(prior_rotation)
+                                           @rotation_factor/sigma[3:,None])
+                    rows.append(prior_jacobian)
+                    shared_rows.append(np.zeros((6,15)))
+
+                    def point_jacobian(local):
+                        J=np.zeros((3,6))
+                        J[:,:3]=np.eye(3)
+                        local=np.asarray(local,dtype=np.float64)
+                        if np.any(local):
+                            rotated=P[:3,:3]@local
+                            J[:,3:]=-_hat(rotated)@rotation_factor
+                        return J
+
+                    def point_jacobians(local):
+                        local=np.asarray(local,dtype=np.float64)
+                        rotated=local@P[:3,:3].T
+                        count=len(local)
+                        J=np.zeros((count,3,6))
+                        J[:,:, :3]=np.eye(3)
+                        hats=np.zeros((count,3,3))
+                        hats[:,0,1]=-rotated[:,2];hats[:,0,2]=rotated[:,1]
+                        hats[:,1,0]=rotated[:,2];hats[:,1,2]=-rotated[:,0]
+                        hats[:,2,0]=-rotated[:,1];hats[:,2,1]=rotated[:,0]
+                        J[:,:,3:]=-hats@rotation_factor
+                        return J
+
+                    def append_shared(local, view, rotation_chain=None):
+                        rows_out=np.zeros((len(local),15))
+                        if view=="left":
+                            cols=slice(0,6)
+                        elif view=="right":
+                            cols=slice(6,12)
+                        else:
+                            shared_rows.append(rows_out)
+                            return
+                        if rotation_chain is not None:
+                            local=local@rotation_chain
+                        rows_out[:,cols]=local
+                        shared_rows.append(rows_out)
+
                     if len(views)==1 and held_centre is None:
                         pl=plane+dc[12:15]
-                        contact=(P[:3,3]+(vertices@P[:3,:3].T)[np.argmin((vertices@P[:3,:3].T)[:,2])])
-                        out.append(np.atleast_1d((contact[2]-pl[2]-pl[:2]@contact[:2])/(self.scene_height/np.sqrt(12))))
+                        rel=vertices@P[:3,:3].T
+                        lowest=np.argmin(rel[:,2])
+                        contact=P[:3,3]+rel[lowest]
+                        denominator=self.scene_height/np.sqrt(12)
+                        out.append(np.atleast_1d((contact[2]-pl[2]-pl[:2]@contact[:2])/denominator))
+                        Jp=point_jacobian(vertices[lowest])
+                        row=np.r_[-pl[0],-pl[1],1.0]@Jp[:3]/denominator
+                        rows.append(row[None,:])
+                        plane_shared=np.zeros((1,15))
+                        if want_shared:
+                            plane_shared[0,12]=-contact[0]/denominator
+                            plane_shared[0,13]=-contact[1]/denominator
+                            plane_shared[0,14]=-1.0/denominator
+                        shared_rows.append(plane_shared)
                     for v,i in assignment.items():
                         m=modes[v]
                         dcam=dc[:6] if v=="left" else dc[6:12]
+                        rotation_chain=None
                         if m.shared_rotation is not None:
                             dcam=(dcam.reshape(2,3)@m.shared_rotation.T).ravel()
+                            rotation_chain=np.zeros((6,6))
+                            rotation_chain[:3,:3]=m.shared_rotation
+                            rotation_chain[3:,3:]=m.shared_rotation
                         cam=m.T if v=="wrist" else retract(m.T,dcam)
-                        uv,front=project_points(P[None,:3,3],cam,m.K)
                         confidence=m.classes[i].max()
-                        out.append(self.center.residual(uv-m.uv[i],np.atleast_1d(confidence),front,640*360)[0].ravel())
+                        world=P[None,:3,3]
+                        local=np.zeros((1,3))
+                        uv,front=project_points(world,cam,m.K)
+                        delta=uv-m.uv[i]
+                        rc,hit,scale,dscale=_landmark_residual(self.center,delta,np.atleast_1d(confidence),front,640*360)
+                        out.append(rc[0].ravel())
+                        Jp=_projection_jacobian(world[0],cam,m.K)@point_jacobian(np.zeros(3))
+                        weight=scale[0]*np.eye(2)+2.0*dscale[0]*np.outer(delta[0],delta[0])
+                        rows.append((weight@Jp) if front[0] else np.zeros((2,6)))
+                        if want_shared:
+                            Jshared=_projection_correction_jacobians(world,m.T,m.K,dcam)[0]
+                            center_shared=(weight@Jshared) if front[0] else np.zeros((2,6))
+                        else:
+                            center_shared=np.zeros((2,6))
+                        append_shared(center_shared,v,rotation_chain)
                         if kind=="bolt":
                             dist=np.array([part["length"]/2,-(part["length"]+part["head_height"])/2])
-                            uv,front=project_points(dist[:,None]*P[:3,0]+P[:3,3],cam,m.K)
-                            out.append(self.center.residual(uv-m.endpoints[i],np.repeat(confidence,2),
-                                                            front,640*360)[0].ravel())
+                            local=dist[:,None]*np.eye(3)[0]
+                            world=local@P[:3,:3].T+P[:3,3]
+                            uv,front=project_points(world,cam,m.K)
+                            delta=uv-m.endpoints[i]
+                            rb,hit,scales,dscales=_landmark_residual(self.center,delta,np.repeat(confidence,2),front,640*360)
+                            out.append(rb.ravel())
+                            jr=[]
+                            for q,l,f,sc,dsc,dd in zip(world,local,front,scales,dscales,delta,strict=True):
+                                Jp=_projection_jacobian(q,cam,m.K)@point_jacobian(l)
+                                weight=sc*np.eye(2)+2.0*dsc*np.outer(dd,dd)
+                                jr.append(weight@Jp if f else np.zeros((2,6)))
+                            rows.append(np.vstack(jr))
+                            if want_shared:
+                                Jcs=_projection_correction_jacobians(world,m.T,m.K,dcam)
+                                js=[]
+                                for f,sc,dsc,dd,Jcshared in zip(front,scales,dscales,delta,Jcs,strict=True):
+                                    weight=sc*np.eye(2)+2.0*dsc*np.outer(dd,dd)
+                                    js.append(weight@Jcshared if f else np.zeros((2,6)))
+                                endpoint_shared=np.vstack(js)
+                            else:
+                                endpoint_shared=np.zeros((2*len(front),6))
+                            append_shared(endpoint_shared,v,rotation_chain)
                         if v in contours:
                             local,n,obs,score=contours[v]
-                            uv,front=project_points(local@P[:3,:3].T+P[:3,3],cam,m.K)
-                            r,_=self.edge.residual(((uv-obs)*n).sum(1)[:,None],score,front,2*radius+1)
-                            out.append(r.ravel()/np.sqrt(1+(len(r)-1)*self.sensor["part_rho"]))
-                    return np.concatenate(out)
+                            world=local@P[:3,:3].T+P[:3,3]
+                            uv,front=project_points(world,cam,m.K)
+                            delta=((uv-obs)*n).sum(1)[:,None]
+                            r,_,scales,dscales=_landmark_residual(self.edge,delta,score,front,2*radius+1)
+                            divisor=np.sqrt(1+(len(r)-1)*self.sensor["part_rho"])
+                            out.append(r.ravel()/divisor)
+                            Jp=_projection_jacobians(world,cam,m.K)@point_jacobians(local)
+                            scalar=np.einsum("ni,nij->nj",n,Jp)
+                            weights=(scales+2.0*dscales*delta[:,0]**2)*front/divisor
+                            rows.append(weights[:,None]*scalar)
+                            if want_shared:
+                                Jcs=_projection_correction_jacobians(world,m.T,m.K,dcam)
+                                scalar_shared=np.einsum("ni,nij->nj",n,Jcs)
+                                contour_shared=weights[:,None]*scalar_shared
+                            else:
+                                contour_shared=np.zeros((len(scalar),6))
+                            append_shared(contour_shared,v,rotation_chain)
+                    return np.concatenate(out),np.vstack(rows),np.vstack(shared_rows)
+
+                def residual(x, shared=None):
+                    value,J,_shared_jacobian=evaluate(x,shared)
+                    if shared is None:
+                        eval_cache[tuple(np.asarray(x,dtype=np.float64))]=(value,J)
+                    return value
+
+                def jacobian(x):
+                    key=tuple(np.asarray(x,dtype=np.float64))
+                    if key not in eval_cache:
+                        eval_cache[key]=evaluate(x)
+                    return eval_cache[key][1]
+
                 # Compute bound, accounted for: a fit stopped here is unconverged and its covariance
                 # keeps the unresolved Newton step and trust-region drift (below).
-                fit=least_squares(residual,np.zeros(6),max_nfev=24)
+                eval_cache.clear()
+                fit=least_squares(residual,np.zeros(6),jac=jacobian,max_nfev=24)
                 T=retract(T,fit.x)
                 pixels=np.concatenate([c[2].ravel() for c in contours.values()]) if contours else np.zeros(1)
                 converged=(fit.success and previous is not None and previous.shape==pixels.shape and
@@ -373,9 +616,10 @@ class JointPose:
             if kind=="washer":
                 B=B[:,:5].copy()
                 B[3:,3:]=T[:3,:2]
-            J=approx_derivative(residual,np.zeros(6))@B
+            _zero_residual,Jfull,shared_jacobian=evaluate(np.zeros(6),want_shared=True)
+            J=Jfull@B
             inv=B@np.linalg.pinv(J)
-            G=-inv@approx_derivative(lambda s:residual(np.zeros(6),s),np.zeros(15))
+            G=-inv@shared_jacobian
             C=inv@inv.T
             if not converged:
                 # Unresolved optimization bias: local Newton correction plus the final trust-region step.
