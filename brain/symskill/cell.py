@@ -125,7 +125,12 @@ def check_task_spec_allowed(path: Path) -> Path:
 
 
 def load_task_spec(path: Path):
-    """Load one allowlisted task spec through the engine parser."""
+    """Load one allowlisted task spec through the engine parser. Bare task names resolve within the allowed tree."""
+    path = Path(path)
+    if not path.exists() and len(path.parts) == 1:
+        matches = [p for p in allowed_task_specs() if p.stem == path.name or p.name == path.name]
+        if len(matches) == 1:
+            path = matches[0]
     check_task_spec_allowed(path)
     import_engine()
     from rc_engine.tasks.tabletop import load_task_file  # noqa: PLC0415
