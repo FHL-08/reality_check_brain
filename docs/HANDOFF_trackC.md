@@ -248,3 +248,21 @@ MUJOCO_GL=egl PYTHONPATH=. uv run python scripts/symskill_hybrid_eval.py \
  --seed 1001 --perception-fed > /tmp/w46_c0.json 2>/tmp/w46_c0.err
 ```
 Then run final c0 table in a new `/tmp/camera_lean_c0` directory. Chance constraint and standing dwell remain acceptance verification items after table. Chance implementation is ff3fea5; standing implementation is 4c6039a. Do not loosen CHANCE_COLLISION_EPS.
+
+## c0 live acceptance state
+
+w46 clean c0 validation `/tmp/w46_diag.json`: engine true, symbolic true, 44.05 simulated seconds. One initial topple freshness wait timed out, planner retried and recovered. This confirms c0 can succeed, but freshness remains nondeterministic.
+
+Final c0 oracle table `/tmp/oracle_lean_c0/summary.json`: 14/14 engine and symbolic success. Individual wall times 16.2-40.4 s in the one-worker runner; action seconds are in each JSON.
+
+Final c0 camera table `/tmp/camera_lean_c0` is still running with exactly 3 camera workers. Partial after 9/14: full successes w07, gp04, nc_f1, hv05. Failures: b3/nc_a2 budget after first nut; w26 wrong held co-motion hypothesis after stale topple observation; on02 co-motion translation 13.7 mm versus 10 mm tolerance; w46 no fresh observation before closure in this table instance. Treat these as measured c0 failures, not code crashes.
+
+Standing oracle probe at c0: `stand_bolt_in_tray` physically picks and reorients, then descent is rejected as `swept collision chance violation`. Continuous upright observation is not reached. Instrumented probe `/tmp/probe_standing_chance.py` is running to capture exact witness geometry. Do not loosen collision or upright thresholds.
+
+Latency root evidence: numerical Jacobians dominate CAD fitting. Current profile: 800 Jacobian updates, about 5159/5700 residual evaluations from numerical differentiation. `jac="3-point"` did not reduce evaluations. An analytic Gauss-Newton Jacobian prototype is `/tmp/joint_pose_fast.py`; helper rotation/projection derivatives validate numerically, but end-to-end fit validation is still required before any source edit.
+
+## c0 final table result
+
+Camera c0 complete: 6/14 engine+symbolic successes: w07, gp04, nc_f1, hv05, nc_f2, w50. Oracle c0: 14/14. Camera failures: b3/nc_a2 budget after first nut; w26 wrong held hypothesis after stale topple; on02 grasp translation 13.7 mm; w46/nc_f3/hv17/hv18 no hybrid plan, commonly freshness/association. Detailed JSON `/tmp/camera_lean_c0`, oracle `/tmp/oracle_lean_c0`.
+
+Standing chance probe: release-height bracket 0-18 mm has clearance about -30 mm everywhere, while high corridor +51 mm. Gradient zero because collision is not fixture xy/yaw-sensitive. Likely gripper/camera envelope cannot enter tray in current vertical-release strategy; bracket cap is geometrically unjustified. Next approach must use collision-aware release/reorientation geometry, not loosen epsilon or dwell requirements.
