@@ -231,3 +231,20 @@ hv05 remains under validation. Before median part-in-tool translation fusion it 
 Focused hv05 `/tmp/hv05_fuserel.json` is full success: engine true, symbolic true, 54.65 s. Median co-motion part-in-tool translation fusion fixed the prior chance-blocked centering error. w46 `/tmp/w46_symbolic.json` is also full success: engine true, symbolic true, 48.1 s.
 
 Baseline 14-case table `/tmp/camera_lean_fd71960` is running at fd71960 plus diagnostics. Partial pattern: single-part cases often physically succeed, but several symbolic failures ended at `no fresh post-retreat observation` because the occlusion release inference was incorrectly placed after a fresh-camera wait. That ordering has been fixed: high-confidence measured release capture plus measured jaw opening now accepts immediately; camera wait remains fallback when capture geometry is not valid. Tests 63 passed. `jac="3-point"` was tested and rejected: same 5700 residual evaluations and no latency reduction.
+
+## c0b923e active continuation state
+
+HEAD `c0b923e Use release capture before camera occlusion fallback`. Worktree has unrelated pre-existing user changes in README/scripts/uv.lock; do not touch. `brain/perception/joint_pose.py` adaptive-seed experiment was rejected and fully reverted. `jac="3-point"` also rejected: profile still 5700 residual evaluations, no latency win.
+
+Validated before c0b923e: hv05 `/tmp/hv05_fuserel.json` engine+symbolic true in 54.65 s; w46 `/tmp/w46_symbolic.json` engine+symbolic true in 48.1 s. c0b923e itself has 63 focused tests green but still needs clean episode validation.
+
+Baseline table `/tmp/camera_lean_fd71960` uses fd71960 plus diagnostics, not c0b923e release-order fix. Near-complete result: 5 full engine+symbolic successes among first 12 completed: w07, gp04, nc_f1, hv05, nc_f2. Several engine-true symbolic-false cases failed only at `no fresh post-retreat observation`; c0b923e specifically fixes that ordering. Other measured blockers: b3 budget after first nut seated; nc_a2/w26 seat approach/retreat physical stalls; w50 retry geometry; nc_f3 no hybrid plan. Read `/tmp/camera_lean_fd71960/*.json` exact events.
+
+Do not run more than 3 camera episodes concurrently. GPU is 7.53 GiB and each episode uses about 1.65 GiB. `/tmp/w46_releasefix_clean.json` crashed at model initialization with CUDA OOM only because it was a fifth concurrent camera process; this is not a code regression. Rerun after table slots free:
+```bash
+cd /home/j30695fl/.t3/worktrees/reality_check_brain/t3-0bbe3549-0ee56ee9d0fd6063
+MUJOCO_GL=egl PYTHONPATH=. uv run python scripts/symskill_hybrid_eval.py \
+ --spec out/symskill_evals/evals/tasks/packs/tier_w10/w_46_near_tray_nut_pocket.json \
+ --seed 1001 --perception-fed > /tmp/w46_c0.json 2>/tmp/w46_c0.err
+```
+Then run final c0 table in a new `/tmp/camera_lean_c0` directory. Chance constraint and standing dwell remain acceptance verification items after table. Chance implementation is ff3fea5; standing implementation is 4c6039a. Do not loosen CHANCE_COLLISION_EPS.
