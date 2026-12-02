@@ -1977,6 +1977,8 @@ class HybridSymbolicExecutor:
         if grip_open:
             atoms.add(("GripperOpen", ()))
         for p in parts:
+            if p not in poses:
+                continue
             mid, T, _cov = poses[p]
             seat = self.goal_seats[p]
             atoms.add(("FitsSeat", (p, seat)))
@@ -2099,6 +2101,13 @@ class HybridSymbolicExecutor:
                         "events": self.driver.events, "failure": None if goal <= atoms else "goal regressed"}
             objects = {}
             poses = self.driver.scene_parts()
+            missing = [p for p in self.goal_seats if p not in poses]
+            if missing:
+                newest = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else 0.0
+                if hasattr(self.sim, "wait_for_observation_after") and self.driver._wait_for_observation_after(newest + 1e-9):
+                    continue
+                return {"success": False, "atoms": atoms, "actions": self.actions,
+                        "events": self.driver.events, "failure": f"goal parts unobserved: {missing}"}
             for p in self.goal_seats:
                 objects[p] = poses[p][0]
             for seat in set(self.goal_seats.values()):

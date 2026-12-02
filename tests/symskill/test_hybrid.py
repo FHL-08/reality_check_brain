@@ -1020,3 +1020,18 @@ def test_grasp_co_motion_accepts_dict_samples_without_key_errors():
     h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [sample], "active": True}}
     assert h.verify_grasp_co_motion("nut")
     assert h.grasp_evidence["nut"]["max_translation_error"] == pytest.approx(0.001)
+
+
+def test_perceive_missing_camera_object_is_unobserved_not_key_error():
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridSymbolicExecutor)
+    h.goal_seats = {"nut": "hex_m36"}
+    h.ordered = False
+    h.driver = SimpleNamespace(scene_parts=lambda: {"fixture": ("fixture", np.eye(4), None)},
+                               fixture_state=lambda _poses: (np.zeros(2), 0.0))
+    h.sim = SimpleNamespace(gripper=lambda: 1.0, g_cmd=1.0)
+    atoms = h.perceive()
+    assert ("Posture", ("nut", "flat")) not in atoms
+    assert ("SeatEmpty", ("hex_m36",)) in atoms
+
