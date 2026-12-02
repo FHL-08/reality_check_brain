@@ -439,3 +439,28 @@ Identification moved off the hot path: strips are direction-binned (24 direction
 - solver-failure injection now monkeypatches `vpp.daqp.solve` (was stale `_solver` attribute).
 - `scripts/eval_control_faults.py` pruned of mutants targeting removed chart machinery; some remaining mutants (`servoJ handoff entry radius`, `handoff radius half interval`, `dropped tick`) target dead chart-era code kept alive only by unit tests — interpret results accordingly.
 - probe scripts in `/tmp/trackB_stat/`: `run_move_case.py` (plant matrix), `rt100k.py` (100k timing + Θ widths), `sim_move_path_long.py`.
+
+## Acceptance evidence update (commits through `72fc050`)
+
+Three harness/controller interface defects were root-caused and fixed after the first pilot:
+
+1. **Receiver actuation queue survived episode power cycles** (`mj_resetData` resets physics but the driver `_target_queue` kept the previous episode's tail targets). Under delay-2 those stale targets drained into the first post-admission receipts, causing 13x `receiver acknowledged an uncertified target` and the `power_w` protective stops. Fixed with `MujocoURDriver.reset_receiver` called at episode reset. Result: zero protective stops, zero uncertified-target faults in the rerun.
+2. **Controller hardcoded gripper_norm 0.0** in every certified command, actuating the gripper away from the admitted aperture support within ticks. `TwistCommand.gripper_norm` is now passed through. Result: all admitted episodes in both smokes run to completion (mean ~420 ticks), zero stops, zero scene faults.
+3. **Identification tick dedup blocked all post-episode-1 observations**: `mj_resetData` zeroes `data.time` each episode, so timestamp ticks collided with `_seen_ticks`. Backward clock jumps now start a new power-on segment. Before this, `updates` stayed 0 across the whole episode chain.
+
+Measured pilot state after fixes 1+2 (fix 3 validation running at handoff time):
+
+- nominal-held-boundary: 15/25 admitted, **all 15 admitted episodes completed**, zero protective stops, zero environment/payload/self contacts.
+- soft-underdamped-delay-held-boundary: 17/25 admitted, **all 17 completed**, zero protective stops.
+- mutants: all 14 live-architecture mutants killed by their tests (`/tmp/trackB_stat/mutants3.log`).
+- admission refusals (10 nominal, 8 soft) are the remaining smoke gap: raw negative learned margins at boundary-start configurations (deduction ~0 at rest, so Θ shrink cannot change them). Whether these starts are genuinely uncertifiable or the envelope is over-conservative is the key open question for (a).
+- one deterministic admission-probe infeasible QP (seed-dependent scene) is now recorded as a rejection instead of crashing the harness; root row ownership undiagnosed.
+
+### Remaining acceptance work, ordered
+
+1. validate fix 3: rerun pilot shows identification updates > 0 and Θ width reports shrinking across the episode chain (a2 evidence);
+2. diagnose admission-refusal margin negativity: compare learned envelope logits against geometric ground truth at rejected boundary starts — decide envelope recalibration vs correct conservatism;
+3. quiet pinned RT rerun of `/tmp/trackB_stat/rt100k.py` (previous: survived 100k ticks, no stops; mean step 2.56 ms under parallel load, needs quiet measurement; step cost dominated by jets inference + box_rows, solver <0.1 ms);
+4. step-cost optimization toward 500 Hz: batch jets evaluation, torch threading, exact-coverage sample reduction;
+5. ~300-episode pilot at the final configuration for the false-viable rate (d);
+6. investigate the deterministic admission-probe infeasible QP row ownership.
