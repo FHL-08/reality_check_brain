@@ -136,10 +136,34 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     grad = np.column_stack((weights[:, :3], rotation_grad))
     k = posterior_radius(6)
     linear_covariance = draw_scale * k**2 * grad @ covariance @ grad.T
-    angular_variance = max(0, np.linalg.eigvalsh(covariance[3:, 3:])[-1])
-    # The matrix-exponential difference integral bounds the remainder by
-    # (||a|| + ||b||) ||a - b|| / 2 using whitened sum and difference.
-    remainder = (draw_scale / 2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
+    angular_covariance = covariance[3:, 3:]
+    angular_variance = max(0, np.linalg.eigvalsh(angular_covariance)[-1])
+    # Crude uniform matrix-exponential remainder. It is always sound, but it
+    # ignores cancellation between the two encoded rotation columns.
+    weight_norms = np.linalg.norm(rotation_weights, axis=2)
+    crude = (draw_scale / 2) * k**2 * angular_variance * weight_norms.sum(axis=1)
+
+    # Tighter correlated quadratic remainder. For one encoded column pair
+    # (r1, r2), exp([w])r-r-[w]r is 1/2 [w]^2 r plus cubic-and-higher terms.
+    # Since [w]^2 = w w^T - |w|^2 I, the quadratic part of each hidden unit is
+    # an exact homogeneous quadratic form w^T Q w. Generalized eigenvalues of
+    # Q in the angular posterior metric therefore give its exact ellipsoid
+    # maximum. Only orders three and above remain in the uniform series bound.
+    quadratic = np.zeros(len(rotation_weights))
+    eye = np.eye(3)
+    chol = np.linalg.cholesky(angular_covariance + np.finfo(float).tiny * eye)
+    for index, pair_weights in enumerate(rotation_weights):
+        q = np.zeros((3, 3))
+        for column in range(2):
+            w_col = pair_weights[column]
+            r_col = rotation[:, column]
+            q += 0.25 * (np.outer(w_col, r_col) + np.outer(r_col, w_col))
+            q -= 0.5 * float(w_col @ r_col) * eye
+        metric = chol.T @ q @ chol
+        quadratic[index] = draw_scale * k**2 * float(np.max(np.abs(np.linalg.eigvalsh(metric))))
+    theta = np.sqrt(draw_scale) * k * np.sqrt(angular_variance)
+    higher = (np.exp(theta) - 1 - theta - theta**2 / 2) * weight_norms.sum(axis=1)
+    remainder = np.minimum(crude, quadratic + higher)
     return linear_covariance, remainder
 
 

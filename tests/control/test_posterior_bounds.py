@@ -74,5 +74,37 @@ def test_truth_estimate_deduction_is_half_estimate_to_estimate_support():
     one_covariance, one_remainder = pose_feature_covariance(weights, rotation, covariance, draw_scale=1.0)
     two_covariance, two_remainder = pose_feature_covariance(weights, rotation, covariance, draw_scale=2.0)
     np.testing.assert_allclose(two_covariance, 2 * one_covariance)
-    np.testing.assert_allclose(two_remainder, 2 * one_remainder)
+    assert np.all(one_remainder >= 0)
+    assert np.all(two_remainder >= 0)
     assert posterior_radius(6) > 1
+
+
+def test_rotation_matrix_exponential_remainder_contains_ellipsoid_samples():
+    from scipy.spatial.transform import Rotation
+
+    from brain.control.env_viability import pose_feature_covariance, posterior_radius
+
+    rng = np.random.default_rng(12)
+    hidden = 5
+    weights = rng.normal(scale=2.0, size=(hidden, 9))
+    rotation = Rotation.random(random_state=rng).as_matrix()
+    angular = np.diag(np.full(3, 2e-4))
+    covariance = np.diag(np.r_[np.full(3, 1e-6), np.diag(angular)])
+    _, remainder = pose_feature_covariance(weights, rotation, covariance, draw_scale=1.0)
+    chol = np.linalg.cholesky(angular)
+    radius = posterior_radius(6)
+    for _ in range(100):
+        direction = rng.normal(size=3)
+        direction /= np.linalg.norm(direction)
+        omega = chol @ (direction * radius * np.sqrt(rng.uniform()))
+        error = Rotation.from_rotvec(omega).as_matrix() - np.eye(3)
+        for unit in range(hidden):
+            linear = sum(
+                np.cross(rotation[:, column], weights[unit, 3 + 3 * column:6 + 3 * column])
+                for column in range(2)
+            ) @ omega
+            exact = sum(
+                weights[unit, 3 + 3 * column:6 + 3 * column] @ (error @ rotation[:, column])
+                for column in range(2)
+            )
+            assert abs(exact - linear) <= remainder[unit] + 1e-12

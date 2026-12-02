@@ -112,6 +112,11 @@ class MarginEnvelope:
             hidden -= np.sign(output) * context_radius
         activated = np.tanh(hidden)
         values = activated @ output + last.bias.item() - deduction
+        if context_uncertainty is not None:
+            marginal_radius = np.sqrt(np.maximum(0, np.diagonal(covariance, axis1=1, axis2=2))) + remainder
+            independent_hidden = hidden - np.sign(output) * marginal_radius
+            independent_values = np.tanh(independent_hidden) @ output + last.bias.item()
+            values = np.maximum(values, independent_values)
         derivative = output * (1 - activated**2)
         gradients = cosine * (derivative @ weights[:, :6]) - sine * (derivative @ weights[:, 6:12])
         radius = q_width @ self.amplitude.T
