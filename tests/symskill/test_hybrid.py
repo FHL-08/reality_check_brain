@@ -15,6 +15,9 @@ from brain.symskill.hybrid import (
     swept_fixture_clearance,
     tool_clearance,
     expected_tool_clearance,
+    chance_tool_clearance,
+    clearance_chance,
+    clearance_pose_covariance,
     nut_seat_geometry_ok,
     part_occupies_seat_geometry,
     convex_polygons_overlap,
@@ -513,6 +516,7 @@ def test_post_release_seat_verification_rejects_lip_rest():
         h.hold_gripper = lambda *_args: None
         h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
         h.current_tool_rotation = lambda: R_down_with_yaw(math.pi / 2)
+        h.pinch_pos_world = lambda: np.array([0.4, 0.0, 0.25])
         assert h.seat_nut_pocket("nut", "hex_m36") is expected
 
 
@@ -684,16 +688,75 @@ def test_engine_pad_envelope_catches_fixture_overlap_pose():
     assert witness["kind"] == "finger_pad"
 
 
-def test_expected_clearance_integrates_covariance_near_fixture_corner():
-    from brain.symskill.scene import perception_covariance
-
+def test_expected_clearance_matches_independent_monte_carlo_with_correlation():
     center = np.array([0.17, 0.12])
-    nominal = tool_clearance(center, 0.0, np.zeros(2), 0.0)
-    cov = perception_covariance()
-    expected = expected_tool_clearance(center, 0.0, np.zeros(2), 0.0, cov, rotation_cov=cov)
-    assert nominal == pytest.approx(0.005)
-    assert expected > nominal
-    assert expected == pytest.approx(0.02645601421147553)
+    inds = [0, 1, 5]
+    c3 = np.array([[2.25e-6, 1.5e-6, 0.9e-8],
+                   [1.5e-6, 4.0e-6, 1.2e-8],
+                   [0.9e-8, 1.2e-8, 4.0e-4]])
+    cov = np.zeros((6, 6))
+    cov[np.ix_(inds, inds)] = c3
+    expected = expected_tool_clearance(center, 0.0, np.zeros(2), 0.0, cov, nodes=9, rotation_cov=cov)
+
+    rng = np.random.default_rng(12)
+    samples = rng.multivariate_normal(np.zeros(3), c3, 50_000)
+    mc = float(np.mean([tool_clearance(center + x[:2], 0.0, np.zeros(2), x[2]) for x in samples]))
+    assert abs(expected - mc) < 6e-5
+
+
+def test_chance_constraint_uses_collision_tail_and_epsilon():
+    cov = np.zeros((6, 6))
+    cov[0, 0] = 0.003 ** 2
+    narrow = clearance_chance(lambda d: 0.012 - d[0], cov)
+    wide_cov = cov.copy()
+    wide_cov[0, 0] = 0.004 ** 2
+    wide = clearance_chance(lambda d: 0.008 - d[0], wide_cov)
+    assert narrow["probability"] == pytest.approx(3.168673532131255e-05, rel=1e-3)
+    assert narrow["feasible"]
+    assert wide["probability"] == pytest.approx(0.02275013194817921, rel=1e-3)
+    assert not wide["feasible"]
+
+
+def test_asymmetric_fixture_makes_correct_bolt_flip_win():
+    # Shaft axis sign is ambiguous under the bolt's flip symmetry. With the fixture only on the
+    # +x side, the correct -x head interpretation is clear while the reversed flip puts the jaws
+    # inside the fixture block. A probability-tail or camera-side sign reversal flips the winner.
+    bolt_centre = np.array([-0.040, 0.0])
+    fixture = np.zeros(2)
+    cov = np.diag([1e-6, 1e-6, 1e-9, 0.0, 0.0, 1e-4])
+    outcomes = {}
+    for axis_sign in (-1.0, 1.0):
+        head = bolt_centre + np.array([axis_sign * 0.025, 0.0])
+        shaft_yaw = math.atan2(0.0, axis_sign)
+        opening_yaw = shaft_yaw + math.pi / 2.0
+        outcomes[axis_sign] = chance_tool_clearance(head, opening_yaw, fixture, 0.0, cov)
+    assert outcomes[-1.0]["feasible"]
+    assert outcomes[-1.0]["clearance"] > 0.0
+    assert not outcomes[1.0]["feasible"]
+    assert outcomes[1.0]["clearance"] < 0.0
+
+
+def test_cross_covariance_cancels_shared_relative_translation_error():
+    shared = np.zeros((6, 6))
+    shared[:2, :2] = np.array([[4e-6, 1e-6], [1e-6, 4e-6]])
+    shared[5, 5] = 1e-4
+    out = clearance_pose_covariance(shared, shared, shared)
+    assert out[:2, :2] == pytest.approx(np.zeros((2, 2)), abs=1e-12)
+    assert out[5, 5] == pytest.approx(1e-4)
+
+
+
+def test_sat_positive_clearance_uses_largest_axis_separation():
+    from brain.symskill.hybrid import convex_collision_data, sat_convex_clearance
+
+    a = convex_collision_data(np.array([[0.0, 0.0, 1.0], [0.1, 0.0, 1.0], [0.0, 0.1, 1.0],
+                                        [0.0, 0.0, 1.1], [0.1, 0.1, 1.1]]))
+    # y separation is only 1 mm but z separation is 90 mm. Treating the first separating axis as
+    # the clearance makes a high corridor look razor-thin; the correct conservative gap is 90 mm.
+    b = convex_collision_data(np.array([[0.0, 0.101, 0.0], [0.1, 0.101, 0.0], [0.0, 0.201, 0.0],
+                                        [0.0, 0.101, 0.9], [0.1, 0.201, 0.9]]))
+    assert sat_convex_clearance(a, b) == pytest.approx(0.1)
+
 
 
 def test_compiled_pad_centre_depth_depends_on_aperture():

@@ -70,11 +70,13 @@ class ObservationSceneProvider:
             else:
                 by_type.setdefault(obj.id.split(":", 1)[0], []).append(obj)
         out = []
+        source_names = {"fixture": "fixture"}
         for name, type_id in self.part_types.items():
             candidates = by_type.get(type_id, [])
             if not candidates:
                 continue
             best = max(candidates, key=lambda o: float(o.existence_probability))
+            source_names[best.id] = name
             T = best.pose.to_matrix().copy()
             T[2, 3] -= base_z()
             cm = class_model(type_id)
@@ -88,8 +90,12 @@ class ObservationSceneProvider:
         Tf[2, 3] -= base_z()
         out.append(SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tf),
                                np.asarray(fixture_obj.pose_covariance), {"fixture": 1.0}, {"family": "C1"}))
+        cross = {}
+        for (first, second), covariance in getattr(viability, "cross_covariance", {}).items():
+            if first in source_names and second in source_names:
+                cross[(source_names[first], source_names[second])] = np.asarray(covariance, dtype=np.float64)
         table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
-        return Scene(tuple(out), table, dict(viability.timestamps))
+        return Scene(tuple(out), table, dict(viability.timestamps), cross)
 
     def _measure(self, packed):
         from brain.perception.scene_contract import Exposure  # noqa: PLC0415

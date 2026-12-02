@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from brain.symskill import ur_ik
-from brain.symskill.scene import object_poses
+from brain.symskill.scene import object_poses, scene_cross_covariance
 
 BASE_Z = 0.187  # robot base is 187 mm above the tabletop world frame
 PAD_PINCH_Z = 0.264  # proven 2F-140 pinch point along tool0 +Z
@@ -74,6 +74,7 @@ POSE_MARGIN_M = 0.004
 ROTATION_RATE_RAD_S = 2.0
 CLEARANCE_RISK_FREE_M = 0.050
 CLEARANCE_RISK_SECONDS = 0.20
+CHANCE_COLLISION_EPS = 1e-3
 
 
 def rz(a: float) -> np.ndarray:
@@ -362,18 +363,21 @@ def sat_convex_clearance(a: dict, b: dict) -> float:
     distance); negative means penetration. This catches face/edge intersections that vertex-only
     sampling misses.
     """
-    dc = float(np.linalg.norm(a["centre"] - b["centre"]))
-    rr = float(a["radius"] + b["radius"])
-    if dc > rr:
-        return dc - rr
     amin = np.min(a["vertices"], axis=0)
     amax = np.max(a["vertices"], axis=0)
     bmin = np.min(b["vertices"], axis=0)
     bmax = np.max(b["vertices"], axis=0)
-    if np.any(amax < bmin):
-        return float(np.max(bmin - amax))
-    if np.any(bmax < amin):
-        return float(np.max(amin - bmax))
+    axis_gap = 0.0
+    separated = False
+    for i in range(3):
+        if amax[i] < bmin[i]:
+            separated = True
+            axis_gap = max(axis_gap, float(bmin[i] - amax[i]))
+        if bmax[i] < amin[i]:
+            separated = True
+            axis_gap = max(axis_gap, float(amin[i] - bmax[i]))
+    if separated:
+        return axis_gap
     axes = list(a["normals"]) + list(b["normals"])
     crosses = []
     for ea in a["edges"]:
@@ -678,40 +682,163 @@ def expected_tool_clearance(center_xy, yaw: float, fixture_xy, fyaw: float,
                             rotation_cov: np.ndarray | None = None) -> float:
     """Gaussian expectation of horizontal tool/fixture clearance under the pose distribution.
 
-    Translation uses the relative part/fixture covariance. Rotation uses the fixture covariance:
-    a sampled base-frame rotvec left-perturbs the measured fixture rotation, and the resulting yaw
-    is extracted rather than approximated as a small-angle offset. Object rotation is a grasp-contact
-    nuisance variable for this particular clearance functional; the object's hexagonal yaw modes are
-    enumerated by the caller. This keeps the published covariance intact instead of turning a 3-sigma
-    radius into a hard feasibility cut.
+    The quadrature integrates the relative x/y translation and z rotation as one correlated
+    Gaussian. `hermite_e` nodes are already standard-normal nodes for the weight exp(-x²/2);
+    they are transformed by the covariance Cholesky factor and must not be multiplied by √2.
+    Off-diagonal covariance terms are therefore preserved. Orientation in other axes does not
+    change this horizontal footprint functional.
     """
     if cov is None or not np.asarray(cov).size:
         return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
     from itertools import product  # noqa: PLC0415
-    from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
-    c = np.asarray(cov, dtype=np.float64)
-    rc = c if rotation_cov is None else np.asarray(rotation_cov, dtype=np.float64)
-    sx = math.sqrt(max(float(c[0, 0]), 0.0))
-    sy = math.sqrt(max(float(c[1, 1]), 0.0))
-    sr = np.sqrt(np.maximum(np.diag(rc)[3:6], 0.0))
-    if sx == 0.0 and sy == 0.0 and not np.any(sr):
+    c = np.asarray(cov if rotation_cov is None else rotation_cov, dtype=np.float64)
+    inds = [0, 1, 5]
+    c3 = 0.5 * (c[np.ix_(inds, inds)] + c[np.ix_(inds, inds)].T)
+    if not np.any(c3):
         return tool_clearance(center_xy, yaw, fixture_xy, fyaw)
+    try:
+        chol = np.linalg.cholesky(c3 + 1e-15 * np.eye(3))
+    except np.linalg.LinAlgError:
+        vals, vecs = np.linalg.eigh(c3)
+        chol = vecs @ np.diag(np.sqrt(np.maximum(vals, 0.0)))
     x, w = np.polynomial.hermite_e.hermegauss(nodes)
     total = 0.0
     norm = 0.0
-    root2 = math.sqrt(2.0)
-    Rfixture0 = rz(fyaw)
     centre = np.asarray(center_xy, dtype=np.float64)
-    for ix, iy, irx, iry, irz in product(range(nodes), repeat=5):
-        weight = float(w[ix] * w[iy] * w[irx] * w[iry] * w[irz])
-        p = centre + root2 * np.array([sx * x[ix], sy * x[iy]])
-        rotvec = root2 * sr * np.array([x[irx], x[iry], x[irz]])
-        Rf = Rotation.from_rotvec(rotvec).as_matrix() @ Rfixture0 if np.any(rotvec) else Rfixture0
-        fyaw_sample = float(math.atan2(Rf[1, 0], Rf[0, 0]))
-        total += weight * tool_clearance(p, yaw, fixture_xy, fyaw_sample)
+    for ix, iy, iz in product(range(nodes), repeat=3):
+        weight = float(w[ix] * w[iy] * w[iz])
+        z = np.array([x[ix], x[iy], x[iz]])
+        d = chol @ z
+        p = centre + d[:2]
+        total += weight * tool_clearance(p, yaw, fixture_xy, fyaw + float(d[2]))
         norm += weight
     return float(total / max(norm, 1e-12))
+
+
+def relative_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.ndarray | None,
+                             cross_cov: np.ndarray | None = None) -> np.ndarray | None:
+    """Covariance of object-minus-fixture pose error, including cross-covariance when published."""
+    a = None if object_cov is None or not np.asarray(object_cov).size else np.asarray(object_cov, dtype=np.float64)
+    b = None if fixture_cov is None or not np.asarray(fixture_cov).size else np.asarray(fixture_cov, dtype=np.float64)
+    if a is None:
+        return b.copy() if b is not None else None
+    if b is None:
+        return a.copy()
+    out = a + b
+    if cross_cov is not None and np.asarray(cross_cov).size:
+        c = np.asarray(cross_cov, dtype=np.float64)
+        out = out - c - c.T
+    out = 0.5 * (out + out.T)
+    # Roundoff in a covariance difference can produce tiny negative eigenvalues. Clamp only that
+    # numerical floor; genuine large negative eigenvalues indicate a bad upstream posterior.
+    vals, vecs = np.linalg.eigh(out)
+    if float(vals[0]) < -1e-10:
+        raise ValueError(f"relative pose covariance is not PSD: minimum eigenvalue {vals[0]}")
+    return (vecs * np.maximum(vals, 0.0)) @ vecs.T
+
+
+def clearance_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.ndarray | None,
+                              cross_cov: np.ndarray | None = None) -> np.ndarray | None:
+    """Covariance of the variables entering fixture clearance: relative xy and fixture yaw.
+
+    World-translation invariance makes the horizontal footprint a function of object-minus-fixture
+    x/y error. Fixture yaw is a separate environmental variable. Object yaw is a grasp-contact
+    nuisance variable here and must not be summed into this clearance covariance. The construction
+    uses the full joint covariance blocks, including Cov(object, fixture).
+    """
+    a = (np.zeros((6, 6)) if object_cov is None or not np.asarray(object_cov).size
+         else np.asarray(object_cov, dtype=np.float64))
+    b = (np.zeros((6, 6)) if fixture_cov is None or not np.asarray(fixture_cov).size
+         else np.asarray(fixture_cov, dtype=np.float64))
+    c = (np.zeros((6, 6)) if cross_cov is None or not np.asarray(cross_cov).size
+         else np.asarray(cross_cov, dtype=np.float64))
+    xy = slice(0, 2)
+    out = np.zeros((6, 6))
+    out[:2, :2] = a[:2, :2] + b[:2, :2] - c[:2, :2] - c[:2, :2].T
+    out[5, 5] = b[5, 5]
+    xy_yaw = c[:2, 5] - b[:2, 5]
+    out[:2, 5] = xy_yaw
+    out[5, :2] = xy_yaw
+    out = 0.5 * (out + out.T)
+    vals, vecs = np.linalg.eigh(out)
+    if float(vals[0]) < -1e-10:
+        raise ValueError(f"clearance covariance is not PSD: minimum eigenvalue {vals[0]}")
+    return (vecs * np.maximum(vals, 0.0)) @ vecs.T
+
+
+def normal_upper_tail(x: float) -> float:
+    """P(Z > x) for Z~N(0,1), accurate in the tail."""
+    return 0.5 * math.erfc(float(x) / math.sqrt(2.0))
+
+
+def linearized_collision_probability(clearance: float, gradient: np.ndarray,
+                                     covariance: np.ndarray | None) -> float:
+    """First-order Gaussian chance estimate P(clearance <= 0), preserving covariance coupling."""
+    g = float(clearance)
+    if covariance is None or not np.asarray(covariance).size:
+        return 1.0 if g <= 0.0 else 0.0
+    grad = np.asarray(gradient, dtype=np.float64)
+    cov = np.asarray(covariance, dtype=np.float64)
+    var = float(grad @ cov @ grad)
+    if var <= 1e-18:
+        return 1.0 if g <= 0.0 else 0.0
+    sigma = math.sqrt(var)
+    return normal_upper_tail(g / sigma)
+
+
+def clearance_chance(clearance_fn, covariance: np.ndarray | None,
+                     eps: float = CHANCE_COLLISION_EPS,
+                     steps=(2e-4, 2e-4, 2e-4)) -> dict:
+    """Linearized swept-CAD collision chance for tangent coordinates [x, y, yaw].
+
+    `clearance_fn(delta)` must return the signed minimum swept CAD clearance after perturbing the
+    relative pose by `delta`; collision is clearance <= 0. The active constraint is finite
+    differenced once, then the full 3x3 covariance (including off-diagonal terms) is propagated
+    through that constraint. Feasibility is the single chance predicate P(collision) <= eps.
+    """
+    inds = [0, 1, 5]
+    cov3 = np.zeros((3, 3))
+    if covariance is not None and np.asarray(covariance).size:
+        c = np.asarray(covariance, dtype=np.float64)
+        cov3 = 0.5 * (c[np.ix_(inds, inds)] + c[np.ix_(inds, inds)].T)
+    d0 = np.zeros(3)
+    g0 = float(clearance_fn(d0))
+    grad = np.zeros(3)
+    for i in range(3):
+        h = float(steps[i])
+        dp = np.zeros(3); dp[i] = h
+        dm = np.zeros(3); dm[i] = -h
+        grad[i] = (float(clearance_fn(dp)) - float(clearance_fn(dm))) / (2.0 * h)
+    probability = linearized_collision_probability(g0, grad, cov3)
+    return {"feasible": bool(probability <= eps), "probability": float(probability),
+            "clearance": g0, "gradient": grad, "covariance": cov3, "eps": float(eps)}
+
+
+def chance_tool_clearance(center_xy, yaw: float, fixture_xy, fyaw: float,
+                          covariance: np.ndarray | None,
+                          eps: float = CHANCE_COLLISION_EPS) -> dict:
+    """Chance constraint for the horizontal grasp-footprint clearance functional."""
+    centre = np.asarray(center_xy, dtype=np.float64)
+    fixture = np.asarray(fixture_xy, dtype=np.float64)
+    return clearance_chance(
+        lambda d: tool_clearance(centre + d[:2], yaw, fixture, fyaw + float(d[2])),
+        covariance, eps)
+
+
+def chance_swept_fixture_clearance(p0, R0, p1, R1, fixture_xy, fyaw: float, gap_m: float,
+                                   part_class: str | None = None, part_rel=None,
+                                   covariance: np.ndarray | None = None,
+                                   gap1_m: float | None = None,
+                                   eps: float = CHANCE_COLLISION_EPS) -> dict:
+    """Chance-constrained exact swept-CAD clearance under the relative pose posterior."""
+    fixture = np.asarray(fixture_xy, dtype=np.float64)
+
+    def sweep(delta):
+        return swept_fixture_clearance(p0, R0, p1, R1, fixture + delta[:2], fyaw + float(delta[2]),
+                                       gap_m, part_class, part_rel=part_rel, gap1_m=gap1_m)[0]
+
+    return clearance_chance(sweep, covariance, eps)
 
 
 def combined_covariance(*covs: np.ndarray | None) -> np.ndarray | None:
@@ -1092,8 +1219,14 @@ class HybridExecutor:
                            pos_tol: float = 0.0015, ori_tol: float = 0.04,
                            max_lin: float = 0.22, max_ang: float = 2.0,
                            part_class: str | None = None, sweep_margin: float = -0.0002,
-                           part_name: str | None = None) -> MoveResult:
-        """move_pinch gated by swept collision geometry; no descent or push starts after a failed sweep."""
+                           part_name: str | None = None,
+                           uncertainty_cov: np.ndarray | None = None,
+                           fresh_observation: bool = False) -> MoveResult:
+        """move_pinch gated by the chance-constrained swept collision predicate."""
+        if fresh_observation:
+            # Contact-critical execution uses the same predicate on a newly exposed posterior,
+            # not on whichever asynchronous measurement happened to be newest.
+            self._wait_for_observation_after(self._sim_time())
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
         p0 = self.pinch_pos_world()
@@ -1105,13 +1238,22 @@ class HybridExecutor:
             Rpart = Tpart[:3, :3]
             part_centre = self._world_pos(Tpart)
             part_rel = (R0.T @ Rpart, R0.T @ (part_centre - p0))
-        clearance, witness = swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
-                                                     fx, fyaw, gap, part_class,
-                                                     part_rel=part_rel)
-        if clearance < sweep_margin:
-            self.events.append({"primitive": "swept_clearance", "failure": "swept path intersects fixture or table",
-                                "clearance": clearance, "witness": witness, "target": np.asarray(p_world).tolist()})
-            return MoveResult(False, float("inf"), float("inf"), "swept clearance violation")
+        if uncertainty_cov is None:
+            uncertainty_cov = (self.relative_fixture_covariance(part_name, poses)
+                               if part_name is not None and part_name in poses
+                               else poses.get("fixture", (None, None, None))[2])
+        chance = chance_swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
+                                                fx, fyaw, gap, part_class, part_rel=part_rel,
+                                                covariance=uncertainty_cov)
+        if not chance["feasible"]:
+            clearance, witness = swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
+                                                         fx, fyaw, gap, part_class, part_rel=part_rel)
+            self.events.append({"primitive": "swept_clearance",
+                                "failure": "swept-path collision chance exceeds tolerance",
+                                "collision_probability": chance["probability"],
+                                "chance_eps": chance["eps"], "clearance": clearance,
+                                "witness": witness, "target": np.asarray(p_world).tolist()})
+            return MoveResult(False, float("inf"), float("inf"), "swept collision chance violation")
         collision_context = {"fixture_xy": fx, "fixture_yaw": fyaw, "part_class": part_class,
                              "part_rel": part_rel, "margin": sweep_margin, "part_name": part_name}
         return self.move_pinch(p_world, R_tool, gripper, pos_tol, ori_tol, max_lin, max_ang,
@@ -1148,8 +1290,20 @@ class HybridExecutor:
         clearance = (tool_clearance(center[:2], yaw, fixture_xy, fyaw)
                      if clearance_value is None else float(clearance_value))
         rotation_time = self.rotation_error_to(R, center + np.array([0.0, 0.0, 0.15])) / ROTATION_RATE_RAD_S
-        risk = CLEARANCE_RISK_SECONDS * max(0.0, 1.0 - min(clearance / CLEARANCE_RISK_FREE_M, 1.0))
-        return risk + rotation_time, rotation_time, clearance
+        # Chance feasibility is a hard constraint imposed by the caller. Inside that feasible set
+        # expected cost is motion time; clearance is reported for diagnostics/tie inspection only.
+        return rotation_time, rotation_time, clearance
+
+    def relative_fixture_covariance(self, part: str, poses: dict) -> np.ndarray | None:
+        """Joint object-minus-fixture covariance, including camera-published cross-covariance."""
+        cov = poses.get(part, (None, None, None))[2]
+        fixture_cov = poses.get("fixture", (None, None, None))[2]
+        cross = None
+        try:
+            cross = scene_cross_covariance(self.sim.scene(), part, "fixture")
+        except Exception:
+            cross = None
+        return clearance_pose_covariance(cov, fixture_cov, cross)
 
     def pick_flat_nut(self, part: str, preferred_yaw: float) -> bool:
         poses = self.scene_parts()
@@ -1157,8 +1311,7 @@ class HybridExecutor:
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
         center = self._world_pos(T)
-        fixture_cov = poses.get("fixture", (None, None, None))[2]
-        rel_cov = combined_covariance(cov, fixture_cov)
+        rel_cov = self.relative_fixture_covariance(part, poses)
         candidates = []
         Tcur = ur_ik.fk_tcp(self.sim.q())
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
@@ -1168,28 +1321,32 @@ class HybridExecutor:
             # Horizontal footprint filtering is needed only when the pad volume reaches fixture
             # height. A nut resting on a pocket lip protrudes high enough that the measured grasp is
             # above the rim; exact swept convex geometry remains the collision authority.
-            cl = (expected_tool_clearance(center[:2], cand, fx, fyaw, rel_cov, rotation_cov=fixture_cov)
-                  if horizontally_exposed else float("inf"))
-            if cl < MIN_HORIZONTAL_CLEARANCE_M:
+            chance = (chance_tool_clearance(center[:2], cand, fx, fyaw, rel_cov)
+                      if horizontally_exposed else {"feasible": True, "probability": 0.0,
+                                                     "clearance": float("inf")})
+            if not chance["feasible"]:
                 continue
             Rtrial = R_down_with_yaw(cand)
             e = ur_ik._pose_err(Tcur, self.tcp_target_for_pinch(center + [0.0, 0.0, 0.15], Rtrial))
-            candidates.append((float(np.linalg.norm(e[3:])) - 0.03 * cl, cand, cl))
+            candidates.append((float(np.linalg.norm(e[3:])), cand, float(chance["clearance"]),
+                               float(chance["probability"])))
         if not candidates:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "no clearance-feasible grasp yaw"})
             return False
-        _cost, yaw, clearance = min(candidates)
+        _cost, yaw, clearance, collision_probability = min(candidates)
         R = R_down_with_yaw(yaw)
         self.grasp_yaw = float(yaw)
         width = float(spec["across_flats"])
         preopen = g2f_cmd_for_gap(width + 0.024)
         close = g2f_cmd_for_gap(max(0.004, width - 0.0075))
         z0 = float(center[2])
-        if not self.move_pinch_checked(center + [0.0, 0.0, 0.15], R, preopen, 0.004, 0.08, 0.28).ok:
+        if not self.move_pinch_checked(center + [0.0, 0.0, 0.15], R, preopen, 0.004, 0.08, 0.28,
+                                       uncertainty_cov=rel_cov).ok:
             return False
-        r = self.move_pinch_checked(center + [0.0, 0.0, 0.005], R, preopen, PINCH_POSE_ALLOWANCE_M, 0.05, 0.12)
+        r = self.move_pinch_checked(center + [0.0, 0.0, 0.005], R, preopen, PINCH_POSE_ALLOWANCE_M, 0.05, 0.12,
+                                    uncertainty_cov=rel_cov, fresh_observation=True)
         self.events.append({"part": part, "primitive": "pick_flat_nut", "yaw": yaw, "clearance": clearance,
-                            "approach_err": r.pos_err})
+                            "collision_probability": collision_probability, "approach_err": r.pos_err})
         if not r.ok:
             return False
         self.hold_gripper(close, 0.65)
@@ -1201,7 +1358,8 @@ class HybridExecutor:
         self.start_grasp_tracking(part)
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         lifted = center + [0.0, 0.0, 0.18]
-        lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part)
+        lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part,
+                                            uncertainty_cov=rel_cov)
         if not lift_move.ok:
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "lift motion failed",
@@ -1256,6 +1414,7 @@ class HybridExecutor:
     def seat_nut_pocket(self, part: str, seat: str) -> bool:
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
+        rel_cov = self.relative_fixture_covariance(part, poses)
         seat_p = seat_world_pos(fx, fyaw, seat)
         # Correct the wrist rotation by the measured held-nut hex yaw. Hexagonal symmetry makes every
         # 60-degree rotation equivalent, but it does not make an arbitrary grasp alignment correct.
@@ -1271,8 +1430,18 @@ class HybridExecutor:
             tr["active"] = True
             tr["motion_start_time"] = self._sim_time()
         transport_start = self._sim_time()
-        transport = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.15, R), R, close, 0.004, 0.08, 0.24,
-                                            part_class=poses[part][0], part_name=part)
+        high_target = self.seat_pinch_target(part, seat_p, 0.15, R)
+        # Separate the vertical and horizontal transport segments. A direct diagonal can graze the
+        # fixture while still ascending; the chance constraint correctly rejects that nominal razor-
+        # thin path. First rise at fixed xy, then cross the fixture only at corridor height.
+        now_p = self.pinch_pos_world()
+        vertical_target = np.array([now_p[0], now_p[1], high_target[2]])
+        vertical = self.move_pinch_checked(vertical_target, R, close, 0.004, 0.08, 0.18,
+                                           part_class=poses[part][0], part_name=part,
+                                           uncertainty_cov=rel_cov)
+        transport = (self.move_pinch_checked(high_target, R, close, 0.004, 0.08, 0.24,
+                                             part_class=poses[part][0], part_name=part,
+                                             uncertainty_cov=rel_cov) if vertical.ok else vertical)
         if not transport.ok:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "seat transport failed", "reason": transport.reason,
@@ -1299,13 +1468,16 @@ class HybridExecutor:
         yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
         R = R_down_with_yaw(yaw)
         align = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.15, R), R, close, 0.002, 0.025, 0.12, 0.8,
-                                        part_class=poses[part][0], part_name=part)
+                                        part_class=poses[part][0], part_name=part,
+                                        uncertainty_cov=rel_cov)
         if not align.ok:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "seat alignment failed", "reason": align.reason,
                                 "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
-        r = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.018, R), R, close, 0.0018, 0.05, 0.10, part_class=poses[part][0], part_name=part)
+        r = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.018, R), R, close, 0.0018, 0.05, 0.10,
+                                    part_class=poses[part][0], part_name=part, uncertainty_cov=rel_cov,
+                                    fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "yaw": yaw})
         if not r.ok:
@@ -1344,6 +1516,7 @@ class HybridExecutor:
         mid, T, cov = poses[part]
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
+        rel_cov = self.relative_fixture_covariance(part, poses)
         center = self._world_pos(T)
         axis = T[:3, 2].copy()
         axis[2] = 0.0
@@ -1373,13 +1546,17 @@ class HybridExecutor:
         zpush = 0.78 * af + 0.0055
         start = np.array([center[0] - 0.055 * d[0], center[1] - 0.055 * d[1], zpush])
         end = np.array([center[0] + 0.040 * d[0], center[1] + 0.040 * d[1], zpush])
-        if not self.move_pinch_checked(start + [0, 0, 0.12], R, 0.0, 0.005, 0.10, 0.24).ok:
+        if not self.move_pinch_checked(start + [0, 0, 0.12], R, 0.0, 0.005, 0.10, 0.24,
+                                           uncertainty_cov=rel_cov).ok:
             return False
-        if not self.move_pinch_checked(start, R, 0.0, 0.002, 0.06, 0.10).ok:
+        if not self.move_pinch_checked(start, R, 0.0, 0.002, 0.06, 0.10,
+                                           uncertainty_cov=rel_cov, fresh_observation=True).ok:
             return False
-        if not self.move_pinch_checked(end, R, 0.0, 0.004, 0.08, 0.09).ok:
+        if not self.move_pinch_checked(end, R, 0.0, 0.004, 0.08, 0.09,
+                                           uncertainty_cov=rel_cov).ok:
             return False
-        if not self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20).ok:
+        if not self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20,
+                                           uncertainty_cov=rel_cov).ok:
             return False
         self.hold_gripper(1.0, 0.45)
         settled_at = self._sim_time()
@@ -1433,9 +1610,7 @@ class HybridExecutor:
         head, preferred_yaw, width = self.flat_bolt_head_target(part)
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
-        _mid, _Tpart, cov = poses[part]
-        fixture_cov = poses.get("fixture", (None, None, None))[2]
-        rel_cov = combined_covariance(cov, fixture_cov)
+        rel_cov = self.relative_fixture_covariance(part, poses)
 
         def bolt_yaw_candidates(head_xy, base_yaw):
             # A downward gripper can close only across the horizontal perpendicular to the shaft.
@@ -1444,12 +1619,11 @@ class HybridExecutor:
             out = []
             for cand0 in (base_yaw, base_yaw + math.pi):
                 cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                expected_cl = expected_tool_clearance(head_xy[:2], cand, fx, fyaw, rel_cov,
-                                                      rotation_cov=fixture_cov)
-                if expected_cl < MIN_HORIZONTAL_CLEARANCE_M:
+                chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, rel_cov)
+                if not chance["feasible"]:
                     continue
                 cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
-                                                                     clearance_value=expected_cl)
+                                                                     clearance_value=chance["clearance"])
                 out.append((cost, rotation_time, clearance, cand))
             return out
 
@@ -1507,7 +1681,9 @@ class HybridExecutor:
                 R = R_down_with_yaw(yaw)
                 preopen = g2f_cmd_for_gap(width + 0.024)
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
-        r = self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11) if high.ok else MoveResult(False, float("inf"), float("inf"), "high approach failed")
+        r = (self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11,
+                                     uncertainty_cov=rel_cov, fresh_observation=True)
+             if high.ok else MoveResult(False, float("inf"), float("inf"), "high approach failed"))
         lift = MoveResult(False, float("inf"), float("inf"), "not attempted")
         attached = False
         bolt_z_close = bolt_z0

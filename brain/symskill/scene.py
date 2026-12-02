@@ -61,6 +61,17 @@ class Scene:
     objects: tuple
     table: TablePlane
     timestamps: dict
+    cross_covariance: dict[tuple[str, str], np.ndarray] | None = None
+
+
+def scene_cross_covariance(scene, first: str, second: str) -> np.ndarray | None:
+    """Cross-covariance Cov(error_first, error_second), respecting stored key order."""
+    cross = getattr(scene, "cross_covariance", None) or {}
+    if (first, second) in cross:
+        return np.asarray(cross[(first, second)], dtype=np.float64)
+    if (second, first) in cross:
+        return np.asarray(cross[(second, first)], dtype=np.float64).T
+    return None
 
 
 def sim_scene(env) -> Scene:
@@ -78,7 +89,10 @@ def sim_scene(env) -> Scene:
                                 {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order, "flip": cm.flip}))
     fid = env.model.body("fixture").id
     Tf = _T(np.array(env.data.xmat[fid]).reshape(3, 3), np.array(env.data.xpos[fid]) - [0, 0, BASE_Z])
-    objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), perception_covariance(), {FIXTURE: 1.0},
+    from brain.symskill.real_tracks import fixture_prior  # noqa: PLC0415
+
+    _Tfix_prior, fixture_cov = fixture_prior()
+    objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), fixture_cov, {FIXTURE: 1.0},
                             {"family": "C1"}))
     from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
 
