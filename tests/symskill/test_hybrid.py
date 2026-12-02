@@ -27,7 +27,7 @@ from brain.symskill.hybrid import (
     seat_tool_yaw_for_measured_nut,
     HybridExecutor,
     HybridSymbolicExecutor,
-    MoveResult,
+    MoveResult, quotient_part_error,
 )
 from brain.symskill.planner import ground, plan
 
@@ -1083,6 +1083,17 @@ def test_grasp_co_motion_accepts_dict_samples_without_key_errors():
     h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [sample], "active": True}}
     assert h.verify_grasp_co_motion("nut")
     assert h.grasp_evidence["nut"]["max_translation_error"] == pytest.approx(0.001)
+
+
+def test_grasp_rotation_error_uses_nut_c6_symmetry():
+    from scipy.spatial.transform import Rotation
+
+    measured = np.eye(4)
+    predicted = np.eye(4)
+    predicted[:3, :3] = Rotation.from_euler("z", math.pi / 3.0).as_matrix()
+    terr, _rotvec, rerr = quotient_part_error(measured, predicted, "nut_m36")
+    assert terr == pytest.approx(0.0)
+    assert rerr == pytest.approx(0.0, abs=1e-9)
 
 
 def test_grasp_tracking_missing_camera_object_is_unobserved_not_key_error():

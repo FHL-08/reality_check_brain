@@ -199,8 +199,8 @@ class MultiCamPerception:
         if len({f.view for f in bundle}) != len(bundle):
             raise ValueError("duplicate exposure for one camera")
         modes={}; pixels={}; hands={}; held_maps=None; wrist_frame=None
-        for frame in bundle:
-            maps=self.kp.maps(frame.rgb)
+        batched_maps = self.kp.maps_batch([frame.rgb for frame in bundle])
+        for frame, maps in zip(bundle, batched_maps, strict=True):
             modes[frame.view],pixels[frame.view]=self.measurement_factors(frame,maps,calibration,None if occluders is None else occluders.get(frame.view))
             hands[frame.view]=self.hand_state()
             if frame.view=="wrist":

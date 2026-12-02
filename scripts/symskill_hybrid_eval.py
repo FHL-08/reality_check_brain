@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -58,7 +59,8 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                        safety_peaks=sim.peaks, failure=result["failure"], actions=ex.actions,
                        events=result["events"], final_atoms=sorted(map(str, result["atoms"])))
         except Exception as exc:
-            out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}")
+            out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}",
+                           traceback=traceback.format_exc(limit=8))
     finally:
         try:
             if env is not None:

@@ -557,6 +557,16 @@ def rotation_angle_between(R0: np.ndarray, R1: np.ndarray) -> float:
     return float(Rotation.from_matrix(np.asarray(R0).T @ np.asarray(R1)).magnitude())
 
 
+def quotient_part_error(measured: np.ndarray, predicted: np.ndarray, part_class: str) -> tuple[float, np.ndarray, float]:
+    """Pose error in the part's CAD symmetry quotient: translation, rotation vector, rotation magnitude."""
+    from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
+
+    kind = PARTS.get(part_class, {}).get("kind", "nut")
+    err = quotient_error(np.asarray(measured, dtype=np.float64), np.asarray(predicted, dtype=np.float64), kind)
+    rotvec = np.asarray(err[3:], dtype=np.float64)
+    return float(np.linalg.norm(err[:3])), rotvec, float(np.linalg.norm(rotvec))
+
+
 def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: np.ndarray,
                             fixture_xy: np.ndarray, fyaw: float, gap_m: float,
                             part_class: str | None = None, step_m: float = SWEEP_STEP_M,
@@ -1012,12 +1022,10 @@ class HybridExecutor:
         if part not in scene_parts:
             tr["stamp"] = stamp
             return
+        mid = scene_parts[part][0]
         Tpart = self.part_pose_world(scene_parts[part][1])
         pred = Ttool @ tr["rel"]
-        terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
-        rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
-        from scipy.spatial.transform import Rotation  # noqa: PLC0415
-        rotvec = Rotation.from_matrix(Tpart[:3, :3] @ pred[:3, :3].T).as_rotvec()
+        terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
                               "part_pose": Tpart.copy(), "tool_pose": Ttool.copy(),
@@ -1129,18 +1137,17 @@ class HybridExecutor:
         if getattr(self, "sim", None) is None:
             Tpart = self.part_pose_world(poses[part][1])
             pred = self.tool_pose_world() @ ev["rel"]
-            _mid, _T, cov = poses[part]
+            mid, _T, cov = poses[part]
         else:
             scene, Ttool = self.observed_scene_and_tool_pose()
             scene_parts = object_poses(scene)
             if part not in scene_parts:
                 ev["verified"] = False
                 return False
+            mid, _Tpart_scene, cov = scene_parts[part]
             Tpart = self.part_pose_world(scene_parts[part][1])
             pred = Ttool @ ev["rel"]
-            _mid, _T, cov = scene_parts[part]
-        terr = float(np.linalg.norm(Tpart[:3, 3] - pred[:3, 3]))
-        rerr = rotation_angle_between(Tpart[:3, :3], pred[:3, :3])
+        terr, _rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         ok = terr <= max(0.012, grasp_pose_slack_m(cov)) and rerr <= 0.55
         if not ok:
             ev["verified"] = False
@@ -1254,11 +1261,26 @@ class HybridExecutor:
         R0 = self.current_tool_rotation()
         gap = gap_for_g2f_cmd(float(gripper))
         part_rel = None
-        if part_name is not None and part_name in poses:
-            Tpart = poses[part_name][1]
-            Rpart = Tpart[:3, :3]
-            part_centre = self._world_pos(Tpart)
-            part_rel = (R0.T @ Rpart, R0.T @ (part_centre - p0))
+        if part_name is not None:
+            # During transport the object is defined by the measured part-in-tool grasp transform.
+            # The camera object hypothesis can disappear under occlusion even when that measurement
+            # remains valid, so do not reconstruct carriage from object presence in the scene.
+            measured = getattr(self, "grasp_tracking", {}).get(part_name, {}).get("rel")
+            if measured is None:
+                measured = getattr(self, "grasp_evidence", {}).get(part_name, {}).get("rel")
+            if measured is not None:
+                measured = np.asarray(measured, dtype=np.float64)
+                part_rel = (measured[:3, :3].copy(), measured[:3, 3].copy())
+            elif part_name in poses:
+                Tpart = poses[part_name][1]
+                Rpart = Tpart[:3, :3]
+                part_centre = self._world_pos(Tpart)
+                part_rel = (R0.T @ Rpart, R0.T @ (part_centre - p0))
+        if part_class is not None and part_rel is None:
+            self.events.append({"primitive": "swept_clearance",
+                                "failure": "carried part transform unobserved",
+                                "part": part_name})
+            return MoveResult(False, float("inf"), float("inf"), "carried part transform unobserved")
         if uncertainty_cov is None:
             uncertainty_cov = (self.relative_fixture_covariance(part_name, poses)
                                if part_name is not None and part_name in poses
@@ -1393,7 +1415,7 @@ class HybridExecutor:
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
             return False
         lift_end = self._sim_time()
-        if not self.collect_grasp_observations(part, minimum_samples=1):
+        if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation while lifted", "lift_end": lift_end})
@@ -1535,7 +1557,8 @@ class HybridExecutor:
         Tlocal[:3, 3] = Rfix.T @ (p - np.array([fx2[0], fx2[1], 0.0]))
         seated = nut_seat_geometry_ok(mid2, Tlocal, seat)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                            "post_release_in_seat": bool(seated)})
+                            "post_release_in_seat": bool(seated),
+                            **{f"seat_{k}": v for k, v in nut_seat_geometry_diagnostics(mid2, Tlocal, seat).items()}})
         return bool(seated)
 
     def topple_edge_nut(self, part: str) -> bool:
@@ -1730,7 +1753,7 @@ class HybridExecutor:
                                                part_class=poses[part][0], part_name=part)
                 if lift.ok:
                     lift_end = self._sim_time()
-                    if not self.collect_grasp_observations(part, minimum_samples=1):
+                    if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
                         lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
             if lift.ok:
                 try:
@@ -2106,28 +2129,35 @@ def hex_fit_yaw(part_across_flats: float, pocket_across_flats: float) -> float:
     return max(0.0, math.radians(30.0) - math.acos(min(1.0, apothem / corner)))
 
 
-def nut_seat_geometry_ok(part_class: str, T_world: np.ndarray, seat_id: str) -> bool:
-    """Exact geometric hex-pocket seat test using CAD dimensions and the engine's tolerances."""
+def nut_seat_geometry_diagnostics(part_class: str, T_world: np.ndarray, seat_id: str) -> dict:
+    """Measured components of the exact hex-pocket seat test."""
     part = PARTS[part_class]
     seat = FIXTURE_SEATS_LOCAL[seat_id]
-    if part["kind"] != "nut" or seat["kind"] != "hex_pocket" or not fitting_seat(part_class, seat_id):
-        return False
     pos = np.asarray(T_world, dtype=np.float64)[:3, 3]
     R = np.asarray(T_world, dtype=np.float64)[:3, :3]
     tilt = math.acos(min(1.0, max(-1.0, abs(float(R[2, 2])))))
-    if tilt > UPRIGHT_TILT_RAD:
-        return False
     centre = np.asarray(seat["xy"], dtype=np.float64)
     clearance = 0.5 * (float(seat["flats_m"]) - float(part["across_flats"]))
-    if float(np.linalg.norm(pos[:2] - centre)) > clearance + NUT_CENTRE_SLACK_M:
-        return False
+    centre_error = float(np.linalg.norm(pos[:2] - centre))
     z_rest = float(seat["floor_z"]) + 0.5 * float(part["thickness"])
-    if abs(float(pos[2]) - z_rest) > FACE_HEIGHT_TOL_M:
-        return False
+    z_error = float(pos[2] - z_rest)
     yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
-    err = (yaw - (math.pi / 2.0)) % (math.pi / 3.0)  # pocket flat normal is fixture-local +y
-    err = min(err, math.pi / 3.0 - err)
-    return err <= hex_fit_yaw(float(part["across_flats"]), float(seat["flats_m"])) + NUT_YAW_SLACK_RAD
+    yaw_err = (yaw - (math.pi / 2.0)) % (math.pi / 3.0)  # pocket flat normal is fixture-local +y
+    yaw_err = float(min(yaw_err, math.pi / 3.0 - yaw_err))
+    yaw_limit = float(hex_fit_yaw(float(part["across_flats"]), float(seat["flats_m"])) + NUT_YAW_SLACK_RAD)
+    return {"centre_error": centre_error, "centre_limit": float(clearance + NUT_CENTRE_SLACK_M),
+            "z": float(pos[2]), "z_rest": float(z_rest), "z_error": z_error,
+            "z_limit": float(FACE_HEIGHT_TOL_M), "tilt": float(tilt), "tilt_limit": float(UPRIGHT_TILT_RAD),
+            "yaw_error": yaw_err, "yaw_limit": yaw_limit,
+            "valid_target": bool(part["kind"] == "nut" and seat["kind"] == "hex_pocket" and fitting_seat(part_class, seat_id))}
+
+
+def nut_seat_geometry_ok(part_class: str, T_world: np.ndarray, seat_id: str) -> bool:
+    """Exact geometric hex-pocket seat test using CAD dimensions and the engine's tolerances."""
+    d = nut_seat_geometry_diagnostics(part_class, T_world, seat_id)
+    return bool(d["valid_target"] and d["tilt"] <= d["tilt_limit"] and
+                d["centre_error"] <= d["centre_limit"] and abs(d["z_error"]) <= d["z_limit"] and
+                d["yaw_error"] <= d["yaw_limit"])
 
 
 _POCKET_VOID_CACHE: dict[str, dict] = {}

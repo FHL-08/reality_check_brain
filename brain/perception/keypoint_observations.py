@@ -94,10 +94,11 @@ class Keypoints(nn.Module):
         self.eval()
 
     @torch.inference_mode()
-    def maps(self, rgb):
-        if rgb.shape != (360, 640, 3) or rgb.dtype != np.uint8:
+    def maps_batch(self, rgbs):
+        rgbs = list(rgbs)
+        if not rgbs or any(rgb.shape != (360, 640, 3) or rgb.dtype != np.uint8 for rgb in rgbs):
             raise ValueError("checkpoint expects 640x360 RGB")
-        x = torch.as_tensor(rgb.copy(), device=self.mean.device).permute(2, 0, 1)[None].float() / 255
+        x = torch.as_tensor(np.stack(rgbs), device=self.mean.device).permute(0, 3, 1, 2).float() / 255
         feats = self.enc((F.pad(x, (0, 0, 0, 24)) - self.mean) / self.std)
         lat = [layer(f) for layer, f in zip(self.lat, feats, strict=True)]
         for i in range(2, -1, -1):
@@ -112,10 +113,16 @@ class Keypoints(nn.Module):
             F.interpolate(layer(t), size=(H, W), mode="bilinear", align_corners=False)
             for layer, t in zip(self.smooth, lat, strict=True)
         ]
-        fused = self.fuse(torch.cat(p + [xs[None, None], ys[None, None]], dim=1))
-        scores = self.hm(fused)[0, :, :90].sigmoid().cpu().numpy()
-        offsets = self.reg(fused)[0, :, :90].cpu().numpy()
-        return scores, offsets
+        batch = x.shape[0]
+        xy = torch.cat((xs[None, None], ys[None, None]), dim=1).expand(batch, -1, -1, -1)
+        fused = self.fuse(torch.cat(p + [xy], dim=1))
+        scores = self.hm(fused)[:, :, :90].sigmoid().cpu().numpy()
+        offsets = self.reg(fused)[:, :, :90].cpu().numpy()
+        return [(scores[i], offsets[i]) for i in range(batch)]
+
+    @torch.inference_mode()
+    def maps(self, rgb):
+        return self.maps_batch([rgb])[0]
 
     @staticmethod
     def decode(scores, offsets):
