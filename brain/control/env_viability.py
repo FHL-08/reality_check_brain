@@ -122,6 +122,25 @@ def posterior_radius(dimension: int) -> float:
     return float(np.sqrt(chi2.isf(POSTERIOR_TRANSITION_TAIL / 2, dimension)))
 
 
+def _symmetric_psd_sqrt(matrix: np.ndarray) -> np.ndarray:
+    """Symmetric PSD square root with roundoff-only negative-eigenvalue clipping."""
+    matrix = (np.asarray(matrix, dtype=float) + np.asarray(matrix, dtype=float).T) / 2
+    values, vectors = np.linalg.eigh(matrix)
+    tolerance = np.finfo(float).eps * len(matrix) * max(1.0, float(np.max(np.abs(values))))
+    if np.any(values < -tolerance):
+        raise ValueError("angular pose covariance is not positive semidefinite")
+    roots = np.sqrt(np.maximum(0.0, values))
+    return (vectors * roots) @ vectors.T
+
+
+def _expminus_quadratic(theta: float) -> float:
+    """exp(theta)-1-theta-theta^2/2 without catastrophic cancellation."""
+    if theta < 1e-3:
+        # Four series terms have relative error below machine roundoff in this range.
+        return theta**3 * (1 / 6 + theta / 24 + theta**2 / 120 + theta**3 / 720)
+    return float(np.expm1(theta) - theta - theta**2 / 2)
+
+
 def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     """Propagate the correlated SE(3) posterior into first-layer preactivations.
 
@@ -151,7 +170,7 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
     # maximum. Only orders three and above remain in the uniform series bound.
     quadratic = np.zeros(len(rotation_weights))
     eye = np.eye(3)
-    chol = np.linalg.cholesky(angular_covariance + np.finfo(float).tiny * eye)
+    root = _symmetric_psd_sqrt(angular_covariance)
     for index, pair_weights in enumerate(rotation_weights):
         q = np.zeros((3, 3))
         for column in range(2):
@@ -159,10 +178,10 @@ def pose_feature_covariance(weights, rotation, covariance, *, draw_scale=2.0):
             r_col = rotation[:, column]
             q += 0.25 * (np.outer(w_col, r_col) + np.outer(r_col, w_col))
             q -= 0.5 * float(w_col @ r_col) * eye
-        metric = chol.T @ q @ chol
+        metric = root.T @ q @ root
         quadratic[index] = draw_scale * k**2 * float(np.max(np.abs(np.linalg.eigvalsh(metric))))
     theta = np.sqrt(draw_scale) * k * np.sqrt(angular_variance)
-    higher = (np.exp(theta) - 1 - theta - theta**2 / 2) * weight_norms.sum(axis=1)
+    higher = _expminus_quadratic(theta) * weight_norms.sum(axis=1)
     remainder = np.minimum(crude, quadratic + higher)
     return linear_covariance, remainder
 

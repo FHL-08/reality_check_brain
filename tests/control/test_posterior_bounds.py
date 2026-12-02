@@ -166,3 +166,65 @@ def test_rotation_matrix_exponential_remainder_contains_ellipsoid_samples():
                 for column in range(2)
             )
             assert abs(exact - linear) <= remainder[unit] + 1e-12
+
+
+def test_envelope_max_preserves_exact_independent_when_it_is_tighter():
+    weights = np.array([
+        [0.83598009, 0.24379615, 0.51482852, 0.29893891, 0.5089573,
+         -0.31311966, 0.38500986, 0.12092541, 0.31769334, -0.88591497,
+         0.41782139, 0.53055175, 0.09317051, -0.14264294, 0.10250948],
+        [0.21579035, 0.09999454, 0.72700935, 0.57569885, 0.06293945,
+         -0.70766834, 0.5916627, -0.47745082, -0.18870057, -0.77599754,
+         -0.25632202, -0.33990827, -0.12148597, -0.53922898, -0.42160886],
+        [-0.19194225, -0.46728978, 0.47442513, 0.42713728, -0.43320428,
+         -0.08433889, 0.23619241, -0.84455679, 0.14539771, -0.25693528,
+         0.71657366, -0.19791087, -0.24783881, -0.17213141, -0.51381574],
+        [-0.21890275, -0.24327749, -0.06927998, -0.38202769, 0.10678792,
+         0.08981832, 0.24892172, -0.28554433, 0.17556612, 0.0042767,
+         -0.62023105, -0.16452779, -0.29015589, -1.41258154, 0.12578291],
+    ])
+    output = np.array([1.42768, -0.67802557, 0.64533049, 3.85539089])
+    covariance = np.array([
+        [0.00431302, 0.00860385, -0.0007473, 0.02808523],
+        [0.00860385, 0.03815875, 0.01485869, 0.08940976],
+        [-0.0007473, 0.01485869, 0.01286113, 0.02112996],
+        [0.02808523, 0.08940976, 0.02112996, 0.23598528],
+    ])
+    envelope = _envelope(weights, output)
+    with torch.no_grad():
+        envelope.net.last.bias.fill_(1.9)
+    jets = envelope.jets(
+        np.zeros((1, 6)), np.zeros((1, 3)), np.zeros((1, 6)),
+        context_uncertainty=(covariance[None], np.full((1, 4), 0.01)),
+    )
+    # The affine zonotope is negative here (-0.145272); the exact independent
+    # envelope is positive. Dropping their max loses this admission margin.
+    np.testing.assert_allclose(jets.values[0], 0.090950277, rtol=0, atol=3e-9)
+    assert jets.values[0] > 0
+
+
+def test_rank_one_angular_covariance_uses_psd_square_root():
+    from brain.control.env_viability import pose_feature_covariance
+
+    weights = np.zeros((1, 9))
+    weights[0, 4] = 1.0
+    covariance = np.diag(np.full(6, 1e-12))
+    covariance[3:, 3:] = np.ones((3, 3)) * 0.04**2
+    hidden_covariance, remainder = pose_feature_covariance(weights, np.eye(3), covariance, draw_scale=1.0)
+    assert np.isfinite(hidden_covariance).all()
+    assert np.isfinite(remainder).all()
+    assert remainder[0] > 0
+
+
+def test_cubic_rotation_residue_is_not_dropped():
+    from brain.control.env_viability import pose_feature_covariance, posterior_radius
+
+    weights = np.zeros((1, 9))
+    weights[0, 4] = 1.0
+    covariance = np.diag(np.r_[np.full(5, 1e-8), 0.04**2])
+    _, remainder = pose_feature_covariance(weights, np.eye(3), covariance, draw_scale=1.0)
+    angle = 0.04 * posterior_radius(6)
+    exact_cubic = abs(np.sin(angle) - angle)
+    assert exact_cubic == np.float64(0.0021490213338311304)
+    assert remainder[0] >= exact_cubic
+    assert remainder[0] < 1.1 * exact_cubic
