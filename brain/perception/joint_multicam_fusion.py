@@ -135,6 +135,10 @@ class MultiCamPerception:
         kind = part["kind"]
         if kind not in ("bolt", "nut"):
             return None
+        if float(frame.opening) > 0.8:
+            self._held_tracker = None
+            self._held_tracker_class = None
+            return None
         if self._held_tracker is None or self._held_tracker_class != name:
             self._held_tracker = self._held_tracker_type(
                 self._held_net, self._held_kp, self.ref, vertices, name, kind,
