@@ -46,8 +46,19 @@ def speed_enclosure(kin, limits, q, joint_width):
         lever = np.minimum(global_bound, np.linalg.norm(jacobian, axis=0) + downstream)
         n = 2 ** len(active)
         signs = 2 * ((np.arange(n)[:, None] >> joints[None, :len(active)]) & 1) - 1
-        rows.append(np.pad(signs, ((0, 0), (0, 6 - len(active)))) * lever)
-        bounds.append(np.full(n, limit * (1 - np.sqrt(np.finfo(float).eps))))
+        conservative = np.pad(signs, ((0, 0), (0, 6 - len(active)))) * lever
+        # Also constrain the signed local Jacobian rows directly. The Euclidean
+        # speed cap is hard; bounding every Cartesian coordinate by limit/sqrt(3)
+        # is a sound polyhedral inner approximation, while the lever-sign rows
+        # above retain the nonlinear joint-width enclosure.
+        exact = np.zeros((6, 6))
+        exact[:3, :jacobian.shape[1]] = jacobian
+        exact[3:, :jacobian.shape[1]] = -jacobian
+        rows.append(np.vstack((conservative, exact)))
+        bounds.append(np.r_[
+            np.full(n, limit * (1 - np.sqrt(np.finfo(float).eps))),
+            np.full(6, limit / np.sqrt(3) * (1 - np.sqrt(np.finfo(float).eps))),
+        ])
         levers.append(lever)
     return np.vstack(rows), np.concatenate(bounds), np.array(levers)
 
@@ -102,6 +113,7 @@ class ServoJChart:
         self, inertia, servo, q, velocity, reference, reference_width,
         external_torque, refresh_ticks, payload=None, *, entry_radius=None, reference_rate=None,
         servo_uncertainty: ServoUncertaintySet | None = None,
+        monotone_target: bool = False,
     ) -> None:
         if refresh_ticks < 1:
             raise ValueError("servoJ chart requires a positive refresh interval")
@@ -161,7 +173,7 @@ class ServoJChart:
             disturbance_torque=disturbance,
             mass_variation_matrix=mass_variation,
             initial_state=np.zeros(12), initial_radius=self.entry_radius,
-            delay_ticks=uncertainty.delay_ticks,
+            delay_ticks=uncertainty.delay_ticks, monotone_target=monotone_target,
         )
         self.energy_tube = tube
         self.mass_variation_matrix = mass_variation
@@ -265,8 +277,25 @@ class ServoJChart:
                 return constraints, bounds
             row = np.zeros((1, constraints.shape[1]))
             row[0, :6] = -self.recovery_direction
-            return np.vstack((constraints[:-12], row, constraints[-12:])), np.r_[
-                bounds[:-12], -self.recovery_rate, bounds[-12:]
+            extra_rows = [row[0]]
+            extra_bounds = [-self.recovery_rate]
+            # A certified recovery is one-sided in every actuated joint. This
+            # is part of the hard QP, not a separate mode: it lets the plant
+            # certificate use the monotone-target convolution and prevents
+            # high-frequency target reversal inside the chart.
+            sign_rows = np.zeros((6, constraints.shape[1]))
+            for joint in range(6):
+                if self.recovery_direction[joint] > 0:
+                    sign_rows[joint, joint] = -1.0
+                elif self.recovery_direction[joint] < 0:
+                    sign_rows[joint, joint] = 1.0
+                else:
+                    sign_rows[joint, joint] = 0.0
+            extra_rows.extend(list(sign_rows))
+            extra_bounds.extend(np.zeros(6))
+            extra_a = np.asarray(extra_rows)
+            return np.vstack((constraints[:-12], extra_a, constraints[-12:])), np.r_[
+                bounds[:-12], np.asarray(extra_bounds), bounds[-12:]
             ]
 
         if not self.tail_rows.size:

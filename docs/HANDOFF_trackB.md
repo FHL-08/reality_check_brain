@@ -116,3 +116,41 @@ RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_lates
 PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/test_rate_fraction.py 0.05
 ```
 Then implement principled rate interval search rather than fractions. Also finish signed `J(q)qdot` speed enclosure, mutant tests, soft smoke, false-viable pilot and RT benchmark.
+
+## Update after monotone-input/QP repair round (uncommitted at first)
+
+Current working-tree repairs beyond `69eee79`:
+- signed local Jacobian rows added to speed enclosure in `servo_chart.py`; nonlinear lever-sign rows remain as the joint-width enclosure;
+- regression tests added for dense interior payload impulse and parameter-dependent entry propagation in `tests/control/test_servo_energy.py`;
+- recovery QP now constrains every joint rate to the certified recovery direction sign; this is intended to make the target sequence one-sided rather than allowing high-frequency reversal;
+- `certify_lifted_impulse_tube(..., monotone_target=True)` now uses positive/negative cumulative impulse parts for monotone inputs instead of independent sign flipping;
+- `_ChartCompiler` passes `monotone_target` when recovery is active;
+- solver RHS bug fixed: recovery witness clearance is no longer substituted as absolute QP RHS. Correct form is currently `(b + _NUMERIC_TOL) / scale`;
+- smoke harness no longer passes catalogue payload gravity as external torque. Actual admitted payload gravity is already added inside `ServoJChart`; previous configuration double-counted it and used worst-object gravity even after identification.
+
+Important probe-race warning: several earlier signed-convolution measurements were invalid because concurrent temporary probe scripts overwrote one another. Do not trust `/tmp/signed_*.log` exact numbers except as qualitative evidence.
+
+Measured state:
+- before payload double-count removal, monotone target tube still failed nominal at entry: tail scene row 192 tube 0.0297403 vs limit 0.0220013;
+- after payload single-charge, nominal ADMITTED at rest with 4.5% probe rate, but first target issue failed hard-row residual 0.141372 before solver RHS fix;
+- solver debug showed witness itself satisfied rows within ~1e-9, while solver proposal/blend produced the violation;
+- after solver RHS correction, unit QP test passes but first solve reports `PrimalInfeasible` because witness sits exactly on multiple rate/box boundaries;
+- with restored derived `1.1 * needed` recovery rate, nominal is not admitted: scene row 192 step 904 tube 0.0991504 vs limit 0.0020263;
+- with 4.5% temporary fraction and corrected payload/solver code, nominal admits but first solve reports `PrimalInfeasible`; no completed episode yet.
+
+Two measured blocking approaches now exist:
+1. fast derived recovery rate clears recovery but input/monotone tube violates positive margin rows;
+2. slow recovery rate reduces tube enough for admission but creates a degenerate boundary QP that Clarabel reports primal infeasible.
+This is progress evidence only. Acceptance is NOT met.
+
+Next technical move:
+- Do not tune the 4.5% constant further.
+- Fix QP feasibility architecture. The witness is exactly at chart width/rate boundary because width is constructed as one or several samples of rate travel. Need a strict-interior feasible recovery witness or a solver formulation that handles boundary-only polytopes robustly. Inspect `vpp_controller.py:_solve_chart`, especially scaling, `fixed`, and epigraph reconstruction. Verify with `/tmp/debug_solve_residual.py`.
+- Then replace scalar-rate selection with an algorithmic interval search: lower bound from certified recovery clearing, upper bound from hard-row/tube feasibility. No fixed fractions.
+- Only after nominal completes, run soft case and reviewer/mutant/pilot/RT acceptance.
+
+Reproduce one smoke:
+```sh
+RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice \
+PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/run_one_smoke.py nominal-held-boundary
+```

@@ -187,8 +187,10 @@ class ProductionVisits:
         ).gravity
         # This is the Round 4 production rollout configuration: adaptive refresh,
         # receiver target feedback, catalogue-payload disturbance reserve, without CPU pinning inside Modal.
-        self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu,
-                                     disturbance_torque=disturbance)
+        # Payload gravity enters the certificate from the admitted rigid-payload
+        # hypothesis. The constructor reserve is for non-payload external torque;
+        # charging the catalogue envelope here as well double-counted the load.
+        self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu)
         self.driver = MujocoURDriver(
             model, data, part_bodies, self.servo, kinematics=self.kin,
             rigid_payload_body=None if carried is None else carried[2],

@@ -241,7 +241,7 @@ def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
     return transition, target_input, torque_input
 
 
-def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt):
+def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, dt, monotone_target=False):
     """Cached per-tick absolute impulse coefficients at gain/mass vertices.
 
     Coefficients are componentwise maxima over vertices of cumulative absolute
@@ -255,7 +255,7 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
         tuple(np.asarray(stiffness, dtype=float)), tuple(np.asarray(damping, dtype=float)),
         tuple(uncertainty.stiffness_low), tuple(uncertainty.stiffness_high),
         tuple(uncertainty.damping_low), tuple(uncertainty.damping_high),
-        int(horizon), float(dt),
+        int(horizon), float(dt), bool(monotone_target),
     )
     if key in _IMPULSE_CACHE:
         return _IMPULSE_CACHE[key]
@@ -282,14 +282,23 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
         nominal_target = target0.copy()
         nominal_sum = np.zeros_like(target0)
         target_sum = np.zeros_like(target)
+        target_positive = np.zeros_like(target)
+        target_negative = np.zeros_like(target)
         torque_sum = np.zeros_like(torque)
         for step in range(horizon):
-            target_sum += np.abs(moving_target - nominal_target)
+            target_impulse = moving_target - nominal_target
+            if monotone_target:
+                target_positive += np.maximum(target_impulse, 0.0)
+                target_negative += np.minimum(target_impulse, 0.0)
+                target_bound = np.maximum(target_positive, -target_negative)
+            else:
+                target_sum += np.abs(target_impulse)
+                target_bound = target_sum
             torque_sum += np.abs(moving_torque)
-            target_series[step] = np.maximum(target_series[step], np.max(target_sum, axis=0))
+            target_series[step] = np.maximum(target_series[step], np.max(target_bound, axis=0))
             torque_series[step] = np.maximum(torque_series[step], np.max(torque_sum, axis=0))
-            nominal_sum += np.abs(nominal_target)
-            nominal_series[step] = np.maximum(nominal_series[step], nominal_sum)
+            nominal_sum += nominal_target
+            nominal_series[step] = np.maximum(nominal_series[step], np.abs(nominal_sum))
             moving_target = np.matmul(a, moving_target)
             moving_torque = np.matmul(a, moving_torque)
             nominal_target = a0 @ nominal_target
@@ -324,6 +333,7 @@ def certify_lifted_impulse_tube(
     metric_drift_ratio_per_tick: float | None = None,
     drift_ratio_per_tick: float | None = None,
     jump_ratio: float | None = None,
+    monotone_target: bool = False,
     dt=UR_SERVO_DT,
 ):
     """Certify finite-horizon reachability by vertex impulse convolution.
@@ -381,6 +391,7 @@ def certify_lifted_impulse_tube(
         negative = (vectors * np.maximum(values, mass_floor)) @ vectors.T
     target_series, torque_series, nominal_series, vertex_count = _impulse_coefficients(
         (mass, positive, negative), stiffness, damping, uncertainty, impulse_horizon, dt,
+        monotone_target=monotone_target,
     )
 
     delay = int(uncertainty.delay_ticks if delay_ticks is None else delay_ticks)

@@ -266,3 +266,41 @@ def test_lifted_impulse_tube_dropping_binding_vertex_loses_containment():
     high_peak = _simulate_delay_deviation(mass, high_stiffness, servo.damping, nominal, commands, 0)
     _assert_contained_by_tick(high_peak, full)
     assert np.any(high_peak > _tube_limits_by_tick(low_only) + 1e-8)
+
+
+def test_dense_payload_interior_and_parameter_entry_counterexamples_are_contained():
+    from brain.control.servo_energy import _dense_servo_system, certify_lifted_impulse_tube
+
+    servo = ServoJ.cell_model()
+    one = np.ones(6)
+    zero = np.zeros(6)
+    force = np.zeros(6)
+    force[0] = 1.0
+    mass = np.eye(6)
+    mass[2, 3] = mass[3, 2] = .2
+    variation = .2 * np.eye(6)
+    payload = variation.copy()
+    payload[:2, :2] = .1
+    uncertainty = ServoUncertaintySet(.9 * one, 1.1 * one, .9 * one, 1.1 * one, 0)
+    tube = certify_lifted_impulse_tube(
+        mass, .2, servo.stiffness, servo.damping, uncertainty, horizon=2,
+        reference_rate=zero, reference_width=zero, disturbance_torque=force,
+        mass_variation_matrix=variation,
+    )
+    actual_mass = mass + .37 * payload
+    impulse = .002**2 * np.linalg.solve(actual_mass + .002 * np.diag(servo.damping), force)
+    assert abs(impulse[1]) <= tube.position_radius[1, 1]
+
+    exact = ServoUncertaintySet(one, one, one, one, 0)
+    entry = np.zeros(12)
+    entry[7] = .002
+    tube = certify_lifted_impulse_tube(
+        mass, .2, servo.stiffness, servo.damping, exact, horizon=2,
+        reference_rate=zero, reference_width=zero, disturbance_torque=zero,
+        initial_radius=entry, mass_variation_matrix=variation,
+    )
+    transition, _, _ = _dense_servo_system(
+        mass + variation, servo.stiffness[None], servo.damping[None], .002,
+    )
+    actual_velocity = (transition[0] @ entry)[7] / .002
+    assert actual_velocity <= tube.velocity_radius[1, 1]

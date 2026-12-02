@@ -250,6 +250,7 @@ class _ChartCompiler:
         reference_rate = np.minimum(np.abs(preferred), cap)
         initial_jets = law.jets(compiled, q[None], np.zeros((1, 6)))
         initial_negative = _negative_margins(initial_jets)
+        recovery_direction = None
         if initial_negative:
             recovery_direction = _joint_recovery_direction(initial_negative, cap)
             if recovery_direction is not None:
@@ -271,7 +272,8 @@ class _ChartCompiler:
             try:
                 chart = ServoJChart(local, servo, q, velocity, reference, np.maximum(entry_width, direction * samples),
                                     self.disturbance, ticks, self.payload, entry_radius=entry_radius,
-                                    reference_rate=reference_rate, servo_uncertainty=servo_uncertainty)
+                                    reference_rate=reference_rate, servo_uncertainty=servo_uncertainty,
+                                    monotone_target=recovery_direction is not None)
             except (ValueError, np.linalg.LinAlgError) as error:
                 reason = str(error)
                 return None
@@ -669,7 +671,7 @@ class VPPController:
         # admission tolerance as numerical zero, then reserve rounding room
         # only where the certified hold has positive clearance.
         positive = np.maximum(0., clearance)
-        inner = positive - np.minimum(2 * _SOLVER_TOL, positive / 2)
+        inner = (b + _NUMERIC_TOL) / scale
         upper, negative_lower = b[-12:-6], b[-6:]
         quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / dt
         fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
