@@ -420,19 +420,21 @@ class ProductionVisits:
                 started = time.perf_counter()
                 control_index = record["control_attempts"] + 1
                 inject_solver = control_index in self.solver_failure_ticks
-                original_solver = self.control._solver
                 if inject_solver:
+                    import brain.control.vpp_controller as _vpp
+                    original_solve = _vpp.daqp.solve
                     def crashed_solver(*args, **kwargs):
                         raise RuntimeError("injected solver crash")
-                    self.control._solver = crashed_solver
+                    _vpp.daqp.solve = crashed_solver
                 cmd = self._intent(state.q, rate, lead_goal, closure)
                 try:
                     command = self.control.step(state, cmd, scene=audit_scene)
-                except (CommandKernelError, SceneSupportError) as exc:
+                except (CommandKernelError, SceneSupportError, RuntimeError) as exc:
                     record["termination"] = f"{type(exc).__name__}:{str(exc).splitlines()[0]}"
                     break
                 finally:
-                    self.control._solver = original_solver
+                    if inject_solver:
+                        _vpp.daqp.solve = original_solve
                 command_time = time.perf_counter()
                 compute_ms = (command_time - started) * 1000
                 finish_tick = int(np.floor((command_time - release) / dt + 1e-9))

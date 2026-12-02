@@ -26,7 +26,7 @@ def _identification_dispatch(owner, now, jump_count):
     if owner.jump_count != jump_count:
         return False, owner.current
     clone = copy.copy(owner)
-    clone.strips = [list(joint) for joint in owner.strips]
+    clone.strips = [dict(joint) for joint in owner.strips]
     clone.current = owner.current
     clone.current_time = owner.current_time
     clone._update_worker = None
@@ -82,7 +82,7 @@ class ServoIdentification:
             if self.torque_limit.shape != (6,) or np.any(self.torque_limit <= 0):
                 raise ValueError("torque limits require six positive coefficients")
         self.current = self.prior
-        self.strips = [[] for _ in range(6)]
+        self.strips = [{} for _ in range(6)]
         self.samples = 0
         self.pending = 0
         self.updates = 0
@@ -134,7 +134,7 @@ class ServoIdentification:
             # about an old plant, so discard them instead of intersecting
             # them back into the new set.
             self.jump_count += 1
-            self.strips = [[] for _ in range(6)]
+            self.strips = [{} for _ in range(6)]
             self.current = ServoUncertaintySet(
                 self.prior.stiffness_low, self.prior.stiffness_high,
                 self.prior.damping_low, self.prior.damping_high,
@@ -146,9 +146,19 @@ class ServoIdentification:
         for joint in range(6):
             if unsaturated[joint]:
                 width = self._strip_width(joint)
-                self.strips[joint].append((float(x[joint, 0]), float(x[joint, 1]), float(torque[joint]), width, time_s))
-                if len(self.strips[joint]) > self.max_strips_per_joint:
-                    del self.strips[joint][:len(self.strips[joint]) - self.max_strips_per_joint]
+                # Set-membership shrinkage needs regressor-direction diversity.
+                # Recency-only retention collapses to near-duplicate strips in
+                # smooth tracking, leaving the LP unconstrained. Quantize the
+                # regressor direction and keep one strip per bin; dropping all
+                # other evidence only widens Θ, so this stays sound.
+                x1, x2 = float(x[joint, 0]), float(x[joint, 1])
+                angle = np.arctan2(x2, x1)
+                magnitude = np.hypot(x1, x2)
+                direction_bin = int((angle + np.pi) / (2 * np.pi) * 24) % 24
+                scale_bin = int(np.clip(np.floor(np.log10(max(magnitude, 1e-12)) + 6), 0, 11))
+                key = direction_bin * 12 + scale_bin
+                if key not in self.strips[joint] or self.strips[joint][key][-1] < time_s:
+                    self.strips[joint][key] = (x1, x2, float(torque[joint]), width, time_s)
         self.samples += 1
         self.pending += 1
         self.evidence_time = max(self.evidence_time, time_s)
@@ -201,7 +211,7 @@ class ServoIdentification:
             or np.any(intersected.damping_high < self.current.damping_high)
         ):
             self.current = intersected
-            newest = max((strip[-1] for joint in self.strips for strip in joint), default=self.current_time)
+            newest = max((strip[-1] for joint in self.strips for strip in joint.values()), default=self.current_time)
             self.current_time = newest
             self.updates += 1
 
@@ -261,7 +271,7 @@ class ServoIdentification:
 
     def _joint_box(self, joint: int, now: float):
         rows, rhs = [], []
-        for x1, x2, y, width, stamp in self.strips[joint]:
+        for x1, x2, y, width, stamp in self.strips[joint].values():
             total = width + self._drift_width(joint, x1, x2, max(0.0, now - stamp))
             rows.append([x1, x2])
             rhs.append(y + total)
@@ -309,7 +319,7 @@ class ServoIdentification:
         """Intersect all retained strips and shrink Θ_t only when nonempty."""
         now = float("inf") if now is None else float(now)
         # inf would make stale drift infinite; use the newest strip as now.
-        newest = max((strip[-1] for joint in self.strips for strip in joint), default=0.0)
+        newest = max((strip[-1] for joint in self.strips for strip in joint.values()), default=0.0)
         now = newest if not np.isfinite(now) else now
         stiffness_low = self.current.stiffness_low.copy()
         stiffness_high = self.current.stiffness_high.copy()
@@ -333,7 +343,7 @@ class ServoIdentification:
         except ValueError:
             self.inconsistencies += 1
             self.jump_count += 1
-            self.strips = [[] for _ in range(6)]
+            self.strips = [{} for _ in range(6)]
             self.current = ServoUncertaintySet(
                 self.prior.stiffness_low, self.prior.stiffness_high,
                 self.prior.damping_low, self.prior.damping_high,

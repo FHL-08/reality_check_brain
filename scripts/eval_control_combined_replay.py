@@ -27,6 +27,10 @@ def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ti
         servo_damping_scale=np.full(6, damping), actuator_delay_ticks=delay,
     )
     visits.probe_rejected_hold = True
+    # Correctness evidence isolates the controller certificate: idealized every-tick
+    # control without wall-clock scheduling noise. Deadline behavior is measured
+    # separately by the pinned RT probe.
+    visits.real_time = False
     try:
         data = label_scene_block(
             (0, count, seed, None, True, POPULATIONS["half"], 0, True, 2, True),
