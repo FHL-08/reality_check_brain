@@ -17,9 +17,9 @@ from brain.control.env_viability import (
     SCENE_TYPES,
     SceneSupportError,
     _covariance_features,
-    _pose_radius,
+    _pose_uncertainty,
     _table_input_covariance,
-    pose_feature_radius,
+    pose_feature_covariance,
 )
 from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
@@ -197,9 +197,11 @@ class ServoSafety:
         pose_weights = env_first[:, pose_start:pose_start + 9]
         from types import SimpleNamespace
 
-        radii = _pose_radius(pose_weights, SimpleNamespace(objects=objects, table=scene.table))
+        radii, covariances, remainders = _pose_uncertainty(pose_weights, SimpleNamespace(objects=objects, table=scene.table))
         fingerprint = None
         payload_radius = 0.
+        payload_covariance = 0.
+        payload_remainder = 0.
         if held:
             part, h = held
             pose = np.asarray(h.T_hand_object)
@@ -208,7 +210,10 @@ class ServoSafety:
             supplied = np.r_[pose[:3, 3], pose[:3, :2].T.ravel(), catalogue()[1][part]]
             features = np.column_stack((features, np.broadcast_to(supplied, (len(names), len(supplied)))))
             start = pose_start + 39
-            payload_radius = pose_feature_radius(env_first[:, start:start + 9], pose[:3, :3], covariance)
+            payload_covariance, payload_remainder = pose_feature_covariance(
+                env_first[:, start:start + 9], pose[:3, :3], covariance,
+            )
+            payload_radius = np.sqrt(np.maximum(0, np.diag(payload_covariance))) + payload_remainder
             fingerprint = part, h.object_id, pose.copy(), covariance.copy()
 
         low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
@@ -233,15 +238,18 @@ class ServoSafety:
             frozenset((group, name)) not in pairs for name in names for group in self.groups
         ])
         roles = np.repeat(types, groups) * groups + np.tile(np.arange(groups), len(types))
+        row_covariances = np.repeat(covariances, groups, axis=0) + payload_covariance
+        row_remainders = np.repeat(remainders, groups, axis=0) + payload_remainder
         scalars = (
-            ("sca", np.empty((1, 0)), 0., self.cuts["sca"]),
+            ("sca", np.empty((1, 0)), 0., None, self.cuts["sca"]),
             ("env", env_features[selected], np.repeat(radii + payload_radius, groups, axis=0)[selected],
+             (row_covariances[selected], row_remainders[selected]),
              np.asarray(self.cuts["role"])[roles[selected]]),
         )
         compiled = []
         aperture = []
         measured_center = None if measured_aperture is None else float(measured_aperture)
-        for kind, context, radius, cut in scalars:
+        for kind, context, radius, posterior_uncertainty, cut in scalars:
             lo, hi = (float(v.item()) for v in self.support[kind]["aperture"])
             aperture.append((lo, hi))
             w = self.models[kind].net.first.weight.detach().numpy()[:, -1]
@@ -263,7 +271,11 @@ class ServoSafety:
             center = (supported_low + supported_high) / 2
             uncertainty = (supported_high - supported_low) / 2
             context = np.column_stack((context, np.full(len(context), center)))
-            compiled.append((kind, context, radius + np.abs(w) * uncertainty, cut))
+            if posterior_uncertainty is not None:
+                covariance, remainder = posterior_uncertainty
+                remainder = remainder + np.abs(w) * uncertainty
+                posterior_uncertainty = covariance, remainder
+            compiled.append((kind, context, radius + np.abs(w) * uncertainty, posterior_uncertainty, cut))
         raw_features = features[:, :39]
         keys = tuple("fixture" if obj.type_id == "fixture" else catalogue_id(obj) for obj in objects)
         covariances = (np.array(scene.table.covariance), *(np.array(obj.pose_covariance) for obj in objects))
@@ -281,8 +293,9 @@ class ServoSafety:
 
     def jets(self, compiled, q, width):
         result = []
-        for kind, context, radius, cut in compiled:
+        for kind, context, radius, uncertainty, cut in compiled:
             jets = self.models[kind].jets(np.repeat(q, len(context), 0), context,
-                                         np.repeat(width, len(context), 0), radius)
+                                         np.repeat(width, len(context), 0), radius,
+                                         context_uncertainty=uncertainty)
             result.append(MarginJets(jets.values - cut, jets.gradients, jets.hessians))
         return tuple(result)

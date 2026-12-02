@@ -1,0 +1,64 @@
+import numpy as np
+import torch
+
+from brain.control.learned_envelope import MarginEnvelope, MarginNet
+
+
+def _envelope(weights, output):
+    net = MarginNet(weights.shape[1] - 12, weights.shape[0]).double()
+    with torch.no_grad():
+        net.first.weight.copy_(torch.tensor(weights, dtype=torch.float64))
+        net.first.bias.zero_()
+        net.last.weight.copy_(torch.tensor(output, dtype=torch.float64).reshape(1, -1))
+        net.last.bias.zero_()
+    return MarginEnvelope(net, 0.0)
+
+
+def test_correlated_hidden_cancellation_shrinks_posterior_deduction():
+    direction = np.r_[0.0, 1.0]
+    weights = np.zeros((2, 14))
+    weights[0, 12:] = direction
+    weights[1, 12:] = -direction
+    envelope = _envelope(weights, np.ones(2))
+    q = np.zeros((1, 6))
+    context = np.zeros((1, 2))
+    width = np.zeros((1, 6))
+    covariance = np.zeros((1, 2, 2))
+    covariance[0] = np.outer(np.array([1.0, -1.0]), np.array([1.0, -1.0])) * 0.01
+    remainder = np.zeros((1, 2))
+    radius = np.full((1, 2), 0.1)
+    independent = envelope.jets(q, context, width, radius).values[0]
+    correlated = envelope.jets(q, context, width, radius, context_uncertainty=(covariance, remainder)).values[0]
+    assert correlated > independent
+    assert abs(correlated) < 0.01
+
+
+def test_correlated_posterior_bound_contains_random_ellipsoid_samples():
+    rng = np.random.default_rng(7)
+    hidden, context_dim = 8, 5
+    weights = rng.normal(scale=0.2, size=(hidden, 12 + context_dim))
+    output = rng.normal(size=hidden)
+    envelope = _envelope(weights, output)
+    q = np.zeros((1, 6))
+    context = np.zeros((1, context_dim))
+    width = np.zeros((1, 6))
+    gram = rng.normal(size=(context_dim, context_dim))
+    feature_covariance = gram @ gram.T * 0.002
+    feature_weights = weights[:, 12:]
+    covariance = feature_weights @ feature_covariance @ feature_weights.T
+    remainder = np.full(hidden, 1e-5)
+    bound = envelope.jets(
+        q, context, width, None,
+        context_uncertainty=(covariance[None], remainder[None]),
+    ).values[0]
+    nominal_hidden = np.cos(q[0]) @ weights[:, 6:12].T + context[0] @ feature_weights.T
+    chol = np.linalg.cholesky(feature_covariance + 1e-12 * np.eye(context_dim))
+    for _ in range(200):
+        direction = rng.normal(size=context_dim)
+        direction /= np.linalg.norm(direction)
+        # Samples inside and on the covariance ellipsoid, plus small remainder strips.
+        scale = rng.uniform(0.0, 1.0)
+        delta_feature = chol @ (direction * scale)
+        delta_hidden = feature_weights @ delta_feature + rng.uniform(-remainder, remainder)
+        actual = output @ np.tanh(nominal_hidden + delta_hidden)
+        assert actual >= bound - 1e-10

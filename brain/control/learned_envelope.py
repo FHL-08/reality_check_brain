@@ -71,18 +71,47 @@ class MarginEnvelope:
         context: np.ndarray,
         q_width: np.ndarray,
         context_radius: np.ndarray | None = None,
+        context_uncertainty: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> MarginJets:
         first, last = self.net.first, self.net.last
         weights = first.weight.detach().numpy()
         sine, cosine = np.sin(q), np.cos(q)
         hidden = np.column_stack((sine, cosine, context)) @ weights.T + first.bias.detach().numpy()
         output = last.weight.detach().numpy().ravel()
-        if context_radius is not None:
+        deduction = np.zeros(len(hidden))
+        if context_uncertainty is not None:
+            covariance, remainder = context_uncertainty
+            activated_nominal = np.tanh(hidden)
+            marginal = np.sqrt(np.maximum(0, np.diagonal(covariance, axis1=1, axis2=2))) + remainder
+            lower_z, upper_z = hidden - marginal, hidden + marginal
+            span = upper_z - lower_z
+            slope = np.where(
+                span > 0,
+                (np.tanh(upper_z) - np.tanh(lower_z)) / np.maximum(span, np.finfo(float).tiny),
+                1 - activated_nominal**2,
+            )
+            # For any fixed slope, all extrema of tanh(x)-slope*x occur at
+            # interval endpoints or where sech^2(x)=slope. Evaluating those
+            # points gives exact linear lower/upper envelopes on the interval.
+            slope = np.clip(slope, np.finfo(float).tiny, 1.0)
+            critical = np.arccosh(1 / np.sqrt(slope))
+            points = np.stack((lower_z, upper_z, np.clip(critical, lower_z, upper_z),
+                               np.clip(-critical, lower_z, upper_z)), axis=2)
+            error = np.tanh(points) - slope[:, :, None] * points
+            low_b, high_b = error.min(axis=2), error.max(axis=2)
+            use_lower = output >= 0
+            intercept = np.where(use_lower, low_b, high_b)
+            linear = output * slope
+            constant = (output * (slope * hidden + intercept)).sum(axis=1) + last.bias.item()
+            correlated = np.sqrt(np.maximum(0, np.einsum("nh,nhk,nk->n", linear, covariance, linear)))
+            independent = (np.abs(linear) * remainder).sum(axis=1)
+            deduction = activated_nominal @ output + last.bias.item() - constant + correlated + independent
+        elif context_radius is not None:
             # The pose support bounds every hidden preactivation independently.
             # Tanh is monotone, so this is a lower envelope of all supported scores.
             hidden -= np.sign(output) * context_radius
         activated = np.tanh(hidden)
-        values = activated @ output + last.bias.item()
+        values = activated @ output + last.bias.item() - deduction
         derivative = output * (1 - activated**2)
         gradients = cosine * (derivative @ weights[:, :6]) - sine * (derivative @ weights[:, 6:12])
         radius = q_width @ self.amplitude.T

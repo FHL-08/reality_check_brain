@@ -122,39 +122,57 @@ def posterior_radius(dimension: int) -> float:
     return float(np.sqrt(chi2.isf(POSTERIOR_TRANSITION_TAIL / 2, dimension)))
 
 
-def pose_feature_radius(weights, rotation, covariance):
-    """Enclose projected SE(3) feature changes between two supported draws."""
+def pose_feature_covariance(weights, rotation, covariance):
+    """Propagate the correlated SE(3) posterior into first-layer preactivations.
+
+    The linearized rotation map preserves cross-hidden covariance. The
+    matrix-exponential remainder is returned separately as an independent
+    interval radius because it is a deterministic nonlinear bound, not a
+    Gaussian covariance term.
+    """
     rotation_weights = weights[:, 3:9].reshape(-1, 2, 3)
     # w · (omega × r) = (r × w) · omega, for each encoded rotation column.
     rotation_grad = np.cross(rotation[:, :2].T, rotation_weights).sum(axis=1)
     grad = np.column_stack((weights[:, :3], rotation_grad))
     k = posterior_radius(6)
-    linear = np.sqrt(2) * k * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", grad, covariance, grad)))
+    linear_covariance = 2 * k**2 * grad @ covariance @ grad.T
     angular_variance = max(0, np.linalg.eigvalsh(covariance[3:, 3:])[-1])
     # The matrix-exponential difference integral bounds the remainder by
     # (||a|| + ||b||) ||a - b|| / 2 using whitened sum and difference.
     remainder = np.sqrt(2) * k**2 * angular_variance * np.linalg.norm(rotation_weights, axis=2).sum(axis=1)
-    return linear + remainder
+    return linear_covariance, remainder
+
+
+def pose_feature_radius(weights, rotation, covariance):
+    """Enclose projected SE(3) feature changes between two supported draws."""
+    covariance_hidden, remainder = pose_feature_covariance(weights, rotation, covariance)
+    return np.sqrt(np.maximum(0, np.diag(covariance_hidden))) + remainder
+
+
+def _pose_uncertainty(weights: np.ndarray, scene: ViabilityScene):
+    """Return marginal radii, hidden covariance and independent remainders."""
+    radii, covariances, remainders = [], [], []
+    for obj in scene.objects:
+        drift = getattr(obj, "translation_drift_m", 0.0)
+        if not np.isfinite(drift) or drift < 0:
+            raise ValueError("object translation drift must be finite and nonnegative")
+        covariance, remainder = pose_feature_covariance(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance))
+        remainder = remainder + drift * np.linalg.norm(weights[:, :3], axis=1)
+        radii.append(np.sqrt(np.maximum(0, np.diag(covariance))) + remainder)
+        covariances.append(covariance)
+        remainders.append(remainder)
+    cov = _table_input_covariance(scene.table)
+    table_covariance = 2 * posterior_radius(4) ** 2 * weights[:, :4] @ cov @ weights[:, :4].T
+    table_remainder = np.zeros(len(weights))
+    radii.insert(0, np.sqrt(np.maximum(0, np.diag(table_covariance))))
+    covariances.insert(0, table_covariance)
+    remainders.insert(0, table_remainder)
+    return np.asarray(radii), np.asarray(covariances), np.asarray(remainders)
 
 
 def _pose_radius(weights: np.ndarray, scene: ViabilityScene) -> np.ndarray:
     """Enclose feature changes between two supported draws of an SE(3) estimate."""
-    radii = []
-    for obj in scene.objects:
-        # A bounded shift of the true object centre is independent of
-        # measurement noise. Its support function adds to the Gaussian bound.
-        drift = getattr(obj, "translation_drift_m", 0.0)
-        if not np.isfinite(drift) or drift < 0:
-            raise ValueError("object translation drift must be finite and nonnegative")
-        radii.append(pose_feature_radius(weights, obj.pose.rot_matrix(), np.asarray(obj.pose_covariance))
-                     + drift * np.linalg.norm(weights[:, :3], axis=1))
-    cov = _table_input_covariance(scene.table)
-    table = (
-        np.sqrt(2)
-        * posterior_radius(4)
-        * np.sqrt(np.maximum(0, np.einsum("ni,ij,nj->n", weights[:, :4], cov, weights[:, :4])))
-    )
-    return np.vstack((table, *radii))
+    return _pose_uncertainty(weights, scene)[0]
 
 
 class SceneSupportError(ValueError):

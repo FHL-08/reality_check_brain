@@ -45,7 +45,7 @@ def diagnose(records: Path, output: Path | None = None, chart_width: float = 0.0
             lo, hi = (float(v.item()) for v in law.support["env"]["aperture"])
             aperture_radius = min(0.01, measured - lo, hi - measured)
             bound = law.bind(scene, frozenset(), None, measured, aperture_radius)
-            _kind, context, total_radius, role_cut = next(item for item in bound.context if item[0] == "env")
+            _kind, context, total_radius, _uncertainty, role_cut = next(item for item in bound.context if item[0] == "env")
             model = law.models["env"]
             aperture_weight = np.abs(model.net.first.weight.detach().numpy()[:, -1]) * aperture_radius
             pose_radius = total_radius - aperture_weight
