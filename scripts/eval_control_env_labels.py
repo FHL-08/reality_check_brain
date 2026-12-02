@@ -146,7 +146,7 @@ def saved_scene(scene_features, object_types, drift=0.0):
 
 def label_scene_block(
     block, *, hard_boundaries=False, servoj=False, posterior_orientations=False, boundary_role="", replay_trial=None,
-    visit=None,
+    visit=None, initial_q=None,
 ):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     if replay_trial is not None and (hard_boundaries or not 0 <= replay_trial < count):
@@ -268,6 +268,11 @@ def label_scene_block(
         limits.joint_min,
         limits.joint_max,
     )
+    if initial_q is not None:
+        initial_q = np.asarray(initial_q, dtype=float)
+        if initial_q.shape != (6,):
+            raise ValueError("initial_q requires six joint coordinates")
+        q[0] = np.clip(initial_q, limits.joint_min, limits.joint_max)
     v = rng.uniform(-1.0, 1.0, q.shape) * limits.joint_step_cap / limits.dt
     table_height = rng.uniform(-0.02, 0.02, count)
     table_sigma = rng.uniform(0.0005, 0.006, count)
@@ -500,6 +505,16 @@ def label_scene_block(
             data.qvel[:6] = rate if visit is None else 0.
             data.qpos[6:part_qpos[0]] = gripper_qpos
             data.ctrl[grip_act] = grip_open + closure * (grip_closed - grip_open)
+            # The scene-level pre-settle is for the arm, not the slower gripper
+            # actuator. Finish that actuator transient before the episode starts;
+            # otherwise the constant closure command itself is unmodelled motion
+            # outside the aperture support admitted by the controller.
+            data.ctrl[:6] = angles
+            for _ in range(replay.settle_ticks):
+                mujoco.mj_step(model, data)
+            data.qvel[:] = 0.0
+            data.qpos[:6] = angles
+            data.ctrl[:6] = angles
             data.mocap_quat[mocap[0]] = table_quats[i]
         data.mocap_pos[mocap[0], 2] = table_actual[i]
         data.mocap_pos[mocap[1]] = actual[i, 0]

@@ -165,6 +165,7 @@ class ProductionVisits:
         self.attempts = 0
         self.solver_failure_ticks = frozenset()
         self.probe_rejected_hold = False
+        self.share_controller = False
 
     def start(self, model, data, part_bodies, carried):
         from brain.control.dq_kinematics import UR12eDQKinematics
@@ -190,7 +191,14 @@ class ProductionVisits:
         # Payload gravity enters the certificate from the admitted rigid-payload
         # hypothesis. The constructor reserve is for non-payload external torque;
         # charging the catalogue envelope here as well double-counted the load.
-        self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu)
+        if self.share_controller and hasattr(self, "control"):
+            # A realistic robot keeps its set-membership estimator across task
+            # phases and power-cycle-independent episode resets. The controller
+            # itself is scene-independent; each episode still rebinds and admits
+            # its frozen scene before any command.
+            self.control.reset()
+        else:
+            self.control = VPPController(self.kin, servoj=self.servo, refresh_cpu=self.refresh_cpu)
         self.driver = MujocoURDriver(
             model, data, part_bodies, self.servo, kinematics=self.kin,
             rigid_payload_body=None if carried is None else carried[2],
@@ -359,6 +367,8 @@ class ProductionVisits:
             self.control.reset()
             return None
         record["admitted"] = True
+        record["reference_width"] = self.control.chart.reference_width.tolist()
+        record["reference_rate"] = self.control.chart.reference_rate.tolist()
         self._append_margin(record, state.q)
 
         release = time.perf_counter()

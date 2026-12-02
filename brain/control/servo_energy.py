@@ -278,7 +278,7 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     for dense_mass in mass_cases:
         a, target, torque = _dense_servo_system(dense_mass, stiffness_rows, damping_rows, dt)
         moving_target = target.copy()
-        moving_torque = torque.copy()
+        inverse_stiffness = 1.0 / stiffness_rows
         nominal_target = target0.copy()
         nominal_sum = np.zeros_like(target0)
         target_sum = np.zeros_like(target)
@@ -294,13 +294,17 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
             else:
                 target_sum += np.abs(target_impulse)
                 target_bound = target_sum
+            # torque = gain and target = gain * stiffness at the first impulse.
+            # Right-scaling by the joint stiffness commutes with the shared
+            # linear transition, so the torque impulse is exact rather than a
+            # second batched matrix recurrence.
+            moving_torque = moving_target * inverse_stiffness[:, None, :]
             torque_sum += np.abs(moving_torque)
             target_series[step] = np.maximum(target_series[step], np.max(target_bound, axis=0))
             torque_series[step] = np.maximum(torque_series[step], np.max(torque_sum, axis=0))
             nominal_sum += nominal_target
             nominal_series[step] = np.maximum(nominal_series[step], np.abs(nominal_sum))
             moving_target = np.matmul(a, moving_target)
-            moving_torque = np.matmul(a, moving_torque)
             nominal_target = a0 @ nominal_target
         total += len(target)
     result = (target_series, torque_series, nominal_series, total)
@@ -372,10 +376,10 @@ def certify_lifted_impulse_tube(
     if not certificate.stable:
         raise ValueError("mass/gain box has no homogeneous energy decrease certificate")
 
-    # The infinite tail needs the converged impulse sum. The chart prefix is
-    # normally long already; doubling it is cheap because the result is cached
-    # per worker and avoids a hand-tuned geometric tail constant.
-    impulse_horizon = max(horizon + 120, 240)
+    # Only the first ``horizon`` cumulative impulse coefficients are consumed
+    # below. Extending the convolution beyond that point was exact dead work:
+    # every output slice stops at ``horizon`` before the tail is returned.
+    impulse_horizon = horizon
     variation = max(0.0, mass_radius) * np.eye(6) if mass_variation_matrix is None else np.asarray(mass_variation_matrix, dtype=float)
     center_d = (uncertainty.damping_low + uncertainty.damping_high) / 2
     actual_damping_low = damping * uncertainty.damping_low / center_d

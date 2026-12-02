@@ -275,14 +275,14 @@ class ServoJChart:
         def with_recovery(constraints, bounds):
             if getattr(self, "recovery_direction", None) is None:
                 return constraints, bounds
-            row = np.zeros((1, constraints.shape[1]))
-            row[0, :6] = -self.recovery_direction
-            extra_rows = [row[0]]
-            extra_bounds = [-self.recovery_rate]
             # A certified recovery is one-sided in every actuated joint. This
             # is part of the hard QP, not a separate mode: it lets the plant
             # certificate use the monotone-target convolution and prevents
-            # high-frequency target reversal inside the chart.
+            # high-frequency target reversal inside the chart. There is no
+            # minimum-rate floor: progress is imposed by the negative-margin
+            # rows themselves over the certified braking horizon.
+            extra_rows = []
+            extra_bounds = []
             sign_rows = np.zeros((6, constraints.shape[1]))
             for joint in range(6):
                 if self.recovery_direction[joint] > 0:
@@ -290,9 +290,9 @@ class ServoJChart:
                 elif self.recovery_direction[joint] < 0:
                     sign_rows[joint, joint] = 1.0
                 else:
-                    sign_rows[joint, joint] = 0.0
-            extra_rows.extend(list(sign_rows))
-            extra_bounds.extend(np.zeros(6))
+                    continue
+                extra_rows.append(sign_rows[joint])
+                extra_bounds.append(0.0)
             extra_a = np.asarray(extra_rows)
             return np.vstack((constraints[:-12], extra_a, constraints[-12:])), np.r_[
                 bounds[:-12], np.asarray(extra_bounds), bounds[-12:]
@@ -437,9 +437,6 @@ def servo_chart_rows(chart, kin, limits, force_low, force_high, speed_rows, spee
 
     def add_margin(value, gradient, remainder, recoverable=False, label="scene-margin"):
         margin_bounds = value + gradient @ (chart.reference - chart.q) - remainder
-        if recoverable and getattr(chart, "recovery_certificate", None) is not None:
-            keep = margin_bounds >= 0
-            value, gradient, margin_bounds = value[keep], gradient[keep], margin_bounds[keep]
         plant.append(np.pad(-gradient, ((0, 0), (0, 6))))
         reference.append(np.zeros_like(gradient))
         bounds.append(margin_bounds)

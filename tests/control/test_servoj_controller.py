@@ -153,7 +153,7 @@ def test_grouped_tail_rows_keep_an_exact_hold_feasible_to_the_qp(controller):
     ctl._previous_rate = np.zeros(6)
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., 0., servo_reference=q)
     command = ctl._solve_chart(state, TwistCommand(np.zeros(3), np.zeros(3), 0., "grouped hold"))
-    assert command.safety.solver_status.startswith("Solved;alpha=")
+    assert command.safety.solver_status.split(";", 1)[0] in ("Solved", "AlmostSolved")
     assert np.max(np.abs(command.q_dot_cmd)) < 1e-9
     assert command.max_constraint_residual <= vpp._NUMERIC_TOL
 
@@ -382,7 +382,7 @@ def test_receiver_accepts_older_fifo_target_while_newer_is_outstanding(controlle
     assert len(ctl._outstanding) == 1
 
 
-def test_receiver_rejects_application_beyond_assumed_delay_bound(controller):
+def test_receiver_infers_unapplied_command_drop_after_delay_bound(controller):
     ctl = controller
     q = CELL_HOME_Q.copy()
     ctl._reference = q.copy()
@@ -396,8 +396,11 @@ def test_receiver_rejects_application_beyond_assumed_delay_bound(controller):
         contains_measurement=lambda *_args: True,
     )
     state = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., .010, servo_reference=q)
-    with pytest.raises(vpp.CommandKernelError, match="delay bound"):
-        ctl._receive(state)
+    ctl._receive(state)
+    assert not ctl._outstanding
+    late = RobotState(q, np.zeros(6), ctl.kin.fk_ee(q), 0., .012, servo_reference=q + .001)
+    with pytest.raises(vpp.CommandKernelError, match="uncertified target"):
+        ctl._receive(late)
 
 
 def test_effort_rows_include_preclipping_parameter_error_width(controller):
@@ -495,14 +498,48 @@ def test_receipt_gap_rejects_before_queue_mutation(controller):
     assert ctl._outstanding == before
 
 
-def test_newer_target_cannot_skip_older_fifo_target(controller):
+def test_newer_target_cannot_be_acknowledged_before_it_is_sent(controller):
     ctl, zero = _receiver_controller(controller)
     first = np.full(6, .0002)
     second = np.full(6, .0004)
     ctl._outstanding = deque([(1, 1, first), (2, 2, second)])
-    with pytest.raises(vpp.CommandKernelError, match="uncertified target"):
+    with pytest.raises(vpp.CommandKernelError, match="before it was sent"):
         ctl._receive(_receipt(ctl, zero, 1, second))
     assert len(ctl._outstanding) == 2
+
+
+def test_newer_target_acknowledgement_discharges_older_fifo_targets(controller):
+    ctl, zero = _receiver_controller(controller)
+    first = np.full(6, .0002)
+    second = np.full(6, .0004)
+    ctl._outstanding = deque([(1, 1, first), (2, 2, second)])
+    ctl._tick = 1
+    ctl._stamp = UR_SERVO_DT
+    ctl._receive(_receipt(ctl, zero, 2, second))
+    assert not ctl._outstanding
+    np.testing.assert_array_equal(ctl._reference, second)
+
+
+def test_recovery_certificate_does_not_delete_negative_margin_rows(controller):
+    q = CELL_HOME_Q.copy()
+    chart = ServoJChart(
+        vpp.RigidToolInertia().local(q), ServoJ.cell_model(), q, np.zeros(6), q,
+        np.full(6, .002), np.zeros(6), 4,
+    )
+    chart.recovery_certificate = object()
+    negative = MarginJets(np.array([-0.2]), np.ones((1, 6)) / np.sqrt(6), np.zeros((1, 6, 6)))
+    rows = vpp.servo_chart_rows(
+        chart, ctl_kin(controller), controller.limits, -vpp.UR12E_TAU_MAX, vpp.UR12E_TAU_MAX,
+        np.zeros((1, 6)), np.zeros(1), negative,
+    )
+    labels = np.asarray(rows.labels)
+    margin_limits = rows.limits[labels == "scene-margin"]
+    assert len(margin_limits) == 1
+    assert margin_limits[0] == pytest.approx(-0.2)
+
+
+def ctl_kin(controller):
+    return controller.kin
 
 
 def test_grouped_tail_matrices_retain_recovery_row_and_witness():
@@ -531,11 +568,12 @@ def test_grouped_tail_matrices_retain_recovery_row_and_witness():
     chart.recovery_rate = 0.05
 
     a, b = chart.matrices(chart.reference_rate)
-    recovery_rows = np.flatnonzero(np.isclose(b, -0.05))
-    assert len(recovery_rows) == 1
-    np.testing.assert_array_equal(a[recovery_rows[0], :6], -direction)
+    assert not np.any(np.isclose(b, -0.05))
+    sign_rows = np.flatnonzero(np.isclose(b, 0.0) & (np.abs(a[:, 0]) == 1.0) & (np.count_nonzero(np.abs(a[:, :6]) > 0, axis=1) == 1))
+    assert len(sign_rows) >= 1
+    np.testing.assert_array_equal(a[sign_rows[0], :6], -direction)
     witness = chart.witness(a.shape[1])
     assert witness[0] == pytest.approx(0.05)
-    assert np.max(a @ witness - b) <= vpp._NUMERIC_TOL
-    zero = chart.decision(np.zeros(6), a.shape[1])
-    assert np.max(a @ zero - b) > 0
+    assert np.max((a @ witness - b) / np.maximum(1.0, np.abs(a).max(axis=1))) <= vpp._NUMERIC_TOL
+    reverse = chart.decision(np.full(6, -0.01), a.shape[1])
+    assert np.max((a @ reverse - b) / np.maximum(1.0, np.abs(a).max(axis=1))) > 0

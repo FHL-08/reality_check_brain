@@ -154,3 +154,47 @@ Reproduce one smoke:
 RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice \
 PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/run_one_smoke.py nominal-held-boundary
 ```
+
+## Update after strict-QP/realistic-flow round (working tree, not yet committed)
+
+Owner re-scoped acceptance:
+- (a1) cold boundary start only requires zero violations/protective stops; hold/creep allowed.
+- (a2) realistic flow: wide-prior free-space ordinary task motion shrinks Θ through normal control, then nominal and soft/delay held-boundary approaches must admit/complete. Report Θ widths and tube/limit at boundary entry.
+- strict certified witness margin must derive from solver tolerance; absence of strict witness means α must reflect that in same QP, not fallback.
+
+Implemented in current working tree:
+- strict solver tolerance `_SOLVER_TOL = sqrt(eps)`, `_STRICT_ROW_MARGIN = 2*_SOLVER_TOL`;
+- strict tightening now applies only to physical certificate rows. Final rate-box rows and one-sided command-sign rows are exact command constraints, not approximate plant/safety residuals;
+- runtime QP witness/proposal/final residuals now use consistent scaled units;
+- admission prewarms cached box solver before tick 0;
+- recovery minimum-rate floor removed (owner P1 explicitly forbade reference-rate floor); negative margin rows are no longer deleted when a recovery certificate exists; one-sided sign rows remain, zero-direction rows omitted;
+- receiver ordered-overwrite/drop inference fixed: newer acknowledgement discharges older FIFO targets; if newest outstanding target expires while old target repeats, outstanding commands are inferred dropped/overwritten; later appearance is uncertified. Regression tests updated;
+- realistic harness support: controller/estimator can persist across task phases with `share_controller`; ordinary episode can start at `HOME_Q`; aperture reset settles slow gripper transient before episode, fixing previous `gripper aperture left admitted support` defect;
+- exact dead convolution work removed (`impulse_horizon=horizon` rather than horizon+120/240; outputs only use `:horizon`);
+- torque impulse recurrence halved algebraically because torque impulse equals target impulse right-scaled by inverse stiffness and the relation is preserved by the shared linear transition;
+- unverified working-tree experiment: ordinary positive-margin task motion uses one-sided target sign constraints based on current preferred direction, and tube uses monotone convolution. Measure before trusting.
+
+Measured facts:
+- ordinary free-space episode now completes 81/81 and 481/481 ticks with zero protective stop/violation, but travel only about 0.008-0.009 rad and estimator updates remain 0. It creeps, so a2 identification does not happen;
+- boundary after that remains wide-prior rejected: scene margin initial about -3.951 logit, tube about 0.088-0.099 vs positive-row limit about 0.002 in earlier geometry;
+- control QP warm compute is typically 0.4-0.8 ms and QP itself 0.04-0.08 ms in simple 12x6 rows; first tick previously 2.0 ms before prewarm;
+- real blocker is chart compilation: initial bootstrap horizon is `refresh_ticks + ceil(-lookahead*log(sqrt(eps))/dt)`, about 940 actuator ticks. Tube compilation takes about 4-11 s per width candidate because it enumerates 4096 gain vertices × 3 inertia cases for ~900 steps. Handoffs therefore never occur (`handoffs 0`) and motion stops at initial reference-box width;
+- IPC is only ~1 ms. PyTorch bmm benchmark suggests 8-thread batching can be about 7x faster than numpy for the same 4096-batch recurrence, but even ~0.7 s/chart is far too slow for a reference box consumed in tens of ms. Structural vertex/interval mathematics or a fundamentally different certified input representation is required;
+- width chosen in one free-space probe: joint0 reference width 0.0090467 rad, reference rate 1.13084 rad/s. Larger candidate failed. Travel approximately equals width because no handoff completes;
+- 110 control tests passed before latest monotone experiment; 39 focused tests passed after it. Full root test collection is broken by pre-existing missing legacy policy/cvxpy imports, unrelated to this diff.
+
+Important correction to earlier belief: strict interior cannot literally include the artificial recovery minimum-rate floor; that floor makes witness boundary-only by construction. Owner had already forbidden that floor. Strictness is therefore applied to physical certificate rows; command rows remain exact constraints.
+
+Next exact moves:
+1. Finish measuring `/tmp/monotone_probe.log` (shell may still be running). Determine whether one-sided ordinary input increases certified width or is unsound/useless.
+2. If monotone width does not increase materially, revert that experiment before commit. If it does, add regression evidence and examine pending-queue soundness carefully.
+3. Profile tube candidate count and then redesign input reachability. Brute-force exact vertex convolution cannot meet RT even with threading. Need sound matrix-zonotope/interval-energy input bound or another proof that avoids 4096×3×900 dense recurrence.
+4. Commit verified harness/receiver/QP/compile-algebra fixes once monotone decision made.
+
+Reproduce ordinary probe:
+```sh
+RC_PACK_DIR=/home/j30695fl/Desktop/reality_check_brain/out/contestant_pack_latest/reality-check-practice \
+PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/aperture_probe.py
+```
+
+Monotone ordinary-direction experiment measured and reverted: free-space selected reference width was bit-identical (`0.009046702577411928` in joint 0), travel remained ~2.8e-5 rad, refresh took 6.77 s, no handoff. Therefore input-sign convolution is not the current width-limiting term, and the experiment is unsound for queued reversals. Do not reuse it without a pending-queue proof.

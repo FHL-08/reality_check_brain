@@ -33,7 +33,11 @@ from brain.types import SafetyStatus
 DEFAULT_SCA_ENVELOPE_PATH = MODEL_DIR / "unladen" / "sca.pt"
 DEFAULT_ENV_ENVELOPE_PATH = MODEL_DIR / "unladen" / "env.pt"
 _NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
-_SOLVER_TOL = np.finfo(float).eps ** (2 / 3)
+_SOLVER_TOL = np.sqrt(np.finfo(float).eps)
+# Clarabel feasibility tolerance is certified in scaled-row space. Twice that
+# tolerance is the strict interior reserve: any result inside one tolerance of
+# the tightened rows still satisfies the original rows.
+_STRICT_ROW_MARGIN = 2 * _SOLVER_TOL
 
 
 @dataclass(frozen=True)
@@ -148,9 +152,10 @@ def _attach_recovery_certificate(chart, jets_list, local, tool, payload, disturb
     # the most restrictive nonzero joint component.
     nonzero = np.abs(direction) > 1e-12
     joint_scale = np.min(chart.reference_rate[nonzero] / np.abs(direction[nonzero]))
-    normal_rate_cap = projection * joint_scale
+    strict_joint_scale = joint_scale - _STRICT_ROW_MARGIN / float(np.max(np.abs(direction)))
+    normal_rate_cap = projection * strict_joint_scale
     if normal_rate_cap <= 0:
-        return "negative margin direction has zero certified rate cap"
+        return "negative margin direction has no strictly interior certified rate cap"
 
     mass_upper = local.mass + chart.mass_variation_matrix
     torque_room = np.minimum(
@@ -327,6 +332,22 @@ class _ChartCompiler:
         return PreparedChart(chart, tracking, margins, finished - started, finished)
 
 
+def _certificate_row_count(chart, row_count: int) -> int:
+    """Count rows owned by the physical certificate before command-only rows.
+
+    The final twelve rows are the controller's rate box. When a certified
+    one-sided input direction exists, its nonzero joint sign rows are inserted
+    immediately before that rate box. Those rows restrict commands exactly;
+    they are not plant/safety residuals and are not tightened as approximate
+    solver feasibility rows.
+    """
+    command_rows = 12
+    direction = getattr(chart, "recovery_direction", None)
+    if direction is not None:
+        command_rows += int(np.count_nonzero(np.asarray(direction) != 0.0))
+    return row_count - command_rows
+
+
 class VPPController:
     """Track a twist relative to the receiver's acknowledged servoJ target."""
 
@@ -477,16 +498,32 @@ class VPPController:
         if getattr(chart, "recovery_direction", None) is not None:
             witness_rate = chart.recovery_direction * chart.recovery_rate
         witness = chart.decision(witness_rate, a.shape[1])
-        witness_excess = a @ witness - b - _NUMERIC_TOL
+        scale = np.max(np.abs(a), axis=1)
+        scale[scale == 0.] = 1.
+        residual = (a @ witness - b) / scale
+        hard_rows = _certificate_row_count(chart, len(b))
+        witness_excess = residual.copy()
+        witness_excess[:hard_rows] += _STRICT_ROW_MARGIN
         self.entry_witness_excess_max = float(witness_excess.max(initial=-np.inf))
         self.entry_witness_violations = int(np.count_nonzero(witness_excess > 0))
-        if witness_excess.max(initial=-np.inf) > 0:
+        if witness_excess.max(initial=-np.inf) > 0 or residual.max(initial=-np.inf) > _NUMERIC_TOL:
             self.refresh_rejections["entry hold witness"] += 1
             return False
         self.chart = chart
         prepared.tracking[1].setflags(write=False)
         self._tracking = prepared.tracking
         self._margins = prepared.margins
+        # Build and factor the cached small-box solver before the first actuator
+        # tick. This is warm-start initialization only: admission remains the
+        # strict witness check above, and every issued target is solved and
+        # validated again in the control tick.
+        inner = b / scale
+        inner[:hard_rows] -= _STRICT_ROW_MARGIN
+        upper, negative_lower = b[-12:-6], b[-6:]
+        quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / self.limits.dt
+        fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
+        solver = self._solver(prepared.tracking[1], np.zeros(6), a / scale[:, None], inner, fixed)
+        solver.solve()
         self.reference_widths.append(chart.reference_width.copy())
         return True
 
@@ -522,17 +559,29 @@ class VPPController:
             if new_tick - send_tick > delay:
                 raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
             outstanding.popleft()
-        if not np.array_equal(reference, old_reference):
-            if not outstanding or not np.array_equal(outstanding[0][2], reference):
+        if np.array_equal(reference, old_reference):
+            if outstanding and new_tick - outstanding[-1][1] > delay:
+                # Once the newest command is older than the application bound
+                # and the receiver still repeats the previous target, none of
+                # the outstanding commands became plant input. They were dropped
+                # or overwritten before actuation. Any later appearance is then
+                # an uncertified/out-of-contract target and is rejected below.
+                outstanding.clear()
+        else:
+            matches = [index for index, entry in enumerate(outstanding) if np.array_equal(entry[2], reference)]
+            if not matches:
                 raise CommandKernelError("receiver acknowledged an uncertified target")
-            send_tick = outstanding[0][1]
+            match = matches[0]
+            send_tick = outstanding[match][1]
+            if send_tick > new_tick:
+                raise CommandKernelError("receiver acknowledged a target before it was sent")
             if new_tick - send_tick > delay:
                 raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
-            outstanding.popleft()
-        if outstanding:
-            first_tick = outstanding[0][1]
-            if new_tick - first_tick > delay:
-                raise CommandKernelError("receiver exceeded the assumed servoJ command delay bound")
+            # Receiver actuation is ordered overwrite. Acknowledging this newer
+            # target discharges every older outstanding target, whether that
+            # older command actuated for a prefix or was overwritten first.
+            for _ in range(match + 1):
+                outstanding.popleft()
 
         if self.chart.elapsed >= self.chart.horizon:
             raise CommandKernelError("servoJ exhausted the admitted plant prefix")
@@ -665,13 +714,14 @@ class VPPController:
         if getattr(chart, "recovery_direction", None) is not None:
             witness_rate = chart.recovery_direction * chart.recovery_rate
         witness = chart.decision(witness_rate, a.shape[1])
-        witness_excess = a @ witness - b - _NUMERIC_TOL
-        clearance = (b - a @ witness) / scale
+        witness_excess = (a @ witness - b) / scale
+        clearance = -witness_excess
         # Reparameterize the epigraph at the known feasible hold. Treat the
         # admission tolerance as numerical zero, then reserve rounding room
         # only where the certified hold has positive clearance.
         positive = np.maximum(0., clearance)
-        inner = (b + _NUMERIC_TOL) / scale
+        inner = b / scale
+        inner[:_certificate_row_count(chart, len(b))] -= _STRICT_ROW_MARGIN
         upper, negative_lower = b[-12:-6], b[-6:]
         quantum = np.spacing(np.maximum(np.abs(reference), 1.)) / dt
         fixed = (upper >= 0) & (negative_lower >= 0) & (upper + negative_lower <= quantum)
@@ -695,7 +745,7 @@ class VPPController:
             raise CommandKernelError(f"servoJ admission solve failed: {error}") from error
         if getattr(self, "receiver_fault", None) is not None:
             raise CommandKernelError(f"servoJ receiver fault: {self.receiver_fault}")
-        proposal_excess = a @ proposal - b - _NUMERIC_TOL
+        proposal_excess = (a @ proposal - b) / scale
         direction = proposal_excess - witness_excess
         limiting = direction > 0
         alpha = 0.0
@@ -709,7 +759,7 @@ class VPPController:
         blended = witness + alpha * (proposal - witness)
         rate = blended[:6]
         decision = chart.decision(rate, a.shape[1])
-        excess = a @ decision - b
+        excess = (a @ decision - b) / scale
         residual = max(0., float(excess.max()))
         if residual > _NUMERIC_TOL:
             raise CommandKernelError(f"servoJ hard-row residual {residual:.6g} before target issue")
