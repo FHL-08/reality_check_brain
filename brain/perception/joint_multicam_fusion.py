@@ -18,7 +18,7 @@ from scipy.spatial.transform import Rotation
 from brain.perception.arm_landmarks import ArmLandmarks, fk_points
 from brain.perception.arm_reference import ArmReference
 from brain.perception.contours import arm_outline, gradients, peaks
-from brain.perception.keypoint_observations import Keypoints, fixture_points
+from brain.perception.keypoint_observations import PARTS, Keypoints, fixture_points
 from brain.perception.joint_pose import JointPose, image_modes
 from brain.perception.landmark_likelihood import LandmarkNoise
 from brain.perception.online_calibration import RGBObservation, contact_pose, fixture_factor, project_points, retract, solve_rgb
@@ -26,6 +26,11 @@ from brain.perception.pose_distribution import axis_components, calibrate_object
 from brain.perception.visibility import features, part_occupancy, surface_evidence, table_field, table_grid
 from brain.perception import scene_contract as contract
 from brain.types import PoseSE3
+
+
+def bolt_endpoint_offsets(part):
+    """Signed head/tip offsets along bolt +X."""
+    return np.array([(part["length"]+part["head_height"])/2,-(part["length"]+part["head_height"])/2])
 
 
 class MultiCamPerception:
@@ -47,6 +52,19 @@ class MultiCamPerception:
                           if sensor_profiles is None else sensor_profiles)
         self._systematic = (np.array(json.loads(Path(__file__).with_name("calibration_systematic.json").read_text())["covariance"])
                             if calibration_systematic is None else calibration_systematic)
+        self._held_net = None
+        self._held_tracker = None
+        self._held_tracker_class = None
+        local_weights = Path(__file__).resolve().parents[2] / "out/perception_models"
+        held_root = local_weights / "held_pose_net"
+        self._held_kp = None
+        if (held_root / "heads.json").exists() and (local_weights / "keypoint_net/heads.json").exists():
+            from brain.perception.held_keypoint_observations import Keypoints as HeldKeypoints
+            from brain.perception.held_pose import HeldPosePrior
+            from brain.perception.held_tracking import HeldTracker
+            self._held_net = HeldPosePrior(held_root)
+            self._held_kp = HeldKeypoints(local_weights / "keypoint_net")
+            self._held_tracker_type = HeldTracker
 
     def sensor_noise(self, frame):
         """Noise measured for this camera: real sensors from episode fits, simulator cameras from the
@@ -100,6 +118,43 @@ class MultiCamPerception:
     def close(self):
         self.ref.close()
 
+    def network_held_candidate(self, frame, maps, hand):
+        """Amortised held-object candidate in the world-frame form publication already owns."""
+        if frame is None or maps is None or self._held_net is None or self._held_kp is None:
+            return None
+        heat = maps.heat[:len(PARTS)]
+        idx = int(heat.reshape(len(PARTS), -1).max(1).argmax())
+        name = PARTS[idx]
+        vertices, part = self.objects.cad[name]
+        kind = part["kind"]
+        if self._held_tracker is None or self._held_tracker_class != name:
+            self._held_tracker = self._held_tracker_type(
+                self._held_net, self._held_kp, self.ref, vertices, name, kind,
+                bolt_endpoint_offsets(part) if kind == "bolt" else None)
+            self._held_tracker_class = name
+        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening)
+        H = np.asarray(hand["H"])
+        T_world = H @ state["T_hand_object"]
+        # Network sigma is (rotation, translation); pose_distribution covariance is
+        # (translation, rotation). Rotate hand-frame tangent covariance into world axes.
+        sigma = np.asarray(state["sigma"], dtype=float)
+        variance = np.r_[sigma[3:] ** 2, sigma[:3] ** 2]
+        axes = np.kron(np.eye(2), H[:3, :3])
+        covariance = axes @ np.diag(variance) @ axes.T
+        zeros = np.zeros((6, 6))
+        mode = dict(pose=T_world.tolist(), covariance=covariance.tolist(), local_covariance=covariance.tolist(),
+                    shared_covariance=zeros.tolist(), shared_jacobian=np.zeros((6, 15)).tolist(),
+                    weight=1.0, label="held_net")
+        confidence = float(np.clip(max(state["direction_prob"], state["flip_prob"]), 0.55, 0.98))
+        probs = np.zeros(len(PARTS)); probs[idx] = 1.0
+        return {"object_type": kind, "class": name, "T_world_object": T_world,
+                "covariance": covariance, "shared_jacobian": np.zeros((6, 15)),
+                "pose_modes": [mode], "area_px": float(np.max(heat)), "converged": True,
+                "raw_existence": confidence, "existence_probability": confidence,
+                "assignment": {"wrist": -1}, "class_distribution": dict(zip(PARTS, probs.tolist(), strict=True)),
+                "views": ["wrist"], "symmetry_modes": {"axis": [1, 0, 0] if kind == "bolt" else [0, 0, 1],
+                "group": {"washer": "O(2)", "nut": "D6"}.get(kind, "C6")}}
+
     def measurement_factors(self,frame,maps,calibration,occluder=None):
         self.ref.set_joints(frame.q, frame.opening)
         T=self.ref.camera("wrist")[1] if frame.view=="wrist" else calibration.side[frame.view]
@@ -126,10 +181,15 @@ class MultiCamPerception:
         bundle=tuple(bundle)
         if len({f.view for f in bundle}) != len(bundle):
             raise ValueError("duplicate exposure for one camera")
-        modes={}; pixels={}; hands={}
+        modes={}; pixels={}; hands={}; held_maps=None; wrist_frame=None
         for frame in bundle:
-            modes[frame.view],pixels[frame.view]=self.measurement_factors(frame,self.kp.maps(frame.rgb),calibration,None if occluders is None else occluders.get(frame.view))
+            maps=self.kp.maps(frame.rgb)
+            modes[frame.view],pixels[frame.view]=self.measurement_factors(frame,maps,calibration,None if occluders is None else occluders.get(frame.view))
             hands[frame.view]=self.hand_state()
+            if frame.view=="wrist":
+                wrist_frame=frame
+                if self._held_kp is not None:
+                    held_maps=self._held_kp.maps(frame.rgb)
         F,Fcov,Fjac=self.track_fixture(episode,calibration,modes,pixels)
         for m in modes.values():
             raster_occluder(m,self.local,F)
@@ -146,6 +206,9 @@ class MultiCamPerception:
                 held_modes[v]=replace(m,T=D@m.T,ray=m.ray@D[:3,:3].T,shared_rotation=D[:3,:3])
             held=self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
                                        held_centre=hands[reference]["pad_centre"])
+            injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference])
+            if injected is not None:
+                held=[injected]
         grid=table_grid(self.objects,calibration.plane)
         evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
         record=dict(timestamps={f.view:f.timestamp for f in bundle},reference=reference,
@@ -218,7 +281,7 @@ def published_objects(estimator, record, model):
         static={o["assignment"]["wrist"]:o for o in objs if "wrist" in o["assignment"]}
         candidates=[]
         for h in record["held"]:
-            h=calibrate_object(h,model)
+            h=calibrate_object(h,model,held=True)
             conditioned=[]
             for m in h["pose_modes"]:
                 # Condition every pose mode on the measured pad volume, not only the leading one.
