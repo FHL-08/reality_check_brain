@@ -198,3 +198,23 @@ PYTHONPATH=$PWD:$PWD/scripts uv run python /tmp/aperture_probe.py
 ```
 
 Monotone ordinary-direction experiment measured and reverted: free-space selected reference width was bit-identical (`0.009046702577411928` in joint 0), travel remained ~2.8e-5 rad, refresh took 6.77 s, no handoff. Therefore input-sign convolution is not the current width-limiting term, and the experiment is unsound for queued reversals. Do not reuse it without a pending-queue proof.
+
+## Update after exact grouped vertex convolution (uncommitted until tests pass)
+
+Implemented exact structural optimization in `brain/control/servo_energy.py`:
+- vertex rows now use damping-major order with 64 contiguous stiffness vertices per damping vertex; ordering does not change componentwise maxima;
+- servo transition multiplication uses exact block algebra: if `W=G(K X1+(D/dt)X2)`, then `Y2=X2-W` and `Y1=X1+Y2`;
+- grouped layout evaluates the same 4096 gain vertices as large GEMMs instead of 4096 tiny dense `12x12` multiplications;
+- per-step maxima collapse only stiffness vertices, then damping groups once after horizon. Same mathematical maximum, less work;
+- monotone/nonmonotone coefficient semantics unchanged; explicit roundoff inflation remains;
+- regression `test_grouped_impulse_layout_matches_flat_backend` compares grouped output with independent flat fallback.
+
+Measured exact results:
+- grouped vs flat coefficient max differences at horizon 24: target `1.19e-7`, torque `4.66e-10`, nominal `5.96e-8`; these are float32 operation-order roundoff, inside existing 1% roundoff inflation;
+- production-like 938-tick tube: about `0.80 s` with 4 threads, versus `4-11 s` before;
+- free-space probe bootstrap refresh: `614.7 ms`; episode completed 101 ticks rather than receiver-faulting;
+- focused energy tests `9 passed` before adding layout regression.
+
+New measured scheduler issue: control QP itself is only `0.05-0.08 ms` and total solve step about `0.6-0.8 ms`, yet harness commands start `2.5-3.5 ms` after target actuator boundaries under 4 compile threads. MuJoCo physics/catchup runs in the same busy-wait Python thread, so compile contention creates backlog. With 2 threads compile rises to `1.09 s` and backlog worsens. This is harness/control-core scheduling, not proof cost or QP cost.
+
+Next decision: either isolate compile threads/control core correctly or treat wall-clock scheduling separately from logical plant/receiver correctness. Do not weaken certificate deadlines. First measure whether first handoff at roughly logical tick 308 succeeds in `/tmp/handoff_probe.log`.

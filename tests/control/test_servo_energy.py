@@ -304,3 +304,22 @@ def test_dense_payload_interior_and_parameter_entry_counterexamples_are_containe
     )
     actual_velocity = (transition[0] @ entry)[7] / .002
     assert actual_velocity <= tube.velocity_radius[1, 1]
+
+
+def test_grouped_impulse_layout_matches_flat_backend(monkeypatch):
+    import sys
+
+    from brain.control.servo_energy import _IMPULSE_CACHE, _impulse_coefficients
+
+    servo = ServoJ.cell_model()
+    mass = RigidToolInertia().local(CELL_HOME_Q).mass
+    uncertainty = ServoUncertaintySet.wide_assumption()
+    args = ((mass,), servo.stiffness, servo.damping, uncertainty, 12, 0.002)
+    _IMPULSE_CACHE.clear()
+    grouped = _impulse_coefficients(*args)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    _IMPULSE_CACHE.clear()
+    flat = _impulse_coefficients(*args)
+    for grouped_series, flat_series in zip(grouped[:3], flat[:3], strict=True):
+        np.testing.assert_allclose(grouped_series, flat_series, rtol=2e-5, atol=2e-6)
+    assert grouped[3] == flat[3]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -204,12 +205,23 @@ _IMPULSE_CACHE = {}
 
 
 def _servo_vertices(stiffness, damping, uncertainty):
-    """Vectorized actual/nominal gain ratios at every stiffness/damping vertex."""
+    """Vectorized actual/nominal gain ratios at every stiffness/damping vertex.
+
+    Rows are ordered as damping-major groups with the 64 stiffness vertices
+    contiguous inside each group. Reachability maxima are order-independent;
+    the layout lets the implementation share each damping-dependent inverse
+    across one large grouped GEMM without dropping a vertex.
+    """
     center_k = (uncertainty.stiffness_low + uncertainty.stiffness_high) / 2
     center_d = (uncertainty.damping_low + uncertainty.damping_high) / 2
-    bits = np.array(list(itertools.product((0, 1), repeat=12)), dtype=bool)
-    actual_k = np.where(bits[:, :6], uncertainty.stiffness_high, uncertainty.stiffness_low)
-    actual_d = np.where(bits[:, 6:], uncertainty.damping_high, uncertainty.damping_low)
+    rows = []
+    for damping_bits in itertools.product((0, 1), repeat=6):
+        for stiffness_bits in itertools.product((0, 1), repeat=6):
+            actual_k = np.where(stiffness_bits, uncertainty.stiffness_high, uncertainty.stiffness_low)
+            actual_d = np.where(damping_bits, uncertainty.damping_high, uncertainty.damping_low)
+            rows.append((actual_k, actual_d))
+    actual_k = np.array([row[0] for row in rows])
+    actual_d = np.array([row[1] for row in rows])
     # Plant gains are absolute. `stiffness` and `damping` are the adaptive
     # centre gains already used by the nominal chart transition.
     return (
@@ -218,24 +230,33 @@ def _servo_vertices(stiffness, damping, uncertainty):
     )
 
 
-def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
-    """Build dense-inertia servo vertex transitions with batched linear solves."""
+def _dense_servo_blocks(mass, stiffness_rows, damping_rows, dt):
+    """Build shared gain and initial target input for dense-inertia vertices."""
     count = len(stiffness_rows)
     eye = np.eye(6)
     inertia = mass[None, :, :] + dt * damping_rows[:, :, None] * eye[None, :, :]
     inverse = np.linalg.solve(inertia, np.broadcast_to(eye, (count, 6, 6)))
     gain = (dt**2 * inverse).astype(np.float32)
     proportional = gain * stiffness_rows[:, None, :].astype(np.float32)
+    target_input = np.zeros((count, 12, 6), dtype=np.float32)
+    target_input[:, :6, :] = proportional
+    target_input[:, 6:12, :] = proportional
+    return gain, target_input
+
+
+def _dense_servo_system(mass, stiffness_rows, damping_rows, dt):
+    """Build dense-inertia servo vertex transitions with batched linear solves."""
+    count = len(stiffness_rows)
+    eye = np.eye(6)
+    gain, target_input = _dense_servo_blocks(mass, stiffness_rows, damping_rows, dt)
+    proportional = target_input[:, :6, :].copy()
     velocity = eye[None] - gain * (damping_rows / dt)[:, None, :].astype(np.float32)
     transition = np.zeros((count, 12, 12), dtype=np.float32)
     transition[:, :6, :6] = eye[None] - proportional
     transition[:, :6, 6:12] = velocity
     transition[:, 6:12, :6] = -proportional
     transition[:, 6:12, 6:12] = velocity
-    target_input = np.zeros((count, 12, 6), dtype=np.float32)
     torque_input = np.zeros((count, 12, 6), dtype=np.float32)
-    target_input[:, :6, :] = proportional
-    target_input[:, 6:12, :] = proportional
     torque_input[:, :6, :] = gain
     torque_input[:, 6:12, :] = gain
     return transition, target_input, torque_input
@@ -275,16 +296,137 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
     torque_series = np.zeros((horizon, 12, 6), dtype=np.float32)
     nominal_series = np.zeros((horizon, 12, 6), dtype=np.float32)
     total = 0
-    for dense_mass in mass_cases:
-        a, target, torque = _dense_servo_system(dense_mass, stiffness_rows, damping_rows, dt)
-        moving_target = target.copy()
+    try:
+        import torch
+        torch.set_num_threads(max(1, min(int(os.environ.get("SERVO_TUBE_THREADS", "4")), len(os.sched_getaffinity(0)))))
+    except Exception:
+        torch = None
+
+    def accumulate_backend(backend, dense_mass, gain, target):
         inverse_stiffness = 1.0 / stiffness_rows
+        if backend is not None and len(stiffness_rows) == 4096:
+            # Grouped exact vertex evaluation. Columns are input-major with the
+            # 64 stiffness vertices contiguous: input_column * 64 + vertex.
+            # Per-step reductions collapse only those 64 vertices; the 64
+            # damping/mass groups are collapsed once after the horizon. This is
+            # exactly the same componentwise maximum over all 4096 vertices.
+            nd, ns = 64, 64
+            stiffness_group = backend.from_numpy(
+                stiffness_rows.reshape(nd, ns, 6).astype(np.float32)
+            )
+            damping_group = backend.from_numpy(
+                damping_rows.reshape(nd, ns, 6).astype(np.float32)
+            )
+            kbase = stiffness_group.transpose(1, 2)
+            dbase = damping_group.transpose(1, 2) / dt
+            kscale = (kbase[:, :, None, :].expand(nd, 6, 6, ns)
+                      .reshape(nd, 6, 6 * ns).contiguous())
+            dscale = (dbase[:, :, None, :].expand(nd, 6, 6, ns)
+                      .reshape(nd, 6, 6 * ns).contiguous())
+            inverse_columns = (1.0 / stiffness_group).permute(0, 2, 1)
+            inverse_scale = (inverse_columns[:, None, :, :].expand(nd, 12, 6, ns)
+                             .reshape(nd, 12, 6 * ns).contiguous())
+            target_group = backend.from_numpy(
+                target.reshape(nd, ns, 12, 6)[:, :, :6, :].copy()
+            )
+            initial = (target_group.permute(0, 2, 3, 1)
+                       .reshape(nd, 6, 6 * ns).contiguous())
+            moving_target = backend.cat((initial, initial.clone()), dim=1).contiguous()
+            nominal_target = backend.from_numpy(target0.copy())
+            gain_b = backend.from_numpy(
+                gain.reshape(nd, ns, 6, 6)[:, 0].copy()
+            )
+            a0_b = backend.from_numpy(a0)
+            nominal_sum = backend.zeros_like(nominal_target)
+            target_sum = backend.zeros((nd, 12, 6, ns), dtype=moving_target.dtype)
+            target_positive = backend.zeros_like(target_sum)
+            target_negative = backend.zeros_like(target_sum)
+            torque_sum = backend.zeros_like(moving_target)
+            scratch = backend.empty_like(moving_target)
+            zero = backend.zeros_like(target_sum[:, :1, :1, :1])
+            target_steps, torque_steps, nominal_steps = [], [], []
+            for _step in range(horizon):
+                target_impulse = (moving_target.reshape(nd, 12, 6, ns)
+                                  - nominal_target[None, :, :, None])
+                if monotone_target:
+                    target_positive += backend.maximum(target_impulse, zero)
+                    target_negative += backend.minimum(target_impulse, zero)
+                    target_bound = backend.maximum(target_positive, -target_negative)
+                else:
+                    target_sum += backend.abs(target_impulse)
+                    target_bound = target_sum
+                torque_sum += backend.abs(moving_target * inverse_scale)
+                target_steps.append(target_bound.amax(dim=3))
+                torque_steps.append(torque_sum.reshape(nd, 12, 6, ns).amax(dim=3))
+                nominal_sum += nominal_target
+                nominal_steps.append(backend.abs(nominal_sum))
+                x1, x2 = moving_target[:, :6, :], moving_target[:, 6:, :]
+                z = x1 * kscale + x2 * dscale
+                w = backend.bmm(gain_b, z)
+                y2 = x2 - w
+                scratch[:, :6, :] = x1 + y2
+                scratch[:, 6:, :] = y2
+                moving_target, scratch = scratch, moving_target
+                nominal_target = a0_b @ nominal_target
+            return (
+                backend.stack(target_steps).amax(dim=1).numpy(),
+                backend.stack(torque_steps).amax(dim=1).numpy(),
+                backend.stack(nominal_steps).numpy(),
+            )
+
+        if backend is not None:
+            moving_target = backend.from_numpy(target.copy())
+            gain_b = backend.from_numpy(gain)
+            stiffness_b = backend.from_numpy(stiffness_rows.astype(np.float32))
+            damping_b = backend.from_numpy(damping_rows.astype(np.float32))
+            inverse_b = backend.from_numpy(inverse_stiffness.astype(np.float32))
+            nominal_target = backend.from_numpy(target0.copy())
+            a0_b = backend.from_numpy(a0)
+            nominal_sum = backend.zeros_like(nominal_target)
+            target_sum = backend.zeros_like(moving_target)
+            target_positive = backend.zeros_like(moving_target)
+            target_negative = backend.zeros_like(moving_target)
+            torque_sum = backend.zeros_like(moving_target)
+            target_steps, torque_steps, nominal_steps = [], [], []
+            for _step in range(horizon):
+                target_impulse = moving_target - nominal_target
+                if monotone_target:
+                    target_positive += backend.maximum(target_impulse, backend.zeros_like(target_impulse))
+                    target_negative += backend.minimum(target_impulse, backend.zeros_like(target_impulse))
+                    target_bound = backend.maximum(target_positive, -target_negative)
+                else:
+                    target_sum += backend.abs(target_impulse)
+                    target_bound = target_sum
+                moving_torque = moving_target * inverse_b[:, None, :]
+                torque_sum += backend.abs(moving_torque)
+                target_steps.append(backend.max(target_bound, dim=0).values)
+                torque_steps.append(backend.max(torque_sum, dim=0).values)
+                nominal_sum += nominal_target
+                nominal_steps.append(backend.abs(nominal_sum))
+                # Exact servo block algebra. If W = G(K X1 + (D/dt) X2),
+                # then Y2 = X2 - W and Y1 = X1 + Y2. This is the same dense
+                # transition with one quarter of the batched multiply work.
+                z = (moving_target[:, :6, :] * stiffness_b[:, :, None]
+                     + moving_target[:, 6:, :] * (damping_b[:, :, None] / dt))
+                w = backend.bmm(gain_b, z)
+                y2 = moving_target[:, 6:, :] - w
+                moving_target = backend.cat((moving_target[:, :6, :] + y2, y2), dim=1)
+                nominal_target = a0_b @ nominal_target
+            return (
+                backend.stack(target_steps).numpy(), backend.stack(torque_steps).numpy(),
+                backend.stack(nominal_steps).numpy(),
+            )
+
+        moving_target = target.copy()
         nominal_target = target0.copy()
         nominal_sum = np.zeros_like(target0)
         target_sum = np.zeros_like(target)
         target_positive = np.zeros_like(target)
         target_negative = np.zeros_like(target)
-        torque_sum = np.zeros_like(torque)
+        torque_sum = np.zeros_like(target)
+        target_steps = np.zeros((horizon, 12, 6), dtype=np.float32)
+        torque_steps = np.zeros((horizon, 12, 6), dtype=np.float32)
+        nominal_steps = np.zeros((horizon, 12, 6), dtype=np.float32)
         for step in range(horizon):
             target_impulse = moving_target - nominal_target
             if monotone_target:
@@ -294,18 +436,26 @@ def _impulse_coefficients(mass_cases, stiffness, damping, uncertainty, horizon, 
             else:
                 target_sum += np.abs(target_impulse)
                 target_bound = target_sum
-            # torque = gain and target = gain * stiffness at the first impulse.
-            # Right-scaling by the joint stiffness commutes with the shared
-            # linear transition, so the torque impulse is exact rather than a
-            # second batched matrix recurrence.
             moving_torque = moving_target * inverse_stiffness[:, None, :]
             torque_sum += np.abs(moving_torque)
-            target_series[step] = np.maximum(target_series[step], np.max(target_bound, axis=0))
-            torque_series[step] = np.maximum(torque_series[step], np.max(torque_sum, axis=0))
+            target_steps[step] = np.max(target_bound, axis=0)
+            torque_steps[step] = np.max(torque_sum, axis=0)
             nominal_sum += nominal_target
-            nominal_series[step] = np.maximum(nominal_series[step], np.abs(nominal_sum))
-            moving_target = np.matmul(a, moving_target)
+            nominal_steps[step] = np.abs(nominal_sum)
+            z = (moving_target[:, :6, :] * stiffness_rows[:, :, None]
+                 + moving_target[:, 6:, :] * (damping_rows[:, :, None] / dt))
+            w = np.matmul(gain, z)
+            y2 = moving_target[:, 6:, :] - w
+            moving_target = np.concatenate((moving_target[:, :6, :] + y2, y2), axis=1)
             nominal_target = a0 @ nominal_target
+        return target_steps, torque_steps, nominal_steps
+
+    for dense_mass in mass_cases:
+        gain, target = _dense_servo_blocks(dense_mass, stiffness_rows, damping_rows, dt)
+        target_steps, torque_steps, nominal_steps = accumulate_backend(torch, dense_mass, gain, target)
+        target_series = np.maximum(target_series, target_steps)
+        torque_series = np.maximum(torque_series, torque_steps)
+        nominal_series = np.maximum(nominal_series, nominal_steps)
         total += len(target)
     result = (target_series, torque_series, nominal_series, total)
     _IMPULSE_CACHE.clear()  # one bounded worker cache entry; old posture/mass boxes are dead memory
