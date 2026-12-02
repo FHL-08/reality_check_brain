@@ -1940,6 +1940,66 @@ treat the assumption as fact.
 
 No Modal development holdout is proposed from this evidence.
 
+### Round-7 posterior and energy update
+
+The independent hidden-unit posterior deduction has been replaced by a
+covariance-preserving first-layer bound. The linearized pose map now carries
+the full Gaussian covariance into hidden preactivation space, while nonlinear
+rotation residue remains an independent deterministic strip. The rotation
+residue uses the exact homogeneous quadratic matrix-exponential term plus a
+cubic-and-higher series bound; generalized eigenvalues of that quadratic form
+avoid treating each rotation column as independent. Support admission still
+uses the two-draw covariance scale, while truth-estimate deduction uses the
+one-draw scale. Both the old independent lower envelope and the correlated
+zonotope envelope are evaluated and their pointwise maximum is used, so the
+relaxation cannot become weaker than the previous sound bound.
+
+On the three-case local boundary pilot, raw/certified negative-row counts
+changed as follows: trial 0, 0/4; trial 1, 0/4; trial 2, 18/20. The
+corresponding independent-interval counts were 4, 6 and 21. Median raw-to-
+certified posterior deductions were 0.641, 2.379 and 1.338 logits, with 90th
+percentiles of 14.415, 15.127 and 2.078. Thus correlated tightening is real
+but does not remove the dominant tail: some object posteriors carry rotational
+standard deviations of several degrees, and the strict episode chi-square
+radius multiplies them into tens of degrees. For rows whose raw margin is
+small, exact propagation cannot manufacture a positive certificate. The
+remaining correct repair is symmetry/schema-aware posterior representation or
+posterior calibration, not further interval arithmetic.
+
+The whole-box servo energy interior question is now solved for the
+homogeneous semi-implicit mechanical core. In error coordinates
+`[position error, dt velocity]`, define `C = M + dt D`,
+`C1 = M + 2 dt D - dt^2 K` and `C2 = 2 D - dt K`. Exact block algebra gives
+`Q11 = dt^2 K C^-1 C1 C^-1 K` for the leading block of the one-step energy
+decrease matrix, and its Schur complement is `S = M C1^-1 C2 / dt`. Because
+`C1 = M + dt C2`, the second expression is symmetric and is the matrix
+harmonic sum of positive definite `M` and `C2`. Consequently positive
+definite `C1` and `C2` imply strict energy decrease. Both are affine in the
+parameter vector and Loewner-monotone in the scalar gain ratios, so the
+extremal box point certifies the whole interior exactly; this is no longer a
+vertex-only empirical scan. The quantitative wide-box scan still gives worst
+energy ratio 0.9994165972776031 at low stiffness/high damping. This proof is
+implemented as a standalone certificate and regression-tested against dense
+mass matrices. Integration with payload mass intervals, finite-horizon tube
+widths and delayed target queues remains open; the energy proof is stability
+evidence, not yet the complete reachability certificate.
+
+The recovery-row experiment exposed a structural incompatibility in the
+simplest first-order decrease reading. At a contact-boundary posture with
+zero initial velocity, every negative-margin row active at the first control
+update had tiny position coefficients. Satisfying a positive geometric
+decrease immediately required reference rates above the certified joint-rate
+cap; the minimum-violation linear program exceeded the cap by about 0.04 rad/s
+when later rows were artificially removed, and by about 0.11 rad/s with the
+full geometric envelope. This is not a solver tolerance. A second-order
+mechanical plant starting from rest cannot produce a nonzero first-order
+position-margin derivative instantaneously. A sound recovery certificate
+therefore needs a high-order barrier/braking model with an explicit actuation
+lag, or a discrete decrease slope small enough to be acceleration-consistent.
+Simply enforcing `h >= 0` or demanding geometric recovery from the first tick
+is not braking-consistent. The experimental implementation is archived outside
+the repository and was not certified or merged.
+
 ### Pre-deployment gate for unattended real-arm operation
 
 After perception, skills and the controller stabilize, run one
