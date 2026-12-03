@@ -4,6 +4,7 @@ import math
 import numpy as np
 import pytest
 
+from brain.symskill import hybrid
 from brain.symskill.hybrid import (
     MIN_HORIZONTAL_CLEARANCE_M,
     choose_clear_yaw,
@@ -1519,6 +1520,28 @@ def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
         "part": ("nut_m24", np.eye(4), zero),
         "fixture": ("fixture", np.eye(4), zero)})
     assert cov == pytest.approx(zero, abs=1e-15)
+
+
+def test_fixture_sdf_batch_matches_scalar_geometry():
+    rng = np.random.default_rng(12)
+    pts = rng.normal(scale=0.10, size=(200, 3))
+    pts[:, 2] = rng.uniform(-0.02, 0.16, size=len(pts))
+    fixture_xy = np.array([0.01, -0.02])
+    yaw = 0.37
+    scalar = np.array([hybrid.fixture_sdf(p, fixture_xy, yaw) for p in pts])
+    batch = hybrid.fixture_sdf_batch(pts, fixture_xy, yaw)
+    np.testing.assert_allclose(batch, scalar, atol=2e-15, rtol=0.0)
+
+
+def test_persistent_chance_workers_match_serial_swept_clearance():
+    R = R_down_with_yaw(0.0)
+    p0 = np.array([0.4, 0.2, 0.08])
+    p1 = np.array([0.4, 0.2, 0.04])
+    fn = hybrid.SweptFixtureClearanceCall(p0, R, p1, R, np.zeros(2), 0.0, 0.08)
+    deltas = np.array([[0.0, 0.0, 0.0], [0.001, -0.001, 0.002], [-0.001, 0.001, -0.002]])
+    serial = np.array([fn(d) for d in deltas])
+    parallel = hybrid._parallel_chance_evaluations(fn, deltas, parallel=True)
+    np.testing.assert_allclose(parallel, serial, atol=0.0, rtol=0.0)
 
 
 def test_seated_goal_occlusion_is_not_missing_part():

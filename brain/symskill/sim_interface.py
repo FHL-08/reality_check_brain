@@ -280,7 +280,11 @@ class ObservedEngineAdapter(EngineAdapter):
     def __init__(self, env, initial_obs=None, seed: int = 0, on_step=None):
         super().__init__(env, on_step=on_step)
         from brain.symskill.observed_scene import ObservationSceneProvider  # noqa: PLC0415
+        from brain.symskill.hybrid import warm_chance_workers  # noqa: PLC0415
 
+        # Fork chance workers before CUDA, GL and camera threads exist. They then persist for the
+        # episode instead of being recreated inside the control loop.
+        warm_chance_workers()
         self._user_on_step = on_step
         self.on_step = self._observe_step
         # Fit only manipulation target parts. Clutter classes remain in the keypoint associator's

@@ -288,6 +288,84 @@ def sd_extruded_xy_shape(p: np.ndarray, xy_center, floor_z: float, top_z: float,
     return float(math.hypot(max(xy_sd, 0.0), max(zsd, 0.0)))
 
 
+def hex_xy_sd_batch(points_xy: np.ndarray, across_flats: float) -> np.ndarray:
+    """Vectorized exact xy signed distance to regular hexagons, same geometry as hex_xy_sd."""
+    r = float(across_flats) / math.sqrt(3.0)
+    verts = np.array([[r * math.cos(k * math.pi / 3.0), r * math.sin(k * math.pi / 3.0)]
+                      for k in range(6)], dtype=np.float64)
+    P = np.asarray(points_xy, dtype=np.float64)
+    if P.ndim == 1:
+        P = P[None, :]
+    d2 = np.full(len(P), np.inf)
+    inside = np.ones(len(P), dtype=bool)
+    for i in range(6):
+        a, b = verts[i], verts[(i + 1) % 6]
+        edge = b - a
+        t = np.clip((P - a) @ edge / float(edge @ edge), 0.0, 1.0)
+        closest = a + t[:, None] * edge
+        d2 = np.minimum(d2, np.sum((P - closest) ** 2, axis=1))
+        cross = edge[0] * (P[:, 1] - a[1]) - edge[1] * (P[:, 0] - a[0])
+        inside &= cross >= 0.0
+    distance = np.sqrt(d2)
+    return np.where(inside, -distance, distance)
+
+
+def sd_box3_batch(points: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Vectorized signed distance to an axis-aligned box."""
+    c = 0.5 * (lo + hi)
+    half = 0.5 * (hi - lo)
+    q = np.abs(np.asarray(points, dtype=np.float64) - c) - half
+    return np.linalg.norm(np.maximum(q, 0.0), axis=1) + np.minimum(np.max(q, axis=1), 0.0)
+
+
+def sd_extruded_xy_shape_batch(points: np.ndarray, floor_z: float, top_z: float, xy_sd: np.ndarray) -> np.ndarray:
+    """Vectorized signed distance to vertical prisms with horizontal cross-section distance xy_sd."""
+    zc = 0.5 * (floor_z + top_z)
+    zh = 0.5 * (top_z - floor_z)
+    zsd = np.abs(np.asarray(points, dtype=np.float64)[:, 2] - zc) - zh
+    xysd = np.asarray(xy_sd, dtype=np.float64)
+    inside = (xysd <= 0.0) & (zsd <= 0.0)
+    outside = np.hypot(np.maximum(xysd, 0.0), np.maximum(zsd, 0.0))
+    return np.where(inside, np.maximum(xysd, zsd), outside)
+
+
+def fixture_sdf_batch(points_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> np.ndarray:
+    """Vectorized CAD fixture signed distance, numerically equivalent to repeated fixture_sdf."""
+    pts = np.asarray(points_world, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts[None, :]
+    c, sn = math.cos(fyaw), math.sin(fyaw)
+    dx = pts[:, 0] - float(fixture_xy[0])
+    dy = pts[:, 1] - float(fixture_xy[1])
+    lx = c * dx + sn * dy
+    ly = -sn * dx + c * dy
+    p = np.column_stack([lx, ly, pts[:, 2]])
+    lo = np.array([FIXTURE_BLOCK_MIN[0], FIXTURE_BLOCK_MIN[1], 0.0])
+    hi = np.array([FIXTURE_BLOCK_MAX[0], FIXTURE_BLOCK_MAX[1], FIXTURE_TOP_Z])
+    sd = sd_box3_batch(p, lo, hi)
+    for blo, bhi in TRAY_SOLID_BOXES_LOCAL:
+        sd = np.minimum(sd, sd_box3_batch(p, blo, bhi))
+    for seat in FIXTURE_SEATS_LOCAL.values():
+        if seat["kind"] != "hex_pocket":
+            continue
+        flats = float(seat["flats_m"])
+        chamfer = 0.004
+        z_mouth = float(seat["top_z"]) - chamfer
+        frac = np.clip((p[:, 2] - z_mouth) / chamfer, 0.0, 1.0)
+        flats_now = flats + np.where(p[:, 2] > z_mouth, 2.0 * chamfer * frac, 0.0)
+        rel = p[:, :2] - np.asarray(seat["xy"], dtype=np.float64)
+        # Hexagon geometry scales linearly with across-flats width; evaluating the unit hexagon at
+        # scaled coordinates avoids repeating scalar segment algebra for every vertex.
+        hxy = hex_xy_sd_batch(rel / flats_now[:, None], 1.0) * flats_now
+        void = sd_extruded_xy_shape_batch(p, float(seat["floor_z"]), float(seat["top_z"]), hxy)
+        sd = np.maximum(sd, -void)
+    for bore in BORES_LOCAL.values():
+        radial = np.linalg.norm(p[:, :2] - np.asarray(bore["xy"], dtype=np.float64), axis=1) - float(bore["radius"])
+        void = sd_extruded_xy_shape_batch(p, float(bore["floor_z"]), float(bore["top_z"]), radial)
+        sd = np.maximum(sd, -void)
+    return sd
+
+
 def fixture_sdf(p_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> float:
     """CAD signed distance to the fixture solid in tabletop world coordinates.
 
@@ -449,15 +527,32 @@ def fixture_colliders_world(fixture_xy: np.ndarray, fyaw: float) -> list[dict]:
     return out
 
 
+_COLLIDER_BROADPHASE_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _collider_broadphase(colliders: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    key = id(colliders)
+    if key not in _COLLIDER_BROADPHASE_CACHE:
+        centres = np.asarray([c["centre"] for c in colliders], dtype=np.float64)
+        radii = np.asarray([c["radius"] for c in colliders], dtype=np.float64)
+        mins = np.asarray([np.min(c["vertices"], axis=0) for c in colliders], dtype=np.float64)
+        maxs = np.asarray([np.max(c["vertices"], axis=0) for c in colliders], dtype=np.float64)
+        _COLLIDER_BROADPHASE_CACHE[key] = (centres, radii, mins, maxs)
+    return _COLLIDER_BROADPHASE_CACHE[key]
+
+
 def collision_margin_against_fixture(shape: dict, colliders: list[dict], sdf_hint: float) -> float:
-    """Exact negative collision test, evaluated only when the cheap SDF hint is near contact."""
+    """Exact negative collision test, evaluated only when cheap conservative bounds are near contact."""
     best = float(sdf_hint)
-    for col in colliders:
-        dc = float(np.linalg.norm(shape["centre"] - col["centre"]))
-        rr = float(shape["radius"] + col["radius"])
-        if dc > rr + max(0.0, sdf_hint):
-            continue
-        cl = sat_convex_clearance(shape, col)
+    centres, radii, mins, maxs = _collider_broadphase(colliders)
+    margin = max(0.0, float(sdf_hint))
+    dc = np.linalg.norm(centres - shape["centre"], axis=1)
+    near = dc <= float(shape["radius"]) + radii + margin
+    smin = np.min(shape["vertices"], axis=0) - margin
+    smax = np.max(shape["vertices"], axis=0) + margin
+    overlap = np.all((maxs >= smin) & (mins <= smax), axis=1)
+    for index in np.nonzero(near & overlap)[0]:
+        cl = sat_convex_clearance(shape, colliders[int(index)])
         if cl < best:
             best = cl
     return best
@@ -616,25 +711,69 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     times = np.linspace(0.0, 1.0, n)
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([R0, R1])))
     rots = slerp(times)
-    best = (float("inf"), {"kind": "none"})
-    part_data = None
-    part_initial_clearance = None
-    part_contact_improved = False
-    part_contact_worst = (float("inf"), None)
     colliders = fixture_colliders_local()
     c, sn = math.cos(float(fyaw)), math.sin(float(fyaw))
     fixture_R = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
     fixture_t = np.array([float(fixture_xy[0]), float(fixture_xy[1]), 0.0])
     fixture_inv_R = fixture_R.T
     fixture_inv_t = -fixture_t @ fixture_R
+    part_data = None
     if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] in ("nut", "bolt"):
         part_data = part_hull_collision_data(part_class)
+    if part_data is not None and part_rel is None:
+        raise ValueError("carried-part sweep requires the measured part-in-tool transform")
+
+    # Transform every sampled collider once, then evaluate the scalar field in large vectorized
+    # batches. This is the same CAD geometry as pointwise fixture_sdf calls; batching only removes
+    # Python/NumPy scalar overhead that dominated the control loop.
+    states = []
+    sphere_points = []
+    pad_points = []
+    part_points = []
+    pad_vertex_count = 0
+    part_vertex_count = 0
     for i, a in enumerate(times):
         p = (1.0 - a) * p0 + a * p1
         R = rots[i].as_matrix()
         gap = gap_m if gap1_m is None else (1.0 - a) * gap_m + a * float(gap1_m)
-        for c, rad, kind in tool_collision_spheres(p, R, gap):
-            raw_tbl = float(c[2] - rad)
+        spheres = tool_collision_spheres(p, R, gap)
+        sphere_points.extend([centre for centre, _rad, _kind in spheres])
+        pad_boxes = pad_collision_boxes(p, R, gap)
+        pad_entries = []
+        for shape, shape_centre in pad_boxes:
+            pad_vertex_count = len(shape["vertices"])
+            pad_points.append(shape["vertices"])
+            pad_entries.append((shape, shape_centre, transform_convex_data(shape, fixture_inv_R, fixture_inv_t)))
+        part_entry = None
+        if part_data is not None:
+            rel_R, rel_pos = part_rel
+            centre = p + R @ rel_pos
+            part_R = R @ rel_R
+            shape = transform_convex_data(part_data, part_R, centre)
+            world = shape["vertices"]
+            part_vertex_count = len(world)
+            part_points.append(world)
+            part_entry = (shape, world, transform_convex_data(shape, fixture_inv_R, fixture_inv_t))
+        states.append({"t": float(a), "spheres": spheres, "pads": pad_entries, "part": part_entry})
+
+    sphere_sdf = (fixture_sdf_batch(np.asarray(sphere_points, dtype=np.float64), fixture_xy, fyaw)
+                  if sphere_points else np.empty(0))
+    pad_sdf = (fixture_sdf_batch(np.concatenate(pad_points), fixture_xy, fyaw)
+               if pad_points else np.empty(0))
+    part_sdf = (fixture_sdf_batch(np.concatenate(part_points), fixture_xy, fyaw)
+                if part_points else np.empty(0))
+
+    best = (float("inf"), {"kind": "none"})
+    part_initial_clearance = None
+    part_contact_improved = False
+    part_contact_worst = (float("inf"), None)
+    sphere_index = 0
+    pad_index = 0
+    part_index = 0
+    for state in states:
+        a = state["t"]
+        for centre, rad, kind in state["spheres"]:
+            raw_tbl = float(centre[2] - rad)
             tbl = raw_tbl + TABLE_CONTACT_SLOP_M
             # Fast exact-sign broadphase: above the highest fixture solid there can be no fixture
             # contact. The positive value is a lower-bound surrogate only; negative/edge cases still
@@ -643,36 +782,33 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             if raw_tbl > FIXTURE_TOP_Z:
                 cl = min(raw_tbl - FIXTURE_TOP_Z, tbl)
             else:
-                cl = min(fixture_sdf(c, fixture_xy, fyaw) - rad, tbl)
+                cl = min(float(sphere_sdf[sphere_index]) - rad, tbl)
+            sphere_index += 1
             if cl < best[0]:
-                best = (cl, {"kind": kind, "point": c.tolist(), "radius": rad, "t": float(a)})
-        for shape, shape_centre in pad_collision_boxes(p, R, gap):
+                best = (cl, {"kind": kind, "point": centre.tolist(), "radius": rad, "t": float(a)})
+        for shape, shape_centre, shape_fixture in state["pads"]:
             min_corner_z = float(np.min(shape["vertices"][:, 2]))
-            sdf_hint = min(fixture_sdf(q, fixture_xy, fyaw) for q in shape["vertices"])
-            shape_fixture = transform_convex_data(shape, fixture_inv_R, fixture_inv_t)
+            lo = pad_index * pad_vertex_count
+            pad_index += 1
+            sdf_hint = float(np.min(pad_sdf[lo:lo + pad_vertex_count]))
             fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
             cl = min(fixture_cl, min_corner_z + TABLE_CONTACT_SLOP_M)
             if cl < best[0]:
                 best = (cl, {"kind": "finger_pad", "point": shape_centre.tolist(), "t": float(a)})
-        if part_data is not None:
-            if part_rel is None:
-                raise ValueError("carried-part sweep requires the measured part-in-tool transform")
-            rel_R, rel_pos = part_rel
-            centre = p + R @ rel_pos
-            part_R = R @ rel_R
-            shape = transform_convex_data(part_data, part_R, centre)
-            world = shape["vertices"]
+        if state["part"] is not None:
+            _shape, world, shape_fixture = state["part"]
+            lo = part_index * part_vertex_count
+            part_index += 1
+            world_sdf = part_sdf[lo:lo + part_vertex_count]
             sdf_hint = float("inf")
-            min_z = float("inf")
+            min_z = float(np.min(world[:, 2]))
             min_j = 0
-            for j, q in enumerate(world):
-                min_z = min(min_z, float(q[2]))
-                if float(q[2]) <= FIXTURE_TOP_Z:
-                    sdf_hint = min(sdf_hint, fixture_sdf(q, fixture_xy, fyaw))
-                    min_j = int(j)
+            low = np.nonzero(world[:, 2] <= FIXTURE_TOP_Z)[0]
+            if len(low):
+                sdf_hint = float(np.min(world_sdf[low]))
+                min_j = int(low[-1])
             if sdf_hint == float("inf"):
                 sdf_hint = min_z - FIXTURE_TOP_Z
-            shape_fixture = transform_convex_data(shape, fixture_inv_R, fixture_inv_t)
             fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
             cl = min(fixture_cl, min_z + TABLE_CONTACT_SLOP_M)
             if part_initial_clearance is None:
@@ -859,33 +995,73 @@ def clearance_pose_covariance(object_cov: np.ndarray | None, fixture_cov: np.nda
     return (vecs * np.maximum(vals, 0.0)) @ vecs.T
 
 
-_CHANCE_FORK_FN = None
+class SweptFixtureClearanceCall:
+    """Picklable swept-CAD clearance task for persistent chance-sample workers."""
+
+    def __init__(self, p0, R0, p1, R1, fixture_xy, fyaw: float, gap_m: float,
+                 part_class: str | None = None, part_rel=None, gap1_m: float | None = None):
+        self.args = (np.asarray(p0, dtype=np.float64), np.asarray(R0, dtype=np.float64),
+                     np.asarray(p1, dtype=np.float64), np.asarray(R1, dtype=np.float64),
+                     np.asarray(fixture_xy, dtype=np.float64), float(fyaw), float(gap_m),
+                     part_class, part_rel, gap1_m)
+
+    def __call__(self, delta):
+        p0, R0, p1, R1, fixture_xy, fyaw, gap_m, part_class, part_rel, gap1_m = self.args
+        d = np.asarray(delta, dtype=np.float64)
+        return swept_fixture_clearance(p0, R0, p1, R1, fixture_xy + d[:2], fyaw + float(d[2]),
+                                       gap_m, part_class, part_rel=part_rel, gap1_m=gap1_m)[0]
 
 
-def _chance_fork_worker(delta):
-    return float(_CHANCE_FORK_FN(np.asarray(delta, dtype=np.float64)))
+_CHANCE_POOL = None
+_CHANCE_POOL_WORKERS = 0
 
 
-def _parallel_chance_evaluations(clearance_fn, deltas: np.ndarray) -> np.ndarray:
+def _chance_worker(task):
+    clearance_fn, delta = task
+    return float(clearance_fn(np.asarray(delta, dtype=np.float64)))
+
+
+def _persistent_chance_pool(workers: int):
+    global _CHANCE_POOL, _CHANCE_POOL_WORKERS
+    if _CHANCE_POOL is not None and _CHANCE_POOL_WORKERS == workers:
+        return _CHANCE_POOL
+    if _CHANCE_POOL is not None:
+        _CHANCE_POOL.terminate()
+        _CHANCE_POOL.join()
+    import multiprocessing as mp  # noqa: PLC0415
+
+    # The pool is created once rather than inside the control loop. Workers receive picklable
+    # swept-CAD tasks and never touch inherited CUDA/GL state; reusing them removes the measured
+    # fork storm without changing collision geometry.
+    ctx = mp.get_context("fork")
+    _CHANCE_POOL = ctx.Pool(processes=workers)
+    _CHANCE_POOL_WORKERS = workers
+    return _CHANCE_POOL
+
+
+def warm_chance_workers() -> None:
+    """Create the persistent chance pool before camera/CUDA runtime threads when workers are enabled."""
     workers = int(os.environ.get("CHANCE_SAMPLE_WORKERS", "4"))
-    if workers <= 1 or len(deltas) <= 1 or not hasattr(os, "fork"):
-        return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
-    global _CHANCE_FORK_FN
-    _CHANCE_FORK_FN = clearance_fn
-    try:
-        import multiprocessing as mp  # noqa: PLC0415
+    if workers > 1 and hasattr(os, "fork"):
+        _persistent_chance_pool(workers)
 
-        ctx = mp.get_context("fork")
-        with ctx.Pool(processes=min(workers, len(deltas))) as pool:
-            return np.asarray(pool.map(_chance_fork_worker, list(deltas), chunksize=1), dtype=np.float64)
+
+def _parallel_chance_evaluations(clearance_fn, deltas: np.ndarray, parallel: bool = True) -> np.ndarray:
+    workers = int(os.environ.get("CHANCE_SAMPLE_WORKERS", "4"))
+    if not parallel or workers <= 1 or len(deltas) <= 1:
+        return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
+    try:
+        pool = _persistent_chance_pool(min(workers, len(deltas)))
+        tasks = [(clearance_fn, d) for d in deltas]
+        chunksize = max(1, len(tasks) // (4 * min(workers, len(deltas))))
+        return np.asarray(pool.map(_chance_worker, tasks, chunksize=chunksize), dtype=np.float64)
     except (OSError, RuntimeError, AttributeError, ValueError):
         return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
-    finally:
-        _CHANCE_FORK_FN = None
 
 
 def importance_collision_probability(clearance_fn, covariance: np.ndarray, clearance: float,
-                                     gradient: np.ndarray, samples: int | None = None) -> dict:
+                                     gradient: np.ndarray, samples: int | None = None,
+                                     parallel: bool = True) -> dict:
     """Importance-sampled Gaussian collision probability with a normal-confidence upper bound.
 
     Samples are centred on the linearized dominating collision point. This concentrates the
@@ -916,7 +1092,7 @@ def importance_collision_probability(clearance_fn, covariance: np.ndarray, clear
     z1 = rng.standard_normal((n // 4, 3))
     z1 = np.concatenate([z1, -z1], axis=0)
     deltas = np.concatenate([z0 @ chol.T, mean + z1 @ chol.T], axis=0)
-    values = _parallel_chance_evaluations(clearance_fn, deltas)
+    values = _parallel_chance_evaluations(clearance_fn, deltas, parallel=parallel)
     zero = np.zeros(3)
     def log_gaussian(x, mu):
         d = x - mu
@@ -965,7 +1141,7 @@ def linearized_collision_probability(clearance: float, gradient: np.ndarray,
 
 def clearance_chance(clearance_fn, covariance: np.ndarray | None,
                      eps: float = CHANCE_COLLISION_EPS,
-                     steps=(2e-4, 2e-4, 2e-4)) -> dict:
+                     steps=(2e-4, 2e-4, 2e-4), parallel: bool = True) -> dict:
     """Linearized swept-CAD collision chance for tangent coordinates [x, y, yaw].
 
     `clearance_fn(delta)` must return the signed minimum swept CAD clearance after perturbing the
@@ -981,22 +1157,33 @@ def clearance_chance(clearance_fn, covariance: np.ndarray | None,
     d0 = np.zeros(3)
     g0 = float(clearance_fn(d0))
     grad = np.zeros(3)
+    if not np.any(cov3):
+        # Deterministic clearance needs no finite-difference covariance propagation. Skipping those
+        # six extra swept-CAD evaluations is exact, not an approximation.
+        linear_probability = linearized_collision_probability(g0, grad, cov3)
+        probability = linear_probability
+        sampling = {"estimate": probability, "upper": probability, "standard_error": 0.0,
+                    "samples": 0, "colliding_samples": int(g0 <= 0.0)}
+        return {"feasible": bool(probability <= eps), "probability": float(probability),
+                "linear_probability": float(linear_probability), "sampling": sampling,
+                "clearance": g0, "gradient": grad, "covariance": cov3, "eps": float(eps)}
+    fd_deltas = []
     for i in range(3):
         h = float(steps[i])
         dp = np.zeros(3); dp[i] = h
         dm = np.zeros(3); dm[i] = -h
-        grad[i] = (float(clearance_fn(dp)) - float(clearance_fn(dm))) / (2.0 * h)
+        fd_deltas.extend([dp, dm])
+    fd_values = _parallel_chance_evaluations(clearance_fn, np.asarray(fd_deltas), parallel=parallel)
+    for i in range(3):
+        h = float(steps[i])
+        grad[i] = (float(fd_values[2 * i]) - float(fd_values[2 * i + 1])) / (2.0 * h)
     linear_probability = linearized_collision_probability(g0, grad, cov3)
-    if not np.any(cov3):
-        probability = linear_probability
-        sampling = {"estimate": probability, "upper": probability, "standard_error": 0.0,
-                    "samples": 0, "colliding_samples": int(g0 <= 0.0)}
-    elif g0 <= 0.0:
+    if g0 <= 0.0:
         probability = 1.0
         sampling = {"estimate": 1.0, "upper": 1.0, "standard_error": 0.0,
                     "samples": 0, "colliding_samples": 1}
     else:
-        sampling = importance_collision_probability(clearance_fn, cov3, g0, grad)
+        sampling = importance_collision_probability(clearance_fn, cov3, g0, grad, parallel=parallel)
         probability = float(sampling["upper"])
     return {"feasible": bool(probability <= eps), "probability": float(probability),
             "linear_probability": float(linear_probability), "sampling": sampling,
@@ -1011,7 +1198,7 @@ def chance_tool_clearance(center_xy, yaw: float, fixture_xy, fyaw: float,
     fixture = np.asarray(fixture_xy, dtype=np.float64)
     return clearance_chance(
         lambda d: tool_clearance(centre + d[:2], yaw, fixture, fyaw + float(d[2])),
-        covariance, eps)
+        covariance, eps, parallel=False)
 
 
 def chance_swept_fixture_clearance(p0, R0, p1, R1, fixture_xy, fyaw: float, gap_m: float,
@@ -1022,11 +1209,9 @@ def chance_swept_fixture_clearance(p0, R0, p1, R1, fixture_xy, fyaw: float, gap_
     """Chance-constrained exact swept-CAD clearance under the relative pose posterior."""
     fixture = np.asarray(fixture_xy, dtype=np.float64)
 
-    def sweep(delta):
-        return swept_fixture_clearance(p0, R0, p1, R1, fixture + delta[:2], fyaw + float(delta[2]),
-                                       gap_m, part_class, part_rel=part_rel, gap1_m=gap1_m)[0]
-
-    return clearance_chance(sweep, covariance, eps)
+    sweep = SweptFixtureClearanceCall(p0, R0, p1, R1, fixture, fyaw, gap_m,
+                                      part_class, part_rel=part_rel, gap1_m=gap1_m)
+    return clearance_chance(sweep, covariance, eps, parallel=True)
 
 
 def combined_covariance(*covs: np.ndarray | None) -> np.ndarray | None:
@@ -3143,6 +3328,11 @@ class HybridSymbolicExecutor:
                         "events": self.driver.events, "failure": None if goal <= atoms else "goal regressed"}
             objects = {}
             poses = self.driver.scene_parts()
+            object_classes = getattr(self, "_object_classes", None)
+            if object_classes is None:
+                object_classes = {}
+                self._object_classes = object_classes
+            object_classes.update({pname: mid for pname, (mid, _T, _cov) in poses.items()})
             missing = self.unobserved_unseated_goal_parts(poses)
             if missing:
                 newest = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else 0.0
@@ -3151,7 +3341,7 @@ class HybridSymbolicExecutor:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events, "failure": f"goal parts unobserved: {missing}"}
             for p in self.goal_seats:
-                objects[p] = poses[p][0]
+                objects[p] = object_classes[p]
             for seat in set(self.goal_seats.values()):
                 objects[seat] = seat
             acts = ground(self.operators, objects)
