@@ -101,6 +101,36 @@ class ObservationSceneProvider:
         """Pass the bound instance's perceived class posterior to the held-part tracker."""
         self.perception.set_held_class_prior(class_distribution)
 
+    def set_active_observation_prior(self, part_class: str, pos_base: np.ndarray,
+                                     orientation_seeds=None):
+        """Enable live multi-view contour estimation around a perceived prior during active observation."""
+        from brain.symskill.cell import base_z  # noqa: PLC0415
+
+        p_w = np.asarray(pos_base, dtype=np.float64).reshape(3).copy()
+        p_w[2] += base_z()
+        seeds_w = None
+        if orientation_seeds is not None:
+            seeds_w = []
+            for lbl, T_b in orientation_seeds:
+                T_w = np.asarray(T_b, dtype=np.float64).copy()
+                T_w[2, 3] += base_z()
+                seeds_w.append((lbl, T_w))
+        self.perception.set_active_observation_prior(part_class, p_w, orientation_seeds=seeds_w)
+        # Clear any stale single-view static posterior near the actively observed target so the
+        # fresh multi-view contour posterior is not diluted by an earlier occluded estimate.
+        p_b = np.asarray(pos_base, dtype=np.float64).reshape(3)
+        for oid in list(self._static_posteriors):
+            mean_pos = np.asarray(self._static_posteriors[oid]["mean"], dtype=np.float64)[:3, 3]
+            if float(np.linalg.norm(mean_pos[:2] - p_b[:2])) <= 0.16:
+                del self._static_posteriors[oid]
+
+    def clear_active_observation_prior(self):
+        self.perception.clear_active_observation_prior()
+
+    def invalidate_table_cache(self):
+        """Force the next exposure to re-run table-object estimation instead of reusing the static cache."""
+        self.perception._table_object_cache = None
+
     def _new_instance_id(self) -> str:
         object_id = f"perceived_{self._next_instance_id:03d}"
         self._next_instance_id += 1
@@ -144,8 +174,18 @@ class ObservationSceneProvider:
             out["held_probability"] = max(float(c["held_probability"]) for c in group)
             out["source_id"] = "+".join(str(c["source_id"]) for c in group)
             modes = [m for c in group for m in c["modes"]]
-            modes.sort(key=lambda m: -float(m.get("weight", 0.0)))
+
+            def _mode_sort_key(m):
+                cov_m = np.asarray(m.get("covariance", np.eye(6)), dtype=np.float64)
+                rot_tr = float(np.trace(cov_m[3:6, 3:6])) if cov_m.shape == (6, 6) else 1e6
+                return (-round(float(m.get("weight", 0.0)), 6), rot_tr)
+
+            modes.sort(key=_mode_sort_key)
             out["modes"] = modes
+            if modes and not any(m.get("support") == "table" for m in modes):
+                out["pose"] = np.asarray(modes[0]["pose"], dtype=np.float64).copy()
+                if "covariance" in modes[0]:
+                    out["pose_covariance"] = np.asarray(modes[0]["covariance"], dtype=np.float64).copy()
             merged.append(out)
         return merged
 
@@ -432,6 +472,14 @@ class ObservationSceneProvider:
                     mean_pos = np.asarray(self._static_posteriors[oid]["mean"], dtype=np.float64)[:3, 3]
                     if oid in hand_ids or float(np.linalg.norm(mean_pos - pinch)) < 0.15:
                         del self._static_posteriors[oid]
+                # Once an instance is picked up by the hand, do not resurrect its stale pre-pick
+                # table location as a tracked prediction ghost while occluded in a pocket.
+                for oid, tr in list(getattr(self, "_instance_tracks", {}).items()):
+                    tr_pose = tr.get("pose")
+                    tr_near = (tr_pose is not None
+                               and float(np.linalg.norm(np.asarray(tr_pose, dtype=np.float64)[:3, 3] - pinch)) < 0.12)
+                    if oid in hand_ids or tr_near:
+                        tr["ever_table"] = False
             return scene
         from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
 

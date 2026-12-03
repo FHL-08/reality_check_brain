@@ -2263,4 +2263,236 @@ def test_replan_invokes_observe_held_part_on_uncertainty_failure_instead_of_dead
     assert any("observe_held_part" in a["action"] for a in out["actions"])
 
 
+def test_stepped_cad_raster_occluder_leaves_open_tray_cavity_unoccluded():
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from brain.perception.joint_multicam_fusion import _fixture_cad_boxes, raster_occluder
+
+    spec = json.loads(Path("assets/official/fixture/fixture_v3.json").read_text())
+    boxes = _fixture_cad_boxes(spec)
+    assert len(boxes) == 5
+    # Oblique camera looking into the tray cavity from (-X, +Z) above the rim
+    T_cam = np.eye(4)
+    cam_pos = np.array([0.35, 0.08, 0.35])
+    target = np.array([0.64, 0.08, 0.04])
+    z_c = (target - cam_pos) / np.linalg.norm(target - cam_pos)
+    x_c = np.cross(z_c, np.array([0.0, 0.0, 1.0]))
+    x_c /= np.linalg.norm(x_c)
+    y_c = np.cross(z_c, x_c)
+    T_cam[:3, :3] = np.column_stack([x_c, y_c, z_c])
+    T_cam[:3, 3] = cam_pos
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 180.0], [0.0, 0.0, 1.0]])
+    F = np.eye(4)
+    F[:3, 3] = [0.64, 0.08, 0.0]
+    m_step = SimpleNamespace(
+        T=T_cam, K=K,
+        grad=np.zeros((2, 360, 640), dtype=np.float32),
+        occluder=np.zeros((360, 640), dtype=np.float32),
+    )
+    raster_occluder(m_step, np.zeros((1, 3)), F, boxes=boxes)
+    # Standing bolt centre at z=0.05 inside the open tray cavity is strictly closer than the tray floor behind it.
+    p_bolt = F[:3, 3] + np.array([-0.07, 0.0, 0.05])
+    p_c = (p_bolt - cam_pos) @ T_cam[:3, :3]
+    u = int(round(K[0, 0] * p_c[0] / p_c[2] + K[0, 2]))
+    v = int(round(K[1, 1] * p_c[1] / p_c[2] + K[1, 2]))
+    d_occ = float(m_step.occluder[v, u])
+    assert d_occ == 0.0 or p_c[2] < d_occ + 0.005
+
+
+def test_multimodal_pose_distribution_widens_covariance_under_competing_modes():
+    from scipy.spatial.transform import Rotation
+
+    from brain.perception.pose_distribution import calibrate_object
+
+    T0 = np.eye(4)
+    T0[:3, 3] = [0.6, 0.0, 0.04]
+    T1 = T0.copy()
+    T1[:3, :3] = Rotation.from_euler("y", math.pi).as_matrix()
+    base_cov = np.diag([1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4])
+    obj = {
+        "object_type": "bolt",
+        "views": ["left", "right"],
+        "raw_existence": 0.8,
+        "pose_modes": [
+            {"label": "upright_down", "pose": T0.tolist(), "covariance": base_cov.tolist(),
+             "local_covariance": base_cov.tolist(), "shared_covariance": np.zeros((6, 6)).tolist(), "weight": 0.55},
+            {"label": "upright_up", "pose": T1.tolist(), "covariance": base_cov.tolist(),
+             "local_covariance": base_cov.tolist(), "shared_covariance": np.zeros((6, 6)).tolist(), "weight": 0.45},
+        ],
+    }
+    cal = calibrate_object(obj)
+    sig_rot = np.sqrt(np.diag(cal["pose_covariance"])[3:6])
+    assert float(np.max(sig_rot)) > math.radians(45.0)
+
+
+def test_pad_contact_part_width_excludes_leaning_m30_bolt_shaft():
+    from scipy.spatial.transform import Rotation
+
+    from brain.symskill.hybrid import PARTS, pad_contact_part_width
+
+    # M30 bolt grasped at hex head (local +X = +0.05) and leaning 60 deg in tool XZ plane.
+    rel = np.eye(4)
+    rel[:3, :3] = Rotation.from_euler("y", math.radians(60.0)).as_matrix()
+    rel[:3, 3] = -rel[:3, :3] @ np.array([0.5 * PARTS["bolt_m30x100"]["length"], 0.0, 0.0])
+    w = pad_contact_part_width("bolt_m30x100", rel)
+    # Must reflect the gripped 46-53 mm hex head, not the ~89 mm diagonal leaning shaft.
+    assert w <= 0.058
+
+
+def test_observe_table_part_clears_excluded_pick_yaws():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.operators = make_operators()
+    ex.goal_seats = {"p1": "hex_m36"}
+    ex._bound_classes = {"p1": "nut_m36"}
+    ex.ordered = False
+    ex.goal_specifications = None
+    ex.bindings = []
+    ex.binding_history = []
+    ex.actions = []
+    ex.events = []
+    ex._refresh_goal_binding = lambda: None
+    ex.goal_atoms = lambda: frozenset({("InSeat", ("p1", "hex_m36"))})
+    ex.unobserved_unseated_goal_parts = lambda _poses: []
+    state = {"observed": False, "seated": False, "seen_excl": []}
+    T = np.eye(4)
+    T[:3, 3] = [0.60, -0.20, 0.0]
+
+    def perceive():
+        if state["seated"]:
+            return frozenset({("InSeat", ("p1", "hex_m36")), ("GripperOpen", ())})
+        return frozenset({
+            ("GripperOpen", ()),
+            ("AtTable", ("p1",)),
+            ("Posture", ("p1", "flat")),
+            ("GraspableFlat", ("p1",)),
+            ("FitsSeat", ("p1", "hex_m36")),
+            ("SeatEmpty", ("hex_m36",)),
+            ("SeatAvailableFor", ("p1", "hex_m36")),
+        })
+
+    def pick_flat_nut(part, preferred_yaw, part_class=None, excluded_yaws=None):
+        state["seen_excl"].append(set(excluded_yaws or ()))
+        if not state["observed"]:
+            ex.driver.events.append({"part": part, "primitive": "pick_flat_nut",
+                                     "failure": "no clearance-feasible grasp yaw"})
+            return False
+        state["seated"] = True
+        return True
+
+    def observe_table_part(part):
+        state["observed"] = True
+        ev = {"part": part, "primitive": "observe_table_part", "ok": True}
+        ex.driver.events.append(ev)
+        return ev
+
+    ex.perceive = perceive
+    ex.sim = SimpleNamespace(time=lambda: 1.0)
+    ex.driver = SimpleNamespace(
+        t0=0.0,
+        events=[],
+        out_of_time=lambda: False,
+        hold_gripper=lambda _g, _s: None,
+        scene_parts=lambda: {"fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+                             "p1": ("nut_m36", T, np.zeros((6, 6)))},
+        fixture_state=lambda _poses: (np.array([0.6, 0.0]), 0.0),
+        _world_pos=lambda x: x[:3, 3],
+        pick_flat_nut=pick_flat_nut,
+        observe_table_part=observe_table_part,
+    )
+    # Seed a previously excluded yaw before observe_table_part runs and verify it is cleared after observation.
+    orig_pick = ex.driver.pick_flat_nut
+
+    def wrapped_pick(part, preferred_yaw, part_class=None, excluded_yaws=None):
+        if not state["observed"]:
+            ex._excluded_pick_yaws.setdefault(part, set()).add(30)
+        return orig_pick(part, preferred_yaw, part_class=part_class, excluded_yaws=excluded_yaws)
+
+    ex.driver.pick_flat_nut = wrapped_pick
+    out = ex.run()
+    assert out["success"] is True
+    assert state["seen_excl"][-1] == set()
+
+
+def test_control_seats_held_part_when_other_goal_part_temporarily_occluded():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.operators = make_operators()
+    ex.goal_seats = {"p1": "hex_m36", "p2": "hex_m30"}
+    ex._bound_classes = {"p1": "nut_m36", "p2": "nut_m30"}
+    ex.ordered = False
+    ex.goal_specifications = None
+    ex.bindings = []
+    ex.binding_history = []
+    ex.actions = []
+    ex.events = []
+    ex._refresh_goal_binding = lambda: None
+    ex.goal_atoms = lambda: frozenset({("InSeat", ("p1", "hex_m36")), ("InSeat", ("p2", "hex_m30"))})
+    ex.unobserved_unseated_goal_parts = lambda _poses: []
+    state = {"p1_seated": False, "p2_seated": False}
+    T1 = np.eye(4); T1[:3, 3] = [0.60, -0.20, 0.15]
+    T2 = np.eye(4); T2[:3, 3] = [0.60, -0.35, 0.0]
+
+    def perceive():
+        if state["p1_seated"] and state["p2_seated"]:
+            return frozenset({("InSeat", ("p1", "hex_m36")), ("InSeat", ("p2", "hex_m30")), ("GripperOpen", ())})
+        if not state["p1_seated"]:
+            # p1 is held and ready to seat; p2 is temporarily occluded (no AtTable/GraspableFlat).
+            return frozenset({
+                ("Holding", ("p1", "flat_nut")),
+                ("FitsSeat", ("p1", "hex_m36")),
+                ("SeatEmpty", ("hex_m36",)),
+                ("SeatAvailableFor", ("p1", "hex_m36")),
+                ("FitsSeat", ("p2", "hex_m30")),
+                ("SeatEmpty", ("hex_m30",)),
+                ("SeatAvailableFor", ("p2", "hex_m30")),
+            })
+        return frozenset({
+            ("InSeat", ("p1", "hex_m36")),
+            ("GripperOpen", ()),
+            ("AtTable", ("p2",)),
+            ("Posture", ("p2", "flat")),
+            ("GraspableFlat", ("p2",)),
+            ("FitsSeat", ("p2", "hex_m30")),
+            ("SeatEmpty", ("hex_m30",)),
+            ("SeatAvailableFor", ("p2", "hex_m30")),
+        })
+
+    def seat_nut_pocket(part, seat, part_class=None, excluded_candidates=None):
+        if part == "p1":
+            state["p1_seated"] = True
+            return True
+        return False
+
+    def pick_flat_nut(part, preferred_yaw, part_class=None, excluded_yaws=None):
+        if part == "p2":
+            state["p2_seated"] = True
+            return True
+        return False
+
+    ex.perceive = perceive
+    ex.sim = SimpleNamespace(time=lambda: 1.0)
+    ex.driver = SimpleNamespace(
+        t0=0.0,
+        events=[],
+        out_of_time=lambda: False,
+        hold_gripper=lambda _g, _s: None,
+        scene_parts=lambda: {"fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+                             "p1": ("nut_m36", T1, np.zeros((6, 6))),
+                             "p2": ("nut_m30", T2, np.zeros((6, 6)))},
+        fixture_state=lambda _poses: (np.array([0.6, 0.0]), 0.0),
+        _world_pos=lambda x: x[:3, 3],
+        seat_nut_pocket=seat_nut_pocket,
+        pick_flat_nut=pick_flat_nut,
+    )
+    out = ex.run()
+    assert out["success"] is True
+    assert out["actions"][0]["action"].startswith("seat_nut_pocket")
+
+
+
 
