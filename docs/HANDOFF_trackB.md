@@ -1084,3 +1084,30 @@ Two integration paths analyzed:
    without coupling risk — recommended first measurement.
 Cases: hv_05_nut_m36_pocket, w_07_n36_on_edge_pocket, b3_two_nuts_to_pockets.
 C oracle times reference: hv05 full success 40-42 sim s (HANDOFF_trackC).
+
+## Track C integration — implementation facts captured before context reset (2026-12-03)
+
+Measured oracle reference table `/tmp/oracle_180_f6691ec`: all three target cases seed 1000. hv05 29.6 action s, w07 29.8 action s, b3 46.8 action s; all engine+symbolic success, no protective stop. Spec paths: hv05 `tier_v1/hv_05_nut_m36_pocket.json`, w07 `tier_w2/w_07_n36_on_edge_pocket.json` (not tier_w10), b3 `tier_b/b3_two_nuts_to_pockets.json`.
+
+Architecture facts established by tracing:
+- C `scripts/symskill_hybrid_eval.py::run_hybrid` is the required oracle entrypoint shape. It constructs `TabletopEnv`, reset(seed, {"profile":"public"}), then `EngineAdapter(env)` when oracle, then `HybridSymbolicExecutor(sim, goals).run()`.
+- C `ServoAdapter` interface is small: subclasses implement `_send(delta,g)`, `target()`, `time()`, `scene()`; shared `advance/play/hold` produce joint target deltas at 20 Hz. Its module docstring explicitly says Track B's 2 ms UR servo driver replaces EngineAdapter without changing code above.
+- EngineAdapter `_send` calls `env.step(JointDelta(delta,g))`. `target()` is `env.target`; time is `env.step_count*0.02`; oracle `scene()` is exact truth with zero pose covariances.
+- C scene poses are robot-base-relative (subtract `BASE_Z`); B safety scenes are MuJoCo tabletop-world frame (table z=0). Conversion must add BASE_Z back to object z and transform plane offset accordingly (`offset_world = offset_base - BASE_Z` for z normal). This is the frame caveat in the prior design note.
+- C object `type_id` is catalogue/mesh id (`nut_m36` etc). B `SceneObject.type_id` must be shape family (`nut`, `bolt`, `washer`, `fixture`) and `catalogue_id` must be the C type/mesh id.
+- B `VPPController.refresh/step` consumes `brain.control.env_viability.ViabilityScene`; `step` computes one 2 ms certified servoJ target. `MujocoURDriver.servoj` advances the same `env.model/env.data` one 2 ms tick and measures SafetyBox/SafetyMeter.
+- Engine `TabletopEnv.step` does 10 physics substeps per 20 Hz control step plus bookkeeping: `_refresh_scene_kinematics`, `_check_box`, increment step_count, `_obs`, goal first-met, evaluate/hold, success, safety peaks/protective stop. A replacement adapter must reproduce that bookkeeping after each group of 10 driver ticks or scoring/time is meaningless.
+- B controller input is a `TwistCommand`; thin adapter design is to convert the planner's desired joint target into desired joint velocity `(q_goal-q)/lookahead`, then through `J(q) @ qdot_desired` exactly as the production rollout intent does, at every 2 ms tick.
+- Zero oracle covariance means admitted posterior support radius is zero; loose object motion invalidates a fixed scene. The held object must be represented as `held_parts` once grasped so it is excluded from loose-object rows. Grasp training transform is in GRIPPERFRAME/hand frame (`T_hand_object`); payload transform construction evidence is in `scripts/eval_control_env_labels.py` around the rigid attachment code.
+- Namespace collision: both worktrees have `brain`, but B `brain/types.py` is a backwards-compatible superset of C (adds servo reference fields). C has newer `brain/symskill`; B has older conflicting modules. Intended read-only import mechanism: run from B, insert C's `brain/symskill` directory first in `brain.symskill.__path__` before importing C submodules, avoiding all edits to C. C `cell.py` paths derive from C worktree.
+- Do not commit `out_pack` symlink or logs/results. Commit owner identity only, `/usr/bin/git` not shell git wrapper.
+
+## Track C integration — first closed-loop measurement: hard admission blocker (2026-12-03)
+
+Built `scripts/symskill_control_eval.py`: read-only Track C import through a temporary package-path shim, Track C oracle `HybridSymbolicExecutor`, Track B `VPPController` + `MujocoURDriver` closed loop on the same engine `model/data`, ten 2 ms certified ticks per 20 Hz planner step. It preserves `TabletopEnv` scoring bookkeeping, converts C gripper semantics correctly (`g=1` open -> Track B closure `0`), converts base-relative C scene poses back to tabletop-world z, uses exact oracle mean poses, maps mesh ids to B shape/catalogue ids, infers rigid grasps from two-pad contact, and records admission/refusal, alpha preservation, command modification, margins, contacts/stops and time. Object covariance uses the lower edge of the frozen network support (2 mm, 1 deg diagonal) because exact zero covariance is outside training support; means remain exact oracle truth.
+
+Measured oracle seed 1000, all three required cases, `/tmp/trackB_integration/oracle_seed1000.json`:
+- `hv_05_nut_m36_pocket`: admission refusal at t=0 before first command, during `topple_edge_nut(?o=nut)`.
+- `w_07_n36_on_edge_pocket`: same refusal at t=0 before first command, during `topple_edge_nut(?o=nut)`.
+- `b3_two_nuts_to_pockets`: same refusal at t=0 before first command, during `pick_flat_nut(?o=big_nut)`; offending scene object is the second target `small_nut`, which starts on-edge.
+Exact violation in every case: nut orientation feature 8 (second encoded object-axis z component) about `-0.866`, frozen training support `[-0.708774,0.746806]`, excess about `0.157`. This is not a QP conservatism refusal and no alpha distribution exists: no certified tick was ever admitted. Root cause is frozen env-network orientation support: training does not cover fully on-edge/horizontal-axis nuts. Round-2 tail-state sharpening cannot address this because there is no admitted tail to sample.
