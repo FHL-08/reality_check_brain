@@ -401,3 +401,21 @@ Focused camera validation with three concurrent episodes:
 - b3: failure at 25.3 action s, 69.8 wall s. The verified pick succeeds, but swept seating chance is 0.546 (epsilon 0.001) because fused held yaw variance is 0.146 rad^2. The same motion is not retried; final state loses Holding/GripperOpen and has no hybrid plan. This is a posterior-conservatism/evidence blocker, not a fit-latency blocker.
 
 The first full camera attempt at a0276bb was stopped and discarded as methodologically contaminated because oracle workers were still saturating CPU. Oracle outputs from that run are valid and complete: 14/14 nut cases success; all 3 standing cases fail descent. The clean final camera table must run without concurrent oracle workers.
+
+## Frozen 180 s table checkpoint
+
+Evaluation commit: `edd2e54` for camera. Oracle was run at `a0276bb`; the subsequent commit changed only camera perception fitting (`joint_pose.py` and `joint_multicam_fusion.py`), so the oracle control/collision path is unchanged. Camera ran clean with exactly three evaluation workers, `JOINT_POSE_FIT_WORKERS=3`, `CHANCE_SAMPLE_WORKERS=3`, and no concurrent oracle jobs.
+
+Oracle: 14/17 successes. All 14 nut cases succeed in 28.2-55.35 action s. All three standing-bolt cases fail descent after a chance-feasible CAD corridor: hv09 error 41.1 mm, a4 error 40.0 mm, jm07 error 9.6 mm.
+
+Camera: 8 successes, 8 failures, 1 incomplete outlier. Successes: hv05, on02, gp04, w46, w50, hv17, w07, nc_f2. Failures: w26 and hv18 no hybrid plan; b3, nc_a2 and nc_f3 hit the 180 s cap after slow multi-part progress; all three standing cases fail pick. nc_f1 was still live CPU after 985 wall s for a 180 s episode and was stopped under the measured-blocker rule. This incomplete row is direct evidence that camera latency remains the top blocker.
+
+Latency attacks measured:
+1. Python threads: exact output but slower, 1.010 s versus 0.655 s serial; rejected.
+2. Removing pre-closure freshness wait: hv05/w07/w46 all degraded to grasp verification slips near 40 mm; rejected.
+3. Ephemeral fork pool per estimate: exact output but slower, 0.614-0.736 s versus 0.385-0.713 s serial; rejected.
+4. Persistent shared-memory workers: exact output and faster steady fits, 0.227-0.234 s versus 0.492-0.811 s serial; kept. End-to-end camera latency improved but remains too high for some multi-part cases.
+
+Standing attacks measured: fixture-aware yaw, clearance-maximizing release, highest release, robot-side tray XY, analytic-IK fallback. Best remaining descent errors are 41 mm (hv09/a4) and 9.6 mm (jm07). Do not tune blindly; next attack needs the recorded actual joint configuration, target rotation, safety plane and contact witness at the stall.
+
+Full result table is in `/tmp/final_table.md`; raw outputs are `/tmp/camera_180_edd2e54` and `/tmp/oracle_180_a0276bb`.
