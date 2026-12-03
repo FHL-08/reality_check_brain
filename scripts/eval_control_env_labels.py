@@ -205,7 +205,7 @@ def _stable_base_rotation(shape, pose_class, yaw, rng):
 
 def label_scene_block(
     block, *, hard_boundaries=False, servoj=False, posterior_orientations=False, boundary_role="", replay_trial=None,
-    visit=None, initial_q=None, task_orientations=False,
+    visit=None, initial_q=None, task_orientations=False, tabletop_workspace=False,
 ):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     if replay_trial is not None and (hard_boundaries or not 0 <= replay_trial < count):
@@ -240,15 +240,20 @@ def label_scene_block(
         carried = catalogue[index % len(catalogue)]
         pilot = spec.compile()
         data = mujoco.MjData(pilot)
-        mujoco.mj_forward(pilot, data)
+        data.qpos[:6] = HOME_Q
+        data.ctrl[:6] = HOME_Q
+        pilot_grip = pilot.actuator(GRIPPER_ACTUATOR).id
+        pilot_open, pilot_closed = pilot.actuator_ctrlrange[pilot_grip]
+        data.ctrl[pilot_grip] = pilot_open + closure * (pilot_closed - pilot_open)
+        for _ in range(100):
+            mujoco.mj_step(pilot, data)
         palm = data.site(GRIPPERFRAME)
         left = data.geom("gripper/left_pad1")
         right = data.geom("gripper/right_pad1")
         pad_centre = 0.5 * (left.xpos + right.xpos)
         translation = palm.xmat.reshape(3, 3).T @ (pad_centre - palm.xpos)
-        translation[2] += rng.uniform(-1, 1) * min(
-            pilot.geom("gripper/left_pad1").size[1], carried.lying_radius
-        )
+        pad_half = float(pilot.geom("gripper/left_pad1").size[1])
+        translation[2] += rng.uniform(-min(pad_half, carried.lying_radius), pad_half + carried.lying_radius)
         rotation = Rotation.from_euler("z", rng.uniform(-np.pi, np.pi))
         transform = np.eye(4)
         transform[:3, :3] = rotation.as_matrix()
@@ -325,17 +330,43 @@ def label_scene_block(
     groups = len(ARM_CONTACT_GROUPS)
     group[payload_geom] = groups  # The payload has its own contact roles.
 
-    q = np.clip(
-        rng.normal(HOME_Q, [0.85, 0.95, 0.8, 1.35, 1.0, 1.3], size=(count, 6)),
-        limits.joint_min,
-        limits.joint_max,
-    )
+    if tabletop_workspace:
+        from brain.control.dq_kinematics import UR12eDQKinematics
+
+        kin = UR12eDQKinematics.official_cell()
+        hq = np.asarray(HOME_Q, dtype=float)
+        mean = hq + np.array([0.0, -0.35, 0.0, 0.25, 0.0, 0.0])
+        std = np.array([0.55, 0.50, 0.50, 0.60, 0.35, 1.30])
+        tx, ty = float(table["centre_xy"][0]), float(table["centre_xy"][1])
+        hx, hy = 0.5 * float(table["size"][0]), 0.5 * float(table["size"][1])
+        x_lo, x_hi = max(0.24, tx - hx), min(0.96, tx + hx)
+        y_lo, y_hi = max(-0.46, ty - hy), min(0.46, ty + hy)
+        accepted = []
+        while len(accepted) < count:
+            cand = np.clip(rng.normal(mean, std, size=(count * 4, 6)), limits.joint_min, limits.joint_max)
+            for qi in cand:
+                pose = kin.fk_ee(qi)
+                p = pose.pos
+                if x_lo <= p[0] <= x_hi and y_lo <= p[1] <= y_hi and 0.06 <= p[2] <= 0.50 and pose.rot_matrix()[2, 2] < -0.5:
+                    accepted.append(qi)
+                    if len(accepted) >= count:
+                        break
+        q = np.asarray(accepted, dtype=float)
+        full_v = limits.joint_step_cap / limits.dt
+        tier = rng.choice((0.2, 0.6, full_v), size=(count, 1), p=(0.25, 0.50, 0.25))
+        v = rng.uniform(-1.0, 1.0, q.shape) * tier
+    else:
+        q = np.clip(
+            rng.normal(HOME_Q, [0.85, 0.95, 0.8, 1.35, 1.0, 1.3], size=(count, 6)),
+            limits.joint_min,
+            limits.joint_max,
+        )
+        v = rng.uniform(-1.0, 1.0, q.shape) * limits.joint_step_cap / limits.dt
     if initial_q is not None:
         initial_q = np.asarray(initial_q, dtype=float)
         if initial_q.shape != (6,):
             raise ValueError("initial_q requires six joint coordinates")
         q[0] = np.clip(initial_q, limits.joint_min, limits.joint_max)
-    v = rng.uniform(-1.0, 1.0, q.shape) * limits.joint_step_cap / limits.dt
     table_height = rng.uniform(-0.02, 0.02, count)
     table_sigma = rng.uniform(0.0005, 0.006, count)
     table_actual = table_height + rng.normal(0, table_sigma)
@@ -779,6 +810,7 @@ def main() -> None:
     parser.add_argument("--hard-boundaries", action="store_true", help="Sample around real contact surfaces")
     parser.add_argument("--posterior-orientations", action="store_true", help="Sample tilted orientation estimates")
     parser.add_argument("--task-orientations", action="store_true", help="Sample stable bolt/nut/washer pose classes")
+    parser.add_argument("--tabletop-workspace", action="store_true", help="Focus q/v sampling on downward tabletop manipulation workspace")
     args = parser.parse_args()
     if args.servoj and not (args.hold_reference and args.dynamic):
         parser.error("--servoj requires --dynamic and --hold-reference")
@@ -810,10 +842,11 @@ def main() -> None:
             label_scene_block, hard_boundaries=args.hard_boundaries, servoj=args.servoj,
             posterior_orientations=args.posterior_orientations,
             task_orientations=args.task_orientations,
+            tabletop_workspace=args.tabletop_workspace,
         )
         for block in pool.map(label, specs):
             records.append(block)
-            if len(records) % 16 == 0:
+            if len(records) % 4 == 0 or len(records) == len(specs):
                 print(f"{len(records)}/{len(specs)} scene blocks", file=sys.stderr, flush=True)
     combined = {key: np.concatenate([block[key] for block in records]) for key in records[0]}
     np.savez_compressed(

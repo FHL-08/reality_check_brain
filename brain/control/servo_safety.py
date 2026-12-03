@@ -198,6 +198,8 @@ class ServoSafety:
         self.groups = (*ARM_CONTACT_GROUPS, "payload") if self.held else ARM_CONTACT_GROUPS
         self.models = {}
         self.support = {}
+        self.per_role_env = False
+        self.role_models = None
         for kind, path in zip(("env", "sca"), paths, strict=True):
             with path.open("rb") as stream:
                 if file_digest(stream, "sha256").hexdigest() != frozen["model_sha256"][kind]:
@@ -205,13 +207,24 @@ class ServoSafety:
             artifact = torch.load(path, weights_only=True, map_location="cpu")
             if artifact.get("brake_policy") != SERVOJ_BRAKE_POLICY or artifact["held_part"] != self.held:
                 raise ValueError("servoJ weights and cuts use different plant or payload domains")
-            weights = artifact["state"]
-            hidden, width = weights["first.weight"].shape
             fk = bool(artifact.get("fk_features", False))
             q_dim = 12 + (FK_FEATURE_DIM if fk else 0)
-            model = MarginNet(width - q_dim, hidden, fk_features=fk)
-            model.load_state_dict(weights)
-            self.models[kind] = MarginEnvelope(model, 0)
+            if kind == "env" and artifact.get("per_role", False):
+                self.per_role_env = True
+                role_states = artifact["role_states"]
+                self.role_models = []
+                for r_state in role_states:
+                    hidden, width = r_state["first.weight"].shape
+                    m = MarginNet(width - q_dim, hidden, fk_features=fk)
+                    m.load_state_dict(r_state)
+                    self.role_models.append(MarginEnvelope(m, 0))
+                self.models[kind] = self.role_models[0]
+            else:
+                weights = artifact["state"]
+                hidden, width = weights["first.weight"].shape
+                model = MarginNet(width - q_dim, hidden, fk_features=fk)
+                model.load_state_dict(weights)
+                self.models[kind] = MarginEnvelope(model, 0)
             self.support[kind] = artifact["training_support"]
             if kind == "env":
                 self.canonical_symmetry = bool(artifact.get("canonical_symmetry", False))
@@ -242,6 +255,11 @@ class ServoSafety:
         # Support admission compares two noisy estimates, while the safety
         # deduction compares the frozen estimate with the one true scene.
         posterior_dimension = 12 if held else 6
+        if self.per_role_env:
+            return self._bind_per_role(
+                scene, pairs, held, measured_aperture, aperture_radius,
+                names, types, features, drifts, objects, propagation_objects, posterior_dimension,
+            )
         support_radii = _pose_uncertainty(
             pose_weights, SimpleNamespace(objects=propagation_objects, table=scene.table),
             posterior_dimension=posterior_dimension,
@@ -347,12 +365,189 @@ class ServoSafety:
                                (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)),
                                (aperture_center, aperture_width), tuple(compiled), self.canonical_symmetry)
 
+    def _bind_per_role(
+        self, scene, pairs, held, measured_aperture, aperture_radius,
+        names, types, features, drifts, objects, propagation_objects, posterior_dimension,
+    ):
+        from types import SimpleNamespace
+
+        groups, kinds = len(self.groups), len(SCENE_TYPES)
+        fingerprint = None
+        if held:
+            part, h = held
+            raw_pose = np.asarray(h.T_hand_object)
+            pose = raw_pose.copy()
+            h_cov = np.asarray(h.pose_covariance)
+            _covariance_features(h_cov, 6)
+            if self.canonical_symmetry:
+                pose[:3, :3] = canonical_rotation(pose[:3, :3], catalogue()[0][part])
+            supplied = np.r_[pose[:3, 3], pose[:3, :2].T.ravel(), catalogue()[1][part]]
+            features = np.column_stack((features, np.broadcast_to(supplied, (len(names), len(supplied)))))
+            fingerprint = part, h.object_id, raw_pose.copy(), h_cov.copy()
+
+        low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
+        encoded = features.astype(np.float32)
+        quantization = 32 * np.finfo(np.float32).eps * np.maximum(1.0, np.maximum(np.abs(low), np.abs(high)))
+        if np.any(encoded < low - quantization) or np.any(encoded > high + quantization):
+            below = low - encoded
+            above = encoded - high
+            violation = np.maximum(below, above)
+            type_index, feature = np.unravel_index(np.argmax(violation), violation.shape)
+            raise SceneSupportError(
+                "scene features outside the frozen training support: "
+                f"type={type_index} feature={feature} excess={violation[type_index, feature]:.6g} "
+                f"value={encoded[type_index, feature]:.6g} interval=({low[type_index, feature]:.6g},"
+                f"{high[type_index, feature]:.6g})"
+            )
+        encoded = np.minimum(np.maximum(encoded, low), high)
+
+        selected = np.array([
+            frozenset((group, name)) not in pairs for name in names for group in self.groups
+        ])
+        obj_indices = np.repeat(np.arange(len(names)), groups)[selected]
+        roles = (np.repeat(types, groups) * groups + np.tile(np.arange(groups), len(types)))[selected]
+        selected_count = int(selected.sum())
+
+        measured_center = None if measured_aperture is None else float(measured_aperture)
+        # SCA entry (unchanged single model)
+        sca_lo, sca_hi = (float(v.item()) for v in self.support["sca"]["aperture"])
+        sca_w = self.models["sca"].net.first.weight.detach().numpy()[:, -1]
+        sca_center = (sca_lo + sca_hi) / 2 if measured_center is None else measured_center
+        if not sca_lo <= sca_center <= sca_hi:
+            raise SceneSupportError("measured aperture outside the frozen model support")
+        sca_unc = (sca_hi - sca_lo) / 2 if measured_aperture is None else float(aperture_radius)
+        if sca_unc < 0:
+            raise SceneSupportError("aperture uncertainty must be nonnegative")
+        sca_s_lo, sca_s_hi = max(sca_lo, sca_center - sca_unc), min(sca_hi, sca_center + sca_unc)
+        if sca_s_lo > sca_s_hi:
+            raise SceneSupportError("aperture uncertainty leaves the frozen model support")
+        sca_center, sca_unc = (sca_s_lo + sca_s_hi) / 2, (sca_s_hi - sca_s_lo) / 2
+        sca_entry = ("sca", np.full((1, 1), sca_center), np.abs(sca_w) * sca_unc, None, self.cuts["sca"])
+
+        # Env aperture interval
+        env_lo, env_hi = (float(v.item()) for v in self.support["env"]["aperture"])
+        env_center = (env_lo + env_hi) / 2 if measured_center is None else measured_center
+        if not env_lo <= env_center <= env_hi:
+            raise SceneSupportError("measured aperture outside the frozen model support")
+        env_unc = (env_hi - env_lo) / 2 if measured_aperture is None else float(aperture_radius)
+        if env_unc < 0:
+            raise SceneSupportError("aperture uncertainty must be nonnegative")
+        env_s_lo, env_s_hi = max(env_lo, env_center - env_unc), min(env_hi, env_center + env_unc)
+        if env_s_lo > env_s_hi:
+            raise SceneSupportError("aperture uncertainty leaves the frozen model support")
+        env_center, env_unc = (env_s_lo + env_s_hi) / 2, (env_s_hi - env_s_lo) / 2
+
+        prop_scene = SimpleNamespace(objects=propagation_objects, table=scene.table)
+        role_cuts = np.asarray(self.cuts["role"], dtype=float)
+        unique_roles = sorted(set(int(r) for r in roles))
+        role_groups = []
+        all_pose_weights = []
+        all_support_radii = []
+        for r in unique_roles:
+            pos_idx = np.flatnonzero(roles == r)
+            r_objs = obj_indices[pos_idx]
+            rmodel = self.role_models[r]
+            w_first = rmodel.net.first.weight.detach().numpy()
+            q_dim = rmodel.q_dim
+            pw = w_first[:, q_dim : q_dim + 9]
+            all_pose_weights.append(pw)
+            sup_rad = _pose_uncertainty(pw, prop_scene, posterior_dimension=posterior_dimension)[0]
+            unused_objs = np.ones(len(names), dtype=bool)
+            unused_objs[r_objs] = False
+            sup_rad[unused_objs] = np.inf
+            all_support_radii.append(sup_rad)
+            rad_all, cov_all, rem_all = _pose_uncertainty(
+                pw, prop_scene, draw_scale=1.0, posterior_dimension=posterior_dimension,
+            )
+            p_rad = 0.0
+            p_cov = 0.0
+            p_rem = 0.0
+            if held:
+                p_cov, p_rem = pose_feature_covariance(
+                    w_first[:, q_dim + 39 : q_dim + 48], pose[:3, :3], h_cov,
+                    draw_scale=1.0, posterior_dimension=posterior_dimension, lever_vector=pose[:3, 3],
+                )
+                p_rad = np.sqrt(np.maximum(0, np.diag(p_cov))) + p_rem
+            ap_w = np.abs(w_first[:, -1]) * env_unc
+            r_ctx = np.column_stack((features[r_objs], np.full(len(pos_idx), env_center)))
+            r_cov = np.ascontiguousarray(cov_all[r_objs] + p_cov)
+            r_rem = np.ascontiguousarray(rem_all[r_objs] + p_rem + ap_w)
+            r_rad = np.ascontiguousarray(rad_all[r_objs] + p_rad + ap_w)
+            r_cut = np.full(len(pos_idx), role_cuts[r], dtype=float)
+            role_groups.append((r, pos_idx, r_ctx, r_rad, (r_cov, r_rem), r_cut))
+
+        if all_pose_weights:
+            pose_weights = np.vstack(all_pose_weights)
+            support_radii = np.hstack(all_support_radii)
+        else:
+            w0 = self.role_models[0].net.first.weight.detach().numpy()
+            q_dim = self.role_models[0].q_dim
+            pose_weights = w0[:, q_dim : q_dim + 9]
+            support_radii = _pose_uncertainty(pose_weights, prop_scene, posterior_dimension=posterior_dimension)[0]
+
+        env_entry = ("env", (selected_count, tuple(role_groups)), None, None, None)
+        raw_features = features[:, :39]
+        keys = tuple("fixture" if obj.type_id == "fixture" else catalogue_id(obj) for obj in objects)
+        covariances = (np.array(scene.table.covariance), *(np.array(obj.pose_covariance) for obj in objects))
+        ap_lo_all, ap_hi_all = max(sca_lo, env_lo), min(sca_hi, env_hi)
+        if measured_aperture is None:
+            ap_c, ap_w_all = (ap_lo_all + ap_hi_all) / 2, (ap_hi_all - ap_lo_all) / 2
+        else:
+            al = max(ap_lo_all, float(measured_aperture) - float(aperture_radius))
+            ah = min(ap_hi_all, float(measured_aperture) + float(aperture_radius))
+            ap_c, ap_w_all = (al + ah) / 2, (ah - al) / 2
+        return ServoSceneBound(
+            tuple(names), tuple(types), raw_features, drifts, pose_weights, support_radii,
+            keys, covariances, fingerprint, (ap_lo_all, ap_hi_all), (ap_c, ap_w_all),
+            (sca_entry, env_entry), self.canonical_symmetry,
+        )
+
     def jets(self, compiled, q, width):
         result = []
         cache = getattr(self, "_batch_cache", None)
         if cache is None:
             cache = self._batch_cache = {}
         for kind, context, radius, uncertainty, cut in compiled:
+            if kind == "env" and self.per_role_env:
+                count, role_groups = context
+                if np.ndim(width) == 2:
+                    pair = np.column_stack((q, width))
+                    unique, inverse = np.unique(pair, axis=0, return_inverse=True)
+                    q_eval, width_eval = unique[:, : q.shape[1]], unique[:, q.shape[1] :]
+                else:
+                    unique, inverse = np.unique(q, axis=0, return_inverse=True)
+                    q_eval, width_eval = unique, width
+                if len(q_eval) < len(q):
+                    expand = (inverse[:, None] * count + np.arange(count)).ravel()
+                else:
+                    q_eval, width_eval = q, width
+                    expand = None
+                n_eval = len(q_eval)
+                out_vals = np.empty(n_eval * count, dtype=np.float64)
+                out_grads = np.empty((n_eval * count, 6), dtype=np.float64)
+                out_hess = np.empty((n_eval * count, 6, 6), dtype=np.float64)
+                seg_offsets = np.arange(n_eval)[:, None] * count
+                for r, pos_idx, r_ctx, r_rad, (r_cov, r_rem), r_cut in role_groups:
+                    m_cnt = len(pos_idx)
+                    tiled_ctx = np.tile(r_ctx, (n_eval, 1))
+                    tiled_rad = np.tile(r_rad, (n_eval, 1))
+                    tiled_rem = np.tile(r_rem, (n_eval, 1))
+                    tiled_cut = np.tile(r_cut, n_eval)
+                    cov_arg = r_cov if self.role_models[r].fk_features else np.tile(r_cov, (n_eval, 1, 1))
+                    rep_q = np.repeat(q_eval, m_cnt, 0)
+                    rep_w = np.repeat(width_eval, m_cnt, 0) if np.ndim(width_eval) >= 1 else width_eval
+                    rj = self.role_models[r].jets(
+                        rep_q, tiled_ctx, rep_w, tiled_rad, context_uncertainty=(cov_arg, tiled_rem),
+                    )
+                    dst = (seg_offsets + pos_idx[None, :]).ravel()
+                    out_vals[dst] = rj.values - tiled_cut
+                    out_grads[dst] = rj.gradients
+                    out_hess[dst] = rj.hessians
+                if expand is not None:
+                    result.append(MarginJets(out_vals[expand], out_grads[expand], out_hess[expand]))
+                else:
+                    result.append(MarginJets(out_vals, out_grads, out_hess))
+                continue
             count = len(context)
             # Braking tails repeat identical stopped configurations bitwise.
             # Evaluating each unique (pose, width) pair once is exact.

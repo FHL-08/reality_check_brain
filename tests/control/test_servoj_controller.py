@@ -500,3 +500,106 @@ def test_fk_margin_envelope_soundness_and_compiled_parity():
         - 0.5 * np.einsum("ni,ij,nj->n", np.abs(dqs), j_numba.hessians[0], np.abs(dqs))
     )
     assert np.all(true_vals >= lb - 1e-12)
+
+
+def test_per_role_servo_safety_bind_jets_and_check(tmp_path):
+    """Per-role ServoSafety dispatches each active (object, arm_group) to its own MarginEnvelope."""
+    import hashlib
+    import json
+    import torch
+    from brain.control.env_viability import (
+        ARM_CONTACT_GROUPS,
+        SCENE_TYPES,
+        SceneObject,
+        SceneSupportError,
+        TablePlane,
+        ViabilityScene,
+    )
+    from brain.control.learned_envelope import MarginNet
+    from brain.control.servo_safety import ServoSafety
+    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
+    from brain.types import PoseSE3
+
+    torch.manual_seed(23)
+    n_groups = len(ARM_CONTACT_GROUPS)
+    n_roles = len(SCENE_TYPES) * n_groups
+    hidden = 16
+    role_states = [MarginNet(40, hidden, fk_features=True).state_dict() for _ in range(n_roles)]
+    sca_state = MarginNet(1, hidden, fk_features=False).state_dict()
+    low = torch.full((len(SCENE_TYPES), 39), -1e3, dtype=torch.float32)
+    high = torch.full((len(SCENE_TYPES), 39), 1e3, dtype=torch.float32)
+    env_path = tmp_path / "env.pt"
+    sca_path = tmp_path / "sca.pt"
+    torch.save({
+        "per_role": True,
+        "fk_features": True,
+        "role_states": role_states,
+        "held_part": False,
+        "brake_policy": SERVOJ_BRAKE_POLICY,
+        "canonical_symmetry": True,
+        "training_support": {"scene": (low, high), "aperture": (torch.tensor(0.0), torch.tensor(1.0))},
+    }, env_path)
+    torch.save({
+        "state": sca_state,
+        "held_part": False,
+        "brake_policy": SERVOJ_BRAKE_POLICY,
+        "training_support": {"aperture": (torch.tensor(0.0), torch.tensor(1.0))},
+    }, sca_path)
+    cuts = {
+        "held_part": False,
+        "model_sha256": {
+            "env": hashlib.sha256(env_path.read_bytes()).hexdigest(),
+            "sca": hashlib.sha256(sca_path.read_bytes()).hexdigest(),
+        },
+        "cuts": {"sca": 0.1, "role": [0.05 * (i + 1) for i in range(n_roles)]},
+    }
+    (tmp_path / "cuts.json").write_text(json.dumps(cuts))
+
+    law = ServoSafety(env_path, sca_path)
+    assert law.per_role_env is True
+    assert len(law.role_models) == n_roles
+
+    fixture = SceneObject(
+        "fixture", "fixture",
+        PoseSE3(np.array([0.45, 0.0, 0.03]), np.array([1.0, 0.0, 0.0, 0.0])),
+        np.diag([0.002 ** 2] * 3 + [0.01 ** 2] * 3),
+    )
+    scene = ViabilityScene(
+        (fixture,),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
+    )
+    excluded = frozenset({frozenset(("gripper", "fixture"))})
+    bound = law.bind(scene, excluded, None, 0.8, 0.02)
+
+    # Unsorted unique rows + duplicate braking tail preserve exact row ordering.
+    q_rows = np.array([
+        [-1.0, -1.5, -1.8, -1.2, 1.4, 0.2],
+        [-1.2, -1.6, -1.9, -1.1, 1.5, 0.3],
+        [-1.2, -1.6, -1.9, -1.1, 1.5, 0.3],
+    ])
+    widths = np.array([
+        [0.002, 0.002, 0.002, 0.002, 0.002, 0.002],
+        [0.008, 0.008, 0.008, 0.008, 0.008, 0.008],
+        [0.008, 0.008, 0.008, 0.008, 0.008, 0.008],
+    ])
+    batched = law.jets(bound.context, q_rows, widths)[1]
+    n_pairs = 2 * n_groups - 1
+    assert len(batched.values) == len(q_rows) * n_pairs
+    for idx in range(len(q_rows)):
+        single = law.jets(bound.context, q_rows[idx : idx + 1], widths[idx : idx + 1])[1]
+        sl = slice(idx * n_pairs, (idx + 1) * n_pairs)
+        np.testing.assert_allclose(batched.values[sl], single.values, atol=1e-12)
+        np.testing.assert_allclose(batched.gradients[sl], single.gradients, atol=1e-12)
+        np.testing.assert_allclose(batched.hessians[sl], single.hessians, atol=1e-12)
+
+    # ServoSceneBound.check admits the nominal scene and rejects large fixture drift.
+    nominal_state = type("State", (), {"gripper_norm": 0.2, "gripper_aperture_m": 0.1})()
+    bound.check(scene, nominal_state)
+    drifted = SceneObject(
+        "fixture", "fixture",
+        PoseSE3(np.array([0.65, 0.0, 0.03]), np.array([1.0, 0.0, 0.0, 0.0])),
+        np.diag([0.002 ** 2] * 3 + [0.01 ** 2] * 3),
+    )
+    drifted_scene = ViabilityScene((drifted,), scene.table)
+    with pytest.raises(SceneSupportError):
+        bound.check(drifted_scene, nominal_state)
