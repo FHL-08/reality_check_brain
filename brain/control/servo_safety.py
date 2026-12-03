@@ -361,9 +361,13 @@ class ServoSafety:
             else:
                 unique, inverse = np.unique(q, axis=0, return_inverse=True)
                 q_eval, width_eval = unique, width
-            expand = None
             if len(q_eval) < len(q):
                 expand = (inverse[:, None] * count + np.arange(count)).ravel()
+            else:
+                # np.unique sorts rows lexicographically; when all rows are
+                # unique, keep the original chart ordering instead of permuting.
+                q_eval, width_eval = q, width
+                expand = None
             # id() alone is unsafe as a cache key: compiled tuples are rebuilt
             # every step and a recycled id would alias tiles whose context
             # count belongs to a different scene. Holding a strong reference

@@ -496,16 +496,45 @@ class VPPController:
             q_mid = np.where(valid, 0.5 * (inter_lo + inter_hi), q_mid)
             q_rad = np.where(valid, 0.5 * np.maximum(0.0, inter_hi - inter_lo), q_rad)
 
-        # Dense prefix (k=0, 1 exact — zero decimation hole for recursive
-        # feasibility) followed by exact bounding boxes over [k_i, k_{i+1})
-        # covering the entire braking + settling horizon through terminal rest.
-        base_grid = (0, 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, horizon - 1)
-        grid = []
-        for idx in base_grid:
-            if idx < horizon and (not grid or idx > grid[-1]):
+        # Clock-aligned dyadic partition: k=0 and k=1 are exact single ticks,
+        # and every coarser boundary sits on a power-of-2 multiple of the
+        # absolute tick clock so every segment (and the settling tail) at tick
+        # t+1 maps to a strict subset of a single certified segment at tick t.
+        tick_now = self._tick
+        def _ceil_m(x, m):
+            return ((x + m - 1) // m) * m
+        def _floor_m(x, m):
+            return (x // m) * m
+        grid = [0]
+        for idx in (1, 2):
+            if idx < horizon:
                 grid.append(idx)
-        if grid[-1] != horizon - 1:
-            grid.append(horizon - 1)
+        abs_cuts = []
+        end_abs = _floor_m(tick_now + horizon - 1, 32)
+        c8 = _ceil_m(tick_now + 16, 8)
+        c16 = _ceil_m(tick_now + 32, 16)
+        c32 = _ceil_m(tick_now + 64, 32)
+        t_cur = _ceil_m(tick_now + 3, 4)
+        while t_cur <= min(c8, end_abs):
+            abs_cuts.append(t_cur)
+            t_cur += 4
+        t_cur = max(c8 + 8, _ceil_m(t_cur, 8))
+        while t_cur <= min(c16, end_abs):
+            abs_cuts.append(t_cur)
+            t_cur += 8
+        t_cur = max(c16 + 16, _ceil_m(t_cur, 16))
+        while t_cur <= min(c32, end_abs):
+            abs_cuts.append(t_cur)
+            t_cur += 16
+        t_cur = max(c32 + 32, _ceil_m(t_cur, 32))
+        while t_cur <= end_abs:
+            abs_cuts.append(t_cur)
+            t_cur += 32
+        for t_abs in abs_cuts:
+            k = t_abs - tick_now
+            if 2 < k < horizon and k > grid[-1]:
+                grid.append(k)
+        tail_start = grid[-1]
 
         seg_q = []
         seg_rad = []
@@ -538,7 +567,7 @@ class VPPController:
             seg_rs.append(ref_chart.rate_slope[r_idx])
             seg_rr.append(ref_chart.rate_radius[r_idx])
 
-        # Settling tail box covering [horizon - 1, inf] and exact terminal rest.
+        # Settling tail box covering [tail_start, inf] and exact terminal rest.
         r_stop = ref_chart.q[-1]
         r_smin = ref_chart.q_slope[-1] - ref_chart.q_radius[-1]
         r_smax = ref_chart.q_slope[-1] + ref_chart.q_radius[-1]
@@ -546,17 +575,17 @@ class VPPController:
         r_rslope = res_speed_slope[-1]
         if "RC_WIDTH_SCALE" in os.environ:
             r_rad = r_rad * float(os.environ["RC_WIDTH_SCALE"])
-        tail_lo = np.minimum(q_mid[-1] - q_rad[-1], r_stop - r_rad)
-        tail_hi = np.maximum(q_mid[-1] + q_rad[-1], r_stop + r_rad)
+        tail_lo = np.minimum((q_mid[tail_start:] - q_rad[tail_start:]).min(axis=0), r_stop - r_rad)
+        tail_hi = np.maximum((q_mid[tail_start:] + q_rad[tail_start:]).max(axis=0), r_stop + r_rad)
         seg_q.append(0.5 * (tail_lo + tail_hi))
         seg_rad.append(0.5 * (tail_hi - tail_lo))
-        seg_smin.append(np.minimum(smin[-1], r_smin))
-        seg_smax.append(np.maximum(smax[-1], r_smax))
-        seg_rslope.append(rad_slope[-1])
-        seg_speed_slope.append(r_rslope)
-        seg_rate.append(ref_chart.rate[-1])
-        seg_rs.append(ref_chart.rate_slope[-1])
-        seg_rr.append(ref_chart.rate_radius[-1])
+        seg_smin.append(np.minimum(smin[tail_start:].min(axis=0), r_smin))
+        seg_smax.append(np.maximum(smax[tail_start:].max(axis=0), r_smax))
+        seg_rslope.append(rad_slope[tail_start:].max(axis=0))
+        seg_speed_slope.append(np.maximum(res_speed_slope[tail_start:].max(axis=0), r_rslope))
+        seg_rate.append(ref_chart.rate[min(tail_start, n_brake - 1)])
+        seg_rs.append(ref_chart.rate_slope[min(tail_start, n_brake - 1)])
+        seg_rr.append(ref_chart.rate_radius[min(tail_start, n_brake - 1)])
 
         seg_q.append(r_stop)
         seg_rad.append(r_rad)
@@ -583,6 +612,7 @@ class VPPController:
         tube_state = (
             q_mid, q_rad, smin, smax, rad_slope, res_speed_slope,
             r_stop, ref_chart.q_slope[-1], ref_chart.q_radius[-1], r_rad, r_rslope,
+            tail_start,
         )
         return phys_chart, np.asarray(seg_rad), np.asarray(seg_speed_slope), tube_state
 
@@ -788,19 +818,20 @@ class VPPController:
         if commit:
             (
                 q_mid, q_rad, smin, smax, rad_slope, res_speed_slope,
-                r_stop, r_slope, r_qrad, r_rad, r_rslope,
+                r_stop, r_slope, r_qrad, r_rad, r_rslope, tail_start,
             ) = tube_state
             du = u - witness
             abs_du = np.abs(du)
             max_abs_du = float(np.max(abs_du))
             center_u = q_mid + 0.5 * (smin + smax) * du
             rad_u = q_rad + (0.5 * (smax - smin) + rad_slope) * abs_du + res_speed_slope * max_abs_du
+            lo_u = center_u - rad_u
+            hi_u = center_u + rad_u
             stop_u = r_stop + r_slope * du
             stop_rad_u = r_rad + r_qrad * abs_du + r_rslope * max_abs_du
-            self._certified_tube = (
-                center_u - rad_u, center_u + rad_u,
-                stop_u - stop_rad_u, stop_u + stop_rad_u,
-            )
+            tail_lo_u = np.minimum(lo_u[tail_start:].min(axis=0), stop_u - stop_rad_u)
+            tail_hi_u = np.maximum(hi_u[tail_start:].max(axis=0), stop_u + stop_rad_u)
+            self._certified_tube = (lo_u, hi_u, tail_lo_u, tail_hi_u)
             self._last_sent = target.copy()
             self._previous_rate = u.copy()
             self._filtered_target = positions[-1].copy()

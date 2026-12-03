@@ -401,3 +401,42 @@ def test_signed_lag_and_recursive_feasibility_from_qp_failure_capture(controller
         next_q = cur_q + alpha * (cur_r - cur_q)
         cur_v = (next_q - cur_q) / UR_SERVO_DT
         cur_q = next_q
+
+
+def test_servo_safety_jets_preserves_unsorted_unique_row_order(controller):
+    """Regression: unique unsorted braking-chart rows must not be reordered by np.unique."""
+    from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene
+    from brain.types import PoseSE3
+
+    cov = np.diag(np.r_[np.full(3, 0.002), np.deg2rad(np.full(3, 1.0))] ** 2)
+    fixture = SceneObject(
+        "fixture", "fixture",
+        PoseSE3.from_pos_rot(
+            np.array([0.60, 0.0, 0.0]),
+            np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+        ),
+        cov, 0.0, None,
+    )
+    scene = ViabilityScene(
+        (fixture,),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
+    )
+    law = controller.laws[False]
+    bound = law.bind(scene, frozenset(), None, 1.0, 0.01)
+    q_rows = np.array([
+        [-3.00, -1.50, -2.00, -1.00, 1.50, 0.30],
+        [-3.10, -1.60, -2.05, -1.05, 1.55, 0.35],
+        [-3.20, -1.70, -2.10, -1.10, 1.60, 0.40],
+    ])
+    widths = np.array([
+        [0.001, 0.001, 0.001, 0.001, 0.001, 0.001],
+        [0.005, 0.005, 0.005, 0.005, 0.005, 0.005],
+        [0.010, 0.010, 0.010, 0.010, 0.010, 0.010],
+    ])
+    batched = law.jets(bound.context, q_rows, widths)[1]
+    n_pairs = len(batched.values) // len(q_rows)
+    for row_idx in range(len(q_rows)):
+        single = law.jets(bound.context, q_rows[row_idx : row_idx + 1], widths[row_idx : row_idx + 1])[1]
+        sl = slice(row_idx * n_pairs, (row_idx + 1) * n_pairs)
+        np.testing.assert_allclose(batched.values[sl], single.values, atol=1e-12)
+        np.testing.assert_allclose(batched.gradients[sl], single.gradients, atol=1e-12)
