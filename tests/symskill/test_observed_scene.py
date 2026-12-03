@@ -164,3 +164,69 @@ def test_hand_supported_lift_association_prefers_lifted_instance_over_static_gho
     ids = provider._track_instances([ghost, lifted])
     assert ids[1] == "perceived_001"
     assert ids[0] != "perceived_001"
+
+
+def test_clutter_detection_cannot_overwrite_established_table_track():
+    provider = object.__new__(ObservationSceneProvider)
+    good_pose = np.eye(4)
+    good_pose[:3, 3] = [0.636, -0.285, -0.168]
+    provider._instance_tracks = {
+        "perceived_001": {
+            "pose": good_pose.copy(),
+            "class_distribution": {"nut_m24": 0.98},
+            "class_evidence": {"nut_m24": 0.98},
+            "existence_posterior": 0.99,
+            "ever_table": True,
+            "source_id": "nut_m24:1",
+            "missed": 0,
+            "candidate": {
+                "pose": good_pose.copy(),
+                "pose_covariance": np.eye(6) * 1e-6,
+                "class_distribution": {"nut_m24": 0.98},
+                "map_class": "nut_m24",
+                "existence": 0.99,
+                "held_probability": 0.0,
+                "modes": [{"support": "table", "weight": 1.0, "pose": good_pose.copy()}],
+                "source_id": "nut_m24:1",
+            },
+        }
+    }
+    provider._next_instance_id = 2
+    bad_pose = np.eye(4)
+    bad_pose[:3, 3] = [0.613, -0.263, -0.159]
+    clutter = {
+        "source_id": "nut_m24:9",
+        "pose": bad_pose,
+        "pose_covariance": np.eye(6) * 100.0,
+        "class_distribution": {"nut_m24": 0.9},
+        "map_class": "nut_m24",
+        "existence": 0.001,
+        "held_probability": 0.0,
+        "modes": [{"support": "table", "weight": 1.0, "pose": bad_pose.copy()}],
+    }
+    ids = provider._track_instances([clutter])
+    assert ids[0] != "perceived_001"
+    assert np.allclose(provider._instance_tracks["perceived_001"]["pose"], good_pose)
+
+
+def test_static_table_fusion_keeps_untouched_distant_objects_on_closure():
+    provider = object.__new__(ObservationSceneProvider)
+    provider._static_posteriors = {}
+
+    def make_obj(oid, x):
+        pose = np.eye(4)
+        pose[:3, 3] = [x, -0.3, -0.17]
+        local = np.eye(6) * 1e-5
+        shared = np.eye(6) * 1e-6
+        mode = {"support": "table", "weight": 1.0, "pose": pose.copy(),
+                "covariance": local + shared, "local_covariance": local, "shared_covariance": shared}
+        return SceneObject(oid, "nut_m24", PoseSE3.from_matrix(pose), local + shared,
+                           {"nut_m24": 1.0}, {"family": "D6"}, (mode,))
+
+    scene = Scene((make_obj("near", 0.78), make_obj("far", 0.55)),
+                  TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {})
+    provider._fuse_static_table_objects(scene, 1.0, pinch_base=np.array([0.78, -0.3, -0.15]))
+    assert set(provider._static_posteriors) == {"near", "far"}
+    provider._fuse_static_table_objects(scene, 0.2, pinch_base=np.array([0.78, -0.3, -0.15]))
+    assert "near" not in provider._static_posteriors
+    assert "far" in provider._static_posteriors

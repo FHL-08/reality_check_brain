@@ -170,6 +170,13 @@ class ObservationSceneProvider:
                     held = candidate["held_probability"] > 0.2 or any(
                         m.get("support") == "hand" and float(m.get("weight", 0.0)) > 0.2
                         for m in candidate["modes"])
+                    # A clutter-dominated detection (existence << 0.5) must not steal and overwrite
+                    # an established table-supported track during temporary arm occlusion.
+                    prior_existence = float(track.get("existence_posterior",
+                                                      track.get("candidate", {}).get("existence", 0.0)))
+                    if (not held and bool(track.get("ever_table", False))
+                            and prior_existence >= 0.5 and float(candidate["existence"]) < 0.1):
+                        continue
                     # A hand-supported continuation is expected to move vertically during a lift.
                     # Penalising that z displacement like table drift lets a false static detection
                     # at the empty pre-grasp pose steal the instance ID from the real lifted part.
@@ -220,6 +227,19 @@ class ObservationSceneProvider:
                 candidate["class_distribution"] = dict(evidence)
                 candidate["map_class"] = max(evidence, key=lambda k: float(evidence[k]))
             track["class_evidence"] = dict(candidate["class_distribution"])
+            obs_existence = float(np.clip(candidate["existence"], 1e-6, 1.0 - 1e-6))
+            if is_new or "existence_posterior" not in track:
+                posterior_existence = float(candidate["existence"])
+            else:
+                # Temporal existence posterior in log-odds space: damp correlated static frames
+                # so one occluded flicker cannot erase an established instance.
+                prev_p = float(np.clip(track["existence_posterior"], 1e-6, 1.0 - 1e-6))
+                prev_logit = float(np.log(prev_p / (1.0 - prev_p)))
+                obs_logit = float(np.log(obs_existence / (1.0 - obs_existence)))
+                fused_logit = 0.65 * prev_logit + 0.35 * obs_logit
+                posterior_existence = float(1.0 / (1.0 + np.exp(-np.clip(fused_logit, -30.0, 30.0))))
+            candidate["existence"] = posterior_existence
+            track["existence_posterior"] = posterior_existence
             if any(m.get("support") == "table" for m in candidate["modes"]):
                 track["ever_table"] = True
             track.update({
@@ -353,18 +373,32 @@ class ObservationSceneProvider:
             # observations are unavailable. Runtime control still never reads engine object truth.
             return
 
-    def _fuse_static_table_objects(self, scene: Scene, opening: float) -> Scene:
+    def _fuse_static_table_objects(self, scene: Scene, opening: float,
+                                   pinch_base: np.ndarray | None = None) -> Scene:
         """Fuse repeated independent table-object measurements while the jaws are open.
 
         CAD-fit covariance is deliberately conservative: it contains independent per-exposure noise
         plus rig/calibration covariance shared by every exposure. Static objects therefore use a
         random-effects Kalman update on the independent component only. The shared component remains
         in the published covariance and in fixture/object cross-covariance, so it is not averaged
-        away falsely. A closed gripper may contact any nearby object, so the conservative world
-        model drops these static tracks until the next open exposure.
+        away falsely. A closed gripper may contact nearby objects, so the conservative world model
+        drops static tracks within contact reach of the closed pinch point (or all tracks when no
+        encoder pinch position is supplied).
         """
         if float(opening) < 0.8:
-            self._static_posteriors.clear()
+            if pinch_base is None:
+                self._static_posteriors.clear()
+            else:
+                pinch = np.asarray(pinch_base, dtype=np.float64)
+                hand_ids = {
+                    obj.id for obj in scene.objects
+                    if any(m.get("support") == "hand" and float(m.get("weight", 0.0)) > 0.2
+                           for m in (obj.pose_modes or ()))
+                }
+                for oid in list(self._static_posteriors):
+                    mean_pos = np.asarray(self._static_posteriors[oid]["mean"], dtype=np.float64)[:3, 3]
+                    if oid in hand_ids or float(np.linalg.norm(mean_pos - pinch)) < 0.15:
+                        del self._static_posteriors[oid]
             return scene
         from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
 
@@ -375,8 +409,30 @@ class ObservationSceneProvider:
                 out.append(obj)
                 continue
             table_modes = [m for m in obj.pose_modes if m.get("support") == "table"]
-            if not table_modes or any(m.get("tracked_prediction") for m in table_modes):
+            if not table_modes:
                 out.append(obj)
+                continue
+            if any(m.get("tracked_prediction") for m in table_modes):
+                prior = self._static_posteriors.get(obj.id)
+                if prior is not None:
+                    posterior_mean = np.asarray(prior["mean"], dtype=np.float64).copy()
+                    posterior_local = _psd(np.asarray(prior["local_covariance"], dtype=np.float64))
+                    shared = _psd(np.asarray(prior["shared_covariance"], dtype=np.float64))
+                    total = _psd(posterior_local + shared)
+                    modes = []
+                    for raw in obj.pose_modes:
+                        m = dict(raw)
+                        if m.get("support") == "table":
+                            m["pose"] = posterior_mean.copy()
+                            m["covariance"] = total.copy()
+                            m["fusion_samples"] = int(prior.get("samples", 1))
+                        modes.append(m)
+                    out.append(SceneObject(obj.id, obj.type_id, PoseSE3.from_matrix(posterior_mean), total,
+                                           dict(obj.class_distribution), dict(obj.symmetry_modes), tuple(modes),
+                                           float(getattr(obj, "existence_probability", 1.0))))
+                    changed = True
+                else:
+                    out.append(obj)
                 continue
             mode = max(table_modes, key=lambda m: float(m.get("weight", 0.0)))
             z = np.asarray(mode["pose"], dtype=np.float64)
@@ -442,6 +498,8 @@ class ObservationSceneProvider:
 
     def _measure(self, packed):
         from brain.perception.scene_contract import Exposure  # noqa: PLC0415
+        from brain.symskill import ur_ik  # noqa: PLC0415
+        from brain.symskill.hybrid import PINCH_BEYOND_TCP  # noqa: PLC0415
 
         bundle = []
         for view in VIEWS:
@@ -453,7 +511,9 @@ class ObservationSceneProvider:
         record, arrays = self.perception.raw_scene(bundle, self.calibration, int(packed["episode"]),
                                                    occluders=packed["occluders"])
         scene = self._convert(self.perception.publish(record, arrays))
-        scene = self._fuse_static_table_objects(scene, float(packed["wrist"][2]))
+        Ttcp = ur_ik.fk_tcp(np.asarray(packed["wrist"][1], dtype=np.float64))
+        pinch_base = Ttcp[:3, 3] + Ttcp[:3, 2] * PINCH_BEYOND_TCP
+        scene = self._fuse_static_table_objects(scene, float(packed["wrist"][2]), pinch_base=pinch_base)
         return scene, time.time() - t0
 
     def _capture_occluders(self, obs):

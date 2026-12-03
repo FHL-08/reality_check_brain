@@ -2258,8 +2258,13 @@ class HybridExecutor:
         measured = np.asarray(measured, dtype=np.float64)
         part_rel = (measured[:3, :3].copy(), measured[:3, 3].copy())
         gap = gap_for_g2f_cmd(float(gripper))
+        half_thickness = 0.5 * float(PARTS[part_class]["thickness"])
+        # Derive the lowest release height from the part's CAD half-thickness so position-controlled
+        # descent does not drive a tall nut (e.g. M36, 31 mm) into the pocket wall before release.
+        min_z_above = max(0.010, round(half_thickness, 4))
+        z_levels = tuple(sorted({min_z_above, max(min_z_above, 0.014), max(min_z_above, 0.018)}))
         candidates = []
-        for z_above in (0.010, 0.014, 0.018):
+        for z_above in z_levels:
             for k in range(6):
                 yaw = (base_yaw + k * math.pi / 3.0 + math.pi) % (2.0 * math.pi) - math.pi
                 R = R_down_with_yaw(yaw)
@@ -2272,7 +2277,7 @@ class HybridExecutor:
                 candidates.append({"z_above": z_above, "yaw": yaw, "R": R, "high": high,
                                    "descent": descent, "chance": chance,
                                    "rotation_cost": rotation_cost})
-        for z_above in (0.010, 0.014, 0.018):
+        for z_above in z_levels:
             feasible = [c for c in candidates if c["z_above"] == z_above and c["chance"]["feasible"]]
             if feasible:
                 return min(feasible, key=lambda c: (float(c["chance"]["probability"]),
@@ -2384,7 +2389,7 @@ class HybridExecutor:
                                     part_class=poses[part][0], part_name=part, uncertainty_cov=rel_cov,
                                     fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                            "approach_err": r.pos_err, "yaw": yaw,
+                            "approach_err": r.pos_err, "reason": r.reason, "yaw": yaw,
                             "predicted_centre_error": centre_err,
                             "predicted_centre": predicted_centre.tolist(), "seat_centre": seat_p.tolist(),
                             "relative_covariance_diag": (None if rel_cov is None else np.diag(rel_cov).tolist())})
@@ -2432,6 +2437,7 @@ class HybridExecutor:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "post_release_in_seat": True, "seat_inference": "occluded_release_capture",
                                 **{f"seat_{k}": v for k, v in release_diag.items()}})
+            self._clear_held_class_prior()
             return True
         if not self._wait_for_observation_after(retreat_end):
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,

@@ -365,19 +365,24 @@ class JointPose:
                 detected=log_detection(X,m,size)
                 singles[v,i]=(float(odds[v][i]+detected+missed),prob[v][i],X)
 
+        def view_noise(X, v):
+            noise = self.center
+            if calibration_covariance is not None and v in ("left", "right"):
+                m = modes[v]
+                cols = slice(0, 6) if v == "left" else slice(6, 12)
+                J = _projection_correction_jacobians(np.atleast_2d(X), m.T, m.K, np.zeros(6))[0]
+                pixel_variance = float(np.trace(J @ np.asarray(calibration_covariance)[cols, cols] @ J.T) / 2)
+                if np.isfinite(pixel_variance) and pixel_variance > 0.0:
+                    noise = LandmarkNoise(self.center.intercept, self.center.logit_gain,
+                                          float(np.sqrt(self.center.sigma_px**2 + pixel_variance)),
+                                          self.center.dof, self.center.dimension)
+            return noise
+
         def evidence(X,v):
             m=modes[v]
             xy,front=project_points(X[None],m.T,m.K)
             sq=((xy-m.uv)**2).sum(1)
-            noise=self.center
-            if calibration_covariance is not None and v in ("left", "right"):
-                cols=slice(0,6) if v=="left" else slice(6,12)
-                J=_projection_correction_jacobians(np.atleast_2d(X),m.T,m.K,np.zeros(6))[0]
-                pixel_variance=float(np.trace(J@np.asarray(calibration_covariance)[cols,cols]@J.T)/2)
-                if np.isfinite(pixel_variance) and pixel_variance > 0.0:
-                    noise=LandmarkNoise(self.center.intercept,self.center.logit_gain,
-                                        float(np.sqrt(self.center.sigma_px**2+pixel_variance)),
-                                        self.center.dof,self.center.dimension)
+            noise=view_noise(X,v)
             _,_,tail=noise.terms(presence[v],sq,1)
             detected=np.full(len(sq),-np.inf)
             for i in range(len(sq)):
@@ -399,11 +404,12 @@ class JointPose:
                 used={a:ia,b:ib}
                 ev=(evidence(X,a)[ia]+evidence(X,b)[ib]+np.log(prob[a][ia]*prob[b][ib]*len(PARTS)))
                 J=[]
-                for m in (ma,mb):
+                for v,m in ((a,ma),(b,mb)):
                     cam=(X-m.T[:3,3])@m.T[:3,:3]
                     xy=cam[:2]/cam[2]
-                    J.append((m.K[:2,:2] @ np.column_stack([np.eye(2),-xy]) @ m.T[:3,:3].T)/cam[2])
-                J=np.vstack(J)/self.center.sigma_px
+                    sigma=view_noise(X,v).sigma_px
+                    J.append(((m.K[:2,:2] @ np.column_stack([np.eye(2),-xy]) @ m.T[:3,:3].T)/cam[2])/sigma)
+                J=np.vstack(J)
                 sign,ld=np.linalg.slogdet(J.T@J)
                 if sign<=0 or not np.isfinite(ev).any():
                     continue  # Degenerate stereo grouping; both peaks retain their single-view hypothesis.
