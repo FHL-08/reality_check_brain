@@ -16,7 +16,7 @@ from scripts.eval_control_modal import DATA, FIT_CONTAINER_LIMIT, PACK, POPULATI
 TRAIN_SCRIPT = "scripts/eval_control_train_envelope.py"
 image = control_image("cu126")
 if modal.is_local():
-    for name in (TRAIN_SCRIPT, "scripts/eval_control_sca_calibration.py"):
+    for name in (TRAIN_SCRIPT, "scripts/eval_control_sca_calibration.py", "scripts/eval_control_modal.py"):
         image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
     import os as _os
     if _os.environ.get("FINE_TUNE_WEIGHTS_DIR"):
