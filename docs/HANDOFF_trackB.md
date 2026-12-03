@@ -933,3 +933,30 @@ Clopper-Pearson bounds.
 First Modal sharpening launch died: `modal run --detach` does not keep
 client-side starmap orchestration alive; the local driver process must
 persist. Relaunched under nohup without timeout.
+
+## pilot300 results (baseline networks, n=144/plant, persistent controller)
+
+/tmp/trackB_stat/pilot300_merged.json, seeds 100000+i*5000, chunks of 12:
+- nominal-held-boundary: admitted 82/144 (0.569, CP95 [0.484, 0.652]),
+  completed 82/82 admitted, zero protective stops, zero env/payload/self contacts.
+- soft-underdamped-delay-held-boundary: admitted 80/144 (0.556, CP95 [0.471, 0.638]),
+  completed 79, zero stops/contacts, one aperture-support termination
+  (measured=0.067787 center=0.088665 radius=0.020665 excess=0.000213 — sub-mm
+  overshoot past admitted interval; defect still open, rare: 1/288).
+- Safety channel clean across 288 episodes: every stop-free completion, no contact.
+- Refusals remain the admission limiter (~43%) — sharpening target.
+
+## Orchestration state machine (next session picks up here)
+1. /tmp/trackB_sharpen/gen_local_shards.py generating v4 shards locally
+   (48 shards x 250, 3 closures, seed 620001, production protocol) ~50 min.
+   Modal generation attempt abandoned: cpu=1 containers preempted faster
+   than shards completed (40+ min, zero shards).
+2. When done: modal volume put track-b-dynamic-labels \
+     /tmp/trackB_sharpen/v4local/servoj-2ms-v4-held-sharpen servoj-2ms-v4-held-sharpen
+3. Fit (same as documented above, train=v3-held-train,v4-sharpen, epochs 18).
+   Smoke validating fine-tune path running now: /tmp/trackB_sharpen/fit_smoke.log
+   (1 epoch env-only). CHECK ITS RESULT BEFORE LAUNCHING THE REAL FIT.
+4. Swap candidate env/sca weights into brain/control/models/held/, re-probe
+   refused episodes (list above), expect true refusals unchanged, count flips.
+5. Recalibrate posterior bound on held-out states; report false-viable count.
+6. Final: full tests/control suite + fresh pilot300 with sharpened networks.
