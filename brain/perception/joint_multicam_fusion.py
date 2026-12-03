@@ -143,6 +143,9 @@ class MultiCamPerception:
         return result
 
     def close(self):
+        close_objects = getattr(self.objects, "close", None)
+        if close_objects is not None:
+            close_objects()
         self.ref.close()
 
     def network_held_candidate(self, frame, maps, hand, occluder=None):

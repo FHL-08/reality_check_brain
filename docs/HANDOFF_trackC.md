@@ -388,3 +388,16 @@ Validation:
   4. robot-side tray XY reduced stall error to 63 mm;
   5. analytic-IK fallback further reduced it to 41 mm, with tcp force peak 37 N, but did not reach release (`/tmp/stand_hv09_finalgeom.json`).
 This satisfies the directive's stopping condition of two substantively different measured attacks on the standing blocker. Do not keep tuning blindly. The next real attack needs collision/kinematic path evidence: actual joint branch, safety-plane constraint and contact witness at the stall; current diagnostics now record actual pinch/q and target rotation in the standing descent event.
+
+## Persistent CAD-fit worker checkpoint
+
+Ephemeral per-estimate fork parallelism was measured cleanly and rejected: serial hv05 initial fits were 0.385/0.402/0.713 s while forked fits were 0.736/0.614/0.657 s, with identical output. Process startup dominated the small seed fits.
+
+The replacement uses persistent forked workers plus one shared-memory segment per camera bundle. The static estimator is pickled once at pool creation; variable mode arrays are zero-copy shared memory. Clean controlled validation on the same hv05 initial bundle gives exact serial/parallel equality (translation, rotation and covariance differences all zero) with persistent-worker times 0.394/0.227/0.234 s versus serial 0.492/0.811/0.786 s. The first parallel fit includes worker startup; steady fits are about 0.23 s. Regression: 72/72 passes.
+
+Focused camera validation with three concurrent episodes:
+- hv05: success, 39.45 action s, 105.2 wall s.
+- w07: success, 50.35 action s, 128.3 wall s.
+- b3: failure at 25.3 action s, 69.8 wall s. The verified pick succeeds, but swept seating chance is 0.546 (epsilon 0.001) because fused held yaw variance is 0.146 rad^2. The same motion is not retried; final state loses Holding/GripperOpen and has no hybrid plan. This is a posterior-conservatism/evidence blocker, not a fit-latency blocker.
+
+The first full camera attempt at a0276bb was stopped and discarded as methodologically contaminated because oracle workers were still saturating CPU. Oracle outputs from that run are valid and complete: 14/14 nut cases success; all 3 standing cases fail descent. The clean final camera table must run without concurrent oracle workers.

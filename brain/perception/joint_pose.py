@@ -11,6 +11,8 @@ from pathlib import Path
 import cv2
 import math
 import multiprocessing
+import multiprocessing.shared_memory
+import multiprocessing.resource_tracker
 import os
 import numpy as np
 import trimesh
@@ -69,15 +71,75 @@ def retained(features, threshold):
     return expit(features[:,:len(model["peak"])]@model["peak"])*tail
 
 
-_FIT_FORK_STATE = None
+_FIT_POOL_ESTIMATOR = None
+_MODE_ARRAY_FIELDS = ("K", "T", "grad", "uv", "classes", "reg", "ray", "endpoints",
+                      "occluder", "heat", "shared_rotation")
 
 
-def _fit_mode_fork_worker(task):
-    """Fit one seed in a forked worker. The fork inherits read-only mode arrays copy-on-write."""
-    self, modes, plane, calibration_covariance, vertices, part, held_centre = _FIT_FORK_STATE
-    label, start, views, assignment = task
-    return label, self._fit_mode(start, views, assignment, modes, plane, calibration_covariance,
-                                 vertices, part, held_centre)
+def _fit_pool_worker_init(estimator):
+    """Receive the static estimator once in each persistent fit worker."""
+    global _FIT_POOL_ESTIMATOR
+    _FIT_POOL_ESTIMATOR = estimator
+
+
+def _pack_modes_shared(modes):
+    """Pack variable-sized mode arrays into one shared-memory segment for zero-copy workers."""
+    layout = {}
+    chunks = []
+    offset = 0
+    for view, mode in modes.items():
+        fields = {}
+        for field in _MODE_ARRAY_FIELDS:
+            value = getattr(mode, field)
+            if value is None:
+                fields[field] = None
+                continue
+            arr = np.ascontiguousarray(value)
+            data = arr.tobytes()
+            fields[field] = (offset, arr.dtype.str, tuple(arr.shape))
+            chunks.append(data)
+            offset += len(data)
+        layout[view] = {"threshold": float(mode.threshold), "fields": fields}
+    blob = b"".join(chunks)
+    shm = multiprocessing.shared_memory.SharedMemory(create=True, size=max(1, len(blob)))
+    if blob:
+        shm.buf[:len(blob)] = blob
+    return shm, layout
+
+
+def _unpack_modes_shared(shm, layout):
+    modes = {}
+    for view, entry in layout.items():
+        values = {}
+        for field, spec in entry["fields"].items():
+            if spec is None:
+                values[field] = None
+                continue
+            offset, dtype, shape = spec
+            dt = np.dtype(dtype)
+            nbytes = int(np.prod(shape, dtype=np.int64)) * dt.itemsize
+            values[field] = np.frombuffer(shm.buf[offset:offset + nbytes], dtype=dt).reshape(shape)
+        modes[view] = Modes(values["K"], values["T"], values["grad"], values["uv"], values["classes"],
+                            values["reg"], values["ray"], values["endpoints"], values["occluder"],
+                            entry["threshold"], values["heat"], values["shared_rotation"])
+    return modes
+
+
+def _fit_mode_shared_worker(task):
+    """Fit one seed in a persistent worker using shared-memory mode arrays."""
+    label, start, views, assignment, shm_name, layout, plane, calibration_covariance, vertices, part, held_centre = task
+    shm = multiprocessing.shared_memory.SharedMemory(name=shm_name)
+    # Parent owns unlinking. Prevent each short-lived worker resource tracker from treating the
+    # intentionally shared segment as a worker-owned leak.
+    multiprocessing.resource_tracker.unregister(shm._name, "shared_memory")
+    try:
+        modes = _unpack_modes_shared(shm, layout)
+        result = (label, _FIT_POOL_ESTIMATOR._fit_mode(start, views, assignment, modes, plane,
+                                                       calibration_covariance, vertices, part, held_centre))
+        del modes
+        return result
+    finally:
+        shm.close()
 
 
 def image_modes(frame, maps, T, occluder=None):
@@ -419,20 +481,29 @@ class JointPose:
                     R=Rotation.from_rotvec(sign*tilt*np.cross(T[:3,0],ray)).as_matrix()
                     P=T.copy(); P[:3,:3]=R@T[:3,:3]; seeds.append((label,P))
                     Q=P.copy(); Q[:3,:3]=P[:3,:3]@flip; seeds.append((label+"_flip",Q))
-            tasks=[(label,start.copy(),views,assignment) for label,start in seeds]
             workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
             fitted_pairs=None
-            if workers > 1 and len(tasks) > 1 and hasattr(os, "fork"):
-                global _FIT_FORK_STATE
-                _FIT_FORK_STATE=(self,modes,plane,calibration_covariance,vertices,part,held_centre)
+            if workers > 1 and len(seeds) > 1 and hasattr(os, "fork"):
+                shm = None
                 try:
-                    ctx=multiprocessing.get_context("fork")
-                    with ctx.Pool(processes=min(workers,len(tasks))) as pool:
-                        fitted_pairs=pool.map(_fit_mode_fork_worker,tasks,chunksize=1)
-                except (OSError,RuntimeError,AttributeError,ValueError):
-                    fitted_pairs=None
+                    worker_count = min(workers, len(seeds))
+                    if getattr(self, "_fit_pool", None) is None or getattr(self, "_fit_pool_workers", 0) != worker_count:
+                        self.close()
+                        ctx = multiprocessing.get_context("fork")
+                        self._fit_pool = ctx.Pool(processes=worker_count, initializer=_fit_pool_worker_init,
+                                                  initargs=(self,))
+                        self._fit_pool_workers = worker_count
+                    shm, layout = _pack_modes_shared(modes)
+                    tasks = [(label, start.copy(), views, assignment, shm.name, layout, plane,
+                              calibration_covariance, vertices, part, held_centre)
+                             for label, start in seeds]
+                    fitted_pairs = self._fit_pool.map(_fit_mode_shared_worker, tasks, chunksize=1)
+                except (OSError, RuntimeError, AttributeError, ValueError):
+                    fitted_pairs = None
                 finally:
-                    _FIT_FORK_STATE=None
+                    if shm is not None:
+                        shm.close()
+                        shm.unlink()
             if fitted_pairs is None:
                 fitted_pairs=[(label,self._fit_mode(start,views,assignment,modes,plane,
                                                     calibration_covariance,vertices,part,held_centre))
@@ -456,6 +527,14 @@ class JointPose:
                            "views":views,"symmetry_modes":{"axis":[1,0,0] if kind=="bolt" else [0,0,1],
                            "group":{"washer":"O(2)","nut":"D6"}.get(kind,"C6")}})
         return result
+
+    def close(self):
+        pool = getattr(self, "_fit_pool", None)
+        self._fit_pool = None
+        self._fit_pool_workers = 0
+        if pool is not None:
+            pool.terminate()
+            pool.join()
 
     def _fit_mode(self,T,views,assignment,modes,plane,calibration_covariance,vertices,part,held_centre):
             kind=part["kind"]
