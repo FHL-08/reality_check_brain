@@ -244,8 +244,10 @@ class ProductionVisits:
             record["nonpositive_margin"] = True
 
     def _observe_tick(self, record, state, label_live):
-        if len(record["aperture_trace"]) < 40:
+        if len(record["aperture_trace"]) < 200:
             record["aperture_trace"].append(None if state.gripper_aperture_m is None else float(state.gripper_aperture_m))
+        if "closure_command" not in record and state.gripper_norm is not None:
+            record["closure_command"] = float(state.gripper_norm)
         from brain.control.vpp_controller import CommandKernelError
 
         if self.control.chart is not None:

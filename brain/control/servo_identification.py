@@ -25,6 +25,31 @@ def _identification_ready():
     return True
 
 
+# Attributes the worker LP actually reads. Everything else on the owner —
+# above all the unboundedly growing _seen_ticks set and the executor handles —
+# must never cross the serialization boundary: pickling cost grows with tick
+# count and the GIL stalls the control thread at completion cadence.
+_SLIM_ATTRS = (
+    "nominal_stiffness", "nominal_damping", "prior", "torque_noise",
+    "friction_torque", "model_error_torque", "encoder_position_error",
+    "encoder_velocity_error", "reference_error", "drift_ratio_per_s",
+    "jump_ratio", "torque_limit", "max_strips_per_joint",
+)
+
+
+def _slim_identification(owner):
+    slim = object.__new__(ServoIdentification)
+    slim.strips = [dict(joint) for joint in owner.strips]
+    slim.current = owner.current
+    slim.current_time = owner.current_time
+    slim.inconsistencies = 0
+    slim.jump_count = owner.jump_count
+    slim.updates = 0
+    for name in _SLIM_ATTRS:
+        setattr(slim, name, getattr(owner, name))
+    return slim
+
+
 def _identification_update_worker(clone, now):
     return clone.update_and_result(now)
 
@@ -32,14 +57,8 @@ def _identification_update_worker(clone, now):
 def _identification_dispatch(owner, now, jump_count):
     if owner.jump_count != jump_count:
         return False, owner.current
-    clone = copy.copy(owner)
-    clone.strips = [dict(joint) for joint in owner.strips]
-    clone.current = owner.current
-    clone.current_time = owner.current_time
-    clone._update_worker = None
-    clone._update_future = None
-    clone._dispatch_worker = None
-    return owner._update_worker.submit(_identification_update_worker, clone, now).result()
+    slim = _slim_identification(owner)
+    return owner._update_worker.submit(_identification_update_worker, slim, now).result()
 
 
 @dataclass

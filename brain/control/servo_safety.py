@@ -130,7 +130,11 @@ class ServoSceneBound:
         aperture = state.gripper_aperture_m if held else 1 - state.gripper_norm
         center, radius = self.aperture_center_radius
         if abs(aperture - center) > radius + 32 * np.finfo(float).eps:
-            raise SceneSupportError("gripper aperture left the admitted support")
+            raise SceneSupportError(
+                "gripper aperture left the admitted support: "
+                f"measured={aperture:.6f} center={center:.6f} radius={radius:.6f} "
+                f"excess={abs(aperture - center) - radius:.6f}"
+            )
         if aperture is None:
             aperture = getattr(scene, "gripper_aperture_m", None)
         if aperture is None or not self.aperture[0] <= np.float32(aperture) <= self.aperture[1]:

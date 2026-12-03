@@ -51,7 +51,7 @@ def run_case(name, count, seed, stiffness, damping, delay, min_ticks=240, max_ti
                 "catchup_repeats", "deadline_drops", "late_commands", "handoffs",
                 "rejected_refreshes", "late_refreshes", "servo_uncertainty", "rejection_probe",
                 "initial_q", "initial_reference", "lead_ticks", "identification_ticks", "lead_failure_tick",
-                "aperture_trace", "aperture_admitted", "admission_rows", "jets_decomposition",
+                "aperture_trace", "aperture_admitted", "closure_command", "admission_rows", "jets_decomposition",
                 "moving_witness_excess_max", "moving_witness_violations", "moving_margins",
             )
         })
