@@ -653,9 +653,72 @@ Camera column runs `--perception-fed --perturb-cameras` (left/right cameras pert
 - **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **175 passed** (including extended AST leak guards and `test_camera_localization.py`).
 - **Localisation (51/51 initialized, 7.85 s sim time)**: Left median 1.68 mm / 0.131° (max 3.19 mm / 0.266°); Right median 2.11 mm / 0.112° (max 4.38 mm / 0.221°); Table plane median 0.28 mm height / 0.098° tilt (max 1.02 mm / 0.262°).
 
-### 4. What remains
+### 4. What remains (at `9701154` — superseded by `c98113f` below)
 1. **Camera-fed standing bolts (`a4`, `jm_07`, `hv_09`: 0/9 camera, 5/9 oracle)**: camera-fed standing bolts currently fail at `pick_flat_bolt_head` (`pick failed`), while oracle seeds 1001/1002 fail `vertical axis not measured` during the in-place 95° reorientation.
 2. **Remaining 8/42 perturbed-camera nut failures**: `same motion geometry already failed` (5 episodes: `hv_05` 1002, `nc_f3` 1000, `nc_a2` 1002, `w_50` 1002, `w_07` 1001), `no hybrid plan` (2 episodes: `nc_f3` 1002, `b3` 1002), and 1 symbolic-only seat miss (`w_50` 1000).
 3. **Perturbed-camera discovery tail**: 7 false positives / 6 misses across 51 perturbed scenes (vs 0 FP / 3 misses unperturbed) driven by small residual side-camera error (~2–4 mm) on multi-nut/clutter scenes (`nc_f3`, `w_26`, `w_50`, `nc_a2`, `w_07`, `hv_09`).
 4. **Online refinement during manipulation**: `SideCameraLocalizer` currently runs during the initial 7.85 s scan; feeding later open-arm frames into it could tighten right-camera max error further without adding scan time.
+
+---
+
+## Leak-audit closure, standing bolts, belief-updating replanning, and continuous localisation (`978d9f7` -> `94e3397` -> `c98113f`)
+
+### 1. Leak-audit closure (all 5 items from `acf26cf` audit closed in `978d9f7`)
+1. **Standalone perceived-scene MuJoCo endpoint query (`brain/symskill/hybrid.py`)**: replaced live `env.model` in `mujoco_fixture_robot_penetration` with a standalone compiled robot+gripper+perceived-fixture+perceived-table model (`_perceived_scene_query_model`) updated solely from estimated fixture pose and estimated table plane, counting only robot-vs-perceived contacts. Regression test shifts the true table by ±20 mm with estimates fixed (identical query result) and shifts the estimated plane (changed query result).
+2. **Encoder init via sensor interface (`brain/symskill/sim_interface.py`)**: `EngineAdapter` / `ObservedEngineAdapter` initialize `q_meas` and `g_meas` from `obs.joint_pos` / `obs.gripper` instead of `env.data.qpos[:6]`.
+3. **No surveyed fixture prior (`brain/perception/joint_multicam_fusion.py`)**: removed the `cell.json["fixture"]["nominal"]` prior in favor of an uninformative / online-localised fixture estimate.
+4. **Full `brain/` AST truth-leak guard (`tests/symskill/test_hybrid.py`)**: extended static truth-leak checks to every runtime module under `brain/` (both `brain/perception` and `brain/symskill`), proven by temporary truth-read injection in `brain/perception/joint_pose.py`.
+5. **Sim-time deterministic perception cadence & `w_26 1001` reproducibility (`brain/symskill/sim_interface.py`)**: `ObservedEngineAdapter` triggers renders and synchronous `provider.update(..., block=True)` strictly every `PERCEPTION_STRIDE_STEPS = 10` (0.5 s sim time) with zero wall-clock sleeps.
+   - **Verified on `w_26_ord_two_nuts_pockets` seed 1001** (`--perception-fed --perturb-cameras --episode-seconds 180`):
+     - GPU table run (under 3-worker contention, `239.5 s` wall) vs GPU solo repeat (`155.3 s` wall): **exact bit-for-bit sim-time match** (`57.65 s` == `57.65 s`, `sym=True`, `ok=False`, `loc0=2.205 → locF=2.211 mm`, identical 14 events) despite an 84 s wall-clock speed difference.
+     - CPU replay (`CUDA_VISIBLE_DEVICES=""`): **no 180 s timeout** — completes in `54.9 s` sim time (`622.1 s` wall, ~4× slower than GPU) with `ok=True, sym=True` (`loc0=1.213 → locF=0.913 mm`). The small GPU-vs-CPU trajectory divergence starts already at initial localization from PyTorch CUDA-vs-CPU floating-point reduction differences, not wall-clock perception latency.
+
+### 2. Manipulation & perception upgrades (`94e3397` -> `c98113f`)
+- **Standing bolts (`a4`, `jm_07`, `hv_09`)**:
+  - Joint-space chance-constrained execution (`move_to_q_checked` + `_joint_path_chance_clearance`, rate-limited to `min(0.035, 0.5*CLAMP)` rad/step) eliminating Cartesian wrist singularities and inertial `tcp_force_n` stops.
+  - Closed-loop information-gain reorientation (`expected_axis_information_gain` with exact perspective foreshortening over wrist + online-localised side cameras, continuing correction when a new viewpoint reveals tilt).
+  - CAD-verified pitched bolt picks (`pitch_deg in (0, 20, 30, 35)`, table-plane-projected tray clearance check, physical hex-head floor clamp `table_z + 0.5*across_flats`), one-time geometric tabletop staging regrasp when fixture proximity forces `pitch = 0°`, 4-segment `<= 90°` Z-rotation transit, full $SO(2)$ tray yaw + CAD pad-height release search (`release_hi = rim + 0.035 m`) including jaw-opening chance clearance, joint-space retreat fallback, and bolt head-occlusion 180° flip continuity + `min(||head_err||, ||center_err||)` co-motion.
+- **Belief-updating replanning (5 prior `"same motion geometry"` failures)**: added `observe_held_part`, `observe_table_part`, `release_held_for_regrasp`, candidate exclusion (`excluded_candidates` in `seat_release_motion`/`seat_nut_pocket`, `excluded_yaws` in `pick_flat_nut`), and clean high retreats before active observation/re-grasp.
+- **`"no hybrid plan"` predicate hygiene (2 prior cases)**: `pick_flat_nut` always reopens jaws (`>= 0.8`) and clears `held_class_prior` on failed approach/descent and picks the lowest chance-feasible pinch height above the tilted table; `open_gripper_for_regrasp` holds `0.6 s` after opening so dropped parts settle before fresh observation.
+- **Continuous localisation during manipulation (`brain/symskill/sim_interface.py`, `scripts/symskill_hybrid_eval.py`)**: `ObservedEngineAdapter._observe_step()` feeds open-arm manipulation frames (`gripper >= 0.8`, `||q - _last_loc_q|| >= 0.15 rad`) into `SideCameraLocalizer` on the control thread before `provider.update(...)`, and `symskill_hybrid_eval.py` logs `camera_localization_final`.
+
+### 3. Full 17-case × 3-seed evaluation at `c98113f` (180 s cap, `/tmp/full17_c98113f`)
+Camera column runs `--perception-fed --perturb-cameras` (`RC_SAFETY_STOP=enforce`, max 3 concurrent workers, online Track E localisation only, zero simulator truth at runtime).
+
+| Case | Oracle (3 seeds) | Oracle mean sim / wall (s) | Perturbed Camera (3 seeds) | Cam mean sim / wall (s) | Left err 0→F (mm) | Right err 0→F (mm) | Plane err 0→F (mm) | Discovery (FP) | Binding |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | 3/3 (100%) | 25.1 / 27.4 | 3/3 phys, 3/3 sym | 32.8 / 123.8 | 1.74→1.11 | 2.05→0.93 | 0.32→0.12 | 7/7 (0) | 3/3 |
+| `on_02_far_nut_to_pocket` | 3/3 (100%) | 24.7 / 27.2 | 3/3 phys, 3/3 sym | 35.2 / 159.4 | 1.80→1.38 | 2.38→1.52 | 0.37→0.28 | 10/10 (0) | 3/3 |
+| `gp_04_mid_nut_pocket_2decoys` | 3/3 (100%) | 24.7 / 18.9 | 3/3 phys, 3/3 sym | 26.3 / 160.5 | 2.13→1.31 | 2.92→1.30 | 0.52→0.25 | 13/13 (0) | 3/3 |
+| `a4_bolt_standing_in_tray` | 3/3 (100%) | 33.7 / 36.2 | 2/3 phys, 0/3 sym | 25.7 / 159.6 | 1.72→0.93 | 1.49→1.12 | 0.22→0.27 | 7/7 (0) | 3/3 |
+| `w_26_ord_two_nuts_pockets` | 3/3 (100%) | 50.9 / 40.5 | 2/3 phys, 3/3 sym | 60.4 / 280.6 | 1.51→1.29 | 1.97→1.18 | 0.23→0.13 | 12/13 (1) | 6/6 |
+| `nc_f3_two_nuts_on_edge_pockets` | 3/3 (100%) | 55.8 / 35.3 | 1/3 phys, 1/3 sym | 37.1 / 167.5 | 2.36→1.70 | 3.06→0.83 | 0.55→0.33 | 9/10 (2) | 5/6 |
+| `nc_a2_large_nut_then_small_nut` | 3/3 (100%) | 42.8 / 29.5 | 3/3 phys, 3/3 sym | 64.0 / 228.8 | 1.72→1.27 | 2.20→1.00 | 0.29→0.22 | 9/10 (1) | 6/6 |
+| `jm_07_short_bolt_stand_tray` | 3/3 (100%) | 30.2 / 22.1 | 1/3 phys, 0/3 sym | 35.5 / 135.2 | 1.86→1.51 | 1.93→1.58 | 0.39→0.30 | 10/10 (0) | 3/3 |
+| `nc_f1_nut_m24_on_edge_pocket` | 3/3 (100%) | 30.2 / 15.8 | 3/3 phys, 3/3 sym | 51.7 / 340.8 | 1.80→1.15 | 1.95→1.00 | 0.34→0.04 | 7/7 (0) | 3/3 |
+| `w_46_near_tray_nut_pocket` | 3/3 (100%) | 31.3 / 16.4 | 2/3 phys, 2/3 sym | 30.6 / 212.7 | 1.50→1.28 | 2.08→1.47 | 0.23→0.10 | 10/10 (0) | 3/3 |
+| `hv_09_bolt_m30_stand_tray` | 3/3 (100%) | 31.8 / 23.2 | 0/3 phys, 0/3 sym | 24.4 / 158.9 | 1.76→1.52 | 1.57→1.23 | 0.20→0.20 | 6/7 (1) | 3/3 |
+| `w_50_near_robot_nut_pocket` | 3/3 (100%) | 30.1 / 15.1 | 2/3 phys, 1/3 sym | 40.8 / 266.9 | 1.27→1.00 | 1.93→1.06 | 0.15→0.16 | 8/10 (1) | 3/3 |
+| `hv_17_nut_m30_pocket_decoy` | 3/3 (100%) | 24.7 / 16.9 | 3/3 phys, 3/3 sym | 41.1 / 298.4 | 2.32→1.62 | 2.92→1.12 | 0.64→0.26 | 10/10 (0) | 3/3 |
+| `hv_18_nut_m24_pocket_2decoys` | 3/3 (100%) | 25.3 / 21.6 | 3/3 phys, 3/3 sym | 27.1 / 158.7 | 2.37→1.65 | 2.66→1.52 | 0.56→0.13 | 13/13 (0) | 3/3 |
+| `w_07_n36_on_edge_pocket` | 3/3 (100%) | 31.3 / 20.2 | 3/3 phys, 3/3 sym | 39.5 / 249.6 | 1.53→1.11 | 1.66→1.00 | 0.22→0.21 | 7/7 (1) | 3/3 |
+| `b3_two_nuts_to_pockets` | 3/3 (100%) | 42.8 / 32.1 | 3/3 phys, 3/3 sym | 93.9 / 477.5 | 1.28→0.96 | 1.82→0.59 | 0.34→0.20 | 10/10 (0) | 6/6 |
+| `nc_f2_nut_m30_on_edge_pocket` | 3/3 (100%) | 32.9 / 23.4 | 3/3 phys, 3/3 sym | 50.8 / 225.7 | 1.41→1.25 | 2.15→0.70 | 0.32→0.26 | 7/7 (0) | 3/3 |
+| **Total** | **51/51 (100%), 17/17** | — | **40/51 phys (78.4%), 37/51 sym (72.5%), 16/17 ≥ 1/3** | — | **1.68→1.29 med (3.19→2.28 max)** | **2.11→1.07 med (4.38→2.00 max)** | **0.28→0.15 med (1.02→0.73 max)** | **155/161 (96.3%), 7 FP (95.7% prec)** | **62/63 (98.4%)** |
+
+- **Sub-breakdowns**:
+  - **Nuts only (14 cases × 3 seeds)**: Oracle **42/42 (100%)**; Perturbed Camera **37/42 physical (88.1%) / 37/42 symbolic (88.1%)** (10/14 nut cases at 3/3, up from 8/14 and 34/42 at `9701154`).
+  - **Standing bolts (3 cases × 3 seeds)**: Oracle **9/9 physical & symbolic (100%)** (up from 5/9); Perturbed Camera **3/9 physical** (`a4 1001`, `a4 1002`, `jm_07 1001`, up from 0/9), `0/9` symbolic.
+  - **Targeted 7 prior failures (`9701154` → `c98113f`)**:
+    - 5 `"same motion geometry already failed"`: `hv_05 1002` **PASS**, `w_07 1001` **PASS**, `nc_f3 1000` **PASS**, `nc_a2 1002` **PASS**, `w_50 1002` **phys=True** (`sym=False` post-release occlusion). (4/5 full pass, 5/5 physical pass.)
+    - 2 `"no hybrid plan"`: `b3 1002` **PASS** (`b3` now 3/3); `nc_f3 1002` progressed past `no hybrid plan` to `topple_edge_nut: push approach failed`.
+  - **Continuous localisation (51 perturbed-camera episodes, `51.0 → 64.1` mean frames)**: Left median `1.68 → 1.29 mm` (-23%, rot `0.131° → 0.101°`), Right median `2.11 → 1.07 mm` (-49%, max `4.38 → 2.00 mm`, rot `0.112° → 0.074°`), Table plane median `0.28 → 0.15 mm` (-46%, tilt `0.098° → 0.082°`).
+  - **Safety / stability**: 0 crashes, 0 timeouts, 0 protective stops across all 102 episodes.
+  - **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **182 passed, 0 failed**.
+
+### 4. Remaining open items at `c98113f`
+1. **Standing-bolt post-release perception inside recessed tray (`a4 1001/1002`, `jm_07 1001`)**: all 3 physically stood at `0.0°` tilt (`success=True`), but static multi-view pose estimation reported `45°–158°` tilt for a bolt standing head-down inside the recessed tray (tray rim occludes the hex head in side views), failing `observe_continuous_upright`.
+2. **Remaining 6/9 camera standing-bolt physical failures**: initial/post-stage pick clearance or co-motion (`a4 1000`, `jm_07 1002`, `hv_09 1000/1002`), M30 transport (`hv_09 1001`), and short-bolt head/tip sign ambiguity after staging (`jm_07 1000`).
+3. **Remaining 5/42 camera nut physical/symbolic gaps**: `w_26 1001` (phys=False, sym=True on GPU; phys=True, sym=True on CPU), `w_50 1000` (`no clearance-feasible grasp yaw`), `w_50 1002` (phys=True, post-release pocket occlusion `sym=False`), `w_46 1001` (`AtTable` missing after failed pick), `nc_f3 1001` (missing `FitsSeat`/`OrderReady` on second nut while holding first), `nc_f3 1002` (`topple_edge_nut: push approach failed`).
+
 
