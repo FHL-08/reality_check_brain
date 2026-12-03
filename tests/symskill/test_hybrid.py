@@ -1474,6 +1474,19 @@ def test_held_covariance_quotients_c6_symmetry_aliases():
     assert float(np.sqrt(real[5, 5])) > float(np.sqrt(exact[5, 5]))
 
 
+def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
+    ex = object.__new__(HybridExecutor)
+    ex.grasp_evidence = {"part": {"verified": True}}
+    ex.grasp_tracking = {"part": {"attachment_covariance": np.eye(6).tolist()}}
+    ex.current_tool_rotation = lambda: np.eye(3)
+    ex.sim = type("Sim", (), {"scene": lambda self: None})()
+    zero = np.zeros((6, 6))
+    cov = ex.relative_fixture_covariance("part", {
+        "part": ("nut_m24", np.eye(4), zero),
+        "fixture": ("fixture", np.eye(4), zero)})
+    assert cov == pytest.approx(zero, abs=1e-15)
+
+
 def test_failed_topple_reopens_gripper_for_replanning():
     ex = object.__new__(HybridExecutor)
     ex.events = []

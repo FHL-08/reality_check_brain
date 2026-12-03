@@ -1788,7 +1788,8 @@ class HybridExecutor:
         cov = poses.get(part, (None, None, None))[2]
         evidence = getattr(self, "grasp_evidence", {}).get(part, {})
         tr = getattr(self, "grasp_tracking", {}).get(part, {})
-        if evidence.get("verified") and tr.get("attachment_covariance") is not None:
+        if (evidence.get("verified") and tr.get("attachment_covariance") is not None
+                and cov is not None and np.asarray(cov).size and np.any(cov)):
             cov = self._covariance_tool_to_world(np.asarray(tr["attachment_covariance"], dtype=np.float64),
                                                  self.current_tool_rotation())
         fixture_cov = poses.get("fixture", (None, None, None))[2]
@@ -2587,9 +2588,9 @@ class HybridExecutor:
                 min_robot_free_height = min(robot_free_heights) if robot_free_heights else float("inf")
                 witness["robot_free_heights"] = robot_free_heights
                 witness["robot_endpoint_contacts"] = robot_contacts
-                yaw_choices.append((robot_free_any, -min_robot_free_height,
-                                    bool(chance["feasible"]), -float(chance["probability"]),
-                                    float(chance["clearance"]), -turn_cost, robot_score,
+                yaw_choices.append((robot_free_any, bool(chance["feasible"]),
+                                    -float(chance["probability"]), float(chance["clearance"]),
+                                    -min_robot_free_height, -turn_cost, robot_score,
                                     cand_delta, cp, cR, ctarget, crel, witness, local_xy.copy()))
         if not yaw_choices:
             out["failure"] = "no reachable chance-feasible tray release pose"
@@ -2597,7 +2598,7 @@ class HybridExecutor:
                                      "radial_margin": radial_margin}
             self.events.append(out)
             return out
-        _robot_free, _neg_robot_height, _feasible, _neg_probability, _clearance_score, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
+        _robot_free, _feasible, _neg_probability, _clearance_score, _neg_robot_height, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
         clearance = _clearance_score
         # The parallel pads are 27 mm tall in the vertical-release orientation. Release height is
         # therefore part of collision geometry, not a fixed task constant.
@@ -2642,10 +2643,13 @@ class HybridExecutor:
         high[2] += 0.15
         release_witness["robot_endpoint_free"] = chosen.get("robot_endpoint_free")
         release_witness["robot_endpoint_contacts"] = chosen.get("robot_endpoint_contacts", [])
+        cov_diag = (np.diag(rel_cov).tolist() if rel_cov is not None and np.asarray(rel_cov).shape == (6, 6)
+                    else None)
         out["descent_precheck"] = {"clearance": release_clearance, "witness": release_witness,
                                    "candidate_count": len(yaw_choices),
                                    "tray_local_xy": np.asarray(tray_local_xy).tolist(),
-                                   "release_offset": release_offset, "offset_trials": offset_trials}
+                                   "release_offset": release_offset, "offset_trials": offset_trials,
+                                   "covariance_diag": cov_diag}
         highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
                                            part_class=mid, part_name=part)
         out["transport"] = {"ok": highmove.ok, "reason": highmove.reason, "pos_err": highmove.pos_err,
@@ -2734,6 +2738,9 @@ class HybridExecutor:
             "standing_observation": standing_observation,
             "protective_stop": self.sim.stop,
             "co_motion_verified": bool(pick.get("co_motion_verified")),
+            "engine_goal_ok": bool(self.sim.success),
+            "engine_success": bool(self.sim.success),
+            "settle_hold_s": float(standing_observation.get("observed_seconds", 0.0)),
         })
         out["ok"] = bool(standing_observation.get("ok") and self.sim.stop is None)
         if not out["ok"]:
