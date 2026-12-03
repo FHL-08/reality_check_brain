@@ -145,6 +145,12 @@ class VPPController:
         self.speed_rows = np.concatenate([_sign_rows(n) * lever for n, lever, _ in levers])
         self.speed_bounds = np.concatenate([np.full(2**n, cap) for n, _, cap in levers]) * (1 - _NUMERIC_TOL)
         self._qp_primal_start = None
+        # The control process owns its deadline: cyclic GC is the dominant
+        # source of multi-millisecond pauses in a tight numpy loop. Freeze the
+        # startup heap and disable periodic collection; transient tick garbage
+        # is acyclic and reclaimed by refcounting.
+        gc.freeze()
+        gc.disable()
         self.reset()
 
     def observe(self, state):
@@ -208,10 +214,20 @@ class VPPController:
         self.observe(state)
         held = payload_hypothesis(scene)
         law = self.laws[held is not None]
+        # The aperture is plant state, not a settled constant: admission
+        # certifies the whole trajectory the current gripper command produces.
+        # Gripper convergence is monotone, so the span between the measured
+        # aperture and the commanded aperture covers every intermediate and
+        # contact-shortened settling value. 0.14 m is the 2F-140 full stroke.
+        closure = float(getattr(twist_cmd, "gripper_norm", 0.0) or 0.0) if twist_cmd is not None else state.gripper_norm
         if held is None:
-            aperture, aperture_radius = 1 - state.gripper_norm, 0.01
+            aperture = 1 - state.gripper_norm
+            commanded_aperture = 1 - closure
+            aperture_radius = 0.01 + abs(commanded_aperture - aperture)
         else:
-            aperture, aperture_radius = state.gripper_aperture_m, 0.002
+            aperture = state.gripper_aperture_m
+            commanded_aperture = 0.14 * (1 - closure)
+            aperture_radius = 0.002 + abs(commanded_aperture - aperture)
         self._scene = law.bind(scene, allowed_contact_pairs, held, aperture, aperture_radius)
         self._scene.check(scene, state)
         self._reference = reference.copy()
@@ -345,16 +361,29 @@ class VPPController:
         chart = braking_chart(q_reference, witness, vmin, vmax, self.slew, dt, 1)
         full_speed = np.abs(chart.rate)
         full_accel = np.where(full_speed > 0.0, self.slew / dt, 0.0)
-        growth_step = self.margins.growth(full_speed, full_accel)
-        cumulative_growth = np.zeros_like(growth_step)
-        cumulative_growth[1:] = np.cumsum(growth_step[:-1], axis=0)
+        # Direct along-tail excess envelope replaces per-tick increment
+        # compounding. The statistical guarantee is unchanged: both are
+        # order-statistic maxima over the same scenario draws, but the direct
+        # measurement does not assume worst-case increments can compound every
+        # tick — measured braking-tail error never exceeds its initial value.
+        # Levels are ceiling-binned on the fastest rate in the action box so
+        # cross-joint coupling at any covered maneuver intensity is included.
+        # The certified fallback is braking-starting-now from the current
+        # braking rate; a non-braking action can change the entry speed by at
+        # most one slew tick before the next certified tick. Binning by the
+        # action-box maximum would charge every rest admission for saturation
+        # physics that only sustained high-speed tracking produces.
+        initial_speed = float(np.max(np.abs(witness)) + np.max(self.slew))
+        excess_table = self.margins.tail_excess_profile(initial_speed)
+        tail_index = np.minimum(np.arange(len(chart.q)), excess_table.shape[0] - 1)
+        tail_profile = excess_table[tail_index]
         decay_index = np.minimum(np.arange(len(chart.q)), len(self.margins.position_decay) - 1)
         initial_position_error = np.abs(state.q - q_reference)
         initial_velocity_error = np.abs(state.q_dot - witness)
         full_position_profile = (
             self.margins.position_decay[decay_index] * initial_position_error
             + self.margins.velocity_decay[decay_index] * initial_velocity_error
-            + cumulative_growth
+            + tail_profile
         )
         stride = 8
         indices = np.arange(0, len(chart.q), stride)

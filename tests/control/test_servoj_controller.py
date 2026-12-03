@@ -262,3 +262,26 @@ def test_grouped_tail_matrices_retain_recovery_row_and_witness():
     assert np.max((a @ witness - b) / np.maximum(1.0, np.abs(a).max(axis=1))) <= vpp._NUMERIC_TOL
     reverse = chart.decision(np.full(6, -0.01), a.shape[1])
     assert np.max((a @ reverse - b) / np.maximum(1.0, np.abs(a).max(axis=1))) > 0
+
+
+def test_admission_support_covers_commanded_aperture_trajectory(controller):
+    # Regression for the pilot-chain ep10 termination: admission at aperture
+    # 0.132 m (normalised 0.7 here) with an active closure command must
+    # certify the whole aperture trajectory the command produces, so the
+    # settling gripper cannot leave the admitted support two ticks later.
+    from brain.control.env_viability import TablePlane, ViabilityScene
+
+    q = CELL_HOME_Q.copy()
+    scene = ViabilityScene((), TablePlane(np.array([0., 0., 1.]), 0., np.diag([0, 0, 0, 1e-6])))
+    state = RobotState(q, np.zeros(6), controller.kin.fk_ee(q), 0.3, 0.0, servo_reference=q.copy())
+    twist = TwistCommand(np.zeros(3), np.zeros(3), 0.9, 'move')
+    controller.refresh(state, scene, frozenset(), twist_cmd=twist)
+    center, radius = controller._scene.aperture_center_radius
+    # Measured normalised aperture is 1 - 0.3 = 0.7; the command drives it to
+    # 1 - 0.9 = 0.1. Every intermediate settling value must be inside.
+    assert center - radius <= 0.1 + 1e-9
+    assert center + radius >= 0.7 - 1e-9
+    from types import SimpleNamespace
+    for aperture in (0.7, 0.4, 0.1):
+        probe = SimpleNamespace(gripper_norm=1 - aperture, gripper_aperture_m=None)
+        controller._scene.check(scene, probe)

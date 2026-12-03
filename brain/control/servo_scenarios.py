@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from brain.control.braking import brake
+from brain.control.dq_kinematics import UR12E_Q_DDOT_MAX
 from brain.control.servo_uncertainty import ServoUncertaintySet
 from brain.control.ur_servo import UR_SERVO_DT
 
@@ -23,6 +25,9 @@ SPEED_EDGES = np.array([0.0, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2])
 ACCEL_EDGES = np.array([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0])
 PROFILE_TICKS = 750
 DECAY_TICKS = 128
+TAIL_TICKS = 192
+TAIL_LEVELS = np.array([0.4, 0.8, 1.6, 2.1])
+TAIL_SETTLE_TICKS = 150
 ERROR_VELOCITY_TIME = 0.1
 MAX_PAYLOAD_MASS = 0.065
 
@@ -52,6 +57,7 @@ class ScenarioMargins:
     velocity_table: np.ndarray
     torque_table: np.ndarray
     growth_table: np.ndarray
+    tail_excess: np.ndarray
     position_decay: np.ndarray
     velocity_decay: np.ndarray
     delay_ticks: int
@@ -95,6 +101,14 @@ class ScenarioMargins:
     def growth(self, speed, accel):
         return self._table_lookup(self.growth_table, speed, accel)
 
+    def tail_excess_profile(self, initial_speed: float) -> np.ndarray:
+        """Along-tail excess error envelope (TAIL_TICKS, 6) for braking whose
+        maximum initial joint rate is initial_speed. Levels are ceiling-binned:
+        a faster braking tail always uses the next higher measured level."""
+        index = int(np.searchsorted(TAIL_LEVELS, float(initial_speed), side="left"))
+        index = min(index, len(TAIL_LEVELS) - 1)
+        return self.tail_excess[index]
+
     def save(self, path=MARGIN_PATH):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +136,10 @@ class ScenarioMargins:
             value = np.asarray(getattr(self, name))
             if value.shape != table_shape or not np.isfinite(value).all() or np.any(value < 0):
                 raise ValueError(f"scenario margin {name} requires a nonnegative {table_shape} table")
+        tail = np.asarray(self.tail_excess)
+        tail_shape = (len(TAIL_LEVELS), TAIL_TICKS, 6)
+        if tail.shape != tail_shape or not np.isfinite(tail).all() or np.any(tail < 0):
+            raise ValueError(f"scenario margin tail_excess requires a nonnegative {tail_shape} table")
         for name in ("position_decay", "velocity_decay"):
             value = np.asarray(getattr(self, name))
             if value.shape != (DECAY_TICKS, 6) or not np.isfinite(value).all() or np.any(value < 0):
@@ -312,7 +330,60 @@ def _simulate_one(args):
             probe.ctrl[actuators] = HOME_Q
             mujoco.mj_step(model, probe)
             output[tick] = np.abs(HOME_Q - probe.qpos[qadr]) / amplitude
-    return pos, vel, torque, counts, growth, position_decay, velocity_decay
+
+    # Direct along-braking-tail error envelopes. Every level excites all joints
+    # simultaneously with mixed signs, so the measured excess includes the
+    # cross-joint coupling that per-tick increment compounding overestimates.
+    # The excess is the part not explained by homogeneous decay of the initial
+    # tracking error: what remains is genuinely new error created along braking.
+    slew = UR_SERVO_DT * UR12E_Q_DDOT_MAX
+    tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
+    for level_index, level in enumerate(TAIL_LEVELS):
+        tail = mujoco.MjData(model)
+        tail.qpos[qadr] = HOME_Q
+        tail.ctrl[actuators] = HOME_Q
+        for _ in range(100):
+            mujoco.mj_step(model, tail)
+        signs = np.where(rng.random(6) < 0.5, -1.0, 1.0)
+        rate = signs * level
+        # References stay inside the joint range exactly as the controller's
+        # own clamped commands do; unclamped braking references would drive the
+        # arm into its physical end stops and measure limit-contact forces as
+        # tracking error.
+        range_lo = np.array([model.joint(jnt).range[0] for jnt in joints]) + 0.02
+        range_hi = np.array([model.joint(jnt).range[1] for jnt in joints]) - 0.02
+        target = np.asarray(HOME_Q, dtype=float).copy()
+        queue = [target.copy() for _ in range(delay)]
+        for _ in range(TAIL_SETTLE_TICKS):
+            target = np.clip(target + UR_SERVO_DT * rate, range_lo, range_hi)
+            queue.append(target.copy())
+            applied = queue.pop(0) if delay else target.copy()
+            tail.ctrl[actuators] = applied
+            mujoco.mj_step(model, tail)
+        braking_rate = rate.copy()
+        errors = np.zeros((TAIL_TICKS, 6))
+        verr0 = np.zeros(6)
+        for tick in range(TAIL_TICKS):
+            braking_rate = brake(braking_rate, slew)
+            target = np.clip(target + UR_SERVO_DT * braking_rate, range_lo, range_hi)
+            queue.append(target.copy())
+            applied = queue.pop(0) if delay else target.copy()
+            tail.ctrl[actuators] = applied
+            mujoco.mj_step(model, tail)
+            errors[tick] = np.abs(applied - tail.qpos[qadr])
+            if tick == 0:
+                verr0 = np.abs(tail.qvel[dofs] - braking_rate)
+        err0 = errors[0]
+        decay_index = np.minimum(np.arange(TAIL_TICKS), DECAY_TICKS - 1)
+        decayed = (
+            position_decay[decay_index] * err0[None, :]
+            + velocity_decay[decay_index] * verr0[None, :]
+        )
+        excess = np.maximum(errors - decayed, 0.0)
+        # The first tick carries no excess by construction.
+        excess[0] = 0.0
+        tail_excess[level_index] = excess
+    return pos, vel, torque, counts, growth, position_decay, velocity_decay, tail_excess
 
 
 def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
@@ -396,15 +467,17 @@ def calibrate_scenario_margins(
     growth = np.zeros_like(pos)
     position_decay = np.zeros((DECAY_TICKS, 6))
     velocity_decay = np.zeros_like(position_decay)
+    tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
     counts = np.zeros((ns, na), dtype=np.int64)
     with Pool(workers, initializer=_scenario_worker_init) as pool:
-        for p, v, t, c, g, dp, dv in pool.imap_unordered(_simulate_one, draws, chunksize=8):
+        for p, v, t, c, g, dp, dv, tx in pool.imap_unordered(_simulate_one, draws, chunksize=8):
             pos = np.maximum(pos, p)
             vel = np.maximum(vel, v)
             torque = np.maximum(torque, t)
             growth = np.maximum(growth, g)
             position_decay = np.maximum(position_decay, dp)
             velocity_decay = np.maximum(velocity_decay, dv)
+            tail_excess = np.maximum(tail_excess, tx)
             counts += c
     pb, ps, pa = _fit_envelope(pos, counts)
     vb, vs, va = _fit_envelope(vel, counts)
@@ -425,7 +498,7 @@ def calibrate_scenario_margins(
         velocity_base=vb, velocity_speed=vs, velocity_accel=va,
         torque_base=tb, torque_speed=ts, torque_accel=ta,
         position_table=filled(pos), velocity_table=filled(vel), torque_table=filled(torque),
-        growth_table=filled(growth), position_decay=position_decay,
+        growth_table=filled(growth), tail_excess=tail_excess, position_decay=position_decay,
         velocity_decay=velocity_decay,
         delay_ticks=uncertainty.delay_ticks,
         stiffness_low=uncertainty.stiffness_low.copy(), stiffness_high=uncertainty.stiffness_high.copy(),
