@@ -18,6 +18,12 @@ image = control_image("cu126")
 if modal.is_local():
     for name in (TRAIN_SCRIPT, "scripts/eval_control_sca_calibration.py"):
         image = image.add_local_file(ROOT / name, f"/opt/track-b/{name}")
+    import os as _os
+    if _os.environ.get("FINE_TUNE_WEIGHTS_DIR"):
+        for kind in ("env", "sca"):
+            image = image.add_local_file(
+                Path(_os.environ["FINE_TUNE_WEIGHTS_DIR"]) / f"{kind}.pt", f"/opt/track-b/{kind}.pt"
+            )
 app = modal.App("track-b-servoj-fit")
 
 
@@ -25,7 +31,7 @@ app = modal.App("track-b-servoj-fit")
               volumes={str(DATA): volume})
 def fit(
     kind: str, train: str, pilot_calibration: str, validation: str, pack: str, epochs: int, hidden: int, seed: int,
-    geometry: bool, held: bool,
+    geometry: bool, held: bool, fine_tune: str = "",
 ):
     import numpy as np
     import torch
@@ -81,11 +87,17 @@ def fit(
         val_seeds = archive([validation], val_file)
         if train_seeds & cal_seeds or train_seeds & val_seeds or cal_seeds & val_seeds:
             raise ValueError("training, pilot calibration and validation seeds must be disjoint")
+        existing = []
+        if fine_tune:
+            # The seed weights ship inside the fit image at /opt/track-b.
+            if not (Path("/opt/track-b") / fine_tune).exists():
+                raise ValueError(f"fine-tune weights {fine_tune} are missing from the fit image")
+            existing = ["--existing-model", f"/opt/track-b/{fine_tune}"]
         proc = subprocess.run(
             [sys.executable, f"/opt/track-b/{TRAIN_SCRIPT}", "--train", str(train_file), "--calibrate", str(cal_file),
              "--evaluate", str(val_file), "--device", "cuda", "--batch", "24", "--epochs", str(epochs),
              "--hidden", str(hidden), "--seed", str(seed), "--role-balanced", "--output", str(output),
-             *(["--self-collision"] if kind == "sca" else [])],
+             *existing, *(["--self-collision"] if kind == "sca" else [])],
             stdout=subprocess.PIPE, text=True, check=True,
         )
         weights = torch.load(output, map_location="cpu", weights_only=True)
@@ -99,12 +111,14 @@ def fit(
 @app.local_entrypoint()
 @partial(track_b_job, pool="fit")
 def main(train: str, pilot_calibration: str, validation: str, output: str, epochs: int = 18, seed: int = 6302,
-         geometry: bool = False, held_part: bool = False, environment_only: bool = False):
+         geometry: bool = False, held_part: bool = False, environment_only: bool = False,
+         fine_tune_dir: str = ""):
     pack = (PACK / "PUBLISHED_FROM").read_text().strip()
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
     models = [("env", 96)] if environment_only else [("env", 96), ("sca", 80)]
-    jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed, geometry, held_part)
+    jobs = [(kind, train, pilot_calibration, validation, pack, epochs, hidden, seed, geometry, held_part,
+             f"{kind}.pt" if fine_tune_dir else "")
             for kind, hidden in models]
     for kind, model, report in fit.starmap(jobs, order_outputs=False):
         (root / f"{kind}.pt").write_bytes(model)
