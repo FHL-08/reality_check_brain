@@ -100,6 +100,8 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if perception_fed and initial_truth_scene is not None:
                 out["discovery"] = discovery_metrics
                 out["binding_score"] = score_binding_correctness(result.get("bindings", []), initial_truth_scene, task)
+                out["camera_localization_final"] = score_camera_localization(
+                    sim, env, None if perturbation is None else perturbation["true_plane"])
             if perception_fed:
                 recent = [float(x) for x in getattr(sim.provider, "recent_update_wall_s", [])]
                 out["perception_timing"] = {

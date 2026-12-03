@@ -2083,3 +2083,184 @@ def test_rebind_missing_goals_reassociates_vanished_track_without_disturbing_sea
     assert ex._bound_classes == {"perceived_001": "nut_m36", "perceived_005": "nut_m24"}
     assert ex.binding_history[-1]["rebound_from"] == "perceived_002"
 
+
+def test_pad_contact_part_width_excludes_bolt_shaft_outside_pad_slab():
+    from brain.symskill.hybrid import PARTS, pad_contact_part_width
+
+    # Bolt held by its hex head at the pinch point, with its 100 mm shaft extending along +Y_tool.
+    # Full part X-span includes the head, while rotating the shaft slightly in XY must NOT let
+    # vertices 80 mm away along the shaft inflate the width between the parallel pads.
+    spec = PARTS["bolt_m30x100"]
+    rel = np.eye(4)
+    # Local +X (bolt axis toward head) aligned with +Y_tool, head centred at pinch origin.
+    rel[:3, :3] = np.array([[0.0, 1.0, 0.0],
+                            [1.0, 0.0, 0.0],
+                            [0.0, 0.0, -1.0]])
+    # Slight 15 deg tilt in XY so far shaft tip shifts > 20 mm in X_tool, well outside the pad slab.
+    c, s = math.cos(math.radians(15.0)), math.sin(math.radians(15.0))
+    tilt = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    rel[:3, :3] = tilt @ rel[:3, :3]
+    rel[:3, 3] = rel[:3, :3] @ np.array([-0.5 * float(spec["length"]), 0.0, 0.0])
+    width = pad_contact_part_width("bolt_m30x100", rel)
+    assert width is not None
+    # Head across-flats is 46 mm (corners ~53 mm); far-shaft X projection (~68 mm) must be excluded.
+    assert width < 0.056
+
+
+def test_expected_axis_information_gain_prefers_broadside_camera_view_over_end_on():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridExecutor)
+    # Place a single online-localised left camera viewing the bolt along +Y (broadside to a vertical
+    # bolt) vs directly along +Z (end-on to a vertical bolt). Broadside gives strictly higher Fisher
+    # information on shaft tilt than an end-on view along the shaft axis.
+    p_cand = np.array([0.6, 0.0, 0.3])
+    R_cand = np.eye(3)
+    rel = np.eye(4)
+    # Bolt shaft (+X_bolt) aligned with world -Z.
+    rel[:3, :3] = np.array([[0.0, 0.0, 1.0],
+                            [0.0, 1.0, 0.0],
+                            [-1.0, 0.0, 0.0]])
+    prior_cov = np.eye(3) * (0.20 ** 2)
+
+    def make_cam(pos, target):
+        fwd = np.asarray(target, dtype=float) - np.asarray(pos, dtype=float)
+        fwd /= np.linalg.norm(fwd)
+        up = np.array([0.0, 0.0, 1.0]) if abs(fwd[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        right = np.cross(fwd, up)
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        T = np.eye(4)
+        T[:3, :3] = np.column_stack([right, down, fwd])
+        T[:3, 3] = pos
+        return T
+
+    T_broadside = make_cam([0.6, -0.5, 0.3], p_cand)
+    T_end_on = make_cam([0.6, 0.0, 0.8], p_cand)
+    ex.sim = SimpleNamespace(provider=SimpleNamespace(calibration=SimpleNamespace(side={"left": T_broadside})))
+    ig_broadside = ex.expected_axis_information_gain(p_cand, R_cand, rel, prior_cov, "bolt_m24x70")
+    ex.sim = SimpleNamespace(provider=SimpleNamespace(calibration=SimpleNamespace(side={"left": T_end_on})))
+    ig_end_on = ex.expected_axis_information_gain(p_cand, R_cand, rel, prior_cov, "bolt_m24x70")
+    assert ig_broadside > ig_end_on + 0.5
+
+
+def test_seat_release_motion_excludes_previously_failed_candidate():
+    from brain.symskill.hybrid import PARTS, g2f_cmd_for_gap, seat_world_pos
+
+    ex = object.__new__(HybridExecutor)
+    ex.grasp_tracking = {"nut": {"rel": np.eye(4)}}
+    ex.grasp_evidence = {}
+    ex.rotation_error_to = lambda _R, _p: 0.0
+    fx = np.array([0.60, 0.0])
+    fyaw = 0.0
+    seat_p = seat_world_pos(fx, fyaw, "hex_m30")
+    close = g2f_cmd_for_gap(float(PARTS["nut_m30"]["across_flats"]) - 0.006)
+    first = ex.seat_release_motion("nut", "nut_m30", seat_p, 0.0, fx, fyaw, close, None)
+    assert first is not None
+    key1 = (round(float(first["z_above"]), 4), int(round(math.degrees(float(first["yaw"])))))
+    second = ex.seat_release_motion("nut", "nut_m30", seat_p, 0.0, fx, fyaw, close, None,
+                                    excluded_candidates={key1})
+    assert second is not None
+    key2 = (round(float(second["z_above"]), 4), int(round(math.degrees(float(second["yaw"])))))
+    assert key2 != key1
+
+
+def test_pick_flat_nut_reopens_gripper_on_failed_approach():
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import MoveResult
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.grasp_tracking = {}
+    ex.grasp_evidence = {}
+    ex._held_prior_cleared = False
+    ex._clear_held_class_prior = lambda: setattr(ex, "_held_prior_cleared", True)
+    ex._set_held_class_prior_for_part = lambda _p: None
+    ex.capture_visible_table_reference = lambda _p: None
+    T_nut = np.eye(4)
+    T_nut[:3, 3] = [0.60, -0.30, -0.17]
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.60, 0.0, -0.187]
+    ex.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "nut": ("nut_m30", T_nut, np.zeros((6, 6))),
+    }
+    ex.fixture_state = lambda _poses: (np.array([0.60, 0.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    ex.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
+    grip = {"val": 0.45}
+    def hold(g, _s, until=None):
+        grip["val"] = float(g)
+        if until is not None:
+            until()
+    ex.sim = SimpleNamespace(q=lambda: np.zeros(6), gripper=lambda: grip["val"], hold=hold)
+    ex.move_pinch_checked = lambda *a, **kw: MoveResult(False, float("inf"), float("inf"), "swept collision")
+    ok = ex.pick_flat_nut("nut", 0.0, part_class="nut_m30")
+    assert ok is False
+    assert grip["val"] >= 0.8
+    assert ex._held_prior_cleared is True
+
+
+def test_replan_invokes_observe_held_part_on_uncertainty_failure_instead_of_dead_ending():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.operators = make_operators()
+    ex.goal_seats = {"p1": "hex_m36"}
+    ex._bound_classes = {"p1": "nut_m36"}
+    ex.ordered = False
+    ex.goal_specifications = None
+    ex.bindings = []
+    ex.binding_history = []
+    ex.actions = []
+    ex.events = []
+    ex._refresh_goal_binding = lambda: None
+    ex.goal_atoms = lambda: frozenset({("InSeat", ("p1", "hex_m36"))})
+    ex.unobserved_unseated_goal_parts = lambda _poses: []
+    state = {"observed": False, "seated": False}
+    T = np.eye(4)
+    T[:3, 3] = [0.60, -0.20, 0.0]
+
+    def perceive():
+        if state["seated"]:
+            return frozenset({("InSeat", ("p1", "hex_m36")), ("GripperOpen", ())})
+        return frozenset({
+            ("Holding", ("p1", "flat_nut")),
+            ("FitsSeat", ("p1", "hex_m36")),
+            ("SeatEmpty", ("hex_m36",)),
+            ("SeatAvailableFor", ("p1", "hex_m36")),
+        })
+
+    def seat_nut_pocket(part, seat, part_class=None, excluded_candidates=None):
+        if not state["observed"]:
+            ex.driver.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                     "failure": "no chance-feasible seat release motion"})
+            return False
+        state["seated"] = True
+        return True
+
+    def observe_held_part(part, part_class=None, view_index=0):
+        state["observed"] = True
+        ev = {"part": part, "primitive": "observe_held_part", "ok": True}
+        ex.driver.events.append(ev)
+        return ev
+
+    ex.perceive = perceive
+    ex.sim = SimpleNamespace(time=lambda: 1.0)
+    ex.driver = SimpleNamespace(
+        t0=0.0,
+        events=[],
+        out_of_time=lambda: False,
+        hold_gripper=lambda _g, _s: None,
+        scene_parts=lambda: {"fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+                             "p1": ("nut_m36", T, np.zeros((6, 6)))},
+        _world_pos=lambda x: x[:3, 3],
+        seat_nut_pocket=seat_nut_pocket,
+        observe_held_part=observe_held_part,
+    )
+    out = ex.run()
+    assert out["success"] is True
+    assert any("observe_held_part" in a["action"] for a in out["actions"])
+
+
+

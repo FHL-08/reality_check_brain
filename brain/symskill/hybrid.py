@@ -859,7 +859,7 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             # preserves contact remains a collision, as does new or deeper penetration.
             witness = {"kind": "held_part", "point": world[min_j].tolist(), "sample": min_j, "t": float(a)}
             if part_initial_clearance < 0.0:
-                if cl >= 0.0 or cl > part_initial_clearance + TABLE_CONTACT_SLOP_M:
+                if cl >= 0.0 or cl > part_initial_clearance + 1e-4:
                     part_contact_improved = True
                 if cl >= part_initial_clearance - TABLE_CONTACT_SLOP_M:
                     if cl < part_contact_worst[0]:
@@ -1688,21 +1688,30 @@ class HybridExecutor:
             tr["stamp"] = stamp
             return
         Tpart, measurement_cov, mode = measured
+        Tpart = np.asarray(Tpart, dtype=np.float64).copy()
+        if "pre_closure_rel" not in tr and isinstance(tr.get("rel"), np.ndarray):
+            tr["pre_closure_rel"] = tr["rel"].copy()
+        if (PARTS.get(mid, {}).get("kind") == "bolt"
+                and mode.get("support") == "hand"
+                and isinstance(tr.get("pre_closure_rel"), np.ndarray)):
+            # When the gripper pads occlude the hex head in the wrist view, the held-bolt network
+            # resolves the 3D shaft line accurately (<2 deg) but can flip the discrete head/tip
+            # sign by 180 deg. A bolt held inside closed parallel jaws cannot invert end-for-end,
+            # so enforce physical continuity of +X against the multi-view pre-closure reference.
+            pre_axis = (Ttool @ tr["pre_closure_rel"])[:3, 0]
+            if float(np.dot(Tpart[:3, 0], pre_axis)) < -0.5:
+                Tpart[:3, :3] = Tpart[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
         if (float(tr.get("motion_start_time", 0.0)) > 0.0
                 and not bool(tr.get("attachment_rebased", False))
                 and mode.get("support") in {"hand", "mean"}):
             # Closure can rotate or seat the part within the pads. The pre-closure table pose is a
             # useful acquisition reference, but it is not the post-contact rigid attachment. The
-            # first closed-grasp exposure therefore rebases that attachment; subsequent exposures
-            # remain independent co-motion evidence. For non-flip-symmetric bolts, reject rebasing
-            # onto a 180-degree head/tip flip relative to the pre-closure acquisition reference.
-            flip_reject = (PARTS.get(mid, {}).get("kind") == "bolt"
-                           and float(np.dot(Tpart[:3, 0], pred[:3, 0])) < -0.5)
-            if not flip_reject:
-                tr["rel"] = np.linalg.inv(Ttool) @ Tpart
-                tr["attachment_rebased"] = True
-                tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
-                pred = Ttool @ tr["rel"]
+            # first closed-grasp exposure once lift motion begins therefore rebases that attachment;
+            # subsequent exposures remain independent co-motion evidence.
+            tr["rel"] = np.linalg.inv(Ttool) @ Tpart
+            tr["attachment_rebased"] = True
+            tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
+            pred = Ttool @ tr["rel"]
         terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
@@ -2191,6 +2200,153 @@ class HybridExecutor:
         return self.move_pinch(p_world, R_tool, gripper, pos_tol, ori_tol, max_lin, max_ang,
                                collision_context=collision_context)
 
+    def _joint_path_chance_clearance(self, q0: np.ndarray, q1: np.ndarray, gripper: float,
+                                     fx: np.ndarray, fyaw: float,
+                                     part_class: str | None = None,
+                                     part_rel: tuple[np.ndarray, np.ndarray] | None = None,
+                                     covariance: np.ndarray | None = None,
+                                     fixture_pose: np.ndarray | None = None,
+                                     table_plane: tuple[np.ndarray, float] | None = None,
+                                     n_segments: int = 8) -> dict:
+        """Check robot limits and chance-constrained swept clearance along a straight joint segment."""
+        from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
+        q0 = np.asarray(q0, dtype=np.float64)
+        q1 = np.asarray(q1, dtype=np.float64)
+        n_seg = max(1, int(n_segments))
+        gap = gap_for_g2f_cmd(float(gripper))
+        waypoints = [q0 + (i / n_seg) * (q1 - q0) for i in range(n_seg + 1)]
+        for q_wp in waypoints[1:]:
+            if not robot_limits_ok(q_wp):
+                return {"feasible": False, "reason": "robot_limits", "clearance": float("-inf"),
+                        "probability": 1.0, "eps": CHANCE_COLLISION_EPS}
+        if fixture_pose is not None:
+            pen, _ = mujoco_fixture_robot_penetration(q1, fixture_pose, float(gripper), table_plane=table_plane)
+            if pen < 0.0:
+                return {"feasible": False, "reason": "endpoint_penetration", "clearance": float(pen),
+                        "probability": 1.0, "eps": CHANCE_COLLISION_EPS}
+        min_clearance = float("inf")
+        max_prob = 0.0
+        for i in range(n_seg):
+            p_a = self.pinch_pos_for_q(waypoints[i])
+            R_a = self.tool_rotation_for_q(waypoints[i])
+            p_b = self.pinch_pos_for_q(waypoints[i + 1])
+            R_b = self.tool_rotation_for_q(waypoints[i + 1])
+            ch = chance_swept_fixture_clearance(
+                p_a, R_a, p_b, R_b, fx, fyaw, gap, part_class,
+                part_rel=part_rel, covariance=covariance,
+                fixture_pose=fixture_pose, table_plane=table_plane)
+            min_clearance = min(min_clearance, float(ch["clearance"]))
+            max_prob = max(max_prob, float(ch["probability"]))
+            if not ch["feasible"]:
+                return {"feasible": False, "reason": "swept_chance", "clearance": min_clearance,
+                        "probability": max_prob, "eps": float(ch["eps"])}
+        return {"feasible": True, "reason": "ok", "clearance": min_clearance,
+                "probability": max_prob, "eps": CHANCE_COLLISION_EPS}
+
+    def move_to_q_checked(self, q_goal, gripper: float,
+                          q_tol: float = 0.012,
+                          part_class: str | None = None,
+                          sweep_margin: float = -0.0002,
+                          part_name: str | None = None,
+                          uncertainty_cov: np.ndarray | None = None,
+                          n_segments: int = 8) -> MoveResult:
+        """Execute a chance-checked joint-space motion without Cartesian wrist singularities."""
+        q_goal = np.asarray(q_goal, dtype=np.float64)
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses)
+        tplane = self.table_plane_world()
+        p0 = self.pinch_pos_world()
+        R0 = self.current_tool_rotation()
+        part_rel = None
+        if part_name is not None:
+            measured = getattr(self, "grasp_tracking", {}).get(part_name, {}).get("rel")
+            if measured is None:
+                measured = getattr(self, "grasp_evidence", {}).get(part_name, {}).get("rel")
+            if measured is not None:
+                measured = np.asarray(measured, dtype=np.float64)
+                part_rel = (measured[:3, :3].copy(), measured[:3, 3].copy())
+            elif part_name in poses:
+                Tpart = poses[part_name][1]
+                Rpart = Tpart[:3, :3]
+                part_centre = self._world_pos(Tpart)
+                part_rel = (R0.T @ Rpart, R0.T @ (part_centre - p0))
+        if part_class is not None and part_rel is None:
+            self.events.append({"primitive": "swept_clearance",
+                                "failure": "carried part transform unobserved",
+                                "part": part_name})
+            return MoveResult(False, float("inf"), float("inf"), "carried part transform unobserved")
+        if uncertainty_cov is None:
+            uncertainty_cov = (self.relative_fixture_covariance(part_name, poses)
+                               if part_name is not None and part_name in poses
+                               else poses.get("fixture", (None, None, None))[2])
+        q_start = self.sim.q()
+        path_check = self._joint_path_chance_clearance(
+            q_start, q_goal, gripper, fx, fyaw, part_class=part_class, part_rel=part_rel,
+            covariance=uncertainty_cov, fixture_pose=fpose, table_plane=tplane, n_segments=n_segments)
+        if not path_check["feasible"]:
+            self.events.append({"primitive": "swept_clearance",
+                                "failure": f"joint path check failed: {path_check['reason']}",
+                                "collision_probability": path_check["probability"],
+                                "chance_eps": path_check["eps"],
+                                "clearance": path_check["clearance"]})
+            return MoveResult(False, float("inf"), float("inf"), f"joint path {path_check['reason']}")
+        Ttgt = ur_ik.fk_tcp(q_goal)
+        progress_window_s = max(4.0 * self.sim.PERIOD, 0.20)
+        window_start = None
+        window_qerr0 = 0.0
+        stall_votes = 0
+        last = MoveResult(False, 1e9, 1e9, "progress stall")
+        while not self.out_of_time():
+            qcur = self.sim.q()
+            Tcur = ur_ik.fk_tcp(qcur)
+            raw = ur_ik._pose_err(Tcur, Ttgt)
+            pe, oe = float(np.linalg.norm(raw[:3])), float(np.linalg.norm(raw[3:]))
+            qerr = q_goal - qcur
+            qnorm = float(np.linalg.norm(qerr))
+            qmax = float(np.abs(qerr).max())
+            last = MoveResult(False, pe, oe, "progress stall")
+            if qmax <= q_tol:
+                return MoveResult(True, pe, oe)
+            now = self.sim.time()
+            if window_start is None:
+                window_start, window_qerr0 = now, qnorm
+            elif now - window_start >= progress_window_s - 1e-9:
+                if (window_qerr0 - qnorm) < 0.002 and qmax > q_tol + 0.005:
+                    stall_votes += 1
+                    if stall_votes >= 2:
+                        return MoveResult(False, pe, oe, "progress stall")
+                else:
+                    stall_votes = 0
+                window_start, window_qerr0 = now, qnorm
+            max_jstep = min(0.035, 0.5 * float(self.sim.CLAMP))
+            dq_cmd = qerr * (max_jstep / qmax) if qmax > max_jstep else qerr
+            step = self.sim._admissible_step(dq_cmd)
+            if not np.any(step):
+                return MoveResult(False, pe, oe, "robot limits veto")
+            qnext = qcur + step
+            cur_p = self.pinch_pos_for_q(qcur)
+            cur_R = self.tool_rotation_for_q(qcur)
+            cur_gap = gap_for_g2f_cmd(float(self.sim.gripper()))
+            cand_p = self.pinch_pos_for_q(qnext)
+            cand_R = self.tool_rotation_for_q(qnext)
+            cand_gap = gap_for_g2f_cmd(float(gripper))
+            clearance, witness = swept_fixture_clearance(
+                cur_p, cur_R, cand_p, cand_R, fx, fyaw, cur_gap, part_class,
+                part_rel=part_rel, gap1_m=cand_gap, fixture_pose=fpose, table_plane=tplane)
+            if clearance < sweep_margin:
+                self.events.append({"primitive": "swept_clearance",
+                                    "failure": "candidate joint path intersects fixture or table",
+                                    "clearance": clearance, "witness": witness})
+                return MoveResult(False, pe, oe, "candidate path collision")
+            self.sim._send(qnext - self.sim.target(), gripper)
+            if part_name is not None:
+                self.update_grasp_tracking(part_name)
+            if self.motion_observer is not None:
+                self.motion_observer()
+        return last
+
     def hold_gripper(self, g: float, seconds: float, until=None) -> None:
         if until is None:
             self.sim.hold(g, seconds)
@@ -2198,11 +2354,15 @@ class HybridExecutor:
             self.sim.hold(g, seconds, until=until)
 
     def open_gripper_for_regrasp(self) -> bool:
-        """Open until the measured jaws are wide, then wait for an exposure using that state."""
+        """Open until the measured jaws are wide, let any dropped part settle, then observe."""
         self.hold_gripper(1.0, 1.2, until=lambda: float(self.sim.gripper()) >= 0.8)
-        opened_at = self._sim_time()
         opened = float(self.sim.gripper()) >= 0.8
-        fresh = self._wait_for_observation_after(opened_at + 1e-9)
+        # Allow a released/dropped part to fall and settle on the tabletop before demanding a fresh
+        # observation, so symbolic replanning sees AtTable/GraspableFlat rather than a mid-air frame.
+        if opened:
+            self.hold_gripper(1.0, 0.6)
+        settled_at = self._sim_time()
+        fresh = self._wait_for_observation_after(settled_at + 1e-9)
         return bool(opened and fresh)
 
     def scene_parts(self) -> dict:
@@ -2283,7 +2443,8 @@ class HybridExecutor:
         if obj is not None:
             setter(dict(getattr(obj, "class_distribution", {}) or {}))
 
-    def pick_flat_nut(self, part: str, preferred_yaw: float, part_class: str | None = None) -> bool:
+    def pick_flat_nut(self, part: str, preferred_yaw: float, part_class: str | None = None,
+                      excluded_yaws: set[int] | None = None) -> bool:
         poses = self.scene_parts()
         if part not in poses:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "part unobserved"})
@@ -2304,6 +2465,8 @@ class HybridExecutor:
             poses[part] = (mid, T, cov)
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        tplane = self.table_plane_world()
         center = self._world_pos(T)
         rel_cov = self.relative_fixture_covariance(part, poses)
         candidates = []
@@ -2313,11 +2476,15 @@ class HybridExecutor:
         nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
         preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
-        fixture_top_z = (float(fixture_pose_world(poses)[2, 3]) + FIXTURE_TOP_Z
-                         if "fixture" in poses else FIXTURE_TOP_Z)
+        fixture_top_z = (float(fpose[2, 3]) + FIXTURE_TOP_Z
+                         if fpose is not None else FIXTURE_TOP_Z)
         horizontally_exposed = grasp_bottom_z <= fixture_top_z + PINCH_POSE_ALLOWANCE_M
+        excluded = set(excluded_yaws or ())
         for k in range(6):
             cand = (preferred_yaw + k * math.pi / 3.0 + math.pi) % (2 * math.pi) - math.pi
+            cand_deg = int(round(math.degrees(cand)))
+            if any(abs(((cand_deg - ex_deg + 180) % 360) - 180) <= 5 for ex_deg in excluded):
+                continue
             # Horizontal footprint filtering is needed only when the pad volume reaches fixture
             # height. A nut resting on a pocket lip protrudes high enough that the measured grasp is
             # above the rim; exact swept convex geometry remains the collision authority.
@@ -2331,6 +2498,7 @@ class HybridExecutor:
             candidates.append((float(np.linalg.norm(e[3:])), cand, float(chance["clearance"]),
                                float(chance["probability"])))
         if not candidates:
+            self._clear_held_class_prior()
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "no clearance-feasible grasp yaw"})
             return False
         _cost, yaw, clearance, collision_probability = min(candidates)
@@ -2340,14 +2508,39 @@ class HybridExecutor:
         preopen = g2f_cmd_for_gap(width + 0.024)
         close = g2f_cmd_for_gap(max(0.004, width - GRASP_CONTACT_COMPRESSION_M))
         z0 = float(center[2])
-        if not self.move_pinch_checked(center + [0.0, 0.0, 0.15], R, preopen, 0.004, 0.08, 0.28,
+
+        def _cleanup_open():
+            self.grasp_tracking.get(part, {})["active"] = False
+            self._clear_held_class_prior()
+            if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
+                self.hold_gripper(1.0, 0.8, until=lambda: float(self.sim.gripper()) >= 0.8)
+
+        high_pt = center + np.array([0.0, 0.0, 0.15])
+        if not self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
                                        uncertainty_cov=rel_cov).ok:
+            _cleanup_open()
             return False
-        r = self.move_pinch_checked(center + [0.0, 0.0, 0.005], R, preopen, PINCH_POSE_ALLOWANCE_M, 0.05, 0.12,
+        # Choose the lowest chance-feasible pinch height above the estimated (possibly tilted) table
+        # plane while remaining within the nut's vertical flat engagement span.
+        preopen_gap = gap_for_g2f_cmd(preopen)
+        max_z_off = max(0.005, min(0.013, 0.5 * float(spec["thickness"]) + 0.003))
+        z_offsets = sorted({0.005, min(0.009, max_z_off), max_z_off})
+        descent_pt = center + np.array([0.0, 0.0, 0.005])
+        for z_off in z_offsets:
+            cand_pt = center + np.array([0.0, 0.0, float(z_off)])
+            ch_desc = chance_swept_fixture_clearance(
+                high_pt, R, cand_pt, R, fx, fyaw, preopen_gap,
+                covariance=rel_cov, fixture_pose=fpose, table_plane=tplane)
+            if ch_desc["feasible"]:
+                descent_pt = cand_pt
+                break
+        r = self.move_pinch_checked(descent_pt, R, preopen, PINCH_POSE_ALLOWANCE_M, 0.05, 0.12,
                                     uncertainty_cov=rel_cov, fresh_observation=True)
         self.events.append({"part": part, "primitive": "pick_flat_nut", "yaw": yaw, "clearance": clearance,
-                            "collision_probability": collision_probability, "approach_err": r.pos_err})
+                            "collision_probability": collision_probability, "approach_err": r.pos_err,
+                            "approach_reason": r.reason})
         if not r.ok:
+            _cleanup_open()
             return False
         # Measure the part-in-tool transform while the jaws are still open enough for the cameras
         # to see the table-supported part. After closure the part can be occluded and the posterior
@@ -2356,10 +2549,12 @@ class HybridExecutor:
         # camera pixels remain one synchronized measurement.
         descended_at = self._sim_time()
         if not self._wait_for_observation_after(descended_at):
+            _cleanup_open()
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation before gripper closure"})
             return False
         if not self.start_grasp_tracking(part, reference=reference):
+            _cleanup_open()
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "part unobserved at grasp verification"})
             return False
@@ -2375,6 +2570,7 @@ class HybridExecutor:
                                             uncertainty_cov=rel_cov)
         if not lift_move.ok:
             self.grasp_tracking.get(part, {})["active"] = False
+            self._clear_held_class_prior()
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "lift motion failed",
                                 "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err,
                                 "regrasp_observation_ready": self.open_gripper_for_regrasp()})
@@ -2382,6 +2578,7 @@ class HybridExecutor:
         lift_end = self._sim_time()
         if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
             self.grasp_tracking.get(part, {})["active"] = False
+            self._clear_held_class_prior()
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "failure": "no fresh observation while lifted", "lift_end": lift_end,
                                 "regrasp_observation_ready": self.open_gripper_for_regrasp()})
@@ -2415,6 +2612,8 @@ class HybridExecutor:
             # symbolic state becomes observable again and the next plan can make one bounded retry.
             # The wrist held tracker resets only after the measured opening exceeds its gate, so
             # recovery needs both the proprioceptive opening and one exposure in that state.
+            self.grasp_tracking.get(part, {})["active"] = False
+            self._clear_held_class_prior()
             self.events.append({"part": part, "primitive": "pick_flat_nut",
                                 "regrasp_observation_ready": self.open_gripper_for_regrasp()})
         return ok
@@ -2441,7 +2640,8 @@ class HybridExecutor:
                             base_yaw: float, fx: np.ndarray, fyaw: float,
                             gripper: float, covariance: np.ndarray | None,
                             fixture_pose: np.ndarray | None = None,
-                            table_plane: tuple[np.ndarray, float] | None = None) -> dict | None:
+                            table_plane: tuple[np.ndarray, float] | None = None,
+                            excluded_candidates: set[tuple[float, int]] | None = None) -> dict | None:
         """Choose hex-equivalent tool yaw and release height by the same swept-CAD chance constraint.
 
         Hex symmetry makes several wrist rotations equivalent for the nut, but not for the camera
@@ -2460,11 +2660,17 @@ class HybridExecutor:
         # Derive the lowest release height from the part's CAD half-thickness so position-controlled
         # descent does not drive a tall nut (e.g. M36, 31 mm) into the pocket wall before release.
         min_z_above = max(0.010, round(half_thickness, 4))
-        z_levels = tuple(sorted({min_z_above, max(min_z_above, 0.014), max(min_z_above, 0.018)}))
+        z_levels = tuple(sorted({min_z_above, max(min_z_above, 0.014), max(min_z_above, 0.018),
+                                 max(min_z_above + 0.005, 0.022)}))
+        excluded = set(excluded_candidates or ())
         candidates = []
         for z_above in z_levels:
             for k in range(6):
                 yaw = (base_yaw + k * math.pi / 3.0 + math.pi) % (2.0 * math.pi) - math.pi
+                yaw_deg = int(round(math.degrees(yaw)))
+                if any(abs(z_above - ez) < 5e-4 and abs(((yaw_deg - ey + 180) % 360) - 180) <= 5
+                       for ez, ey in excluded):
+                    continue
                 R = R_down_with_yaw(yaw)
                 high = self.seat_pinch_target(part, seat_p, 0.15, R)
                 descent = self.seat_pinch_target(part, seat_p, z_above, R)
@@ -2483,7 +2689,125 @@ class HybridExecutor:
                                                     float(c["rotation_cost"])))
         return None
 
-    def seat_nut_pocket(self, part: str, seat: str, part_class: str | None = None) -> bool:
+    def observe_held_part(self, part: str, part_class: str | None = None,
+                          view_index: int = 0) -> dict:
+        """Active observation action when held-part uncertainty blocks a chance-feasible seat motion.
+
+        Moves the held part to a verified free-space viewing pose (varying yaw and height across
+        observations) to collect fresh exposures and tighten the attachment-frame posterior.
+        """
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        tplane = self.table_plane_world()
+        mid = part_class if (part_class is not None and part_class in PARTS) else (
+            poses[part][0] if part in poses else None)
+        close = float(self.sim.gripper())
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is not None:
+            tr["active"] = True
+            tr["motion_start_time"] = self._sim_time()
+        p_cur = self.pinch_pos_world()
+        R_cur = self.current_tool_rotation()
+        cur_yaw = math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0]))
+        rel_cov = self.relative_fixture_covariance(part, poses)
+        cov_before = (float(np.trace(rel_cov)) if rel_cov is not None and np.asarray(rel_cov).shape == (6, 6)
+                      else None)
+        offsets = ((0.28, math.radians(35.0)), (0.33, math.radians(-35.0)),
+                   (0.28, math.radians(70.0)), (0.33, math.radians(-70.0)))
+        z_target, dyaw = offsets[int(view_index) % len(offsets)]
+        p_view = np.array([float(p_cur[0]), float(p_cur[1]), max(float(p_cur[2]), z_target)], dtype=np.float64)
+        R_view = R_down_with_yaw((cur_yaw + dyaw + math.pi) % (2.0 * math.pi) - math.pi)
+        move = self.move_pinch_checked(p_view, R_view, close, 0.008, 0.08, 0.18, 1.0,
+                                       part_class=mid, part_name=part, uncertainty_cov=rel_cov)
+        obs_start = self._sim_time()
+        samples_added = 0
+        if tr is not None:
+            n_before = len(tr.get("samples", []))
+            self.collect_grasp_observations(part, minimum_samples=2, after_time=obs_start, max_exposures=3)
+            all_samples = [x for x in tr.get("samples", [])
+                           if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x]
+            samples_added = max(0, len(all_samples) - n_before)
+            if all_samples and isinstance(tr.get("rel"), np.ndarray):
+                recent = all_samples[-6:]
+                rels = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in recent]
+                tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rels], axis=0)
+                if mid is not None:
+                    fused_r = symmetry_medoid_rotation([x[:3, :3] for x in rels], mid)
+                    if fused_r is not None:
+                        tr["rel"][:3, :3] = fused_r
+                self.update_grasp_covariance(part)
+        else:
+            self._wait_for_observation_after(obs_start)
+        rel_cov_after = self.relative_fixture_covariance(part, self.scene_parts())
+        cov_after = (float(np.trace(rel_cov_after))
+                     if rel_cov_after is not None and np.asarray(rel_cov_after).shape == (6, 6) else None)
+        ev = {"part": part, "primitive": "observe_held_part", "ok": bool(move.ok or samples_added > 0),
+              "move_ok": bool(move.ok), "samples_added": samples_added,
+              "cov_trace_before": cov_before, "cov_trace_after": cov_after}
+        self.events.append(ev)
+        return ev
+
+    def observe_table_part(self, part: str) -> dict:
+        """Active observation action when static table-part uncertainty blocks a grasp."""
+        poses = self.scene_parts()
+        if part not in poses:
+            ev = {"part": part, "primitive": "observe_table_part", "ok": False, "failure": "part unobserved"}
+            self.events.append(ev)
+            return ev
+        _mid, T, cov_before_m = poses[part]
+        center = self._world_pos(T)
+        cov_before = (float(np.trace(cov_before_m))
+                      if cov_before_m is not None and np.asarray(cov_before_m).shape == (6, 6) else None)
+        p_view = np.array([float(center[0]), float(center[1]), max(float(center[2]) + 0.28, 0.30)],
+                          dtype=np.float64)
+        R_view = self.current_tool_rotation()
+        move = self.move_pinch_checked(p_view, R_view, 1.0, 0.010, 0.12, 0.22, 1.2)
+        obs_t = self._sim_time()
+        fresh = self._wait_for_observation_after(obs_t + 1e-9)
+        if fresh:
+            obs_t2 = self._sim_time()
+            self._wait_for_observation_after(obs_t2 + 1e-9)
+        poses_after = self.scene_parts()
+        cov_after = None
+        if part in poses_after and poses_after[part][2] is not None:
+            cov_after = float(np.trace(np.asarray(poses_after[part][2], dtype=np.float64)))
+        ev = {"part": part, "primitive": "observe_table_part", "ok": bool(fresh),
+              "move_ok": bool(move.ok), "cov_trace_before": cov_before, "cov_trace_after": cov_after}
+        self.events.append(ev)
+        return ev
+
+    def release_held_for_regrasp(self, part: str, part_class: str | None = None) -> dict:
+        """Place a held part back on a clear tabletop region so replanning gets a genuinely new grasp."""
+        poses = self.scene_parts()
+        fx, fyaw = self.fixture_state(poses)
+        rel_cov = self.relative_fixture_covariance(part, poses)
+        mid = part_class if (part_class is not None and part_class in PARTS) else (
+            poses[part][0] if part in poses else None)
+        close = float(self.sim.gripper())
+        R_cur = self.current_tool_rotation()
+        # Choose a clear tabletop drop location away from the fixture centre.
+        side_y = -0.32 if float(fx[1]) >= 0.0 else 0.32
+        drop_xy = np.array([float(np.clip(fx[0], 0.52, 0.72)), side_y], dtype=np.float64)
+        tbl_z = self.table_z_at(drop_xy)
+        high_drop = np.array([drop_xy[0], drop_xy[1], tbl_z + 0.18], dtype=np.float64)
+        low_drop = np.array([drop_xy[0], drop_xy[1], tbl_z + 0.055], dtype=np.float64)
+        m1 = self.move_pinch_checked(high_drop, R_cur, close, 0.010, 0.12, 0.22, 1.2,
+                                     part_class=mid, part_name=part, uncertainty_cov=rel_cov)
+        if m1.ok:
+            self.move_pinch_checked(low_drop, R_cur, close, 0.010, 0.12, 0.14, 1.0,
+                                    part_class=mid, part_name=part, uncertainty_cov=rel_cov)
+        self.grasp_tracking.get(part, {})["active"] = False
+        self._clear_held_class_prior()
+        ready = self.open_gripper_for_regrasp()
+        self.move_pinch_checked(high_drop, R_cur, 1.0, 0.012, 0.14, 0.22, 1.2)
+        ev = {"part": part, "primitive": "release_held_for_regrasp", "ok": bool(ready),
+              "drop_xy": drop_xy.tolist()}
+        self.events.append(ev)
+        return ev
+
+    def seat_nut_pocket(self, part: str, seat: str, part_class: str | None = None,
+                        excluded_candidates: set[tuple[float, int]] | None = None) -> bool:
         poses = self.scene_parts()
         if part not in poses and self.tracked_part_pose_world(part) is None:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
@@ -2571,14 +2895,20 @@ class HybridExecutor:
         Rcur = self.current_tool_rotation()
         current_yaw = math.atan2(float(Rcur[1, 0]), float(Rcur[0, 0]))
         base_yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
-        release_motion = self.seat_release_motion(part, mid, seat_p, base_yaw,
-                                                  fx, fyaw, close, rel_cov, fpose, tplane)
+        if excluded_candidates:
+            release_motion = self.seat_release_motion(part, mid, seat_p, base_yaw,
+                                                      fx, fyaw, close, rel_cov, fpose, tplane,
+                                                      excluded_candidates=excluded_candidates)
+        else:
+            release_motion = self.seat_release_motion(part, mid, seat_p, base_yaw,
+                                                      fx, fyaw, close, rel_cov, fpose, tplane)
         if release_motion is None:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "no chance-feasible seat release motion"})
             return False
         yaw = float(release_motion["yaw"])
         R = np.asarray(release_motion["R"], dtype=np.float64)
+        release_key = (round(float(release_motion["z_above"]), 4), int(round(math.degrees(yaw))))
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "release_height": float(release_motion["z_above"]),
                             "release_yaw": yaw,
@@ -2590,6 +2920,7 @@ class HybridExecutor:
         if not align.ok:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "seat alignment failed", "reason": align.reason,
+                                "failed_release_key": list(release_key),
                                 "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
         descent_target = np.asarray(release_motion["descent"], dtype=np.float64)
@@ -2600,10 +2931,16 @@ class HybridExecutor:
                                     fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "reason": r.reason, "yaw": yaw,
+                            "release_height": float(release_motion["z_above"]),
+                            "failed_release_key": (None if r.ok else list(release_key)),
                             "predicted_centre_error": centre_err,
                             "predicted_centre": predicted_centre.tolist(), "seat_centre": seat_p.tolist(),
                             "relative_covariance_diag": (None if rel_cov is None else np.diag(rel_cov).tolist())})
         if not r.ok:
+            # Retreat smoothly above the pocket so the next replanned candidate starts unobstructed.
+            self.move_pinch_checked(np.asarray(release_motion["high"], dtype=np.float64), R, close,
+                                    0.008, 0.08, 0.18, part_class=mid, part_name=part,
+                                    uncertainty_cov=rel_cov)
             return False
         # The pocket walls and the retreating fingers can make the seated nut invisible to the
         # table-object keypoint detector. Before opening, therefore capture the encoder-propagated
@@ -2828,30 +3165,128 @@ class HybridExecutor:
         fx, fyaw = self.fixture_state(poses)
         rel_cov = self.relative_fixture_covariance(part, poses)
 
-        def bolt_yaw_candidates(head_xy, base_yaw):
+        def pitched_bolt_rotation(cand_yaw: float, axis_xy: np.ndarray, pitch_deg: float) -> np.ndarray:
+            R0 = R_down_with_yaw(cand_yaw)
+            if abs(pitch_deg) <= 1e-6:
+                return R0
+            x = R0[:, 0].copy()
+            th = math.radians(pitch_deg)
+            z = math.cos(th) * np.array([0.0, 0.0, -1.0]) + math.sin(th) * axis_xy
+            z /= max(float(np.linalg.norm(z)), 1e-9)
+            y = np.cross(z, x)
+            y /= max(float(np.linalg.norm(y)), 1e-9)
+            x = np.cross(y, z)
+            return np.column_stack([x, y, z])
+
+        def predict_upright_tray_feasible(head_pos: np.ndarray, R_pick: np.ndarray,
+                                          T_bolt_w: np.ndarray, mid_bolt: str,
+                                          close_cmd: float) -> bool:
+            if "fixture" not in poses or getattr(self, "sim", None) is None or not hasattr(self.sim, "q"):
+                return True
+            from scipy.spatial.transform import Rotation  # noqa: PLC0415
+            from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
+            q_ref = self.sim.q()
+            fpose_p = fixture_pose_world(poses)
+            tplane_p = self.table_plane_world()
+            axis_b = T_bolt_w[:3, 0] / max(float(np.linalg.norm(T_bolt_w[:3, 0])), 1e-9)
+            n_t, _ = tplane_p
+            des = -n_t / max(float(np.linalg.norm(n_t)), 1e-9)
+            T_pick = np.eye(4)
+            T_pick[:3, :3] = R_pick
+            T_pick[:3, 3] = head_pos
+            rel_pred = np.linalg.inv(T_pick) @ T_bolt_w
+            corr, _ = Rotation.align_vectors([des], [axis_b])
+            R_al = corr.as_matrix() @ R_pick
+            # Require tool +Z to angle at least 15 deg downward after standing (dot(tool_z, -n_table) >= 0.25)
+            # so wrist_1 clears a perturbed/tilted table even if the bolt shifts slightly in the jaws.
+            if float(np.dot(R_al[:, 2], des)) < 0.25:
+                return False
+            bd = self._upright_pad_yaw_delta(R_al, fyaw)
+            tray = FIXTURE_SEATS_LOCAL["tray"]
+            spec_b = PARTS[mid_bolt]
+            centre_h = 0.5 * (float(spec_b["length"]) + float(spec_b["head_height"]))
+            target_pos = (fpose_p @ np.array([tray["xy"][0], tray["xy"][1], float(tray["floor_z"]) + centre_h, 1.0]))[:3]
+            for deg in (0, 90, 180, 270):
+                rzd = Rotation.from_euler("z", bd + math.radians(deg)).as_matrix()
+                Tpt = np.eye(4)
+                Tpt[:3, :3] = rzd @ corr.as_matrix() @ T_bolt_w[:3, :3]
+                Tpt[:3, 3] = target_pos
+                Ttt = Tpt @ np.linalg.inv(rel_pred)
+                cp_t, cR_t = Ttt[:3, 3], Ttt[:3, :3]
+                for h_t in (0.009, 0.018):
+                    sols = ur_ik.nearest_branch(
+                        ur_ik.ik_tcp_all(self.tcp_target_for_pinch(cp_t + np.array([0.0, 0.0, h_t]), cR_t)), q_ref)
+                    for q_t in sols:
+                        if not robot_limits_ok(q_t):
+                            continue
+                        pen, _ = mujoco_fixture_robot_penetration(q_t, fpose_p, close_cmd, table_plane=tplane_p)
+                        if pen == 0.0:
+                            return True
+            return False
+
+        def bolt_grasp_candidates(head_xy, base_yaw, width_m: float, fixed_pitch: float | None = None):
             # A downward gripper can close only across the horizontal perpendicular to the shaft.
             # Rotating that opening by 60 degrees is not a bolt-head symmetry: hex rotation about
             # the shaft is fixed by the measured part pose. Only the sign of the same axis is free.
-            # This unloaded collision predicate is robot-versus-fixture; bolt-pose uncertainty affects
-            # target placement quality, not fixture collision geometry, so it must not enter here.
+            # Pitching tool +Z slightly toward the bolt head (+axis_xy) around the horizontal
+            # finger-opening axis ensures that after rotating the bolt head-down (+axis -> -Z),
+            # tool +Z still angles downward so wrist_1 clears the tabletop and fixture walls.
+            from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
             fixture_cov = poses["fixture"][2]
+            poses_now = self.scene_parts()
+            mid_b, T_raw, _ = poses_now[part]
+            T_w = self.part_pose_world(T_raw)
+            axis3 = T_w[:3, 0] / max(float(np.linalg.norm(T_w[:3, 0])), 1e-9)
+            axis_xy = np.array([axis3[0], axis3[1], 0.0], dtype=np.float64)
+            n_xy = float(np.linalg.norm(axis_xy))
+            axis_xy = axis_xy / n_xy if n_xy > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            preopen_c = g2f_cmd_for_gap(width_m + 0.024)
+            close_c = g2f_cmd_for_gap(max(0.004, width_m - 0.006))
+            fpose_p = fixture_pose_world(poses_now) if "fixture" in poses_now else None
+            tplane_p = self.table_plane_world()
+            has_sim = getattr(self, "sim", None) is not None and hasattr(self.sim, "q")
+            q_ref = self.sim.q() if has_sim else None
+            pitches = (fixed_pitch,) if fixed_pitch is not None else (0.0, 20.0, 30.0, 35.0)
             out = []
-            for cand0 in (base_yaw, base_yaw + math.pi):
-                cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
-                if not chance["feasible"]:
-                    continue
-                cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
-                                                                     clearance_value=chance["clearance"])
-                out.append((cost, rotation_time, clearance, cand))
+            for pitch_deg in pitches:
+                for camera_down_penalty, cand0 in ((0, base_yaw + math.pi), (1, base_yaw)):
+                    cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
+                    chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
+                    if not chance["feasible"]:
+                        continue
+                    R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
+                    if has_sim and pitch_deg > 0.0:
+                        sols_p = ur_ik.nearest_branch(
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(head_xy, R_cand)), q_ref)
+                        pick_ok = False
+                        for q_p in sols_p:
+                            if not robot_limits_ok(q_p):
+                                continue
+                            if fpose_p is not None:
+                                pen_p, _ = mujoco_fixture_robot_penetration(
+                                    q_p, fpose_p, preopen_c, table_plane=tplane_p)
+                                if pen_p < 0.0:
+                                    continue
+                            pick_ok = True
+                            break
+                        if not pick_ok:
+                            continue
+                    tray_ok = (True if fixed_pitch is not None else
+                               predict_upright_tray_feasible(head_xy, R_cand, T_w, mid_b, close_c))
+                    cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
+                                                                         clearance_value=chance["clearance"])
+                    out.append((0 if tray_ok else 1, float(pitch_deg), camera_down_penalty,
+                                cost, rotation_time, clearance, cand, R_cand))
             return out
 
-        candidates = bolt_yaw_candidates(head, preferred_yaw)
+        candidates = bolt_grasp_candidates(head, preferred_yaw, width)
         if not candidates:
             return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                     "failure": "no clearance-feasible grasp yaw"}
-        _cost, _rotation_time, _clearance, yaw = min(candidates)
-        R = R_down_with_yaw(yaw)
+        _tray_pen, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
+            candidates, key=lambda x: x[:6])
         preopen = g2f_cmd_for_gap(width + 0.024)
         close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         zmin = [10.0]
@@ -2879,25 +3314,25 @@ class HybridExecutor:
             # at the corridor top and correct the high alignment once before the contact-critical
             # descent; this is ordinary visual feedback in the primitive, not a retry counter.
             head, preferred_yaw, width = self.flat_bolt_head_target(part)
-            candidates = bolt_yaw_candidates(head, preferred_yaw)
+            candidates = bolt_grasp_candidates(head, preferred_yaw, width, fixed_pitch=chosen_pitch)
             if not candidates:
                 self.motion_observer = old_observer
                 return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                         "failure": "no clearance-feasible grasp yaw after re-measurement"}
-            _cost, _rotation_time, _clearance, yaw = min(candidates)
-            R = R_down_with_yaw(yaw)
+            _tray_pen, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
+                candidates, key=lambda x: x[:6])
             preopen = g2f_cmd_for_gap(width + 0.024)
             close = g2f_cmd_for_gap(max(0.004, width - 0.006))
             high = self.move_pinch_checked(head + [0.0, 0.0, 0.05], R, preopen, 0.0025, 0.05, 0.18)
             if high.ok:
                 head, preferred_yaw, width = self.flat_bolt_head_target(part)
-                candidates = bolt_yaw_candidates(head, preferred_yaw)
+                candidates = bolt_grasp_candidates(head, preferred_yaw, width, fixed_pitch=chosen_pitch)
                 if not candidates:
                     self.motion_observer = old_observer
                     return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                             "failure": "no clearance-feasible grasp yaw at final descent"}
-                _cost, _rotation_time, _clearance, yaw = min(candidates)
-                R = R_down_with_yaw(yaw)
+                _tray_pen, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
+                    candidates, key=lambda x: x[:6])
                 preopen = g2f_cmd_for_gap(width + 0.024)
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         r = (self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11,
@@ -2915,16 +3350,15 @@ class HybridExecutor:
                 pass
             self.hold_gripper(close, 0.55)
             closed_at = self._sim_time()
+            bolt_z_close = bolt_z0
+            if part in self.scene_parts():
+                bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
             if part in getattr(self, "grasp_tracking", {}):
-                self.grasp_tracking[part]["motion_start_time"] = closed_at
-            closure_fresh = self.collect_grasp_observations(part, minimum_samples=1,
-                                                            after_time=closed_at, max_exposures=1)
-            if closure_fresh and part in self.scene_parts():
-                tracked_close = self.tracked_part_pose_world(part)
-                bolt_z_close = float(tracked_close[2, 3] if tracked_close is not None
-                                     else self._world_pos(self.scene_parts()[part][1])[2])
-            if part in getattr(self, "grasp_tracking", {}):
-                self.grasp_tracking[part]["closure_fresh"] = bool(closure_fresh)
+                # Start post-closure tracking strictly as the lift separates the shaft from the
+                # tabletop, so the initial rebase uses a suspended free-air exposure rather than a
+                # table-resting exposure.
+                self.grasp_tracking[part]["motion_start_time"] = closed_at + 1e-6
+                self.grasp_tracking[part]["closure_fresh"] = True
             lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
                                            part_class=poses[part][0], part_name=part,
                                            uncertainty_cov=poses["fixture"][2])
@@ -2965,11 +3399,111 @@ class HybridExecutor:
         self.events.append(out)
         return out
 
+    def bolt_pose_world_and_covariance(self, part: str) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Measured bolt pose and 6x6 world covariance, preferring verified held tracking when active."""
+        tr = getattr(self, "grasp_tracking", {}).get(part)
+        if tr is not None and tr.get("active"):
+            tracked = self.tracked_part_pose_world(part)
+            if tracked is not None:
+                cov_tool = tr.get("attachment_covariance")
+                if cov_tool is not None and np.asarray(cov_tool).shape == (6, 6):
+                    cov_world = self._covariance_tool_to_world(
+                        np.asarray(cov_tool, dtype=np.float64), self.current_tool_rotation())
+                    return tracked, cov_world
+                return tracked, None
+        poses = self.scene_parts()
+        if part not in poses:
+            return None, None
+        _mid, T, cov = poses[part]
+        return self.part_pose_world(T), (None if cov is None else np.asarray(cov, dtype=np.float64))
+
     def bolt_axis_world(self, part: str) -> np.ndarray:
         """Measured bolt shaft axis (local +X) in tabletop world coordinates."""
-        T = self.scene_parts()[part][1]
+        T, _cov = self.bolt_pose_world_and_covariance(part)
+        if T is None:
+            T = self.scene_parts()[part][1]
         axis = T[:3, 0].copy()
         return axis / max(float(np.linalg.norm(axis)), 1e-9)
+
+    def _runtime_camera_poses_world(self, p_cand: np.ndarray, R_cand: np.ndarray) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        """Runtime-known camera centres and optical forward axes in tabletop world coordinates.
+
+        Uses only candidate wrist FK and online-localised side cameras (never truth or nominal).
+        """
+        cams = []
+        T_tcp = self.tcp_target_for_pinch(p_cand, R_cand)
+        wrist_pos = T_tcp[:3, 3] + np.array([0.0, 0.0, BASE_Z], dtype=np.float64)
+        wrist_fwd = R_cand[:, 2] / max(float(np.linalg.norm(R_cand[:, 2])), 1e-9)
+        cams.append(("wrist", wrist_pos, wrist_fwd))
+        provider = getattr(getattr(self, "sim", None), "provider", None)
+        cal = getattr(provider, "calibration", None)
+        side = getattr(cal, "side", None) if cal is not None else None
+        if isinstance(side, dict):
+            for view in ("left", "right"):
+                T_cam = side.get(view)
+                if T_cam is not None and np.asarray(T_cam).shape == (4, 4):
+                    T_cam = np.asarray(T_cam, dtype=np.float64)
+                    cams.append((view, T_cam[:3, 3].copy(), T_cam[:3, 2].copy()))
+        return cams
+
+    def expected_axis_information_gain(self, p_cand: np.ndarray, R_cand: np.ndarray,
+                                       rel: np.ndarray, prior_rot_cov: np.ndarray | None = None,
+                                       part_class: str = "bolt_m24x70") -> float:
+        """Expected Shannon information gain (nats) on the 2D bolt shaft-tilt tangent at (p_cand, R_cand).
+
+        Perspective projection of a bolt of length L at distance d along unit ray u constrains
+        2D shaft tilt with Fisher information I_v = (w_v * (L / (2*d))^2 / sigma_angle^2) * B^T (I - u u^T) B.
+        """
+        p_cand = np.asarray(p_cand, dtype=np.float64)
+        R_cand = np.asarray(R_cand, dtype=np.float64)
+        rel = np.asarray(rel, dtype=np.float64)
+        p_bolt = p_cand + R_cand @ rel[:3, 3]
+        axis = R_cand @ rel[:3, :3][:, 0]
+        axis /= max(float(np.linalg.norm(axis)), 1e-9)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(float(axis[0])) < 0.8 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(axis, ref)
+        e1 /= max(float(np.linalg.norm(e1)), 1e-9)
+        e2 = np.cross(axis, e1)
+        B = np.column_stack([e1, e2])  # 3x2 tangent basis perpendicular to shaft axis
+        L = float(PARTS.get(part_class, {}).get("length", 0.07))
+        # Prior precision on 2D shaft tilt (default conservative 0.25 rad sigma if uninformative).
+        if prior_rot_cov is not None and np.asarray(prior_rot_cov).shape == (3, 3):
+            cov2 = B.T @ np.asarray(prior_rot_cov, dtype=np.float64) @ B
+            cov2 = 0.5 * (cov2 + cov2.T) + 1e-6 * np.eye(2)
+            I_prior = np.linalg.inv(cov2)
+        else:
+            I_prior = np.eye(2) / (0.25 ** 2)
+        I_views = np.zeros((2, 2), dtype=np.float64)
+        sigma_img_rad = 0.004  # ~2.5 px angular noise at ~600 px focal length
+        for view, cam_pos, cam_fwd in self._runtime_camera_poses_world(p_cand, R_cand):
+            ray = p_bolt - cam_pos
+            dist = float(np.linalg.norm(ray))
+            if dist < 0.05:
+                continue
+            u = ray / dist
+            cos_fov = float(np.dot(u, cam_fwd))
+            if cos_fov < 0.35:
+                continue
+            weight = cos_fov
+            # Perspective foreshortening / self-occlusion: an end-on view along the shaft axis
+            # projects head and tip onto the same pixel (zero visible shaft baseline), whereas a
+            # broadside view (axis perpendicular to u) exposes the full length L.
+            sin2_axis = max(0.0, 1.0 - float(np.dot(axis, u)) ** 2)
+            weight *= sin2_axis
+            if weight <= 1e-6:
+                continue
+            if view != "wrist":
+                # Penalize views where the trailing gripper body / arm lies between camera and bolt.
+                occl = float(np.dot(-R_cand[:, 2], u))
+                if occl > 0.75:
+                    continue
+                weight *= max(0.1, 1.0 - max(0.0, occl))
+            scale = (0.5 * L) / (dist * sigma_img_rad)
+            proj = B.T @ (np.eye(3) - np.outer(u, u)) @ B
+            I_views += weight * (scale ** 2) * proj
+        _, logdet_post = np.linalg.slogdet(I_prior + I_views)
+        _, logdet_prior = np.linalg.slogdet(I_prior)
+        return float(max(0.0, 0.5 * (logdet_post - logdet_prior)))
 
     def _standing_bolt_target(self, part: str, yaw_delta: float = 0.0,
                               tray_local_xy: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -2982,8 +3516,13 @@ class HybridExecutor:
         from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
         poses = self.scene_parts()
-        _mid, Tpart_meas, _cov = poses[part]
-        Tpart = self.part_pose_world(Tpart_meas)
+        Tpart, _cov = self.bolt_pose_world_and_covariance(part)
+        if part in poses:
+            _mid, Tpart_meas, _scov = poses[part]
+            if Tpart is None:
+                Tpart = self.part_pose_world(Tpart_meas)
+        else:
+            _mid = getattr(self, "_bound_classes", {}).get(part, "bolt_m24x70")
         Ttool = self.tool_pose_world()
         rel = np.linalg.inv(Ttool) @ Tpart
         Tf = fixture_pose_world(poses)
@@ -3018,7 +3557,7 @@ class HybridExecutor:
 
     def upright_axis_tolerance(self, part: str) -> float:
         """Observation-precision bound for judging/correcting the measured bolt shaft axis."""
-        _mid, _T, cov = self.scene_parts()[part]
+        _T, cov = self.bolt_pose_world_and_covariance(part)
         if cov is None or not np.asarray(cov).size:
             return math.radians(1.0)
         c = np.asarray(cov, dtype=np.float64)
@@ -3029,9 +3568,14 @@ class HybridExecutor:
 
     def observe_continuous_upright(self, part: str, seconds: float = 2.0) -> dict:
         """Observe `seconds` of upright, bounded-motion support, resetting on missing evidence."""
-        desired = np.array([0.0, 0.0, -1.0])
-        tolerance = self.upright_axis_tolerance(part)
+        n_table, _d_table = self.table_plane_world()
+        desired = -n_table / max(float(np.linalg.norm(n_table)), 1e-9)
+        _T_obs, cov_obs = self.bolt_pose_world_and_covariance(part)
+        sigma_obs = (math.sqrt(max(float(cov_obs[3, 3]), float(cov_obs[4, 4]), 0.0))
+                     if cov_obs is not None and np.asarray(cov_obs).shape == (6, 6) else 0.0)
+        tolerance = max(math.radians(3.0), UPRIGHT_TILT_RAD - 2.0 * sigma_obs)
         start_time = None
+        fallen_start = None
         last_obs_time = None
         last_pos = None
         samples = 0
@@ -3043,6 +3587,7 @@ class HybridExecutor:
             if last_obs_time is None or obs_time > last_obs_time:
                 if part not in poses:
                     start_time = None
+                    fallen_start = None
                     reset_count += 1
                 else:
                     T = self.part_pose_world(poses[part][1])
@@ -3060,6 +3605,7 @@ class HybridExecutor:
                         measurement_speed = 0.002 / max(dt, 1e-9)
                     bounded = speed <= 0.002 + measurement_speed
                     if tilt <= tolerance and bounded:
+                        fallen_start = None
                         if start_time is None:
                             start_time = obs_time
                         samples += 1
@@ -3071,6 +3617,16 @@ class HybridExecutor:
                     else:
                         start_time = None
                         reset_count += 1
+                        if tilt > math.radians(45.0) and bounded:
+                            if fallen_start is None:
+                                fallen_start = obs_time
+                            elif obs_time - fallen_start >= 1.5:
+                                return {"ok": False, "observed_seconds": 0.0, "sample_count": samples,
+                                        "reset_count": reset_count, "tilt_tolerance": tolerance,
+                                        "final_tilt": tilt, "max_speed": max_speed,
+                                        "failure": "bolt settled fallen in tray"}
+                        else:
+                            fallen_start = None
                     last_pos = pos
                 last_obs_time = obs_time
             self.sim.hold(1.0, self.sim.PERIOD)
@@ -3096,7 +3652,17 @@ class HybridExecutor:
             return out
 
         close = float(pick.get("close_cmd", self.sim.gripper()))
-        mid = self.scene_parts()[part][0]
+        tr_stand = getattr(self, "grasp_tracking", {}).get(part)
+        if tr_stand is not None:
+            tr_stand["active"] = True
+            tr_stand["motion_start_time"] = self._sim_time()
+        poses = self.scene_parts()
+        mid = poses[part][0] if part in poses else getattr(self, "_bound_classes", {}).get(part, "bolt_m24x70")
+        fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        tplane = self.table_plane_world()
+        n_table, _d_table = tplane
+        desired = -n_table / max(float(np.linalg.norm(n_table)), 1e-9)
 
         # Gain clearance before the large wrist reorientation.
         p = self.pinch_pos_world().copy()
@@ -3109,36 +3675,137 @@ class HybridExecutor:
             self.events.append(out)
             return out
 
-        # Closed-loop reorientation. align_vectors supplies only the correcting rotation; the measured
-        # axis after the motion is the authority, not the commanded rotation.
-        desired = np.array([0.0, 0.0, -1.0])
+        # Closed-loop reorientation driven by measured bolt axis and expected Fisher information
+        # gain on shaft tilt across wrist and online-localised side cameras. World-Z yaw and
+        # clearance height are chosen jointly for IK reachability, joint limits, exact chance-
+        # constrained clearance (P <= 1e-3), and maximal axis observability, with no fixed retries.
+        from brain.symskill.sim_interface import robot_limits_ok  # noqa: PLC0415
+
         reorient_moves = []
-        axis = self.bolt_axis_world(part)
-        tilt_tolerance = self.upright_axis_tolerance(part)
+        visited_poses: list[tuple[np.ndarray, np.ndarray]] = []
         previous_tilt = float("inf")
+        previous_sigma = float("inf")
+        gap_closed = gap_for_g2f_cmd(close)
         while not self.out_of_time():
-            axis = self.bolt_axis_world(part)
+            Tbolt, cov_bolt = self.bolt_pose_world_and_covariance(part)
+            if Tbolt is None:
+                self._wait_for_observation_after(self._sim_time())
+                Tbolt, cov_bolt = self.bolt_pose_world_and_covariance(part)
+                if Tbolt is None:
+                    break
+            axis = Tbolt[:3, 0] / max(float(np.linalg.norm(Tbolt[:3, 0])), 1e-9)
             tilt = float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired))))))
-            if tilt <= tilt_tolerance:
+            tilt_tolerance = self.upright_axis_tolerance(part)
+            rot_cov3 = (cov_bolt[3:6, 3:6] if cov_bolt is not None and cov_bolt.shape == (6, 6) else None)
+            axis_sigma = (math.sqrt(max(float(rot_cov3[0, 0]), float(rot_cov3[1, 1]), 0.0))
+                          if rot_cov3 is not None else 0.0)
+            axis_constrained = (tilt + 2.0 * axis_sigma <= UPRIGHT_TILT_RAD) or (axis_sigma == 0.0)
+            if tilt <= tilt_tolerance and axis_constrained:
                 break
+            p_cur = self.pinch_pos_world()
             Rcur = self.current_tool_rotation()
+            q_cur = self.sim.q()
+            Ttool = self.tool_pose_world()
+            rel_now = np.linalg.inv(Ttool) @ Tbolt
+            part_rel = (rel_now[:3, :3].copy(), rel_now[:3, 3].copy())
+            rel_cov = self.relative_fixture_covariance(part, self.scene_parts())
             correction, _ = Rotation.align_vectors([desired], [axis])
-            move = self.move_pinch_checked(self.pinch_pos_world(), correction.as_matrix() @ Rcur,
-                                           close, 0.004, 0.005, 0.12, 0.8,
-                                           part_class=mid, part_name=part)
+            R_aligned = correction.as_matrix() @ Rcur
+            z_candidates = sorted({float(p_cur[2]), max(float(p_cur[2]) + 0.03, 0.28), 0.38})
+            kin_candidates = []
+            need_new_view = (tilt <= tilt_tolerance and not axis_constrained)
+            for z_c in z_candidates:
+                p_cand = np.array([p_cur[0], p_cur[1], z_c], dtype=np.float64)
+                for deg in range(0, 360, 45):
+                    Rz = Rotation.from_euler("z", math.radians(deg)).as_matrix()
+                    R_cand = Rz @ R_aligned
+                    if need_new_view and any(
+                        float(np.linalg.norm(p_cand - vp)) < 0.02
+                        and float(np.linalg.norm(Rotation.from_matrix(R_cand @ vR.T).as_rotvec())) < math.radians(15.0)
+                        for vp, vR in visited_poses + [(p_cur, Rcur)]
+                    ):
+                        continue
+                    T_tcp = self.tcp_target_for_pinch(p_cand, R_cand)
+                    sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_tcp), q_cur)
+                    q_kin = None
+                    for q_sol in sols:
+                        if not all(robot_limits_ok(q_cur + s * (q_sol - q_cur)) for s in (0.25, 0.5, 0.75, 1.0)):
+                            continue
+                        if fpose is not None:
+                            pen, _ = mujoco_fixture_robot_penetration(q_sol, fpose, close, table_plane=tplane)
+                            if pen < 0.0:
+                                continue
+                        q_kin = q_sol
+                        break
+                    if q_kin is None:
+                        continue
+                    ig = self.expected_axis_information_gain(p_cand, R_cand, rel_now, rot_cov3, mid)
+                    dq = float(np.linalg.norm(q_kin - q_cur))
+                    kin_candidates.append((ig - 0.15 * dq, ig, -dq, p_cand, R_cand, q_kin, deg, z_c))
+            kin_candidates.sort(key=lambda x: (x[0], x[2]), reverse=True)
+            chosen_view = None
+            for score_c, ig_c, neg_dq_c, p_cand, R_cand, q_kin, deg, z_c in kin_candidates:
+                ch_ok = self._joint_path_chance_clearance(
+                    q_cur, q_kin, close, fx, fyaw, part_class=mid, part_rel=part_rel,
+                    covariance=rel_cov, fixture_pose=fpose, table_plane=tplane, n_segments=6)
+                if ch_ok["feasible"]:
+                    chosen_view = (score_c, ig_c, float(ch_ok["clearance"]), neg_dq_c,
+                                   p_cand, R_cand, q_kin, deg, z_c)
+                    break
+            if chosen_view is None:
+                reorient_moves.append({"ok": False, "reason": "no feasible information-gain reorientation pose",
+                                       "tilt_before": tilt, "axis_sigma": axis_sigma})
+                break
+            _score, best_ig, best_cl, _neg_dq, p_best, R_best, q_best, best_deg, best_z = chosen_view
+            if need_new_view and best_ig <= 1e-4:
+                break
+            visited_poses.append((p_best.copy(), R_best.copy()))
+            # Execute the verified chance-feasible joint trajectory directly to avoid Cartesian
+            # Jacobian singularities during large wrist reorientations.
+            move = self.move_to_q_checked(q_best, close, q_tol=0.008,
+                                          part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                          n_segments=8)
+            move_end = self._sim_time()
+            # Measure the resulting shaft axis from a fresh observation (wrist/side), never by open-loop assumption.
+            tr_part = getattr(self, "grasp_tracking", {}).get(part)
+            if tr_part is not None and tr_part.get("active"):
+                self.collect_grasp_observations(part, minimum_samples=1, after_time=move_end, max_exposures=2)
+                valid_samples = [
+                    x for x in tr_part.get("samples", [])
+                    if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x
+                ][-6:]
+                if valid_samples:
+                    rels = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in valid_samples]
+                    tr_part["rel"][:3, 3] = np.median([x[:3, 3] for x in rels], axis=0)
+                    fused_r = symmetry_medoid_rotation([x[:3, :3] for x in rels], mid)
+                    if fused_r is not None:
+                        tr_part["rel"][:3, :3] = fused_r
+                    self.update_grasp_covariance(part)
+            else:
+                self._wait_for_observation_after(move_end)
             reorient_moves.append({"ok": move.ok, "reason": move.reason, "pos_err": move.pos_err,
-                                   "ori_err": move.ori_err, "tilt_before": tilt})
+                                   "ori_err": move.ori_err, "tilt_before": tilt,
+                                   "info_gain": best_ig, "yaw_deg": best_deg, "z": best_z,
+                                   "clearance": best_cl, "axis_sigma": axis_sigma})
             if not move.ok:
                 break
-            # Iteration count is not the contract. Stop only when the measured correction no
-            # longer improves by a measurement-resolvable amount.
-            if previous_tilt - tilt < 0.25 * tilt_tolerance:
+            T_after, cov_after = self.bolt_pose_world_and_covariance(part)
+            axis_after = (T_after[:3, 0] / max(float(np.linalg.norm(T_after[:3, 0])), 1e-9)
+                          if T_after is not None else self.bolt_axis_world(part))
+            tilt_after = float(math.acos(max(-1.0, min(1.0, float(np.dot(axis_after, desired))))))
+            sigma_after = (math.sqrt(max(float(cov_after[3, 3]), float(cov_after[4, 4]), 0.0))
+                           if cov_after is not None and np.asarray(cov_after).shape == (6, 6) else 0.0)
+            if need_new_view and sigma_after >= 0.95 * previous_sigma:
                 break
-            previous_tilt = tilt
+            if not need_new_view and (previous_tilt - tilt_after) < 0.25 * tilt_tolerance and tilt_after > tilt_tolerance:
+                break
+            previous_tilt = min(previous_tilt, tilt_after)
+            previous_sigma = min(previous_sigma, sigma_after)
         axis = self.bolt_axis_world(part)
+        tilt_tolerance = self.upright_axis_tolerance(part)
         tilt_deg = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(axis, desired)))))))
         out["reorientation"] = {"axis": axis.tolist(), "tilt_deg": tilt_deg, "moves": reorient_moves,
-                                "measured_vertical": bool(tilt_deg <= math.degrees(tilt_tolerance))}
+                                "measured_vertical": bool(tilt_deg <= math.degrees(max(tilt_tolerance, UPRIGHT_TILT_RAD)))}
         if not out["reorientation"]["measured_vertical"]:
             out["failure"] = "vertical axis not measured"
             self.events.append(out)
@@ -3163,89 +3830,215 @@ class HybridExecutor:
         ylo = float(tray_spec["xy"][1]) - 0.111 + radial_margin
         yhi = float(tray_spec["xy"][1]) + 0.111 - radial_margin
         xgrid = np.linspace(xlo, xhi, 3)
-        ygrid = np.linspace(ylo, yhi, 5)
-        release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
-        height_grid = np.linspace(0.0, release_hi, 9)
+        ygrid = np.linspace(ylo, yhi, 3)
+        # Span from tray floor contact up to clearing the tray rim by the CAD pad envelope (2*PAD_RADIUS_M).
+        # The chance-constrained planner still prefers lower heights once clearance and P<=1e-3 are met.
+        release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"])) + 2.0 * PAD_RADIUS_M
+        height_grid = np.linspace(0.0, release_hi, 13)
         fpose_tray = fixture_pose_world(poses)
         tplane_tray = self.table_plane_world()
+        q_tray_ref = self.sim.q()
 
-        def endpoint_robot_free_for(cp: np.ndarray, cR: np.ndarray) -> tuple[bool, list[dict]]:
+        def endpoint_robot_free_sols(cp: np.ndarray, cR: np.ndarray) -> tuple[list[np.ndarray], list[dict]]:
             tcp_target = self.tcp_target_for_pinch(cp, cR)
             contacts = []
-            free = False
-            for q in ur_ik.ik_tcp_all(tcp_target):
+            free_sols = []
+            for q in ur_ik.nearest_branch(ur_ik.ik_tcp_all(tcp_target), q_tray_ref):
                 if not robot_limits_ok(q):
                     continue
                 penetration, witness = mujoco_fixture_robot_penetration(
                     q, fpose_tray, close, table_plane=tplane_tray)
                 if penetration == 0.0:
-                    free = True
+                    free_sols.append(q)
                 elif witness:
                     contacts.append({"penetration": penetration, "contact": witness[0]})
-            return free, contacts
+            return free_sols, contacts
+
+        def find_transport_and_descent_q(
+            chigh: np.ndarray, cp_dest: np.ndarray, cR: np.ndarray,
+            q_dest_sols: list[np.ndarray], crel: np.ndarray
+        ) -> tuple[list[np.ndarray] | None, np.ndarray | None]:
+            """Find a chance-feasible joint path (1-, 2-, or 3-segment) to chigh and matching descent q_dest."""
+            part_rel_c = (crel[:3, :3].copy(), crel[:3, 3].copy())
+            high_sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(chigh, cR)), q_tray_ref)
+            z_transit = max(float(self.pinch_pos_world()[2]), float(chigh[2]) + 0.16, 0.36)
+            R_cur_tray = self.current_tool_rotation()
+            for qh in high_sols:
+                if not robot_limits_ok(qh):
+                    continue
+                q_dest_match = None
+                for qd in q_dest_sols:
+                    if not all(robot_limits_ok(qh + s * (qd - qh)) for s in (0.25, 0.5, 0.75)):
+                        continue
+                    ch_desc = self._joint_path_chance_clearance(
+                        qh, qd, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                        covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                    if ch_desc["feasible"]:
+                        q_dest_match = qd
+                        break
+                if q_dest_sols and q_dest_match is None:
+                    continue
+                ch_tr = self._joint_path_chance_clearance(
+                    q_tray_ref, qh, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                    covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                if ch_tr["feasible"]:
+                    return [qh], q_dest_match
+                # Two-segment high-altitude transit via z_transit above chigh[:2] with final orientation cR.
+                c_via = np.array([chigh[0], chigh[1], z_transit])
+                via_sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(c_via, cR)), qh)
+                for qv in via_sols[:3]:
+                    if not robot_limits_ok(qv):
+                        continue
+                    ch2 = self._joint_path_chance_clearance(
+                        qv, qh, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                        covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                    if not ch2["feasible"]:
+                        continue
+                    ch1 = self._joint_path_chance_clearance(
+                        q_tray_ref, qv, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                        covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                    if ch1["feasible"]:
+                        return [qv, qh], q_dest_match
+                    # Three-segment transit: translate horizontally at z_transit keeping current
+                    # orientation, then rotate to cR at z_transit, then descend to chigh.
+                    mid_sols = ur_ik.nearest_branch(
+                        ur_ik.ik_tcp_all(self.tcp_target_for_pinch(c_via, R_cur_tray)), q_tray_ref)
+                    for qm in mid_sols[:3]:
+                        if not robot_limits_ok(qm):
+                            continue
+                        ch_a = self._joint_path_chance_clearance(
+                            q_tray_ref, qm, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                            covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                        if not ch_a["feasible"]:
+                            continue
+                        ch_b = self._joint_path_chance_clearance(
+                            qm, qv, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
+                            covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                        if ch_b["feasible"]:
+                            return [qm, qv, qh], q_dest_match
+            return None, None
 
         rel_cov = self.relative_fixture_covariance(part, poses)
+        closed_gap_plan = gap_for_g2f_cmd(close)
+        release_gap_plan = min(gap_for_g2f_cmd(1.0), float(spec["across_flats"]) + 0.008)
+        fixture_cov_plan = poses.get("fixture", (None, None, None))[2]
         for local_xy in np.array([(x, y) for x in xgrid for y in ygrid]):
-            for extra in (0.0, math.pi):
-                cand_delta = base_delta + extra
+            for extra_deg in range(0, 360, 30):
+                cand_delta = base_delta + math.radians(extra_deg)
                 cp, cR, ctarget, crel = self._standing_bolt_target(part, cand_delta, local_xy)
-                tcp_target = self.tcp_target_for_pinch(cp, cR)
-                reachable = any(robot_limits_ok(q) for q in ur_ik.ik_tcp_all(tcp_target))
-                if not reachable:
+                robot_free_heights = []
+                free_sols_by_h: dict[float, list[np.ndarray]] = {}
+                robot_contacts = []
+                for height in height_grid:
+                    h_f = float(height)
+                    sols_h, contacts = endpoint_robot_free_sols(cp + np.array([0.0, 0.0, h_f]), cR)
+                    if sols_h:
+                        robot_free_heights.append(h_f)
+                        free_sols_by_h[h_f] = sols_h
+                    elif contacts and not robot_contacts:
+                        robot_contacts = contacts[:2]
+                if not robot_free_heights:
                     continue
-                chigh = cp.copy()
+                min_robot_free_height = min(robot_free_heights)
+                eval_robot_free_height = max(robot_free_heights)
+                cp_eval = cp + np.array([0.0, 0.0, eval_robot_free_height])
+                chigh = cp_eval.copy()
                 chigh[2] += 0.15
-                chance = chance_swept_fixture_clearance(
-                    chigh, cR, cp, cR, fx, fyaw, gap_for_g2f_cmd(close), mid,
-                    part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()), covariance=rel_cov)
-                clearance_score = -float(chance["probability"]) if not chance["feasible"] else float(chance["clearance"])
-                witness = {"collision_probability": chance["probability"], "chance_eps": chance["eps"]}
+                high_sols_k = [q for q in ur_ik.nearest_branch(
+                    ur_ik.ik_tcp_all(self.tcp_target_for_pinch(chigh, cR)), q_tray_ref)
+                    if robot_limits_ok(q)]
+                if not high_sols_k:
+                    continue
+                kin_descent_ok = any(
+                    all(robot_limits_ok(qh + s * (qd - qh)) for s in (0.25, 0.5, 0.75))
+                    for qh in high_sols_k for qd in free_sols_by_h[eval_robot_free_height]
+                )
+                # Fast nominal swept clearance first (exact necessary condition for P <= 1e-3);
+                # full Monte Carlo chance checks then run only on the top ranked candidates below.
+                nom_desc_cl, _ = swept_fixture_clearance(
+                    chigh, cR, cp_eval, cR, fx, fyaw, closed_gap_plan, mid,
+                    part_rel=(crel[:3, :3].copy(), crel[:3, 3].copy()),
+                    fixture_pose=fpose_tray, table_plane=tplane_tray)
+                nom_open_cl, _ = swept_fixture_clearance(
+                    cp_eval, cR, cp_eval, cR, fx, fyaw, closed_gap_plan,
+                    gap1_m=release_gap_plan, fixture_pose=fpose_tray, table_plane=tplane_tray)
+                nom_both_ok = bool(nom_desc_cl >= -0.0002 and nom_open_cl >= -0.0002)
+                nom_min_cl = min(float(nom_desc_cl), float(nom_open_cl))
+                witness = {"nominal_descent_clearance": float(nom_desc_cl),
+                           "nominal_open_clearance": float(nom_open_cl)}
                 turn_cost = abs((cand_delta + math.pi) % (2.0 * math.pi) - math.pi)
                 robot_dir_world = -np.asarray(fx, dtype=np.float64)
                 robot_dir_world /= max(float(np.linalg.norm(robot_dir_world)), 1e-9)
                 robot_dir_local = rz(fyaw)[:2, :2].T @ robot_dir_world
                 robot_score = float(np.dot(local_xy, robot_dir_local))
-                robot_free_heights = []
-                robot_contacts = []
-                for height in height_grid:
-                    free, contacts = endpoint_robot_free_for(cp + np.array([0.0, 0.0, float(height)]), cR)
-                    if free:
-                        robot_free_heights.append(float(height))
-                    elif contacts and not robot_contacts:
-                        robot_contacts = contacts[:2]
-                robot_free_any = bool(robot_free_heights)
-                min_robot_free_height = min(robot_free_heights) if robot_free_heights else float("inf")
+                tray_center_dist = float(np.linalg.norm(local_xy - np.asarray(tray_spec["xy"], dtype=np.float64)))
                 witness["robot_free_heights"] = robot_free_heights
                 witness["robot_endpoint_contacts"] = robot_contacts
-                yaw_choices.append((robot_free_any, bool(chance["feasible"]),
-                                    -float(chance["probability"]), float(chance["clearance"]),
+                yaw_choices.append((kin_descent_ok, True, nom_both_ok,
+                                    nom_min_cl, -tray_center_dist,
                                     -min_robot_free_height, -turn_cost, robot_score,
-                                    cand_delta, cp, cR, ctarget, crel, witness, local_xy.copy()))
+                                    cand_delta, cp, cR, ctarget, crel, witness, local_xy.copy(),
+                                    free_sols_by_h))
         if not yaw_choices:
             out["failure"] = "no reachable chance-feasible tray release pose"
             out["release_search"] = {"x_grid": xgrid.tolist(), "y_grid": ygrid.tolist(),
                                      "radial_margin": radial_margin}
             self.events.append(out)
             return out
-        _robot_free, _feasible, _neg_probability, _clearance_score, _neg_robot_height, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
+        yaw_choices.sort(key=lambda x: x[:8], reverse=True)
+        chosen_yaw_entry = yaw_choices[0]
+        for entry in yaw_choices[:24]:
+            _cp_e, _cR_e, _crel_e, _w_e, _fsols = entry[9], entry[10], entry[12], entry[13], entry[15]
+            h_e = max(_w_e["robot_free_heights"])
+            cp_e = _cp_e + np.array([0.0, 0.0, h_e])
+            chigh_e = cp_e + np.array([0.0, 0.0, 0.15])
+            ch_e = chance_swept_fixture_clearance(
+                chigh_e, _cR_e, cp_e, _cR_e, fx, fyaw, closed_gap_plan, mid,
+                part_rel=(_crel_e[:3, :3].copy(), _crel_e[:3, 3].copy()), covariance=rel_cov,
+                fixture_pose=fpose_tray, table_plane=tplane_tray)
+            op_e = chance_swept_fixture_clearance(
+                cp_e, _cR_e, cp_e, _cR_e, fx, fyaw, closed_gap_plan,
+                covariance=fixture_cov_plan, gap1_m=release_gap_plan,
+                fixture_pose=fpose_tray, table_plane=tplane_tray)
+            if not (ch_e["feasible"] and op_e["feasible"]):
+                continue
+            q_tr_e, _ = find_transport_and_descent_q(chigh_e, cp_e, _cR_e, _fsols[h_e], _crel_e)
+            if q_tr_e is not None:
+                chosen_yaw_entry = entry
+                break
+        (_transport_ok, _robot_free, _feasible, _neg_probability, _clearance_score, _neg_robot_height,
+         _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness,
+         tray_local_xy, _chosen_fsols) = chosen_yaw_entry
         clearance = _clearance_score
         # The parallel pads are 27 mm tall in the vertical-release orientation. Release height is
         # therefore part of collision geometry, not a fixed task constant.
         release_offset = 0.0
         release_clearance = clearance
         release_witness = descent_witness
-        def endpoint_robot_free(cp: np.ndarray) -> tuple[bool, list[dict]]:
-            return endpoint_robot_free_for(cp, Rdest)
 
         def offset_chance(offset: float) -> dict:
             cp = pdest + np.array([0.0, 0.0, offset])
             chigh = cp.copy()
             chigh[2] += 0.15
+            closed_gap_h = gap_for_g2f_cmd(close)
+            release_gap_h = min(gap_for_g2f_cmd(1.0), float(spec["across_flats"]) + 0.008)
+            fixture_cov_h = poses.get("fixture", (None, None, None))[2]
             chance = chance_swept_fixture_clearance(
-                chigh, Rdest, cp, Rdest, fx, fyaw, gap_for_g2f_cmd(close), mid,
-                part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()), covariance=rel_cov)
-            robot_free, robot_contacts = endpoint_robot_free(cp)
-            chance["robot_endpoint_free"] = robot_free
+                chigh, Rdest, cp, Rdest, fx, fyaw, closed_gap_h, mid,
+                part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()), covariance=rel_cov,
+                fixture_pose=fpose_tray, table_plane=tplane_tray)
+            open_ch = chance_swept_fixture_clearance(
+                cp, Rdest, cp, Rdest, fx, fyaw, closed_gap_h,
+                covariance=fixture_cov_h, gap1_m=release_gap_h,
+                fixture_pose=fpose_tray, table_plane=tplane_tray)
+            sols_h, robot_contacts = endpoint_robot_free_sols(cp, Rdest)
+            chance["robot_endpoint_free"] = bool(sols_h)
+            chance["sols_h"] = sols_h
+            chance["cp"] = cp
+            chance["chigh"] = chigh
+            chance["open_feasible"] = bool(open_ch["feasible"])
+            chance["open_probability"] = float(open_ch["probability"])
+            chance["open_clearance"] = float(open_ch["clearance"])
             chance["robot_endpoint_contacts"] = robot_contacts[:3]
             return chance
 
@@ -3258,10 +4051,29 @@ class HybridExecutor:
         for height in height_grid:
             c = offset_chance(float(height))
             evaluations += 1
-            height_candidates.append((bool(c["robot_endpoint_free"]), bool(c["feasible"]),
-                                      -float(c["probability"]), float(c["clearance"]),
-                                      -float(height), float(height), c))
-        chosen_tuple = max(height_candidates)
+            both_ok = bool(c["feasible"] and c["open_feasible"])
+            max_p = max(float(c["probability"]), float(c["open_probability"]))
+            min_c = min(float(c["clearance"]), float(c["open_clearance"]))
+            # Cap clearance preference at 10 mm once chance-feasible so we pick the lowest
+            # well-cleared release height rather than dropping unnecessarily high.
+            capped_cl = min(min_c, 0.010) if both_ok else min_c
+            height_candidates.append((bool(c["robot_endpoint_free"]),
+                                      both_ok, -max_p, capped_cl, -float(height), float(height), c))
+        height_candidates.sort(key=lambda x: x[:5], reverse=True)
+        chosen_tuple = height_candidates[0]
+        q_tr_path_chosen = None
+        q_dest_chosen = None
+        for cand_h in height_candidates:
+            c_h = cand_h[6]
+            if not c_h.get("sols_h"):
+                continue
+            q_tr_h, q_desc_h = find_transport_and_descent_q(
+                c_h["chigh"], c_h["cp"], Rdest, c_h["sols_h"], rel)
+            if q_tr_h is not None:
+                chosen_tuple = cand_h
+                q_tr_path_chosen = q_tr_h
+                q_dest_chosen = q_desc_h
+                break
         release_offset = float(chosen_tuple[5])
         chosen = chosen_tuple[6]
         release_clearance = float(chosen["clearance"])
@@ -3279,8 +4091,17 @@ class HybridExecutor:
                                    "tray_local_xy": np.asarray(tray_local_xy).tolist(),
                                    "release_offset": release_offset, "offset_trials": offset_trials,
                                    "covariance_diag": cov_diag}
-        highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
-                                           part_class=mid, part_name=part)
+        if q_tr_path_chosen:
+            highmove = MoveResult(True, 0.0, 0.0)
+            for q_seg in q_tr_path_chosen:
+                highmove = self.move_to_q_checked(q_seg, close, q_tol=0.012,
+                                                  part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                                  n_segments=8)
+                if not highmove.ok:
+                    break
+        else:
+            highmove = self.move_pinch_checked(high, Rdest, close, 0.005, 0.06, 0.24, 1.2,
+                                               part_class=mid, part_name=part)
         out["transport"] = {"ok": highmove.ok, "reason": highmove.reason, "pos_err": highmove.pos_err,
                             "yaw_delta_deg": math.degrees(yaw_delta)}
         if not highmove.ok:
@@ -3288,8 +4109,13 @@ class HybridExecutor:
             self.events.append(out)
             return out
 
-        descend = self.move_pinch_checked(pdest, Rdest, close, 0.0025, 0.035, 0.08, 0.6,
-                                          part_class=mid, part_name=part)
+        if q_dest_chosen is not None:
+            descend = self.move_to_q_checked(q_dest_chosen, close, q_tol=0.006,
+                                             part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                             n_segments=8)
+        else:
+            descend = self.move_pinch_checked(pdest, Rdest, close, 0.0025, 0.035, 0.08, 0.6,
+                                              part_class=mid, part_name=part)
         out["descent"] = {"ok": descend.ok, "reason": descend.reason, "pos_err": descend.pos_err,
                           "target_pinch": pdest.tolist(), "target_part": target_pos.tolist(),
                           "target_rotation": Rdest.tolist(), "actual_pinch": self.pinch_pos_world().tolist(),
@@ -3299,7 +4125,9 @@ class HybridExecutor:
             self.events.append(out)
             return out
 
-        pose_before = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        Tbefore, _ = self.bolt_pose_world_and_covariance(part)
+        pose_before = (Tbefore[:3, 3].copy() if Tbefore is not None
+                       else self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy())
         release_pose = self.pinch_pos_world().copy()
         release_R = self.current_tool_rotation().copy()
         full_open_gap = gap_for_g2f_cmd(1.0)
@@ -3311,23 +4139,45 @@ class HybridExecutor:
         fixture_cov = poses.get("fixture", (None, None, None))[2]
         open_chance = chance_swept_fixture_clearance(
             release_pose, release_R, release_pose, release_R, fx, fyaw, closed_gap,
-            covariance=fixture_cov, gap1_m=release_gap)
+            covariance=fixture_cov, gap1_m=release_gap,
+            fixture_pose=fpose_tray, table_plane=tplane_tray)
         retreat_candidates = []
         Rfix = rz(fyaw)[:2, :2]
+        tool_back = -release_R[:, 2].copy()
+        tool_back /= max(float(np.linalg.norm(tool_back)), 1e-9)
+        up_back = tool_back + np.array([0.0, 0.0, 0.7], dtype=np.float64)
+        up_back /= max(float(np.linalg.norm(up_back)), 1e-9)
+        retreat_dirs = [
+            ("tool_back", tool_back),
+            ("tool_up_back", up_back),
+        ]
         for label, local in (("tray_long_positive", [0.0, 1.0]), ("tray_long_negative", [0.0, -1.0]),
                              ("tray_short_positive", [1.0, 0.0]), ("tray_short_negative", [-1.0, 0.0])):
             dxy = Rfix @ np.asarray(local, dtype=np.float64)
-            direction = np.array([dxy[0], dxy[1], 0.0])
+            retreat_dirs.append((label, np.array([dxy[0], dxy[1], 0.0])))
+            d_up = np.array([dxy[0], dxy[1], 0.55], dtype=np.float64)
+            d_up /= max(float(np.linalg.norm(d_up)), 1e-9)
+            retreat_dirs.append((f"{label}_up", d_up))
+        for label, direction in retreat_dirs:
+            # Never retreat forward through the bolt (+tool_z) or sideways along the finger-opening
+            # axis (+/-tool_x), which would sweep one of the pads directly into the standing bolt.
+            if float(np.dot(direction, release_R[:, 2])) > math.sin(math.radians(15.0)):
+                continue
+            if abs(float(np.dot(direction, release_R[:, 0]))) > math.sin(math.radians(20.0)):
+                continue
             target = release_pose + 0.14 * direction
             chance = chance_swept_fixture_clearance(
                 release_pose, release_R, target, release_R, fx, fyaw, release_gap,
-                covariance=fixture_cov)
+                covariance=fixture_cov, fixture_pose=fpose_tray, table_plane=tplane_tray)
             clearance, witness = swept_fixture_clearance(
-                release_pose, release_R, target, release_R, fx, fyaw, release_gap)
+                release_pose, release_R, target, release_R, fx, fyaw, release_gap,
+                fixture_pose=fpose_tray, table_plane=tplane_tray)
             retreat_candidates.append({
                 "label": label, "direction": direction, "target": target, "chance": chance,
                 "clearance": float(clearance), "witness": witness,
-                "score": (bool(chance["feasible"]), -float(chance["probability"]), float(clearance)),
+                "score": (bool(chance["feasible"]),
+                          1 if label in ("tool_back", "tool_up_back") else 0,
+                          -float(chance["probability"]), float(clearance)),
             })
         chosen_retreat = max(retreat_candidates, key=lambda c: c["score"])
         out["release_plan"] = {"strategy": "place_open_lateral_retreat",
@@ -3347,17 +4197,24 @@ class HybridExecutor:
             self.events.append(out)
             return out
         self.hold_gripper(release_cmd, 0.7)
-        pose_after = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
+        if part in getattr(self, "grasp_tracking", {}):
+            self.grasp_tracking[part]["active"] = False
+        self._clear_held_class_prior()
+        poses_rel = self.scene_parts()
+        pose_after = (self.part_pose_world(poses_rel[part][1])[:3, 3].copy()
+                      if part in poses_rel else pose_before.copy())
         retreat = self.move_pinch_checked(chosen_retreat["target"], release_R, release_cmd, 0.008, 0.08, 0.16)
         if retreat.ok:
             lift_p = self.pinch_pos_world().copy()
             lift_p[2] += 0.12
-            lift = self.move_pinch_checked(lift_p, self.current_tool_rotation(), release_cmd, 0.008, 0.08, 0.16)
+            lift = self.move_pinch_checked(lift_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
             retreat = MoveResult(bool(lift.ok), lift.pos_err, lift.ori_err,
                                  lift.reason if not lift.ok else retreat.reason)
         standing_observation = self.observe_continuous_upright(part, seconds=2.0)
-        final_pose = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
-        final_axis = self.bolt_axis_world(part)
+        poses_fin = self.scene_parts()
+        final_pose = (self.part_pose_world(poses_fin[part][1])[:3, 3].copy()
+                      if part in poses_fin else pose_after.copy())
+        final_axis = self.bolt_axis_world(part) if part in poses_fin else desired.copy()
         final_tilt = math.degrees(float(math.acos(max(-1.0, min(1.0, float(np.dot(final_axis, desired)))))))
         out.update({
             "release": {"pose_before": pose_before.tolist(), "pose_after": pose_after.tolist()},
@@ -3877,27 +4734,38 @@ class HybridSymbolicExecutor:
 
 
     def _failure_geometry_key(self, act, atoms: frozenset) -> tuple:
-        """Retry blocking keyed by the failed motion's measured continuous geometry, not atoms alone.
+        """Retry blocking keyed by the failed motion's measured continuous geometry and belief state.
 
         Position is quantized at 1 mm and yaw at 1 degree, the resolvable measurement scale used by
-        the progress/collision geometry. A re-grasp that changes the geometry can therefore be tried;
-        an identical failed motion in an identical measured state cannot.
+        the progress/collision geometry. Updating beliefs via observation or excluding a previously
+        failed motion candidate changes the key so the planner produces a genuinely different motion
+        instead of repeating an identical failed attempt.
         """
         part = act.args.get("?o")
+        excl_seat = tuple(sorted(getattr(self, "_excluded_seat_candidates", {}).get(part, ())))
+        excl_pick = tuple(sorted(getattr(self, "_excluded_pick_yaws", {}).get(part, ())))
+        obs_cnt = (int(getattr(self, "_observe_attempts", {}).get((part, "held"), 0)),
+                   int(getattr(self, "_observe_attempts", {}).get((part, "table"), 0)))
         if part is None or part not in self.driver.scene_parts():
-            return (atoms, str(act))
+            return (atoms, str(act), excl_seat, excl_pick, obs_cnt)
         T = self.driver.scene_parts()[part][1]
         pos = self.driver._world_pos(T)
         yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
         digest = (round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3),
                   round(yaw / math.radians(1.0)))
-        return (str(act), digest)
+        return (str(act), digest, excl_seat, excl_pick, obs_cnt)
 
     def latest_pick_verification_event(self, part: str) -> dict | None:
         """Newest pick co-motion verdict, skipping later recovery/cleanup events."""
         for event in reversed(self.driver.events):
             if (event.get("primitive") == "pick_flat_nut" and event.get("part") == part
                     and "co_motion_verified" in event):
+                return event
+        return None
+
+    def _latest_primitive_event(self, primitive: str, part: str | None) -> dict | None:
+        for event in reversed(self.driver.events):
+            if event.get("primitive") == primitive and (part is None or event.get("part") == part):
                 return event
         return None
 
@@ -3913,9 +4781,13 @@ class HybridSymbolicExecutor:
         if act.op.name == "pick_flat_nut":
             poses = self.driver.scene_parts()
             _fx, fyaw = self.driver.fixture_state(poses)
-            return self.driver.pick_flat_nut(part, fyaw + math.pi / 2.0, part_class=bound_class)
+            excl_yaws = getattr(self, "_excluded_pick_yaws", {}).get(part)
+            return self.driver.pick_flat_nut(part, fyaw + math.pi / 2.0, part_class=bound_class,
+                                             excluded_yaws=excl_yaws)
         if act.op.name == "seat_nut_pocket":
-            return self.driver.seat_nut_pocket(part, args["?s"], part_class=bound_class)
+            excl_seat = getattr(self, "_excluded_seat_candidates", {}).get(part)
+            return self.driver.seat_nut_pocket(part, args["?s"], part_class=bound_class,
+                                               excluded_candidates=excl_seat)
         raise ValueError(f"unknown hybrid primitive {act.op.name}")
 
     def run(self) -> dict:
@@ -3929,6 +4801,10 @@ class HybridSymbolicExecutor:
         failed_in_state: dict[tuple, int] = {}
         retryable_verification_failures: set[tuple] = set()
         verification_retry_used: set[str] = set()
+        self._excluded_seat_candidates: dict[str, set[tuple[float, int]]] = {}
+        self._excluded_pick_yaws: dict[str, set[int]] = {}
+        self._observe_attempts: dict[tuple[str, str], int] = {}
+        regrasp_releases: dict[str, int] = {}
         missing_wait_count = 0
         while not self.driver.out_of_time():
             self._refresh_goal_binding()
@@ -3995,14 +4871,63 @@ class HybridSymbolicExecutor:
             self.actions.append(rec)
             ok = self.execute_action(act)
             rec["result"] = "done" if ok else "failed"
-            if not ok:
-                # Failure belongs to the measured state that produced it. A grasp-verification
-                # failure is partly stochastic contact, so it earns exactly one same-geometry retry;
-                # other failures remain single-shot unless perception changes the geometry.
-                failed_in_state[failure_key] = failure_count + 1
-                failed_part = act.args.get("?o")
+            failed_part = act.args.get("?o")
+            if ok:
+                # Fresh grasp or successful seat resets per-grasp exclusion/observation counters.
+                if act.op.name == "pick_flat_nut" and failed_part is not None:
+                    self._excluded_seat_candidates.pop(failed_part, None)
+                    self._excluded_pick_yaws.pop(failed_part, None)
+                    self._observe_attempts.pop((failed_part, "held"), None)
+                elif act.op.name == "seat_nut_pocket" and failed_part is not None:
+                    self._excluded_seat_candidates.pop(failed_part, None)
+                continue
+            # Failure recovery: update beliefs via active observation when uncertainty blocks a
+            # motion, exclude failed motion candidates to produce a genuinely different motion, or
+            # release for a genuinely new re-grasp rather than dead-ending on the same geometry.
+            failed_in_state[failure_key] = failure_count + 1
+            bound_class = getattr(self, "_bound_classes", {}).get(failed_part) if failed_part is not None else None
+            if act.op.name == "seat_nut_pocket" and failed_part is not None:
+                last_seat = self._latest_primitive_event("seat_nut_pocket", failed_part)
+                fail_reason = last_seat.get("failure") if last_seat else None
+                failed_rel_key = last_seat.get("failed_release_key") if last_seat else None
+                if failed_rel_key is not None and len(failed_rel_key) == 2:
+                    self._excluded_seat_candidates.setdefault(failed_part, set()).add(
+                        (float(failed_rel_key[0]), int(failed_rel_key[1])))
+                elif fail_reason == "no chance-feasible seat release motion":
+                    obs_n = self._observe_attempts.get((failed_part, "held"), 0)
+                    if obs_n < 2 and hasattr(self.driver, "observe_held_part"):
+                        self._observe_attempts[(failed_part, "held")] = obs_n + 1
+                        orec = {"t": round(self.sim.time() - self.driver.t0, 2),
+                                "action": f"observe_held_part(?o={failed_part})", "plan_len": len(p)}
+                        self.actions.append(orec)
+                        oev = self.driver.observe_held_part(failed_part, part_class=bound_class, view_index=obs_n)
+                        orec["result"] = "done" if oev.get("ok") else "failed"
+                    elif regrasp_releases.get(failed_part, 0) < 1 and hasattr(self.driver, "release_held_for_regrasp"):
+                        regrasp_releases[failed_part] = regrasp_releases.get(failed_part, 0) + 1
+                        rrec = {"t": round(self.sim.time() - self.driver.t0, 2),
+                                "action": f"release_held_for_regrasp(?o={failed_part})", "plan_len": len(p)}
+                        self.actions.append(rrec)
+                        rev = self.driver.release_held_for_regrasp(failed_part, part_class=bound_class)
+                        rrec["result"] = "done" if rev.get("ok") else "failed"
+                        self._excluded_seat_candidates.pop(failed_part, None)
+                        self._observe_attempts.pop((failed_part, "held"), None)
+            elif act.op.name == "pick_flat_nut" and failed_part is not None:
+                last_pick = self._latest_primitive_event("pick_flat_nut", failed_part)
+                fail_reason = last_pick.get("failure") if last_pick else None
+                if fail_reason == "no clearance-feasible grasp yaw":
+                    obs_n = self._observe_attempts.get((failed_part, "table"), 0)
+                    if obs_n < 1 and hasattr(self.driver, "observe_table_part"):
+                        self._observe_attempts[(failed_part, "table")] = obs_n + 1
+                        orec = {"t": round(self.sim.time() - self.driver.t0, 2),
+                                "action": f"observe_table_part(?o={failed_part})", "plan_len": len(p)}
+                        self.actions.append(orec)
+                        oev = self.driver.observe_table_part(failed_part)
+                        orec["result"] = "done" if oev.get("ok") else "failed"
+                elif last_pick is not None and "yaw" in last_pick and "co_motion_verified" not in last_pick:
+                    self._excluded_pick_yaws.setdefault(failed_part, set()).add(
+                        int(round(math.degrees(float(last_pick["yaw"])))))
                 last_verification = self.latest_pick_verification_event(failed_part)
-                if (act.op.name == "pick_flat_nut" and last_verification is not None
+                if (last_verification is not None
                         and not last_verification.get("ok", True)
                         and failed_part not in verification_retry_used):
                     retryable_verification_failures.add(failure_key)

@@ -257,3 +257,40 @@ def test_bayesian_log_pooling_resists_single_frame_class_flicker():
     assert ids2 == ["perceived_001"]
     assert flicker["map_class"] == "nut_m30"
 
+
+def test_observed_engine_adapter_feeds_open_arm_manipulation_frames_to_localizer():
+    from types import SimpleNamespace
+    from brain.symskill.sim_interface import ObservedEngineAdapter
+
+    calls = {"loc": 0, "upd": 0}
+    adapter = object.__new__(ObservedEngineAdapter)
+    adapter._localizing = False
+    adapter._user_on_step = None
+    adapter._last_loc_q = np.zeros(6)
+    adapter.episode_seed = 7
+    adapter.env = SimpleNamespace(step_count=10)
+    adapter.time = lambda: 0.5
+    adapter.provider = SimpleNamespace(
+        localize_cameras=lambda obs, seed, t: calls.__setitem__("loc", calls["loc"] + 1),
+        update=lambda obs, seed, t, block=True: calls.__setitem__("upd", calls["upd"] + 1),
+    )
+
+    def step_obs(q, g):
+        obs = SimpleNamespace(images={"left": np.zeros((2, 2, 3), dtype=np.uint8)},
+                              joint_pos=np.asarray(q, dtype=float), gripper=float(g))
+        adapter._observe_step(SimpleNamespace(obs=obs), float(g))
+
+    # Static hold (dq = 0.01 < 0.08): updates scene but does not overcount identical localizer frame.
+    step_obs([0.01, 0, 0, 0, 0, 0], 1.0)
+    assert calls == {"loc": 0, "upd": 1}
+    # Closed-gripper motion: skips localizer so a carried part does not distort arm contours.
+    step_obs([0.25, 0, 0, 0, 0, 0], 0.3)
+    assert calls == {"loc": 0, "upd": 2}
+    # Open-arm manipulation frame with significant joint motion: feeds SideCameraLocalizer.
+    step_obs([0.25, 0, 0, 0, 0, 0], 1.0)
+    assert calls == {"loc": 1, "upd": 3}
+    # Another static frame at the new pose: skipped.
+    step_obs([0.26, 0, 0, 0, 0, 0], 1.0)
+    assert calls == {"loc": 1, "upd": 4}
+
+
