@@ -112,12 +112,19 @@ class ControlledOracleAdapter:
         self.min_env = []
         self.intent_rate = []
         self.command_rate = []
+        self.reference_gap = []
+        self.target_tracking = []
+        self.command_gap = []
+        self.planner_delta = []
         self.covariance = oracle_covariance()
         self.drift = passive_drift(env.model)
         self.kin = UR12eDQKinematics.official_cell()
         self.servo = ServoJ.cell_model()
         self.controller = VPPController(self.kin, servoj=self.servo)
         self.driver = MujocoURDriver(env.model, env.data, env.part_body, self.servo, kinematics=self.kin)
+        self.ticks_per_period = int(round(self.PERIOD / self.driver.dt))
+        if not np.isclose(self.ticks_per_period * self.driver.dt, self.PERIOD):
+            raise ValueError("Track C control period must be an exact number of servoJ ticks")
         self.qdot_max = UR12E_Q_DOT_MAX
         self.allowed_pairs = frozenset(
             frozenset(("gripper", goal.part)) for goal in env.task.goals
@@ -137,7 +144,7 @@ class ControlledOracleAdapter:
         return self.stop is not None or self.refusal is not None
 
     def target(self):
-        return self.high_target.copy()
+        return self.driver.reference.copy()
 
     def time(self):
         return self.env.step_count * self.PERIOD
@@ -250,6 +257,26 @@ class ControlledOracleAdapter:
         return ViabilityScene(tuple(objects), table, held_parts=held)
 
 
+    def _env_margin_report(self, q, limit=8):
+        bound = self.controller._scene
+        if bound is None:
+            return []
+        from brain.control.servo_safety import payload_hypothesis
+
+        held = self.controller.laws[True] if payload_hypothesis(self._viability_scene()) is not None else self.controller.laws[False]
+        jets = held.jets(bound.context, np.asarray(q)[None], np.zeros((1, 6)))
+        kinds = [entry[0] for entry in bound.context]
+        values = jets[kinds.index("env")].values
+        names, groups = bound.names, held.groups
+        labels = []
+        for name in names:
+            for group in groups:
+                pair = frozenset((group, name))
+                if pair not in self.allowed_pairs:
+                    labels.append(f"{group}:{name}")
+        order = np.argsort(values)[:limit]
+        return [{"pair": labels[int(i)], "margin": float(values[int(i)])} for i in order]
+
     def _support_violations(self, scene):
         """Pre-admission frozen-support violations, decoded to object names."""
         import torch
@@ -311,7 +338,7 @@ class ControlledOracleAdapter:
             return
         delta = np.asarray(delta, dtype=np.float64)
         self.high_target = np.clip(
-            self.high_target + delta,
+            self.target() + delta,
             self.env.ctrl_range[:6, 0], self.env.ctrl_range[:6, 1],
         )
         self.g_cmd = float(g)
@@ -319,11 +346,14 @@ class ControlledOracleAdapter:
         samples = np.zeros(len(SAFETY_LIMITS))
         ticks_done = 0
         try:
-            for tick in range(10):
+            for tick in range(self.ticks_per_period):
                 state = self.driver.read()
                 self._update_grasp()
                 scene = self._viability_scene()
                 cmd, desired = self._intent(state.q, closure)
+                self.reference_gap.append(float(np.max(np.abs(self.high_target - state.servo_reference))))
+                self.target_tracking.append(float(np.max(np.abs(self.high_target - state.q))))
+                self.planner_delta.append(float(np.max(np.abs(delta))))
                 if self.controller._scene is None:
                     if not self.record.get("support_scan_done"):
                         self.record["support_scan_done"] = True
@@ -337,6 +367,11 @@ class ControlledOracleAdapter:
                 try:
                     command = self.controller.step(state, cmd, scene=scene, allowed_contact_pairs=self.allowed_pairs)
                 except Exception as exc:
+                    self.record["env_margin_report"] = self._env_margin_report(state.q)
+                    debug = getattr(self.controller, "qp_failure_debug", None)
+                    debug_path = os.environ.get("RC_QP_DEBUG_NPZ")
+                    if debug is not None and debug_path:
+                        np.savez(debug_path, **debug)
                     self._controller_failure("support", exc)
                     break
                 denom = float(desired @ desired)
@@ -354,6 +389,7 @@ class ControlledOracleAdapter:
                     self.min_env.append(float(command.brake_env_margin))
                 self.intent_rate.append(float(np.max(np.abs(desired))))
                 self.command_rate.append(float(np.max(np.abs(command.q_dot_cmd))))
+                self.command_gap.append(float(np.max(np.abs(command.q_cmd - self.high_target))))
                 state = self.driver.servoj(command.q_cmd, gripper_closure=command.gripper_norm)
                 samples += np.asarray(self.driver.meter.measure(self.env.data), dtype=float)
                 self.env._check_box(self.env.data)
@@ -376,7 +412,7 @@ class ControlledOracleAdapter:
                         and (over := over_limit(means))):
                     self.env.protective_stop = {"limit": over[0], "value": round(over[1], 1),
                                                 "step": self.env.step_count + 1}
-            self.env.target = self.high_target.copy()
+            self.env.target = self.driver.reference.copy()
             self.env.q_cmd = self.driver.reference.copy()
             self.env._refresh_scene_kinematics()
             self.env._check_box(self.env.data)
@@ -472,6 +508,9 @@ def run_case(spec, seed=1000, episode_seconds=None):
                 alpha_below_099=float(np.mean(np.asarray(sim.alpha) < 0.99)) if sim.alpha else 0.0,
                 qp_ms=summarize(sim.qp_ms), min_sca=summarize(sim.min_sca), min_env=summarize(sim.min_env),
                 intent_rate=summarize(sim.intent_rate), command_rate=summarize(sim.command_rate),
+                reference_gap=summarize(sim.reference_gap), target_tracking=summarize(sim.target_tracking),
+                command_gap=summarize(sim.command_gap), planner_delta=summarize(sim.planner_delta),
+                env_margin_report=sim.record.get("env_margin_report"),
                 safety_peaks=sim.peaks,
             )
         except Exception as exc:

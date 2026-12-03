@@ -570,6 +570,12 @@ class VPPController:
         variables = np.asarray(solution, dtype=np.float64)
         residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
         if exitflag != 1 or residual > _SOLVER_TOL:
+            self.qp_failure_debug = {
+                "a": a_raw.copy(), "b": b_raw.copy(), "p": p.copy(), "cost": cost.copy(),
+                "solution": variables.copy(), "witness": witness.copy(), "vmin": vmin.copy(), "vmax": vmax.copy(),
+                "q": np.asarray(state.q).copy(), "q_dot": np.asarray(state.q_dot).copy(),
+                "q_reference": np.asarray(q_reference).copy(), "residual": float(residual), "exitflag": int(exitflag),
+            }
             finite = np.isfinite(a_raw).all() and np.isfinite(b_raw).all() and np.isfinite(p).all()
             degenerate = int((np.abs(a_raw).sum(axis=1) == 0).sum())
             raise RuntimeError(

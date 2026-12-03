@@ -168,13 +168,25 @@ class ServoSceneBound:
             poses[index, :3] = obj.pose.pos
             rotation = obj.pose.rot_matrix()
             if self.canonical_symmetry:
-                rotation = canonical_rotation(rotation, obj.type_id)
+                xy = self.features[index, 3:9].reshape(2, 3)
+                frozen = np.column_stack((xy[0], xy[1], np.cross(xy[0], xy[1])))
+                rotation = canonical_rotation(rotation, obj.type_id, reference=frozen)
             poses[index, 3:] = rotation[:, :2].T.ravel()
         displacement = np.abs((poses - self.features[:, :9]) @ self.pose_weights.T)
         if not np.isfinite(displacement).all():
             raise SceneSupportError("nonfinite scene pose")
-        if np.any(displacement > self.pose_radius + 32 * np.finfo(float).eps):
-            raise SceneSupportError("pose estimate left the admitted posterior feature support")
+        excess = displacement - self.pose_radius
+        if np.any(excess > 32 * np.finfo(float).eps):
+            object_index, hidden = np.unravel_index(int(np.argmax(excess)), excess.shape)
+            object_name = "table" if object_index == 0 else self.names[object_index]
+            raw_delta = np.abs(poses[object_index] - self.features[object_index, :9])
+            raw_feature = int(np.argmax(raw_delta))
+            raise SceneSupportError(
+                "pose estimate left the admitted posterior feature support: "
+                f"object={object_name} hidden={int(hidden)} excess={excess[object_index, hidden]:.6g} "
+                f"displacement={displacement[object_index, hidden]:.6g} radius={self.pose_radius[object_index, hidden]:.6g} "
+                f"raw_feature={raw_feature} raw_delta={raw_delta[raw_feature]:.6g}"
+            )
 
 
 class ServoSafety:

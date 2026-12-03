@@ -50,3 +50,12 @@ def test_encoded_scene_canonicalization_matches_object_rotation():
     assert np.allclose(out[:, 2, 3:9], expected, atol=1e-12)
     assert np.allclose(out[:, 0], scene[:, 0])
     assert np.allclose(out[:, 1], scene[:, 1])
+
+
+def test_reference_canonicalization_is_continuous_across_quotient_boundary():
+    before = canonical_rotation(Rotation.from_euler("z", np.pi / 6 - 1e-4).as_matrix(), "nut")
+    after_rotation = Rotation.from_euler("z", np.pi / 6 + 1e-4).as_matrix()
+    after = canonical_rotation(after_rotation, "nut", reference=before)
+    unreferenced = canonical_rotation(after_rotation, "nut")
+    assert np.linalg.norm(after - before) < 1e-3
+    assert np.linalg.norm(unreferenced - before) > 1.0

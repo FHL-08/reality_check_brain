@@ -1162,3 +1162,38 @@ Candidate integration evidence `/tmp/trackB_orientation/integration_candidate.js
 Validation result: unheld candidate passes combined support-masked holdout:6,108 accepted,1 false-viable,accepted upper95 0.0007764. Orientation-only zero false but only875 accepted, upper0.003418, insufficient denominator. Held does not pass: epoch2 6,268 accepted,3 false,upper0.0012366; epoch4 worse6,582 accepted,5 false,upper0.0015966. Therefore held candidate was restored out of `brain/control/models/held`; production held artifacts remain. Unheld candidate remains deployed/committed as a partial artifact. Candidate evidence and failed held artifacts are under `/tmp/trackB_orientation/fit`.
 
 Integration blockers are now distinct: (1) oracle progress-stall/motion-geometry failure in hv/w despite certified motion; (2) posterior feature support refusal in b3 after grasp phase starts; (3) held false-viable certificate miss. Do not claim certificate compliance.
+
+## Integration diagnosis round — QP corridor blocker (2026-12-03)
+
+Evidence files: integration `/tmp/trackB_orientation/integration_round2.json`; QP capture `/tmp/trackB_orientation/qp_failure.npz`; held validation `/tmp/trackB_orientation/fit/held_bound/holdout_delta05.json` and `orient_holdout_delta05.json`.
+
+### Fixes validated in this round
+
+- Track C control-period mismatch fixed. `CONTROL_DT` is 50 ms. The adapter had run ten 2 ms servo ticks (20 ms) while reporting 50 ms to C. It now derives `ticks_per_period = CONTROL_DT / UR_SERVO_DT` and runs 25 ticks. This was a real adapter bug.
+- `target()` now returns the executed/filtered receiver reference rather than the unfiltered ideal reference, matching the ServoAdapter contract. Measured effect on hv05 was zero because the period-end reference already converged to the ideal target; this is correctness hygiene, not the stall cure.
+- b3 posterior refusal root cause found exactly: canonical quotient branch jump. Before the fix, `small_nut` left support at t=0.05 with `hidden=62`, excess 1.45023, raw rotation feature 5 delta 2. The physical cause was a C6 representative wrap, not grasp covariance and not table-to-hand payload transition. `ServoSceneBound.check` now canonicalizes the current rotation against the admitted frozen rotation reference. Regression test covers continuity across the quotient boundary. After the fix b3 no longer raises the posterior-support refusal.
+- Held certificate repaired by cut margin, not by loosening the target. Epoch-2 held model with uniform cut delta +0.5: calibration construction 6,110 accepted, 0 false-viable, upper95 0.000490, acceptance 54.24%. Independent combined holdout: 5,983 accepted, 0 false-viable, accepted-conditional upper95 0.0005006 (passes 1e-3). Orientation-only holdout: 1,104 accepted, 0 false-viable, upper95 0.00271; zero failures but still not enough accepted orientation samples to prove 1e-3. Passing held env/cuts are deployed in `brain/control/models/held/`.
+
+### Remaining hard blocker: empty environmental braking kernel
+
+Final three-case integration, seed 1000:
+
+| case | admissions | certified ticks | alpha mean | alpha p10 | QP mean | result |
+|---|---:|---:|---:|---:|---:|---|
+| hv05 | 1 | 1,626 | 0.9424 | 0.8565 | 0.042 ms | QP failure at 3.25 s, C reports stall at 3.30 s |
+| w07 | 1 | 1,604 | 0.9443 | 0.8558 | 0.041 ms | QP failure at 3.20 s, C reports stall at 3.25 s |
+| b3 | 1 | 906 | 0.9376 | 0.8117 | 0.039 ms | QP failure at 1.80 s |
+
+No protective stops. TCP force peaks are zero in all three. C's `push approach failed/progress stall` in hv/w is downstream of the controller refusal: the QP failure occurs 0.05 s earlier and freezes motion, then the progress monitor times out.
+
+Contact-permission hypothesis measured negative. Worst instantaneous environment rows at hv05 failure are `gripper:fixture` (margin 0.1106) and `gripper:table` (0.3511); target nut rows are far down the list (`wrist:nut` 2.902, while `gripper:nut` is already exempt). Thus the target nut is not the row blocking approach. Excluding it further would not address the failure.
+
+QP capture evidence: the braking witness itself violates one pre-torque environment row by 0.001488 at the failure state. DAQP then returns exitflag -1 with residual 0.348667. This is not primarily a solver warm-start problem; cold retry fails too. The certified braking kernel becomes empty near the fixture/table corridor.
+
+Measured negative approaches:
+
+1. Executed-reference feedback: hv05 trajectory and metrics unchanged bit-for-bit at summary precision; QP still fails at 3.25 s.
+2. `RC_WIDTH_SCALE=0.5` diagnostic: trajectory essentially unchanged and QP still fails at 3.25 s. Servo tracking-width conservatism is not the cause.
+3. Conservative +0.5 environment cut margin: fails earlier at 2.70 s, 155 mm short. Tightening cannot create a missing braking corridor; it only moves the empty-set boundary earlier.
+
+Conclusion: the remaining blocker is environmental braking-corridor viability around fixture/table geometry, not admission orientation support, target-nut contact permission, posterior branch handling, servo tracking-width conservatism, or C time-base mismatch. Do not claim task integration success until the environmental corridor certificate is redesigned or the planner paths are changed to preserve a certified braking corridor.
