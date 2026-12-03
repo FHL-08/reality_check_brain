@@ -1522,6 +1522,24 @@ def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
     assert cov == pytest.approx(zero, abs=1e-15)
 
 
+def test_lifted_tracker_rejects_stale_table_fallback():
+    ex = object.__new__(HybridExecutor)
+    T = np.eye(4)
+    scene = type("Scene", (), {"objects": (), "timestamps": {}})()
+    obj = type("Obj", (), {"id": "nut", "type_id": "nut_m36", "pose": T, "pose_covariance": np.eye(6),
+                           "pose_modes": ({"support": "table", "pose": T, "covariance": np.eye(6), "weight": 1.0},)})()
+    scene.objects = (obj,)
+    ex._scene_object = lambda _scene, _part: obj
+    ex.scene_parts = lambda: {"nut": ("nut_m36", T, np.eye(6))}
+    ex.part_pose_world = lambda x: x
+    prediction = np.eye(4)
+    prediction[:3, 3] = [0.0, 0.0, 0.2]
+    assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction, prefer_hand=True) is None
+    assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction, prefer_hand=False) is not None
+    obj.pose_modes = ()
+    assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction, prefer_hand=True) is not None
+
+
 def test_pick_retry_uses_verification_event_before_cleanup_event():
     ex = object.__new__(HybridSymbolicExecutor)
     ex.driver = type("Driver", (), {"events": [

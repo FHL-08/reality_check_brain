@@ -1377,7 +1377,11 @@ class HybridExecutor:
         modes = list(getattr(obj, "pose_modes", ()) or ()) if obj is not None else []
         candidates = [m for m in modes if m.get("support") == "hand"]
         if not candidates:
-            return fallback
+            # Oracle scenes have no table/hand decomposition; their object mean is the authoritative
+            # dynamic measurement. Camera scenes do. There, accepting the table mean during a verified
+            # lift would drag the rigid attachment back to the stale pre-grasp table pose. Occlusion is
+            # absence of evidence, so keep the encoder-propagated attachment unchanged.
+            return fallback if not modes else None
 
         def cost(mode) -> float:
             Tmode = self.part_pose_world(np.asarray(mode["pose"], dtype=np.float64))
@@ -2174,9 +2178,11 @@ class HybridExecutor:
         else:
             fresh_transport = self._wait_for_observation_after(transport_end)
         if not fresh_transport:
+            # A verified closed grasp is rigidly encoder-propagated. Wrist occlusion during transport
+            # is absence of refinement evidence, not evidence that the attachment vanished. Keep the
+            # verified transform and covariance rather than deadlock or accept a stale table ghost.
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
-                                "failure": "no fresh observation during seat transport"})
-            return False
+                                "transport_observation": "occluded_attachment_propagated"})
         # Re-measure after the transport rotation. Compliant contact can shift the nut in the jaws;
         # the same feedback law corrects alignment before the contact-critical descent rather than
         # assuming the lift transform remained perfectly rigid.
