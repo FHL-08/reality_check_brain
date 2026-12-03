@@ -23,6 +23,26 @@ HEAD: `1245deb compile jets and box-row hot paths with numba`. Tests 100/100.
   dq fast_chain, table_lookup. Further gains need whole-step compilation, not
   kernel work. Env note: `uv sync --all-extras` required (numba+pytest+mujoco).
 
+### 100k-tick quiet pinned RT result (numba integrated)
+
+`/tmp/trackB_stat/rt100k_quiet.log`: 100k ticks, zero stops/errors.
+mean 1.86 ms, p50 1.84, p99 2.57, p99.9 4.03, max 183 ms, deadline drops
+20508/100000. Baseline before numba (20k): mean 2.38, p50 2.41, p99 2.89,
+p99.9 3.45. Steady-state improved ~25% but the tail got worse, not better.
+p99.9 < 2 ms NOT met. Evidence on the spike sources:
+- recalibration is NOT inline: `_margin_worker` ProcessPoolExecutor already
+  recalibrates in a background process when Theta escapes the active cover.
+- prime suspects for the 3-180 ms tail: the identification LP solve inside
+  `ServoIdentification.observe` runs in the control process (22 updates over
+  the run), spawn-context pool IPC, and Python GC. Verify by timing
+  `identification.observe` per call; fix by moving the LP onto the existing
+  worker or a dedicated solver thread with handoff queues.
+- the numba JIT compile (tick-0 ~1.4 s in the 20k probe, 183 ms here after
+  cache warmup) must be precompiled/warmed before the deadline clock starts.
+- note: Theta widths never shrink in the triangle-motion probe (22 updates,
+  width stays 1.0) — repeated collinear motion lacks directional diversity;
+  expected, not a defect.
+
 ### Row-label inversion — FIXED and committed earlier (`49fd436`)
 
 `ServoSafety.bind` compiles rows ordered sca then env; controller had them swapped.
