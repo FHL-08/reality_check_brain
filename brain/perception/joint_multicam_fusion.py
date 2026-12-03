@@ -233,8 +233,27 @@ class MultiCamPerception:
         F,Fcov,Fjac=self.track_fixture(episode,calibration,modes,pixels)
         for m in modes.values():
             raster_occluder(m,self.local,F)
-        objects=self.objects.estimate(modes,calibration.plane,calibration.covariance)
         reference=max(bundle,key=lambda f:f.timestamp).view if bundle else None
+        wrist_closed = wrist_frame is not None and float(wrist_frame.opening) <= 0.8
+        # Static table objects cannot move during free-space motion. Closed jaws are the contact
+        # interval: refit them every exposure, and keep remeasuring briefly after reopening until
+        # released objects settle. Only open-jaw frames after that interval use the cached fit.
+        cached_table = getattr(self, "_table_object_cache", None)
+        contact_pending = bool(getattr(self, "_table_contact_pending", False))
+        settle_until = float(getattr(self, "_table_settle_until", -1.0))
+        exposure_time = max((float(f.timestamp) for f in bundle), default=0.0)
+        if wrist_closed:
+            self._table_contact_pending = True
+        post_contact = contact_pending and not wrist_closed
+        settling = exposure_time < settle_until
+        if cached_table is not None and not wrist_closed and not post_contact and not settling:
+            objects = deepcopy(cached_table)
+        else:
+            objects = self.objects.estimate(modes,calibration.plane,calibration.covariance)
+            self._table_object_cache = deepcopy(objects)
+            if post_contact:
+                self._table_contact_pending = False
+                self._table_settle_until = exposure_time + 1.0
         held=[]
         if reference is not None and "wrist" in modes:
             # Held hypothesis: each exposure is propagated into the reference hand frame by encoder

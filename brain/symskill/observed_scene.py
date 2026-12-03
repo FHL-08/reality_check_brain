@@ -60,6 +60,7 @@ class ObservationSceneProvider:
         self.update_count = 0
         self.failure_count = 0
         self.last_update_wall_s = 0.0
+        self.recent_update_wall_s = []
 
     def _convert(self, viability) -> Scene:
         from brain.symskill.cell import base_z, table_top_z_base  # noqa: PLC0415
@@ -183,6 +184,8 @@ class ObservationSceneProvider:
                 self._latest_raw = packed
                 self.update_count += 1
                 self.last_update_wall_s = elapsed
+                self.recent_update_wall_s.append(float(elapsed))
+                del self.recent_update_wall_s[:-10]
             return
         if running:
             return
@@ -195,6 +198,8 @@ class ObservationSceneProvider:
                     self._latest_raw = packed
                     self.update_count += 1
                     self.last_update_wall_s = elapsed
+                    self.recent_update_wall_s.append(float(elapsed))
+                    del self.recent_update_wall_s[:-10]
             except Exception:
                 # Perception may miss or fail a frame. Keeping the previous posterior is the honest
                 # asynchronous-sensor behaviour; the next exposure can recover.

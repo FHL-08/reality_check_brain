@@ -352,7 +352,9 @@ class ObservedEngineAdapter(EngineAdapter):
         measurement must finish before the new exposure is even submitted, so two pipeline latencies
         bound the wait. The hold still advances the simulator and produces render frames.
         """
-        latency = max(float(self.provider.last_update_wall_s), self.PERIOD)
+        recent = getattr(self.provider, "recent_update_wall_s", [])
+        measured = max([float(self.provider.last_update_wall_s)] + [float(x) for x in recent])
+        latency = max(measured, self.PERIOD)
         deadline = self.time() + 2.0 * latency + 2.0 * self.PERIOD
         while not self.done() and self.time() <= deadline:
             if self.observation_time() >= float(exposure_time):

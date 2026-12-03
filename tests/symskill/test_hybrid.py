@@ -211,6 +211,7 @@ def test_topple_high_approach_failure_never_descends_or_pushes():
         return MoveResult(False, 0.231, 0.0, "timeout")
 
     h.move_pinch_checked = fake_move
+    h.sim = type("FakeSim", (), {"hold": lambda self, g, seconds: None})()
     assert h.topple_edge_nut("nut") is False
     assert len(calls) == 1  # no descent, push or retreat continuation after the high approach failed
 
@@ -850,6 +851,7 @@ def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
     provider._closed = False
     provider.update_count = 0
     provider.last_update_wall_s = 0.0
+    provider.recent_update_wall_s = []
 
     def measured(self, packed):
         value = float(packed["left"][0][0, 0, 0])

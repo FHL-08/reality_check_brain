@@ -419,3 +419,22 @@ Latency attacks measured:
 Standing attacks measured: fixture-aware yaw, clearance-maximizing release, highest release, robot-side tray XY, analytic-IK fallback. Best remaining descent errors are 41 mm (hv09/a4) and 9.6 mm (jm07). Do not tune blindly; next attack needs the recorded actual joint configuration, target rotation, safety plane and contact witness at the stall.
 
 Full result table is in `/tmp/final_table.md`; raw outputs are `/tmp/camera_180_edd2e54` and `/tmp/oracle_180_a0276bb`.
+
+## Parent-fix checkpoint: latency, planner cleanup and standing witness
+
+Measured/fixture results after `5fe427f`:
+
+- nc_f1 nontermination was pipeline latency, not deadlock. Exact duplicate wrist-DINO and held-LM image-evidence removal reduced held LM refinement from 281 ms to 16 ms and held tracker update from 233 ms to 87 ms. nc_f1 then completed successfully in 37.35 action s / 108.7 wall s.
+- hv18/w26 exact missing planner predicate was `GripperOpen`. Failed topple/seating paths could return with the gripper still commanded closed. Failure cleanup now reopens; regression passes. hv18 camera validation then succeeded in 34.05 action s / 106.7 wall s.
+- w26 held covariance frame fix validated: relative covariance diagonal fell from approximately `[0.474, 0.608, 0, 0, 0, 13.61]` to `[3.63e-6, 1.41e-6, 0, 0, 0, 0.000486]`. w26 seated its first nut and progressed to the second; remaining failure was budget/latency.
+- Multi-part b3 profile at 180 s cap: perception measurement mean 576 ms, table CAD fit mean 277 ms / 90 s total, freshness waiting 166.6 action s of 180.3. Main DINO is already batched across three views on CUDA at about 60 ms; symbolic planning is negligible (<1 ms). Top stage is repeated table CAD fitting.
+- Vectorizing small per-vertex fixture-SDF calls was measured and rejected: scalar sweep 22.5 ms, vectorized small-batch version 28.9 ms, batched-pad variant 25.0 ms. The residual collision cost is SAT/broadphase, not scalar SDF evaluation. No vectorized SDF code kept.
+- Redundant geometric held-CAD removal was measured as an end-to-end regression (hv05 success but 57.95 action s with repeated picks) and reverted. The independent geometric held hypothesis is not redundant for control quality.
+- Standing stall witness captured: fixture geometry penetrated Robotiq articulated gripper follower/coupler collision meshes, worst measured target-branch penetration about 3.49 mm and contact force up to 39 N. The analytic planner model covered pads/part/camera/gripper sphere but not those links. This was the missing collision geometry, not a vague kinematic stall.
+- Standing fix now uses copied-state MuJoCo collision queries as an endpoint oracle for robot/gripper-link versus fixture contact, includes that constraint in tray XY/yaw/height candidate selection and IK-branch preference, and releases with CAD head width + 8 mm instead of full 127 mm jaw opening. Oracle hv09 now succeeds in 25.8 action s / 67.8 wall s; a4 succeeds in 21.0 action s / 81.1 wall s. jm07 still stops before descent on the conservative swept chance predicate.
+- Standing regression proof added: `test_fixture_robot_penetration_detects_gripper_link_witness` reproduces fixture penetration in the gripper-link witness.
+- Camera latency attack under validation: conservative static-table cache. The safe invariant is cache only open-jaw free-space frames; closed-jaw contact frames and one second of post-contact settling always refit. Earlier closed-jaw/class-selective variants were shown incorrect because they could freeze the manipulated object as `AtTable` and block `Holding`/pick planning. Do not reintroduce closed-contact caching without object-level contact evidence.
+- Freshness timeout now uses the rolling maximum of recent camera measurement latencies. Using only the last fast cached measurement made the timeout too short when the in-flight open-jaw refit was slow.
+- Topple verification requires a strictly post-settle exposure; equality can reuse a closed-jaw/stale-cache exposure at the same 20 Hz timestamp.
+
+Focused regression before commit: 76 passed (`test_hybrid.py`, `test_camera_association.py`, and the fixture-robot penetration regression).

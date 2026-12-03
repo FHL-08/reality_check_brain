@@ -116,3 +116,34 @@ def test_jm07_standing_bolt_slice_lifts_reorients_releases_and_stands():
         assert sim.stop is None
     finally:
         env.close()
+
+
+@pytest.mark.slow
+def test_fixture_robot_penetration_detects_gripper_link_witness():
+    import numpy as np
+
+    from brain.symskill import cell
+    cell.import_engine()
+    from rc_engine.schema import JointDelta
+    from rc_engine.tasks.tabletop import TabletopEnv
+
+    from brain.symskill.hybrid import mujoco_fixture_robot_penetration
+
+    spec = "out/symskill_evals/evals/tasks/packs/tier_v2/hv_09_bolt_m30_stand_tray.json"
+    env = TabletopEnv(cell.load_task_spec(spec))
+    env.render = False
+    env.reset(1000, {"profile": "public"})
+    try:
+        for _ in range(100):
+            env.step(JointDelta(np.zeros(6), 0.0))
+        # Measured hv09 descent branch: fixture_box_81 penetrated the left gripper follower/coupler
+        # while the analytic pad-only sweep still reported positive clearance.
+        q = np.deg2rad(np.array([-160.9, -121.3, -117.1, -63.1, 101.8, 41.2]))
+        penetration, contacts = mujoco_fixture_robot_penetration(env, q)
+        assert penetration < -0.001
+        assert contacts
+        assert any("fixture" in pair[0] or "fixture" in pair[1] for pair in (c["pair"] for c in contacts))
+        assert any("geom12" in pair[0] or "geom12" in pair[1] or "geom13" in pair[0] or "geom13" in pair[1]
+                   for pair in (c["pair"] for c in contacts))
+    finally:
+        env.close()

@@ -697,6 +697,46 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             best = (cl, witness)
     return best
 
+def mujoco_fixture_robot_penetration(env, q: np.ndarray, tolerance: float = -0.0002) -> tuple[float, list[dict]]:
+    """Most-negative fixture penetration of robot/gripper geometry at joint configuration q.
+
+    The analytic swept CAD check covers pads, camera bracket, gripper-body sphere and held part.
+    Robotiq's articulated couplers/followers are collision-active outside that approximation, and
+    the measured standing-bolt stall was exactly fixture contact with those links. Use MuJoCo's
+    own collision broadphase on a copied state for endpoint candidate selection. Held/table parts
+    are ignored here; this predicate is specifically robot-or-gripper versus fixture.
+    """
+    import mujoco  # noqa: PLC0415
+
+    model = env.model
+    data = mujoco.MjData(model)
+    mujoco.mj_copyData(data, model, env.data)
+    data.qpos[:6] = np.asarray(q, dtype=np.float64)
+    mujoco.mj_forward(model, data)
+    worst = 0.0
+    contacts = []
+    for i in range(int(data.ncon)):
+        c = data.contact[i]
+        g1 = int(c.geom1)
+        g2 = int(c.geom2)
+        n1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"geom{g1}"
+        n2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"geom{g2}"
+        f1 = "fixture" in n1
+        f2 = "fixture" in n2
+        if f1 == f2:
+            continue
+        other = n2 if f1 else n1
+        if other.startswith("part_"):
+            continue
+        dist = float(c.dist)
+        worst = min(worst, dist)
+        contacts.append({"pair": [n1, n2], "dist": dist,
+                         "pos": np.asarray(c.pos, dtype=np.float64).tolist()})
+    if worst >= float(tolerance):
+        return 0.0, []
+    return float(worst), contacts
+
+
 def pose_uncertainty_margin(cov: np.ndarray | None) -> float:
     if cov is None or not np.asarray(cov).size:
         return POSE_MARGIN_M
@@ -1551,6 +1591,12 @@ class HybridExecutor:
             q_now = self.sim.q()
             branches = [q for q in ur_ik.ik_tcp_all(Ttgt) if robot_limits_ok(q)]
             if branches and collision_context is not None:
+                env = getattr(self.sim, "env", None)
+                if env is not None:
+                    free_branches = [q for q in branches
+                                     if mujoco_fixture_robot_penetration(env, q)[0] == 0.0]
+                    if free_branches:
+                        branches = free_branches
                 q_goal = ur_ik.nearest_branch(branches, q_now)[0]
         except Exception:
             q_goal = None
@@ -2125,7 +2171,7 @@ class HybridExecutor:
             return False
         self.hold_gripper(1.0, 0.45)
         settled_at = self._sim_time()
-        fresh = self._wait_for_observation_after(settled_at)
+        fresh = self._wait_for_observation_after(settled_at + 1e-9)
         obs_time = float(self.sim.observation_time())
         T2 = self.scene_parts()[part][1]
         post = self.nut_posture(T2) if fresh else "unobserved"
@@ -2488,6 +2534,26 @@ class HybridExecutor:
         yhi = float(tray_spec["xy"][1]) + 0.111 - radial_margin
         xgrid = np.linspace(xlo, xhi, 3)
         ygrid = np.linspace(ylo, yhi, 5)
+        release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
+        height_grid = np.linspace(0.0, release_hi, 9)
+        env = getattr(self.sim, "env", None)
+
+        def endpoint_robot_free_for(cp: np.ndarray, cR: np.ndarray) -> tuple[bool, list[dict]]:
+            if env is None:
+                return True, []
+            tcp_target = self.tcp_target_for_pinch(cp, cR)
+            contacts = []
+            free = False
+            for q in ur_ik.ik_tcp_all(tcp_target):
+                if not robot_limits_ok(q):
+                    continue
+                penetration, witness = mujoco_fixture_robot_penetration(env, q)
+                if penetration == 0.0:
+                    free = True
+                elif witness:
+                    contacts.append({"penetration": penetration, "contact": witness[0]})
+            return free, contacts
+
         rel_cov = self.relative_fixture_covariance(part, poses)
         for local_xy in np.array([(x, y) for x in xgrid for y in ygrid]):
             for extra in (0.0, math.pi):
@@ -2509,7 +2575,20 @@ class HybridExecutor:
                 robot_dir_world /= max(float(np.linalg.norm(robot_dir_world)), 1e-9)
                 robot_dir_local = rz(fyaw)[:2, :2].T @ robot_dir_world
                 robot_score = float(np.dot(local_xy, robot_dir_local))
-                yaw_choices.append((bool(chance["feasible"]), -float(chance["probability"]),
+                robot_free_heights = []
+                robot_contacts = []
+                for height in height_grid:
+                    free, contacts = endpoint_robot_free_for(cp + np.array([0.0, 0.0, float(height)]), cR)
+                    if free:
+                        robot_free_heights.append(float(height))
+                    elif contacts and not robot_contacts:
+                        robot_contacts = contacts[:2]
+                robot_free_any = bool(robot_free_heights)
+                min_robot_free_height = min(robot_free_heights) if robot_free_heights else float("inf")
+                witness["robot_free_heights"] = robot_free_heights
+                witness["robot_endpoint_contacts"] = robot_contacts
+                yaw_choices.append((robot_free_any, -min_robot_free_height,
+                                    bool(chance["feasible"]), -float(chance["probability"]),
                                     float(chance["clearance"]), -turn_cost, robot_score,
                                     cand_delta, cp, cR, ctarget, crel, witness, local_xy.copy()))
         if not yaw_choices:
@@ -2518,45 +2597,51 @@ class HybridExecutor:
                                      "radial_margin": radial_margin}
             self.events.append(out)
             return out
-        _feasible, _neg_probability, _clearance_score, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
+        _robot_free, _neg_robot_height, _feasible, _neg_probability, _clearance_score, _neg_turn, _robot_score, yaw_delta, pdest, Rdest, target_pos, rel, descent_witness, tray_local_xy = max(yaw_choices)
         clearance = _clearance_score
         # The parallel pads are 27 mm tall in the vertical-release orientation. Release height is
         # therefore part of collision geometry, not a fixed task constant.
         release_offset = 0.0
         release_clearance = clearance
         release_witness = descent_witness
-        tray_spec = FIXTURE_SEATS_LOCAL["tray"]
-        release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
+        def endpoint_robot_free(cp: np.ndarray) -> tuple[bool, list[dict]]:
+            return endpoint_robot_free_for(cp, Rdest)
 
         def offset_chance(offset: float) -> dict:
             cp = pdest + np.array([0.0, 0.0, offset])
             chigh = cp.copy()
             chigh[2] += 0.15
-            return chance_swept_fixture_clearance(
+            chance = chance_swept_fixture_clearance(
                 chigh, Rdest, cp, Rdest, fx, fyaw, gap_for_g2f_cmd(close), mid,
                 part_rel=(rel[:3, :3].copy(), rel[:3, 3].copy()), covariance=rel_cov)
+            robot_free, robot_contacts = endpoint_robot_free(cp)
+            chance["robot_endpoint_free"] = robot_free
+            chance["robot_endpoint_contacts"] = robot_contacts[:3]
+            return chance
 
         # Release height is a planner decision under the same chance predicate. Do not choose the
         # lowest barely feasible height: that is a zero-margin contact plan by construction. Score a
         # continuous-height grid by feasibility, collision probability, then exact swept clearance.
         # A small lower-height term breaks exact ties toward less drop without overriding clearance.
-        height_grid = np.linspace(0.0, release_hi, 9)
         height_candidates = []
         evaluations = 0
         for height in height_grid:
             c = offset_chance(float(height))
             evaluations += 1
-            height_candidates.append((bool(c["feasible"]), -float(c["probability"]),
-                                      float(c["clearance"]), -float(height), float(height), c))
+            height_candidates.append((bool(c["robot_endpoint_free"]), bool(c["feasible"]),
+                                      -float(c["probability"]), float(c["clearance"]),
+                                      -float(height), float(height), c))
         chosen_tuple = max(height_candidates)
-        release_offset = float(chosen_tuple[4])
-        chosen = chosen_tuple[5]
+        release_offset = float(chosen_tuple[5])
+        chosen = chosen_tuple[6]
         release_clearance = float(chosen["clearance"])
         release_witness = {"collision_probability": chosen["probability"], "chance_eps": chosen["eps"]}
         offset_trials = {"continuous_bracket": [0.0, release_hi], "evaluations": evaluations}
         pdest = pdest + np.array([0.0, 0.0, release_offset])
         high = pdest.copy()
         high[2] += 0.15
+        release_witness["robot_endpoint_free"] = chosen.get("robot_endpoint_free")
+        release_witness["robot_endpoint_contacts"] = chosen.get("robot_endpoint_contacts", [])
         out["descent_precheck"] = {"clearance": release_clearance, "witness": release_witness,
                                    "candidate_count": len(yaw_choices),
                                    "tray_local_xy": np.asarray(tray_local_xy).tolist(),
@@ -2584,12 +2669,16 @@ class HybridExecutor:
         pose_before = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
         release_pose = self.pinch_pos_world().copy()
         release_R = self.current_tool_rotation().copy()
-        open_gap = gap_for_g2f_cmd(1.0)
+        full_open_gap = gap_for_g2f_cmd(1.0)
         closed_gap = gap_for_g2f_cmd(close)
+        # Release requires clearing the hex head, not opening the jaws to their full 127 mm stroke.
+        # Full opening is much wider than the tray corridor and was the measured collision source.
+        release_gap = min(full_open_gap, float(spec["across_flats"]) + 0.008)
+        release_cmd = g2f_cmd_for_gap(release_gap)
         fixture_cov = poses.get("fixture", (None, None, None))[2]
         open_chance = chance_swept_fixture_clearance(
             release_pose, release_R, release_pose, release_R, fx, fyaw, closed_gap,
-            covariance=fixture_cov, gap1_m=open_gap)
+            covariance=fixture_cov, gap1_m=release_gap)
         retreat_candidates = []
         Rfix = rz(fyaw)[:2, :2]
         for label, local in (("tray_long_positive", [0.0, 1.0]), ("tray_long_negative", [0.0, -1.0]),
@@ -2598,10 +2687,10 @@ class HybridExecutor:
             direction = np.array([dxy[0], dxy[1], 0.0])
             target = release_pose + 0.14 * direction
             chance = chance_swept_fixture_clearance(
-                release_pose, release_R, target, release_R, fx, fyaw, open_gap,
+                release_pose, release_R, target, release_R, fx, fyaw, release_gap,
                 covariance=fixture_cov)
             clearance, witness = swept_fixture_clearance(
-                release_pose, release_R, target, release_R, fx, fyaw, open_gap)
+                release_pose, release_R, target, release_R, fx, fyaw, release_gap)
             retreat_candidates.append({
                 "label": label, "direction": direction, "target": target, "chance": chance,
                 "clearance": float(clearance), "witness": witness,
@@ -2609,6 +2698,7 @@ class HybridExecutor:
             })
         chosen_retreat = max(retreat_candidates, key=lambda c: c["score"])
         out["release_plan"] = {"strategy": "place_open_lateral_retreat",
+                               "release_gap": release_gap, "release_cmd": release_cmd,
                                "open_collision_probability": open_chance["probability"],
                                "open_feasible": bool(open_chance["feasible"]),
                                "candidates": [{"label": c["label"],
@@ -2623,13 +2713,13 @@ class HybridExecutor:
             out["failure"] = "release collision chance exceeds tolerance"
             self.events.append(out)
             return out
-        self.hold_gripper(1.0, 0.7)
+        self.hold_gripper(release_cmd, 0.7)
         pose_after = self.part_pose_world(self.scene_parts()[part][1])[:3, 3].copy()
-        retreat = self.move_pinch_checked(chosen_retreat["target"], release_R, 1.0, 0.008, 0.08, 0.16)
+        retreat = self.move_pinch_checked(chosen_retreat["target"], release_R, release_cmd, 0.008, 0.08, 0.16)
         if retreat.ok:
             lift_p = self.pinch_pos_world().copy()
             lift_p[2] += 0.12
-            lift = self.move_pinch_checked(lift_p, self.current_tool_rotation(), 1.0, 0.008, 0.08, 0.16)
+            lift = self.move_pinch_checked(lift_p, self.current_tool_rotation(), release_cmd, 0.008, 0.08, 0.16)
             retreat = MoveResult(bool(lift.ok), lift.pos_err, lift.ori_err,
                                  lift.reason if not lift.ok else retreat.reason)
         standing_observation = self.observe_continuous_upright(part, seconds=2.0)
