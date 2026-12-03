@@ -383,7 +383,7 @@ class ObservedEngineAdapter(EngineAdapter):
                 q_now = np.asarray(res.obs.joint_pos, dtype=float)
                 last_loc_q = getattr(self, "_last_loc_q", None)
                 if (float(res.obs.gripper) >= 0.8
-                        and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.08)):
+                        and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15)):
                     self.provider.localize_cameras(res.obs, self.episode_seed, self.time())
                     self._last_loc_q = q_now.copy()
                 self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
