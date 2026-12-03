@@ -130,7 +130,7 @@ class VPPController:
         )
         self.margins = load_or_calibrate(self.identification.current)
         self.margins.validate()
-        self._margin_worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+        self._margin_worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("fork"))
         self._margin_future = None
         self._margin_updates = self.identification.updates
         tcp = (
@@ -149,6 +149,7 @@ class VPPController:
         # source of multi-millisecond pauses in a tight numpy loop. Freeze the
         # startup heap and disable periodic collection; transient tick garbage
         # is acyclic and reclaimed by refcounting.
+        self._warm_compiled_paths()
         gc.freeze()
         gc.disable()
         self.reset()
@@ -198,6 +199,38 @@ class VPPController:
         self._stamp = None
         self.chart = None
         self.receiver_fault = None
+
+    def _warm_compiled_paths(self):
+        """Trigger numba JIT compilation outside the deadline clock."""
+        try:
+            from brain.control.fastpath import box_geometry, box_rows_kernel, jets_kernel
+        except ImportError:
+            return
+        try:
+            law = self.laws[False]
+            envelope = next(iter(law.models.values()))
+            q = np.zeros((1, 6))
+            context = np.zeros((1, envelope._W.shape[1] - 12))
+            width = np.zeros((1, 6))
+            remainder = np.zeros((1, envelope._W.shape[0]))
+            covariance = np.zeros((1, 0, 0))
+            jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
+                        envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
+            covariance = np.zeros((1, envelope._W.shape[0], envelope._W.shape[0]))
+            jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
+                        envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
+            g, grad, jc = box_geometry(
+                q, np.zeros(3), np.array([0]), np.zeros((1, 3)), np.ones(1),
+                np.zeros(1), np.zeros(6), np.zeros(6), np.zeros(6),
+            )
+            box_rows_kernel(
+                g, grad, jc, np.zeros((1, 6)), np.zeros((1, 6)), np.zeros(6),
+                np.zeros(6), np.zeros((1, 6)), 1.0,
+            )
+        except Exception:
+            # Warmup is opportunistic; the exactness of the kernels is tested
+            # against the numpy reference in the test suite.
+            pass
 
     def close(self):
         self.identification.close()
