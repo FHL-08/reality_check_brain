@@ -1521,6 +1521,17 @@ def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
     assert cov == pytest.approx(zero, abs=1e-15)
 
 
+def test_seated_goal_occlusion_is_not_missing_part():
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_seats = {"big_nut": "hex_m36", "small_nut": "hex_m24"}
+    empty_scene = {"fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
+    ex.driver = type("Driver", (), {"inferred_seats": {("big_nut", "hex_m36"): {}},
+                                    "scene_parts": lambda self: empty_scene})()
+    assert ex.unobserved_unseated_goal_parts(empty_scene) == ["small_nut"]
+    ex.driver.inferred_seats = {}
+    assert ex.unobserved_unseated_goal_parts(empty_scene) == ["big_nut", "small_nut"]
+
+
 def test_failed_pick_lift_reopens_gripper_for_replanning():
     ex = object.__new__(HybridExecutor)
     ex.events = []

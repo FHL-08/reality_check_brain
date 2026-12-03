@@ -3057,6 +3057,15 @@ class HybridSymbolicExecutor:
                     atoms.add(("OrderReady", (pname,)))
         return frozenset(atoms)
 
+    def unobserved_unseated_goal_parts(self, poses: dict) -> list[str]:
+        """Goal parts whose absence from the camera scene blocks progress.
+
+        A verified seated part may remain occluded inside its pocket for the rest of the episode.
+        That absence is expected evidence, not a blocker; only unseated goal parts need a fresh
+        table observation before planning can continue.
+        """
+        return [p for p, seat in self.goal_seats.items() if p not in poses and not self._seat_state(p, seat)]
+
     def goal_atoms(self) -> frozenset:
         return frozenset({("GripperOpen", ())} | {("InSeat", (p, s)) for p, s in self.goal_seats.items()})
 
@@ -3134,7 +3143,7 @@ class HybridSymbolicExecutor:
                         "events": self.driver.events, "failure": None if goal <= atoms else "goal regressed"}
             objects = {}
             poses = self.driver.scene_parts()
-            missing = [p for p in self.goal_seats if p not in poses]
+            missing = self.unobserved_unseated_goal_parts(poses)
             if missing:
                 newest = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else 0.0
                 if hasattr(self.sim, "wait_for_observation_after") and self.driver._wait_for_observation_after(newest + 1e-9):
