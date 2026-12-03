@@ -16,7 +16,7 @@ def test_b3_two_nuts_to_pockets_seed_1000_hybrid_passes_without_stop():
     assert r["success"] is True
     assert r["symbolic_success"] is True
     assert r["protective_stop"] is None
-    assert [a["result"] for a in r["actions"]] == ["done"] * 5
+    assert [a["result"] for a in r["actions"]] == ["done"] * 4
 
 
 @pytest.mark.slow

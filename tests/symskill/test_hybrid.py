@@ -38,7 +38,8 @@ from brain.symskill.planner import ground, plan
 def test_hand_owned_schemas_validate():
     validate_schemas()
     names = {op.name for op in make_operators()}
-    assert {"pick_flat_nut", "topple_edge_nut", "seat_nut_pocket"} <= names
+    assert {"pick_flat_nut", "grasp_reorient_edge_nut_direct", "reorient_edge_nut_flat", "seat_nut_pocket"} <= names
+    assert "topple_edge_nut" not in names
 
 
 def test_explicit_fixture_clearance_rejects_inside_block():
@@ -73,11 +74,11 @@ def test_fitting_seat_is_explicit_part_geometry():
     assert not fitting_seat("bolt_m16x50", "hex_m24")
 
 
-def test_hand_schema_planner_sequences_topple_pick_seat():
+def test_hand_schema_planner_sequences_edge_reorient_direct_and_place_flat():
     ops = make_operators()
     objects = {"big_nut": "nut_m36", "small_nut": "nut_m24", "hex_m36": "hex_m36", "hex_m24": "hex_m24"}
     acts = ground(ops, objects)
-    atoms = frozenset({
+    base_atoms = frozenset({
         ("GripperOpen", ()), ("AtTable", ("big_nut",)), ("AtTable", ("small_nut",)),
         ("GraspableFlat", ("big_nut",)), ("GraspableFlat", ("small_nut",)),
         ("Posture", ("big_nut", "flat")), ("Posture", ("small_nut", "on_edge")),
@@ -86,12 +87,24 @@ def test_hand_schema_planner_sequences_topple_pick_seat():
         ("SeatAvailableFor", ("big_nut", "hex_m36")), ("SeatAvailableFor", ("small_nut", "hex_m24")),
     })
     goal = frozenset({("GripperOpen", ()), ("InSeat", ("big_nut", "hex_m36")), ("InSeat", ("small_nut", "hex_m24"))})
-    p = plan(atoms, goal, acts)
-    assert [str(a) for a in p] == [
+
+    # When the unified edge-grasp planner selects place_flat (no DirectEdgeGraspPreferred),
+    # the symbolic planner sequences reorient_edge_nut_flat -> pick_flat_nut -> seat_nut_pocket.
+    p_flat = plan(base_atoms, goal, acts)
+    assert [str(a) for a in p_flat] == [
         "pick_flat_nut(?o=big_nut)",
         "seat_nut_pocket(?o=big_nut, ?s=hex_m36)",
-        "topple_edge_nut(?o=small_nut)",
+        "reorient_edge_nut_flat(?o=small_nut)",
         "pick_flat_nut(?o=small_nut)",
+        "seat_nut_pocket(?o=small_nut, ?s=hex_m24)",
+    ]
+
+    # When DirectEdgeGraspPreferred is emitted by the unified planner, it skips place_flat + pick_flat_nut.
+    p_direct = plan(base_atoms | {("DirectEdgeGraspPreferred", ("small_nut", "hex_m24"))}, goal, acts)
+    assert [str(a) for a in p_direct] == [
+        "pick_flat_nut(?o=big_nut)",
+        "seat_nut_pocket(?o=big_nut, ?s=hex_m36)",
+        "grasp_reorient_edge_nut_direct(?o=small_nut, ?s=hex_m24)",
         "seat_nut_pocket(?o=small_nut, ?s=hex_m24)",
     ]
 
@@ -196,16 +209,36 @@ def test_bolt_high_approach_failure_never_descends(monkeypatch):
     assert len(calls) == 1  # high waypoint failed: the low approach was never started
 
 
-def test_topple_high_approach_failure_never_descends_or_pushes():
+def test_edge_reorient_high_approach_failure_never_descends_or_closes():
     h = object.__new__(HybridExecutor)
     h.events = []
+    h.grasp_tracking = {}
+    h.grasp_evidence = {}
     T = np.eye(4)
     T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # nut axis horizontal
     T[:3, 3] = [0.65, -0.30, 0.027]
     Tf = np.eye(4)
     Tf[:3, 3] = [-10.0, 0.0, 0.0]
-    h.scene_parts = lambda: {"nut": ("nut_m36", T, None), "fixture": ("fixture", Tf, None)}
-    h.yaw_total_cost = lambda center, yaw, fx, fyaw: (0.0, 0.0, 1.0)
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, np.zeros((6, 6))), "fixture": ("fixture", Tf, np.zeros((6, 6)))}
+    h._set_held_class_prior_for_part = lambda _part: None
+    h._clear_held_class_prior = lambda: None
+    h.capture_visible_table_reference = lambda _part: None
+    h.fixture_state = lambda _poses: (np.array([-10.0, 0.0]), 0.0)
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.relative_fixture_covariance = lambda _part, _poses: np.zeros((6, 6))
+    h._world_pos = lambda X: X[:3, 3]
+    h.plan_edge_nut_grasp = lambda *_a, **_kw: {
+        "mode": "hex_flats",
+        "strategy": "direct_seat",
+        "R_pick": R_down_with_yaw(0.0),
+        "p_pick": np.array([0.65, -0.30, 0.032]),
+        "p_pre": np.array([0.65, -0.30, 0.092]),
+        "p_high": np.array([0.65, -0.30, 0.180]),
+        "pre_cmd": 0.9,
+        "close_cmd": 0.4,
+        "expected_cost": 14.0,
+        "key": ("hex_flats", 0, 1, 20, 1),
+    }
     calls = []
 
     def fake_move(p_world, *args, **kwargs):
@@ -213,9 +246,10 @@ def test_topple_high_approach_failure_never_descends_or_pushes():
         return MoveResult(False, 0.231, 0.0, "timeout")
 
     h.move_pinch_checked = fake_move
-    h.sim = type("FakeSim", (), {"hold": lambda self, g, seconds: None})()
-    assert h.topple_edge_nut("nut") is False
-    assert len(calls) == 1  # no descent, push or retreat continuation after the high approach failed
+    h.hold_gripper = lambda *args, **kwargs: None
+    h.sim = type("FakeSim", (), {"hold": lambda self, g, seconds: None, "gripper": lambda self: 1.0})()
+    assert h.grasp_reorient_edge_nut("nut", seat="hex_m36") is False
+    assert len(calls) == 1  # no descent or closure after high approach failed
 
 
 def test_seat_yaw_uses_measured_held_nut_alignment():
@@ -1039,71 +1073,25 @@ def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
     assert white_x == pytest.approx(1.0)
 
 
-def test_topple_classification_requires_post_motion_camera_exposure():
-    from types import SimpleNamespace
-
-    h = object.__new__(HybridExecutor)
-    center = np.array([0.5, 0.0, 0.02])
-    edge = np.eye(4)
-    edge[:3, 3] = center
-    edge[:3, 2] = [1.0, 0.0, 0.0]  # bore axis horizontal: physically on edge
-    flat = edge.copy()
-    flat[:3, 2] = [0.0, 0.0, -1.0]  # broad face down: flat
-
-    class Sim:
-        def __init__(self):
-            self.t = 10.0
-            self.obs_t = 9.0
-            self.wait_after = None
-            self.wait_result = True
-
-        def time(self):
-            return self.t
-
-        def observation_time(self):
-            return self.obs_t
-
-        def wait_for_observation_after(self, exposure_time):
-            self.wait_after = float(exposure_time)
-            if self.wait_result:
-                self.obs_t = float(exposure_time) + 0.1
-            return self.wait_result
-
-    sim = Sim()
-    h.sim = sim
-    h.events = []
-    h.scene_parts = lambda: {
-        "fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
-        "nut": ("nut_m36", flat if sim.obs_t >= (sim.wait_after or 1e9) else edge, np.zeros((6, 6))),
-    }
-    h._world_pos = lambda T: T[:3, 3]
-    h.fixture_state = lambda _poses: (np.array([-0.5, 0.0]), 0.0)
-    h.yaw_total_cost = lambda *_args: (0.0, 0.0, 1.0)
-    h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.0, 0.0)
-
-    def hold(_g, seconds):
-        sim.t += float(seconds)
-
-    h.hold_gripper = hold
-    assert h.topple_edge_nut("nut")
-    ev = h.events[-1]
-    assert sim.wait_after == pytest.approx(10.45)
-    assert ev["posture_after"] == "flat"
-    assert ev["fresh_observation"] is True
-    assert ev["observation_time"] > ev["settled_at"]
-
-    sim = Sim()
-    sim.wait_result = False
-    h.sim = sim
-    h.events = []
-    h.scene_parts = lambda: {
-        "fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
-        "nut": ("nut_m36", edge, np.zeros((6, 6))),
-    }
-    assert not h.topple_edge_nut("nut")
-    ev = h.events[-1]
-    assert ev["posture_after"] == "unobserved"
-    assert ev["fresh_observation"] is False
+def test_nut_seating_rotations_from_rel_handles_tilted_hex_flats_grasp():
+    # Simulate an on-edge nut grasped across opposite hex flats with tool pitched 25 deg from vertical.
+    a = math.radians(25.0)
+    ca, sa = math.cos(a), math.sin(a)
+    rel_R = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, sa, -ca],
+        [0.0, ca, sa],
+    ], dtype=np.float64)
+    rots = HybridExecutor._nut_seating_rotations_from_rel(rel_R, fyaw=0.25)
+    assert len(rots) >= 6
+    n_hat = np.array([0.0, 0.0, 1.0])
+    for _yaw_t, R_tool in rots:
+        R_nut = R_tool @ rel_R
+        # Nut hole axis (+Z) must be aligned vertically with table normal.
+        assert abs(float(np.dot(R_nut[:, 2], n_hat))) == pytest.approx(1.0, abs=1e-6)
+        # Tool must approach from above/oblique and never trap a pad underneath the nut.
+        assert float(np.dot(R_tool[:, 2], -n_hat)) >= 0.05
+        assert abs(float(np.dot(R_tool[:, 0], n_hat))) <= 0.35
 
 
 def test_grasp_tracking_counts_only_distinct_post_reference_observations():
@@ -1829,28 +1817,44 @@ def test_failed_pick_lift_reopens_gripper_for_replanning():
     assert ex.events[-1]["regrasp_observation_ready"] is True
 
 
-def test_failed_topple_reopens_gripper_for_replanning():
+def test_failed_edge_reorient_reopens_gripper_for_replanning():
     ex = object.__new__(HybridExecutor)
     ex.events = []
+    ex.grasp_tracking = {}
+    ex.grasp_evidence = {}
     T = np.eye(4)
-    T[:3, :3] = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-    # Edge posture: object z axis horizontal. Fixture is far away, so both push signs are geometrically open.
     T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
     T[:3, 3] = [0.4, 0.2, 0.02]
     ex.scene_parts = lambda: {"nut": ("nut_m24", T, np.zeros((6, 6))),
                               "fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
+    ex._set_held_class_prior_for_part = lambda _part: None
+    ex._clear_held_class_prior = lambda: None
+    ex.capture_visible_table_reference = lambda _part: None
     ex.fixture_state = lambda poses: (np.array([3.0, 3.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     ex.relative_fixture_covariance = lambda part, poses: np.zeros((6, 6))
     ex._world_pos = lambda x: x[:3, 3]
-    ex.yaw_total_cost = lambda center, yaw, fx, fyaw: (0.0, 0.0, 1.0)
+    ex.plan_edge_nut_grasp = lambda *_a, **_kw: {
+        "mode": "hex_flats",
+        "strategy": "direct_seat",
+        "R_pick": R_down_with_yaw(0.0),
+        "p_pick": np.array([0.4, 0.2, 0.025]),
+        "p_pre": np.array([0.4, 0.2, 0.085]),
+        "p_high": np.array([0.4, 0.2, 0.18]),
+        "pre_cmd": 0.9,
+        "close_cmd": 0.4,
+        "expected_cost": 14.0,
+        "key": ("hex_flats", 0, 1, 20, 1),
+    }
     moves = iter([MoveResult(True, 0.0, 0.0), MoveResult(True, 0.0, 0.0),
                   MoveResult(False, 0.01, 0.01, "progress stall")])
     ex.move_pinch_checked = lambda *args, **kwargs: next(moves)
     holds = []
     ex.hold_gripper = lambda g, seconds, until=None: holds.append((g, seconds))
-    assert not ex.topple_edge_nut("nut")
-    assert holds == [(1.0, 0.45)]
-    assert ex.events[-1]["failure"] == "push stroke failed"
+    ex.sim = type("FakeSim", (), {"hold": lambda self, g, seconds: None, "gripper": lambda self: 0.4})()
+    assert not ex.grasp_reorient_edge_nut("nut", seat="hex_m24")
+    assert holds == [(1.0, 0.8)]
+    assert ex.events[-1]["failure"] == "edge descent failed"
 
 
 def test_held_tracker_class_prior_uses_bound_instance_posterior_over_heat():
@@ -1999,10 +2003,12 @@ def test_grasp_rotation_tolerance_uses_measurement_covariance():
     assert not executor(0.0).verify_grasp_co_motion("nut")
 
 
-def test_topple_schema_admits_edge_recovery_off_table_plane():
-    topple = next(op for op in make_operators() if op.name == "topple_edge_nut")
-    assert ("AtTable", ("?o",)) not in topple.pre
-    assert ("Posture", ("?o", "on_edge")) in topple.pre
+def test_edge_reorient_schemas_admit_edge_recovery_off_table_plane():
+    ops = {op.name: op for op in make_operators()}
+    for name in ("grasp_reorient_edge_nut_direct", "reorient_edge_nut_flat"):
+        op = ops[name]
+        assert ("AtTable", ("?o",)) not in op.pre
+        assert ("Posture", ("?o", "on_edge")) in op.pre
 
 
 def test_occluded_verified_held_nut_remains_holding_and_not_missing():
@@ -2494,38 +2500,122 @@ def test_control_seats_held_part_when_other_goal_part_temporarily_occluded():
     assert out["actions"][0]["action"].startswith("seat_nut_pocket")
 
 
-def test_topple_edge_nut_retry_reorders_candidates_without_numpy_truth_error():
+def test_ood_held_nut_ori_preserves_preclosure_orientation_for_edge_grasp():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    # Pre-closure multi-view orientation has the nut on edge in the gripper (|rel[2,2]| < 0.2).
+    pre_rel = np.eye(4)
+    pre_rel[:3, :3] = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 1.0, 0.0],
+    ], dtype=np.float64)
+    pre_rel[:3, 3] = [0.0, 0.0, 0.0]
+
+    # Flat-trained held_net predicts flat-in-hand (|rel[2,2]| ~ 1.0) -> 90 deg OOD rotation.
+    tool_pose = np.eye(4)
+    tool_pose[:3, 3] = [0.5, -0.2, 0.25]
+    flat_pred = tool_pose.copy()
+    obj = SceneObject(
+        "nut", "nut_m30", PoseSE3.from_matrix(flat_pred), np.eye(6) * 1e-4,
+        {"nut_m30": 1.0}, {},
+        pose_modes=({"support": "hand", "weight": 1.0, "pose": flat_pred.copy(),
+                     "covariance": np.eye(6) * 1e-4, "label": "held_net"},),
+    )
+    scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
+                  {"left": 2.0, "right": 2.0, "wrist": 2.0})
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {"nut": {"rel": pre_rel.copy(), "pre_closure_rel": pre_rel.copy(),
+                                "samples": [], "active": True, "stamp": (),
+                                "start_time": 1.0, "motion_start_time": 1.5,
+                                "attachment_rebased": False, "part_class": "nut_m30"}}
+    h.part_pose_world = lambda T: T
+    h.observed_scene_and_tool_pose = lambda: (scene, tool_pose)
+    h.sim = SimpleNamespace(observation_time=lambda: 2.0)
+
+    h.update_grasp_tracking("nut")
+    tr = h.grasp_tracking["nut"]
+    assert tr["attachment_rebased"] is False
+    assert tr["rel"][:3, :3] == pytest.approx(pre_rel[:3, :3])
+    assert tr["samples"][-1]["ood_held_nut_ori"] is True
+
+
+def test_mujoco_penetration_check_self_catches_elbow_fold_without_changing_default():
+    from brain.symskill.hybrid import mujoco_fixture_robot_penetration
+
+    # Folded elbow/wrist drives upper_arm into wrist_1, clear of the far fixture.
+    q_fold = np.array([0.0, -1.5, -2.85, 3.0, 1.5, 0.0], dtype=np.float64)
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [2.0, 2.0, 0.0]
+    pen_env_only, contacts_env = mujoco_fixture_robot_penetration(q_fold, T_fix, 0.5, check_self=False)
+    pen_with_self, contacts_self = mujoco_fixture_robot_penetration(q_fold, T_fix, 0.5, check_self=True)
+    assert pen_env_only == 0.0
+    assert contacts_env == []
+    assert pen_with_self < -0.005
+    assert len(contacts_self) > 0
+
+
+def test_plan_edge_nut_grasp_prefers_direct_seat_and_falls_back_to_place_flat_when_seat_blocked():
     from types import SimpleNamespace
 
-    from brain.symskill.hybrid import HybridExecutor, MoveResult
-
-    drv = object.__new__(HybridExecutor)
-    drv.events = [{"part": "nut", "primitive": "topple_edge_nut", "failure": "still on edge"}]
-    drv.t0 = 0.0
-    drv._bound_classes = {}
-    drv.out_of_time = lambda: False
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h.grasp_tracking = {}
+    h.grasp_evidence = {}
+    h._edge_plan_cache = {}
     T_fix = np.eye(4)
-    T_fix[:3, 3] = [0.64, 0.08, 0.0]
+    T_fix[:3, 3] = [0.64, 0.14, 0.0]
     T_nut = np.eye(4)
-    T_nut[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
-    T_nut[:3, 3] = [0.60, -0.30, 0.02]
+    # On-edge M30 nut resting on flat normal +X (local +X vertical, hole axis +Z along +Y).
+    T_nut[:3, :3] = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    T_nut[:3, 3] = [0.58, -0.26, 0.023]
     poses = {
         "fixture": ("fixture", T_fix, np.zeros((6, 6))),
-        "nut": ("nut_m36", T_nut, np.zeros((6, 6))),
+        "nut": ("nut_m30", T_nut, np.zeros((6, 6))),
     }
-    drv.scene_parts = lambda: poses
-    drv.fixture_state = lambda _p: (np.array([0.64, 0.08]), 0.0)
-    drv._world_pos = lambda T: T[:3, 3]
-    drv.table_z_at = lambda _xy: 0.0
-    drv.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
-    drv.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
-    drv.yaw_total_cost = lambda _p, _y, _fx, _fy, **_kw: (0.1, 0.1, 0.2)
-    drv.sim = SimpleNamespace(time=lambda: 1.0, gripper=lambda: 1.0, hold=lambda _g, _s, until=None: None)
-    drv.move_pinch_checked = lambda *a, **kw: MoveResult(False, 0.0, 0.0, "stop_after_select")
-    # Must not raise ValueError("The truth value of an array with more than one element is ambiguous")
-    ok = drv.topple_edge_nut("nut", part_class="nut_m36")
-    assert ok is False
-    assert drv.events[-1]["failure"] == "push approach failed"
+    h.scene_parts = lambda: poses
+    h.fixture_state = lambda _p: (np.array([0.64, 0.14]), 0.0)
+    h._world_pos = lambda T: T[:3, 3]
+    h.table_z_at = lambda _xy: 0.0
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
+    h.sim = SimpleNamespace(
+        q=lambda: np.array([0.0, -1.57, 1.57, -1.57, -1.57, 0.0]),
+        observation_time=lambda: 1.0,
+    )
+
+    plan_direct = h.plan_edge_nut_grasp("nut", seat="hex_m30", part_class="nut_m30")
+    assert plan_direct is not None
+    assert plan_direct["mode"] == "hex_flats"
+    assert plan_direct["strategy"] == "direct_seat"
+    assert plan_direct["expected_cost"] < plan_direct["topple_reference_cost"]
+
+    # Without a pocket target (seat=None), the same unified planner selects place_flat.
+    plan_flat = h.plan_edge_nut_grasp("nut", seat=None, part_class="nut_m30")
+    assert plan_flat is not None
+    assert plan_flat["strategy"] == "place_flat"
+    assert plan_flat["mode"] in ("hex_flats", "end_faces")
+    assert plan_flat["expected_cost"] < plan_flat["topple_reference_cost"]
+
+    # When the perceived on-edge pose has a 25 deg out-of-plane visual pitch residual relative to
+    # the estimated tabletop plane, direct_seat's expected cost rises above place_flat so the
+    # unified planner selects place_flat (gravity's 59 deg self-righting cone) automatically.
+    a = math.radians(25.0)
+    R_pitch = np.array([
+        [math.cos(a), 0.0, math.sin(a)],
+        [0.0, 1.0, 0.0],
+        [-math.sin(a), 0.0, math.cos(a)],
+    ], dtype=np.float64)
+    T_nut_noisy = T_nut.copy()
+    T_nut_noisy[:3, :3] = R_pitch @ T_nut[:3, :3]
+    poses["nut"] = ("nut_m30", T_nut_noisy, np.zeros((6, 6)))
+    plan_noisy = h.plan_edge_nut_grasp("nut", seat="hex_m30", part_class="nut_m30")
+    assert plan_noisy is not None
+    assert plan_noisy["strategy"] == "place_flat"
+    assert plan_noisy["ori_residual_deg"] == pytest.approx(25.0, abs=1.0)
 
 
 
