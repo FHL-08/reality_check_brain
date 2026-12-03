@@ -246,11 +246,10 @@ def main():
         if weights.get("posterior_orientations", False) != posterior_orientations:
             cli.error("existing weights use a different orientation-estimate protocol")
         model.load_state_dict(weights["state"])
-    else:
-        train(
-            model, train_data, dt, substeps, args.epochs, args.batch, args.seed,
-            role_balanced=args.role_balanced,
-        )
+    train(
+        model, train_data, dt, substeps, args.epochs, args.batch, args.seed,
+        role_balanced=args.role_balanced,
+    )
     evaluated = [measure(model, population, dt, substeps, args.batch) for population in val]
     scores, collision = evaluated[0]
     split = args.calibration

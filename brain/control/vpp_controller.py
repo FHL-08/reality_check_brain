@@ -520,6 +520,17 @@ class VPPController:
             p, cost, a, b, **kwargs,
             primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
         )
+        warm_retried = False
+        if exitflag != 1 and kwargs:
+            # A warm start whose active-set guess straddles the new constraint
+            # boundary can fail where the identical cold problem solves. The
+            # certificate rows are unchanged by the retry; only the numerical
+            # path differs.
+            solution, _fval, exitflag, info = daqp.solve(
+                p, cost, a, b,
+                primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
+            )
+            warm_retried = True
         qp_ms = 1000 * (time.perf_counter() - start)
         variables = np.asarray(solution, dtype=np.float64)
         residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
@@ -529,7 +540,7 @@ class VPPController:
             raise RuntimeError(
                 f"joint-rate QP failed: exitflag={exitflag}, residual={residual:g} "
                 f"rows={a_raw.shape[0]} finite={finite} zero_rows={degenerate} "
-                f"warm={self._qp_primal_start is not None} "
+                f"warm={self._qp_primal_start is not None} cold_retried={warm_retried} "
                 f"b_range=({float(b_raw.min(initial=0)):.4g},{float(b_raw.max(initial=0)):.4g})"
             )
         self._qp_primal_start = variables.copy()
