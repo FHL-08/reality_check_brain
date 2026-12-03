@@ -1935,3 +1935,83 @@ def test_topple_schema_admits_edge_recovery_off_table_plane():
     topple = next(op for op in make_operators() if op.name == "topple_edge_nut")
     assert ("AtTable", ("?o",)) not in topple.pre
     assert ("Posture", ("?o", "on_edge")) in topple.pre
+
+
+def test_occluded_verified_held_nut_remains_holding_and_not_missing():
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import PARTS, g2f_cmd_for_gap
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_seats = {"perceived_001": "hex_m30"}
+    ex._bound_classes = {"perceived_001": "nut_m30"}
+    ex.ordered = False
+    width = float(PARTS["nut_m30"]["across_flats"])
+    close_cmd = g2f_cmd_for_gap(width - 0.0075)
+    measured_cmd = g2f_cmd_for_gap(width)
+    pinch = np.array([0.6, -0.3, 0.2])
+    rel = np.eye(4)
+    tracked = np.eye(4)
+    tracked[:3, 3] = pinch
+    empty_scene = {"fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
+    ex.driver = SimpleNamespace(
+        scene_parts=lambda: empty_scene,
+        _world_pos=lambda x: x[:3, 3],
+        pinch_pos_world=lambda: pinch,
+        current_tool_rotation=lambda: np.eye(3),
+        tracked_part_pose_world=lambda p: tracked if p == "perceived_001" else None,
+        grasp_evidence={"perceived_001": {"verified": True, "rel": rel,
+                                          "aperture_part_width": width, "aperture_slack": 0.005}},
+        grasp_tracking={"perceived_001": {"covariance": np.zeros((6, 6))}},
+        fixture_state=lambda _poses: (np.zeros(2), 0.0),
+        inferred_seats={},
+    )
+    ex.sim = SimpleNamespace(gripper=lambda: measured_cmd, g_cmd=close_cmd)
+    assert ex._holding_state("perceived_001")
+    assert ex.unobserved_unseated_goal_parts(empty_scene) == []
+    atoms = ex.perceive()
+    assert ("Holding", ("perceived_001", "flat_nut")) in atoms
+    assert ("FitsSeat", ("perceived_001", "hex_m30")) in atoms
+
+
+def test_rebind_missing_goals_reassociates_vanished_track_without_disturbing_seated():
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalBinding, GoalSpecification
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_specifications = (
+        GoalSpecification("nut_m36", "hex_m36", "seated", 0),
+        GoalSpecification("nut_m24", "hex_m24", "seated", 1),
+    )
+    ex.bindings = [
+        GoalBinding(0, "nut_m36", "hex_m36", "perceived_001", 0.99, 0.99, 0.99, 0.99, 0.1, ()),
+        GoalBinding(1, "nut_m24", "hex_m24", "perceived_002", 0.99, 0.99, 0.99, 0.99, 0.1, ()),
+    ]
+    ex.goal_seats = {"perceived_001": "hex_m36", "perceived_002": "hex_m24"}
+    ex._bound_classes = {"perceived_001": "nut_m36", "perceived_002": "nut_m24"}
+    ex.binding_history = []
+    Tfix = np.eye(4)
+    Tnew = np.eye(4)
+    Tnew[:3, 3] = [0.64, -0.22, -0.17]
+    scene = Scene(
+        (
+            SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)),
+                        {"fixture": 1.0}, {"family": "C1"}),
+            SceneObject("perceived_005", "nut_m24", PoseSE3.from_matrix(Tnew), np.eye(6) * 1e-5,
+                        {"nut_m24": 0.97, "nut_m30": 0.03}, {"family": "D6"}, (), 0.98),
+        ),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))),
+        {},
+        {},
+    )
+    ex.sim = SimpleNamespace(scene=lambda: scene)
+    ex.driver = SimpleNamespace(
+        fixture_state=lambda _poses: (np.zeros(2), 0.0),
+        nut_posture=lambda _T: "flat",
+    )
+    assert ex._rebind_missing_goals(["perceived_002"])
+    assert ex.goal_seats == {"perceived_001": "hex_m36", "perceived_005": "hex_m24"}
+    assert ex._bound_classes == {"perceived_001": "nut_m36", "perceived_005": "nut_m24"}
+    assert ex.binding_history[-1]["rebound_from"] == "perceived_002"
+

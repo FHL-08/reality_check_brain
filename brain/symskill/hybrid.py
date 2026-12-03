@@ -2167,12 +2167,17 @@ class HybridExecutor:
         if obj is not None:
             setter(dict(getattr(obj, "class_distribution", {}) or {}))
 
-    def pick_flat_nut(self, part: str, preferred_yaw: float) -> bool:
+    def pick_flat_nut(self, part: str, preferred_yaw: float, part_class: str | None = None) -> bool:
         poses = self.scene_parts()
         if part not in poses:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "part unobserved"})
             return False
-        mid, T, cov = poses[part]
+        obs_mid, T, cov = poses[part]
+        mid = part_class if (part_class is not None and part_class in PARTS) else obs_mid
+        if "across_flats" not in PARTS.get(mid, {}):
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "failure": f"non-nut class {mid}"})
+            return False
         self._set_held_class_prior_for_part(part)
         reference = self.capture_visible_table_reference(part)
         if reference is not None:
@@ -2362,8 +2367,19 @@ class HybridExecutor:
                                                     float(c["rotation_cost"])))
         return None
 
-    def seat_nut_pocket(self, part: str, seat: str) -> bool:
+    def seat_nut_pocket(self, part: str, seat: str, part_class: str | None = None) -> bool:
         poses = self.scene_parts()
+        if part not in poses and self.tracked_part_pose_world(part) is None:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "part unobserved before seat"})
+            return False
+        obs_mid = poses[part][0] if part in poses else None
+        mid = (part_class if (part_class is not None and part_class in PARTS)
+               else obs_mid)
+        if mid is None or mid not in PARTS:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "part class unavailable before seat"})
+            return False
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
         tplane = self.table_plane_world()
@@ -2375,10 +2391,8 @@ class HybridExecutor:
         base = self.grasp_yaw if self.grasp_yaw is not None else preferred
         base = min((preferred + k * math.pi / 3.0 for k in range(-3, 4)),
                    key=lambda y: abs((y - base + math.pi) % (2 * math.pi) - math.pi))
-        Tmeasured = poses[part][1]
         tracked = self.tracked_part_pose_world(part)
-        if tracked is not None:
-            Tmeasured = tracked
+        Tmeasured = tracked if tracked is not None else poses[part][1]
         yaw = seat_tool_yaw_for_measured_nut(Tmeasured, fyaw, base)
         R = R_down_with_yaw(yaw)
         close = self.sim.gripper()
@@ -2394,10 +2408,10 @@ class HybridExecutor:
         now_p = self.pinch_pos_world()
         vertical_target = np.array([now_p[0], now_p[1], high_target[2]])
         vertical = self.move_pinch_checked(vertical_target, R, close, 0.004, 0.08, 0.18,
-                                           part_class=poses[part][0], part_name=part,
+                                           part_class=mid, part_name=part,
                                            uncertainty_cov=rel_cov)
         transport = (self.move_pinch_checked(high_target, R, close, 0.004, 0.08, 0.24,
-                                             part_class=poses[part][0], part_name=part,
+                                             part_class=mid, part_name=part,
                                              uncertainty_cov=rel_cov) if vertical.ok else vertical)
         if not transport.ok:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
@@ -2426,7 +2440,7 @@ class HybridExecutor:
             rel_samples = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in transport_samples]
             if rel_samples:
                 tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
-                fused_rotation = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], poses[part][0])
+                fused_rotation = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], mid)
                 if fused_rotation is not None:
                     tr["rel"][:3, :3] = fused_rotation
             self.update_grasp_covariance(part)
@@ -2436,12 +2450,12 @@ class HybridExecutor:
         Tpart_now = (self.tool_pose_world() @ np.asarray(rel_pose, dtype=np.float64)) if rel_pose is not None else None
         if Tpart_now is None:
             Tpart_now = self.tracked_part_pose_world(part)
-        if Tpart_now is None:
+        if Tpart_now is None and part in poses_now:
             Tpart_now = self.part_pose_world(poses_now[part][1])
         Rcur = self.current_tool_rotation()
         current_yaw = math.atan2(float(Rcur[1, 0]), float(Rcur[0, 0]))
         base_yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
-        release_motion = self.seat_release_motion(part, poses[part][0], seat_p, base_yaw,
+        release_motion = self.seat_release_motion(part, mid, seat_p, base_yaw,
                                                   fx, fyaw, close, rel_cov, fpose, tplane)
         if release_motion is None:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
@@ -2455,7 +2469,7 @@ class HybridExecutor:
                             "release_collision_probability": float(release_motion["chance"]["probability"])})
         align = self.move_pinch_checked(np.asarray(release_motion["high"], dtype=np.float64), R, close,
                                         0.002, 0.025, 0.12, 0.8,
-                                        part_class=poses[part][0], part_name=part,
+                                        part_class=mid, part_name=part,
                                         uncertainty_cov=rel_cov)
         if not align.ok:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
@@ -2466,7 +2480,7 @@ class HybridExecutor:
         predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
         centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
         r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
-                                    part_class=poses[part][0], part_name=part, uncertainty_cov=rel_cov,
+                                    part_class=mid, part_name=part, uncertainty_cov=rel_cov,
                                     fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "reason": r.reason, "yaw": yaw,
@@ -2490,7 +2504,7 @@ class HybridExecutor:
                 Trelease_local = np.eye(4)
                 Trelease_local[:3, :3] = Rfix0.T @ release_pose[:3, :3]
                 Trelease_local[:3, 3] = Rfix0.T @ (release_pose[:3, 3] - np.array([fx[0], fx[1], 0.0]))
-            release_diag = nut_seat_geometry_diagnostics(poses[part][0], Trelease_local, seat)
+            release_diag = nut_seat_geometry_diagnostics(mid, Trelease_local, seat)
         self.hold_gripper(1.0, 0.75)
         released_at = self._sim_time()
         retreat = self.move_pinch_checked(seat_p + [0.0, 0.0, 0.16], R, 1.0, 0.008, 0.10, 0.18)
@@ -2503,7 +2517,7 @@ class HybridExecutor:
         # Success is the observed post-release state, never the fact that every commanded motion
         # converged. The exposure must also postdate the retreat: fingers inside or just above the
         # pocket can occlude the seated part even though the release itself is already visible.
-        spec = PARTS[poses[part][0]]
+        spec = PARTS[mid]
         seat_spec = FIXTURE_SEATS_LOCAL[seat]
         zmin = float(seat_spec["floor_z"]) + 0.5 * float(spec["thickness"]) - FACE_HEIGHT_TOL_M
         zmax = float(seat_spec["top_z"]) + 0.030
@@ -2534,6 +2548,7 @@ class HybridExecutor:
                                 **({} if release_diag is None else {f"release_{k}": v for k, v in release_diag.items()})})
             return False
         mid2, T2, _cov2 = poses2[part]
+        mid_check = part_class if (part_class is not None and part_class in PARTS) else mid2
         fx2, fyaw2 = self.fixture_state(poses2)
         fpose2 = fixture_pose_world(poses2) if "fixture" in poses2 else None
         p = self._world_pos(T2)
@@ -2548,10 +2563,10 @@ class HybridExecutor:
             Tlocal = np.eye(4)
             Tlocal[:3, :3] = Rfix.T @ T2[:3, :3]
             Tlocal[:3, 3] = Rfix.T @ (p - np.array([fx2[0], fx2[1], 0.0]))
-        seated = nut_seat_geometry_ok(mid2, Tlocal, seat)
+        seated = nut_seat_geometry_ok(mid_check, Tlocal, seat)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "post_release_in_seat": bool(seated),
-                            **{f"seat_{k}": v for k, v in nut_seat_geometry_diagnostics(mid2, Tlocal, seat).items()}})
+                            **{f"seat_{k}": v for k, v in nut_seat_geometry_diagnostics(mid_check, Tlocal, seat).items()}})
         self._clear_held_class_prior()
         return bool(seated)
 
@@ -2559,10 +2574,18 @@ class HybridExecutor:
         """Failure cleanup for a closed-pad push: reopen the jaws before symbolic replanning."""
         self.hold_gripper(1.0, 0.45)
 
-    def topple_edge_nut(self, part: str) -> bool:
+    def topple_edge_nut(self, part: str, part_class: str | None = None) -> bool:
         self._clear_held_class_prior()
         poses = self.scene_parts()
-        mid, T, cov = poses[part]
+        if part not in poses:
+            self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "part unobserved"})
+            return False
+        obs_mid, T, cov = poses[part]
+        mid = part_class if (part_class is not None and part_class in PARTS) else obs_mid
+        if "across_flats" not in PARTS.get(mid, {}):
+            self.events.append({"part": part, "primitive": "topple_edge_nut",
+                                "failure": f"non-nut class {mid}"})
+            return False
         spec = PARTS[mid]
         fx, fyaw = self.fixture_state(poses)
         rel_cov = self.relative_fixture_covariance(part, poses)
@@ -2832,7 +2855,7 @@ class HybridExecutor:
         Tpart = self.part_pose_world(Tpart_meas)
         Ttool = self.tool_pose_world()
         rel = np.linalg.inv(Ttool) @ Tpart
-        Tf = self.fixture_pose_world(poses)
+        Tf = fixture_pose_world(poses)
         tray = FIXTURE_SEATS_LOCAL["tray"]
         spec = PARTS[_mid]
         local_xy = (np.asarray(tray["xy"], dtype=np.float64) if tray_local_xy is None
@@ -3378,6 +3401,7 @@ class HybridSymbolicExecutor:
         self.goal_specifications = tuple(goal_specifications) if goal_specifications is not None else None
         self.bindings = []
         self.binding_history: list[dict] = []
+        self._bound_classes: dict[str, str] = {}
         self._binding_locked = False
         self.ordered = bool(ordered)
         self.operators = make_operators()
@@ -3414,6 +3438,7 @@ class HybridSymbolicExecutor:
             cost_of=lambda obj, seat: self._binding_expected_cost(scene, obj, seat))
         self.bindings = bindings
         self.goal_seats = {b.object_id: b.seat for b in bindings if b.object_id is not None}
+        self._bound_classes = {b.object_id: b.target_class for b in bindings if b.object_id is not None}
         if bindings and all(b.object_id is not None for b in bindings):
             self._binding_locked = True
         for binding in bindings:
@@ -3430,6 +3455,61 @@ class HybridSymbolicExecutor:
                 "alternatives": [dict(a.__dict__) for a in binding.alternatives],
                 "object_pose": pose,
             })
+
+    def _rebind_missing_goals(self, missing_ids: list[str]) -> bool:
+        """Re-evaluate Bayesian goal binding only for unseated, unheld tracks that vanished after motion.
+
+        Already-seated and still-observed goal bindings stay untouched so re-association cannot
+        steal a seated part or churn active tracks.
+        """
+        if self.goal_specifications is None or not missing_ids:
+            return False
+        from brain.symskill.goal_binding import bind_goal_instances  # noqa: PLC0415
+
+        missing_set = set(missing_ids)
+        scene = self.sim.scene()
+        keep_ids = {b.object_id for b in self.bindings
+                    if b.object_id is not None and b.object_id not in missing_set}
+        specs_to_rebind = []
+        indices_to_rebind = []
+        for idx, b in enumerate(self.bindings):
+            if b.object_id in missing_set:
+                specs_to_rebind.append(self.goal_specifications[b.goal_index])
+                indices_to_rebind.append(idx)
+        if not specs_to_rebind:
+            return False
+        filtered_scene = replace(
+            scene,
+            objects=tuple(o for o in scene.objects if o.id not in keep_ids),
+        )
+        rebound = bind_goal_instances(
+            specs_to_rebind, filtered_scene,
+            cost_of=lambda obj, seat: self._binding_expected_cost(filtered_scene, obj, seat))
+        changed = False
+        new_bindings = list(self.bindings)
+        for idx, rb in zip(indices_to_rebind, rebound, strict=True):
+            old = new_bindings[idx]
+            if rb.object_id is not None and rb.object_id != old.object_id:
+                updated = replace(rb, goal_index=old.goal_index)
+                new_bindings[idx] = updated
+                changed = True
+                obj = next((o for o in scene.objects if o.id == updated.object_id), None)
+                pose = obj.pose.to_matrix().tolist() if obj is not None else None
+                self.binding_history.append({
+                    "goal_index": updated.goal_index, "target_class": updated.target_class,
+                    "seat": updated.seat, "object_id": updated.object_id,
+                    "posterior": updated.posterior, "class_probability": updated.class_probability,
+                    "existence": updated.existence, "assignment_confidence": updated.assignment_confidence,
+                    "expected_cost": updated.expected_cost,
+                    "alternatives": [dict(a.__dict__) for a in updated.alternatives],
+                    "object_pose": pose,
+                    "rebound_from": old.object_id,
+                })
+        if changed:
+            self.bindings = new_bindings
+            self.goal_seats = {b.object_id: b.seat for b in new_bindings if b.object_id is not None}
+            self._bound_classes = {b.object_id: b.target_class for b in new_bindings if b.object_id is not None}
+        return changed
 
     def _part_fixture_frame(self, T: np.ndarray, fixture_xy: np.ndarray, fyaw: float,
                             fixture_pose: np.ndarray | None = None) -> np.ndarray:
@@ -3455,6 +3535,7 @@ class HybridSymbolicExecutor:
         if part not in poses or "fixture" not in poses:
             return False
         mid, T, _cov = poses[part]
+        mid = getattr(self, "_bound_classes", {}).get(part, mid)
         if not fitting_seat(mid, seat):
             return False
         fx, fyaw = self.driver.fixture_state(poses)
@@ -3475,13 +3556,20 @@ class HybridSymbolicExecutor:
         lift. Compliant pads make raw finger stall ambiguous, so stall is not treated as decisive.
         """
         poses = self.driver.scene_parts()
-        if part not in poses:
-            return False
-        mid, T, cov = poses[part]
         tracked_fn = getattr(self.driver, "tracked_part_pose_world", None)
         tracked = tracked_fn(part) if tracked_fn is not None else None
         evidence = getattr(self.driver, "grasp_evidence", {}).get(part, {})
         use_tracked = bool(evidence.get("verified")) and tracked is not None
+        bound_classes = getattr(self, "_bound_classes", {})
+        if part in poses:
+            mid, T, cov = poses[part]
+            mid = bound_classes.get(part, mid)
+        elif use_tracked:
+            mid = bound_classes.get(part)
+            T = tracked
+            cov = getattr(self.driver, "grasp_tracking", {}).get(part, {}).get("covariance")
+        else:
+            return False
         # Width along the actual finger-opening axis, from the oriented collision hull and CAD
         # manifest geometry. Hex width varies between across-flats and corner-corner diameter.
         if (use_tracked and evidence.get("aperture_part_width") is not None
@@ -3489,6 +3577,8 @@ class HybridSymbolicExecutor:
             width = float(evidence["aperture_part_width"])
             slack = float(evidence["aperture_slack"])
         else:
+            if mid is None or mid not in PARTS:
+                return False
             Rpart = tracked[:3, :3] if use_tracked else T[:3, :3]
             axis = self.driver.current_tool_rotation()[:, 0]
             proj = (part_hull_points(mid) @ Rpart.T) @ axis
@@ -3553,12 +3643,16 @@ class HybridSymbolicExecutor:
             fpose = Tf
         table_z_fn = getattr(self.driver, "table_z_at", lambda _xy: 0.0)
         for p in parts:
+            seat = self.goal_seats[p]
             if p not in poses:
                 if seated[p]:
-                    atoms.add(("InSeat", (p, self.goal_seats[p])))
+                    atoms.add(("InSeat", (p, seat)))
+                elif self._holding_state(p):
+                    atoms.add(("FitsSeat", (p, seat)))
+                    atoms.add(("Holding", (p, "flat_nut")))
                 continue
             mid, T, _cov = poses[p]
-            seat = self.goal_seats[p]
+            mid = getattr(self, "_bound_classes", {}).get(p, mid)
             atoms.add(("FitsSeat", (p, seat)))
             pw = self.driver._world_pos(T)
             z_above_table = float(pw[2]) - float(table_z_fn(pw[:2]))
@@ -3617,11 +3711,12 @@ class HybridSymbolicExecutor:
     def unobserved_unseated_goal_parts(self, poses: dict) -> list[str]:
         """Goal parts whose absence from the camera scene blocks progress.
 
-        A verified seated part may remain occluded inside its pocket for the rest of the episode.
-        That absence is expected evidence, not a blocker; only unseated goal parts need a fresh
-        table observation before planning can continue.
+        A verified seated part may remain occluded inside its pocket for the rest of the episode,
+        and a verified held part is encoder-propagated through wrist occlusion. Only unseated,
+        unheld goal parts need a table observation before planning can continue.
         """
-        return [p for p, seat in self.goal_seats.items() if p not in poses and not self._seat_state(p, seat)]
+        return [p for p, seat in self.goal_seats.items()
+                if p not in poses and not self._seat_state(p, seat) and not self._holding_state(p)]
 
     def goal_atoms(self) -> frozenset:
         return frozenset({("GripperOpen", ())} | {("InSeat", (p, s)) for p, s in self.goal_seats.items()})
@@ -3682,14 +3777,15 @@ class HybridSymbolicExecutor:
             return False
         args = act.args
         part = args.get("?o")
+        bound_class = getattr(self, "_bound_classes", {}).get(part) if part is not None else None
         if act.op.name == "topple_edge_nut":
-            return self.driver.topple_edge_nut(part)
+            return self.driver.topple_edge_nut(part, part_class=bound_class)
         if act.op.name == "pick_flat_nut":
             poses = self.driver.scene_parts()
             _fx, fyaw = self.driver.fixture_state(poses)
-            return self.driver.pick_flat_nut(part, fyaw + math.pi / 2.0)
+            return self.driver.pick_flat_nut(part, fyaw + math.pi / 2.0, part_class=bound_class)
         if act.op.name == "seat_nut_pocket":
-            return self.driver.seat_nut_pocket(part, args["?s"])
+            return self.driver.seat_nut_pocket(part, args["?s"], part_class=bound_class)
         raise ValueError(f"unknown hybrid primitive {act.op.name}")
 
     def run(self) -> dict:
@@ -3703,6 +3799,7 @@ class HybridSymbolicExecutor:
         failed_in_state: dict[tuple, int] = {}
         retryable_verification_failures: set[tuple] = set()
         verification_retry_used: set[str] = set()
+        missing_wait_count = 0
         while not self.driver.out_of_time():
             self._refresh_goal_binding()
             unbound = [b for b in self.bindings if b.object_id is None]
@@ -3728,13 +3825,21 @@ class HybridSymbolicExecutor:
                 object_classes = {}
                 self._object_classes = object_classes
             object_classes.update({pname: mid for pname, (mid, _T, _cov) in poses.items()})
+            holding_any = any(a[0] == "Holding" for a in atoms)
             missing = self.unobserved_unseated_goal_parts(poses)
-            if missing:
+            if missing and not holding_any:
+                missing_wait_count += 1
+                if missing_wait_count == 3 and self.goal_specifications is not None:
+                    if self._rebind_missing_goals(missing):
+                        missing_wait_count = 0
+                        continue
                 newest = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else 0.0
-                if hasattr(self.sim, "wait_for_observation_after") and self.driver._wait_for_observation_after(newest + 1e-9):
+                if (missing_wait_count < 6 and hasattr(self.sim, "wait_for_observation_after")
+                        and self.driver._wait_for_observation_after(newest + 1e-9)):
                     continue
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events, "failure": f"goal parts unobserved: {missing}"}
+            missing_wait_count = 0
             bound_classes = {b.object_id: b.target_class for b in self.bindings if b.object_id is not None}
             for p in self.goal_seats:
                 # Symbolic grounding must use the same instruction-bound identity across asynchronous

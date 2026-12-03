@@ -230,3 +230,30 @@ def test_static_table_fusion_keeps_untouched_distant_objects_on_closure():
     provider._fuse_static_table_objects(scene, 0.2, pinch_base=np.array([0.78, -0.3, -0.15]))
     assert "near" not in provider._static_posteriors
     assert "far" in provider._static_posteriors
+
+
+def test_bayesian_log_pooling_resists_single_frame_class_flicker():
+    provider = object.__new__(ObservationSceneProvider)
+    pose = np.eye(4)
+    pose[:3, 3] = [0.67, -0.28, -0.17]
+
+    def cand(dist, src="nut_m30:1"):
+        return {
+            "source_id": src,
+            "pose": pose.copy(),
+            "pose_covariance": np.eye(6) * 1e-6,
+            "class_distribution": dict(dist),
+            "map_class": max(dist, key=dist.get),
+            "existence": 0.99,
+            "held_probability": 0.0,
+            "modes": [{"support": "table", "weight": 1.0, "pose": pose.copy()}],
+        }
+
+    first = cand({"nut_m30": 0.94, "nut_m36": 0.05, "washer_m20": 0.01})
+    ids = provider._track_instances([first])
+    assert ids == ["perceived_001"]
+    flicker = cand({"nut_m36": 0.95, "nut_m30": 0.04, "washer_m20": 0.01}, "nut_m36:1")
+    ids2 = provider._track_instances([flicker])
+    assert ids2 == ["perceived_001"]
+    assert flicker["map_class"] == "nut_m30"
+

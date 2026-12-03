@@ -8,6 +8,7 @@ camera measurement for a newer exposure is still being computed.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -219,12 +220,17 @@ class ObservationSceneProvider:
             if is_new or "class_evidence" not in track:
                 evidence = {k: max(float(v), 0.0) for k, v in observed.items()}
             else:
-                # Exponential class evidence filtering: one occluded or contact-corrupted frame may
-                # move the posterior, but cannot rename a tracked physical instance outright.
-                evidence = dict(track.get("class_evidence", {}))
-                keys = set(evidence) | set(observed)
-                evidence = {k: 0.65 * float(evidence.get(k, 0.0)) + 0.35 * float(observed.get(k, 0.0))
-                            for k in keys}
+                # Tempered Bayesian log-pooling: integrates multi-pose evidence while preventing
+                # one occluded or contact-corrupted frame from renaming a tracked physical instance.
+                prev = dict(track.get("class_evidence", {}))
+                keys = set(prev) | set(observed)
+                log_p = {
+                    k: (0.65 * math.log(max(float(prev.get(k, 0.0)), 1e-6))
+                        + 0.35 * math.log(max(float(observed.get(k, 0.0)), 1e-6)))
+                    for k in keys
+                }
+                m_log = max(log_p.values())
+                evidence = {k: math.exp(v - m_log) for k, v in log_p.items()}
             total = sum(evidence.values())
             if total > 0.0:
                 evidence = {k: v / total for k, v in evidence.items()}
