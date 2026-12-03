@@ -978,3 +978,16 @@ to volume, launches the real 18-epoch env+sca fine-tune. Watch:
 Generation pace ~13min/shard-wave, expect all 48 around 03:15-03:30 UTC,
 fit ~1-2h GPU after. Refusal rows at n=144 (pilot300): nominal env[0] 20,
 sca[0] 16 of 62; soft env[0] 14, sca[0] 13 of 64 — sharpening targets these.
+
+## RT closed — owner deployment item
+Owner decision 2026-12-03: the ~2.1 ms p99.9 floor on a non-RT kernel is a
+deployment matter (PREEMPT_RT on the control PC), not more Python work.
+RT work stops here. Measured final state: quiet pinned 100k, mean 1.758,
+p50 1.754, p99 2.393, p99.9 2.908, zero stops; identification-disabled floor
+p99.9 2.127. Deployment requirement: PREEMPT_RT kernel + isolcpus on the
+control PC for the p99.9 < 2 ms guarantee.
+
+## Chain restart note
+First unattended chain died with session end (nohup without setsid).
+Restarted under setsid 02:25 UTC: gen pid 1761187, chain_fit 1761188,
+chain_eval 1761189, resuming from 9 existing shards.
