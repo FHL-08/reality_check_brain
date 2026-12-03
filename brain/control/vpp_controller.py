@@ -82,19 +82,17 @@ def _limits(servo):
     )
 
 
-def _decimate_chart(chart, stride, dt, rate_bound):
+def _decimate_chart(chart, stride):
     if stride <= 1 or len(chart.q) <= 2:
         return chart
     indices = np.arange(0, len(chart.q), stride)
     if indices[-1] != len(chart.q) - 1:
         indices = np.r_[indices, len(chart.q) - 1]
-    interpolation = np.asarray(rate_bound, dtype=float) * dt * (stride - 1)
     return replace(
         chart,
         q=chart.q[indices], rate=chart.rate[indices],
         q_slope=chart.q_slope[indices], q_radius=chart.q_radius[indices],
         rate_slope=chart.rate_slope[indices], rate_radius=chart.rate_radius[indices],
-        width=chart.width + interpolation,
     )
 
 
@@ -147,6 +145,7 @@ class VPPController:
         self.speed_rows = np.concatenate([_sign_rows(n) * lever for n, lever, _ in levers])
         self.speed_bounds = np.concatenate([np.full(2**n, cap) for n, _, cap in levers]) * (1 - _NUMERIC_TOL)
         self._qp_primal_start = None
+        self._qp_trace = [] if os.environ.get("RC_QP_TRACE_NPZ") else None
         # The control process owns its deadline: cyclic GC is the dominant
         # source of multi-millisecond pauses in a tight numpy loop. Freeze the
         # startup heap and disable periodic collection; transient tick garbage
@@ -464,8 +463,10 @@ class VPPController:
         indices = np.arange(0, len(chart.q), stride)
         if indices[-1] != len(chart.q) - 1:
             indices = np.r_[indices, len(chart.q) - 1]
-        chart = _decimate_chart(chart, stride, dt, np.maximum(np.abs(vmin), np.abs(vmax)))
-        position_profile = full_position_profile[indices]
+        rate_bound = np.maximum(np.abs(vmin), np.abs(vmax))
+        interpolation_error = rate_bound * dt * (stride - 1)
+        chart = _decimate_chart(chart, stride)
+        position_profile = full_position_profile[indices] + interpolation_error
         # Ownership split: learned jets already lower-bound the posterior margin
         # over the action-independent servo tracking displacement. The braking
         # rows below own only the action-dependent epigraph displacement.
@@ -476,8 +477,14 @@ class VPPController:
         kinds = [entry[0] for entry in self._scene.context]
         sca_jets = jets[kinds.index("sca")]
         env_jets = jets[kinds.index("env")]
-        sca_a, sca_b = learned_rows(sca_jets, chart, witness)
-        env_a, env_b = learned_rows(env_jets, chart, witness)
+        one_tick_reach = dt * rate_bound
+        sca_a, sca_b = learned_rows(sca_jets, chart, witness, one_tick_reach=one_tick_reach)
+        env_a, env_b = learned_rows(env_jets, chart, witness, one_tick_reach=one_tick_reach)
+        active_pairs = getattr(self, "_pairs", frozenset())
+        env_pair_labels = [
+            f"{group}:{name}" for name in self._scene.names for group in law.groups
+            if frozenset((group, name)) not in active_pairs
+        ]
 
         eye = np.eye(6)
         speed_maximum = np.maximum(self.speed_rows @ vmax, self.speed_rows @ vmin)
@@ -519,6 +526,13 @@ class VPPController:
         witness_variables = np.r_[witness, np.abs(witness - witness)]
         witness_residual = a_raw @ witness_variables - b_raw
         witness_error = float(np.max(witness_residual))
+        if self._qp_trace is not None:
+            self._qp_trace.append({
+                "a": a_raw.copy(), "b": b_raw.copy(), "witness": witness.copy(),
+                "vmin": vmin.copy(), "vmax": vmax.copy(), "q": np.asarray(state.q).copy(),
+                "q_dot": np.asarray(state.q_dot).copy(), "q_reference": np.asarray(q_reference).copy(),
+                "witness_error": witness_error,
+            })
         if witness_error > 0.01:
             index = int(np.argmax(witness_residual))
             spans = []
@@ -575,7 +589,12 @@ class VPPController:
                 "solution": variables.copy(), "witness": witness.copy(), "vmin": vmin.copy(), "vmax": vmax.copy(),
                 "q": np.asarray(state.q).copy(), "q_dot": np.asarray(state.q_dot).copy(),
                 "q_reference": np.asarray(q_reference).copy(), "residual": float(residual), "exitflag": int(exitflag),
+                "env_pairs": np.asarray(env_pair_labels), "env_rows": np.asarray(len(env_a)),
+                "admitted_pairs": np.asarray(sorted("+".join(sorted(pair)) for pair in active_pairs)),
             }
+            trace_path = os.environ.get("RC_QP_TRACE_NPZ")
+            if trace_path and self._qp_trace:
+                np.savez_compressed(trace_path, trace=np.asarray(self._qp_trace, dtype=object))
             finite = np.isfinite(a_raw).all() and np.isfinite(b_raw).all() and np.isfinite(p).all()
             degenerate = int((np.abs(a_raw).sum(axis=1) == 0).sum())
             raise RuntimeError(

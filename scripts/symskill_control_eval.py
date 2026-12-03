@@ -126,9 +126,10 @@ class ControlledOracleAdapter:
         if not np.isclose(self.ticks_per_period * self.driver.dt, self.PERIOD):
             raise ValueError("Track C control period must be an exact number of servoJ ticks")
         self.qdot_max = UR12E_Q_DOT_MAX
-        self.allowed_pairs = frozenset(
-            frozenset(("gripper", goal.part)) for goal in env.task.goals
-        )
+        self.allowed_pairs = frozenset()
+        self.support_pairs = frozenset()
+        self._active_pairs = None
+        self.contact_peaks = {"force_n": 0.0, "penetration_m": 0.0}
 
     # The class cannot statically subclass C ServoAdapter before the import hook,
     # so delegate its shared API after construction.
@@ -257,6 +258,85 @@ class ControlledOracleAdapter:
         return ViabilityScene(tuple(objects), table, held_parts=held)
 
 
+    def _current_pairs(self):
+        pairs = frozenset(self.allowed_pairs) | frozenset(self.support_pairs)
+        if pairs != self._active_pairs:
+            self._active_pairs = pairs
+            self.record.setdefault("pair_transitions", []).append(
+                {"time": round(self.time(), 4), "pairs": sorted("+".join(sorted(pair)) for pair in pairs)}
+            )
+            self.controller._scene = None
+        return pairs
+
+    def declare_support_contact(self, *object_ids):
+        """Primitive-scoped support-contact declaration for gripper pads."""
+        class _Declaration:
+            def __enter__(inner):
+                self._declared_pairs = self.support_pairs
+                self.support_pairs = frozenset(frozenset(("gripper", obj)) for obj in object_ids)
+                self.record.setdefault("contact_declarations", []).append(
+                    {"time": round(self.time(), 4), "event": "enter", "objects": list(object_ids)}
+                )
+                return self
+
+            def __exit__(inner, exc_type, exc, tb):
+                self.record.setdefault("contact_declarations", []).append(
+                    {"time": round(self.time(), 4), "event": "exit", "objects": list(object_ids)}
+                )
+                self.support_pairs = getattr(self, "_declared_pairs", frozenset())
+                return False
+
+        return _Declaration()
+
+    def _enforce_contact_bounds(self):
+        """Measured replacement for intended-contact clearance rows.
+
+        Declared pad/table and pad/fixture contacts are permitted only inside
+        the oracle primitive contract: at most 0.5 mm numerical penetration and
+        25 N contact force. Undeclared pad/support contact is a violation.
+        """
+        import mujoco
+
+        d = self.env.data
+        if not d.ncon:
+            return
+        pads = set(map(int, self.driver.pads))
+        worst_force = 0.0
+        worst_depth = 0.0
+        violation = None
+        force = np.zeros(6)
+        for index in range(int(d.ncon)):
+            contact = d.contact[index]
+            g1, g2 = int(contact.geom1), int(contact.geom2)
+            for pad, other in ((g1, g2), (g2, g1)):
+                if pad not in pads:
+                    continue
+                body = self.env.model.geom_bodyid[other]
+                body_name = self.env.model.body(body).name
+                support = "table" if "table" in body_name else "fixture" if "fixture" in body_name else None
+                if support is None and other in self.env._geom_part:
+                    support = self.env._geom_part[other]
+                if support is None or frozenset(("gripper", support)) not in self.support_pairs:
+                    if support is not None:
+                        violation = f"undeclared gripper:{support} contact"
+                    continue
+                mujoco.mj_contactForce(self.env.model, d, index, force)
+                force_norm = float(np.linalg.norm(force[:3]))
+                depth = float(max(0.0, -contact.dist))
+                worst_force = max(worst_force, force_norm)
+                worst_depth = max(worst_depth, depth)
+                pair = frozenset(("gripper", support))
+                if force_norm > 25.0:
+                    violation = f"gripper:{support} contact force {force_norm:.3g}N exceeds 25N"
+                elif depth > 0.0005:
+                    violation = f"gripper:{support} penetration {depth:.6g}m exceeds 0.0005m"
+        self.contact_peaks["force_n"] = max(self.contact_peaks["force_n"], worst_force)
+        self.contact_peaks["penetration_m"] = max(self.contact_peaks["penetration_m"], worst_depth)
+        if violation and self.refusal is None:
+            event = {"time": round(self.time(), 4), "kind": "contact", "error": violation}
+            self.refusals.append(event)
+            self.refusal = event
+
     def _env_margin_report(self, q, limit=8):
         bound = self.controller._scene
         if bound is None:
@@ -269,10 +349,11 @@ class ControlledOracleAdapter:
         values = jets[kinds.index("env")].values
         names, groups = bound.names, held.groups
         labels = []
+        active_pairs = self._active_pairs or self.allowed_pairs
         for name in names:
             for group in groups:
                 pair = frozenset((group, name))
-                if pair not in self.allowed_pairs:
+                if pair not in active_pairs:
                     labels.append(f"{group}:{name}")
         order = np.argsort(values)[:limit]
         return [{"pair": labels[int(i)], "margin": float(values[int(i)])} for i in order]
@@ -350,6 +431,10 @@ class ControlledOracleAdapter:
                 state = self.driver.read()
                 self._update_grasp()
                 scene = self._viability_scene()
+                pairs = self._current_pairs()
+                self._enforce_contact_bounds()
+                if self.refusal is not None:
+                    break
                 cmd, desired = self._intent(state.q, closure)
                 self.reference_gap.append(float(np.max(np.abs(self.high_target - state.servo_reference))))
                 self.target_tracking.append(float(np.max(np.abs(self.high_target - state.q))))
@@ -359,13 +444,13 @@ class ControlledOracleAdapter:
                         self.record["support_scan_done"] = True
                         self.record["support_scan"] = self._support_violations(scene)
                     try:
-                        self.controller.refresh(state, scene, self.allowed_pairs, twist_cmd=cmd)
+                        self.controller.refresh(state, scene, pairs, twist_cmd=cmd)
                         self.record["admissions"] += 1
                     except Exception as exc:
                         self._controller_failure("admission", exc)
                         break
                 try:
-                    command = self.controller.step(state, cmd, scene=scene, allowed_contact_pairs=self.allowed_pairs)
+                    command = self.controller.step(state, cmd, scene=scene, allowed_contact_pairs=pairs)
                 except Exception as exc:
                     self.record["env_margin_report"] = self._env_margin_report(state.q)
                     debug = getattr(self.controller, "qp_failure_debug", None)
@@ -459,6 +544,27 @@ def summarize(values):
     }
 
 
+def _wrap_declared_contacts(driver, sim):
+    """Attach explicit support-contact declarations to Track C primitives read-only."""
+    specs = {
+        "topple_edge_nut": ("table", "part"),
+        "pick_flat_nut": ("table", "part"),
+        "seat_nut_pocket": ("fixture", "part"),
+        "stand_bolt_in_tray": ("fixture", "part"),
+    }
+    for name, supports in specs.items():
+        original = getattr(driver, name, None)
+        if original is None:
+            continue
+
+        def wrapped(*args, _original=original, _supports=supports, **kwargs):
+            objects = tuple(args[0] if item == "part" and args else item for item in _supports)
+            with sim.declare_support_contact(*objects):
+                return _original(*args, **kwargs)
+
+        setattr(driver, name, wrapped)
+
+
 def run_case(spec, seed=1000, episode_seconds=None):
     import_track_c_symskill()
     t0 = time.time()
@@ -486,6 +592,7 @@ def run_case(spec, seed=1000, episode_seconds=None):
         try:
             if standing_goals:
                 ex = HybridSymbolicExecutor(sim, {}, ordered=env.task.ordered)
+                _wrap_declared_contacts(ex.driver, sim)
                 standing = ex.driver.stand_bolt_in_tray(standing_goals[0].part)
                 if standing.get("ok") and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
@@ -493,6 +600,7 @@ def run_case(spec, seed=1000, episode_seconds=None):
                           "events": ex.driver.events}
             else:
                 ex = HybridSymbolicExecutor(sim, goals, ordered=env.task.ordered)
+                _wrap_declared_contacts(ex.driver, sim)
                 result = ex.run()
                 if result["success"] and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
@@ -501,7 +609,9 @@ def run_case(spec, seed=1000, episode_seconds=None):
                 seconds=round(sim.time() - ex.driver.t0, 2), total_seconds=round(sim.time(), 2),
                 protective_stop=sim.stop, refusal=sim.refusal, refusals=sim.refusals,
                 support_events=sim.support_events[:12], support_scan=record.get("support_scan", []), admissions=record["admissions"],
-                grasp_events=record["grasp_events"], failure=result["failure"], actions=ex.actions,
+                grasp_events=record["grasp_events"], pair_transitions=record.get("pair_transitions", []),
+                contact_declarations=record.get("contact_declarations", []),
+                failure=result["failure"], actions=ex.actions,
                 events=result["events"], final_atoms=sorted(map(str, result["atoms"])),
                 alpha=summarize(sim.alpha), modification=summarize(sim.modification),
                 intervention_fraction=float(np.mean(np.asarray(sim.modification) > 1e-3)) if sim.modification else 0.0,
@@ -511,6 +621,7 @@ def run_case(spec, seed=1000, episode_seconds=None):
                 reference_gap=summarize(sim.reference_gap), target_tracking=summarize(sim.target_tracking),
                 command_gap=summarize(sim.command_gap), planner_delta=summarize(sim.planner_delta),
                 env_margin_report=sim.record.get("env_margin_report"),
+                contact_peaks=sim.contact_peaks,
                 safety_peaks=sim.peaks,
             )
         except Exception as exc:

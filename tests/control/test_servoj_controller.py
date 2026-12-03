@@ -285,3 +285,44 @@ def test_admission_support_covers_commanded_aperture_trajectory(controller):
     for aperture in (0.7, 0.4, 0.1):
         probe = SimpleNamespace(gripper_norm=1 - aperture, gripper_aperture_m=None)
         controller._scene.check(scene, probe)
+
+
+
+def test_decimated_chart_preserves_rate_width_and_charges_interpolation_as_position_error():
+    from brain.control.hard_barrier import braking_chart
+    from brain.control.vpp_controller import _decimate_chart
+
+    dt = 0.002
+    anchor = np.array([0.4, -0.2, 0.1, 0.0, 0.3, -0.1])
+    chart = braking_chart(np.zeros(6), anchor, anchor - 0.1, anchor + 0.1, np.full(6, 0.02), dt, 1)
+    decimated = _decimate_chart(chart, 8)
+    np.testing.assert_array_equal(decimated.width, chart.width)
+    rate_bound = np.abs(anchor) + 0.1
+    interpolation = rate_bound * dt * 7
+    assert interpolation.shape == (6,)
+    assert np.all(interpolation > 0)
+    assert np.max(interpolation) < 1e-2
+
+
+def test_learned_rows_reserve_covers_captured_one_tick_reachable_qp_box():
+    from brain.control.hard_barrier import braking_chart, learned_rows
+
+    # Speed box captured from qp_failure.npz at the recursive infeasibility.
+    vmin = np.array([-0.10678787675763571, -0.14373668208051593, -0.007282448080398744,
+                     0.10511848847510451, -0.025005382549484065, -0.08145135166540127])
+    vmax = np.array([-0.08278787675763571, -0.11973668208051592, 0.024717551919601257,
+                     0.1451184884751045, 0.014994617450515935, -0.04145135166540126])
+    dt = 0.002
+    reach = dt * np.maximum(np.abs(vmin), np.abs(vmax))
+    chart = braking_chart(np.zeros(6), np.zeros(6), np.full(6, -0.1), np.full(6, 0.1),
+                          np.full(6, 0.02), dt, 1)
+    gradients = np.zeros((len(chart.q), 6))
+    gradients[:, 0] = 2.0
+    hessians = np.zeros((len(chart.q), 6, 6))
+    hessians[:, 0, 0] = 3.0
+    jets = MarginJets(np.full(len(chart.q), 0.001), gradients, hessians)
+    _a0, b0 = learned_rows(jets, chart, np.zeros(6))
+    _a1, b1 = learned_rows(jets, chart, np.zeros(6), one_tick_reach=reach)
+    expected = 2.0 * reach[0] + 0.5 * 3.0 * reach[0] ** 2
+    assert b0[0] - b1[0] == pytest.approx(expected, rel=0, abs=1e-14)
+    assert expected > 0

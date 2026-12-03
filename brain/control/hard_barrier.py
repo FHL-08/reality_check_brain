@@ -217,7 +217,13 @@ def box_geometry(kin: UR12eDQKinematics, limits: EngineLimits, angles: np.ndarra
     return np.asarray(margins)[index], np.asarray(gradients)[index], joint_count
 
 
-def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray, fixed_error: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def learned_rows(
+    jets,
+    chart: BrakingChart,
+    anchor: np.ndarray,
+    fixed_error: np.ndarray | None = None,
+    one_tick_reach: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Apply interval chain-rule and certified Hessian remainder to learned margins."""
     count = len(jets.values) // len(chart.q)
     fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
@@ -239,6 +245,20 @@ def learned_rows(jets, chart: BrakingChart, anchor: np.ndarray, fixed_error: np.
     # the cross term is an epigraph coefficient, not a constant charge at
     # the zero-deviation witness.
     deduction = fixed_linear
+    if one_tick_reach is not None:
+        reach = np.asarray(one_tick_reach, dtype=float)
+        if reach.shape != anchor.shape:
+            raise ValueError("one-tick reach must match the joint count")
+        reach = np.repeat(reach[None, :], len(jets.values), axis=0)
+        # Re-solving one tick later shifts every reachable posture by at most
+        # dt|u|. Tighten each learned margin by its certified first-order
+        # change plus the same elementwise Hessian remainder used for the
+        # action epigraph. This is the recursive-feasibility reserve: a row
+        # admitted at tick k cannot become empty solely from that one-tick
+        # model evolution at tick k+1.
+        quadratic = 0.5 * np.einsum("ni,nij,nj->n", reach, jets.hessians, reach)
+        recursion = np.sum(np.abs(grad) * reach, axis=1) + quadratic
+        deduction = deduction + recursion
     keep = jets.values < (np.abs(normal) + penalty) @ chart.width + deduction
     return (np.column_stack((-normal[keep], penalty[keep])),
             (jets.values - deduction - normal @ anchor)[keep])
