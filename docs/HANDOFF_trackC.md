@@ -600,3 +600,62 @@ r7 with bounded waits and covariance-aware rotation: hv05 seeds 1000/1001/1002 a
 Focused three-way concurrency after static-table caching: gp04 seed 1002 succeeded in 25.75s; gp04 seed 1000 later succeeded in 38.05s after edge retry. hv17 grasp verification became measurement-visible rather than observation-starved. Rotation evidence showed per-sample orientation sigma about 0.62rad and heavy-tailed hex-alias noise; the gate is now 3sigma while translation, support separation and aperture remain decisive. Three concurrent hv17 replicas then produced 3/3 successful picks and one full success; remaining variance moved to toppling/seating/perception-state continuity. Push direction now alternates after measured failure because the camera bracket changes side with push sign. Seat-release experiment measured 18mm versus 10mm pinch clearance: both produced one full success in three concurrent replicas, so 10mm is retained only as a physically lower-release candidate, not as proven acceptance. Exact sufficient atoms plan in the planner seam, so intermittent `no hybrid plan` after successful topple is perception/class-grounding continuity, not operator schema logic. Evaluator JSON now records camera update timing and scorer-only perceived positions/classes for the required discovery diagnosis. Acceptance is still incomplete: full 9-episode matrix has not been rerun after these latest patches; hv17 is not yet deterministic; b3 occupancy and two discovery imperfections remain open.
 
 Additional race fix: symbolic grounding previously re-read the asynchronous scene after `perceive()`, so a one-frame class flicker could make exact sufficient atoms ungroundable. Goal instances now ground with their instruction-bound target class, with measured class cache only as fallback.
+
+## Track C recovery & Track E camera localisation port (`5aa1a3f` -> `565b1a1` -> `9701154`)
+
+### 1. Recovery of hv17, b3, discovery, and unperturbed 17×3 baseline (`5aa1a3f`)
+- **hv17 seating & tall-nut release height**: `c6723a6` (`seat_release_motion`) stabilized hv17 seed 1000. On `hv_05` seed 1001, `z_above = 0.010 m` drove tall `nut_m36` (`0.5 * thickness = 0.0155 m`) into the pocket wall (`progress stall`); derived `min_z_above = max(0.010, round(0.5 * PARTS[part_class]["thickness"], 4))` from CAD geometry.
+- **b3 seat-occupancy & multi-nut tracking**: Verified `f8c2799` fixed seat-occupancy blocking; resolved three downstream multi-nut tracking defects: prevented clutter-dominated detections (`existence < 0.1`, unheld) from stealing established table tracks (`ever_table=True`, `prior_existence >= 0.5`), added log-odds temporal smoothing of `existence_posterior`, scoped `_fuse_static_table_objects` closure clearing to objects within 0.15 m of the closed pinch point (returning retained static posteriors on `tracked_prediction`), and cleared `held_class_prior` on `occluded_release_capture`.
+- **Discovery**: `hv_05` seed 1001 FP was resolved in `ec22758`. Fixed Laplace Hessian normalization mismatch in `brain/perception/joint_pose.py:associate()` (dividing each view's `J` rows by calibration-inflated `view_noise(X, v).sigma_px` instead of un-inflated `self.center.sigma_px`), raising `gp_04` seed 1002 `large_nut` from `ex=0.317` to `1.000`.
+- **9-episode unperturbed camera matrix at `5aa1a3f`** (`/tmp/matrix9_5aa1a3f`, 180 s cap): **9/9 (100%)** full engine+symbolic successes (`hv_05` 3/3, `gp_04` 3/3, `b3` 1/1, `hv_17` 1/1, `hv_18` 1/1), 10/10 binding, 29/30 discovery recall (96.7%), 29/29 precision (100%, 0 FP). Only missed object was `gp_04` seed 1001 `clutter2` (outside right/wrist FOV, 5th peak in `left` with calibrated `peak_budget=4`).
+- **Pre-Track-E unperturbed 17×3 table at `5aa1a3f`** (`/tmp/full17_5aa1a3f`, 180 s cap):
+  - Oracle: **47/51 (92.2%)**, **17/17** cases ≥ 1/3 (`42/42` nuts, `5/9` standing bolts).
+  - Camera (unperturbed, pre-Track-E): **33/51 (64.7%)**, **14/17** cases ≥ 1/3 (`33/42 = 78.6%` nuts, `0/9` standing bolts); discovery **158/161 (98.1%) recall, 158/158 (100.0%) precision (0 FP)**; nut binding **54/54 (100.0%)**.
+
+### 2. Track E online camera localisation port & 3D table/fixture geometry (`565b1a1` -> `9701154`)
+- Ported Track E's `brain/perception/camera_localization.py` (commit `9f941ad`), `brain/perception/arm_reference.py`, and `tests/symskill/test_camera_localization.py`.
+- Removed nominal side-camera poses (`self.perception.ref.nominal`), `calibration_systematic.json`, and offline `solve_rgb` from `brain/symskill/observed_scene.py`. `ObservedEngineAdapter._localize_cameras()` drives 5 limit-checked joint offsets around `q0` (7.85 s sim time, 51 frames at Track E's calibrated 10-step stride), feeding `SideCameraLocalizer` on the control thread (avoiding cross-thread EGL errors) and raising `RuntimeError` if localisation fails to initialise (no nominal fallback).
+- Extended `brain/symskill/hybrid.py` to propagate the measured 3D `fixture_pose` and `table_plane` through `seat_world_pos`, `fixture_sdf_batch`, `swept_fixture_clearance`, `chance_swept_fixture_clearance` (keeping `CHANCE_COLLISION_EPS = 1e-3`), `topple_edge_nut`, `pick_flat_nut`, `seat_nut_pocket`, `_standing_bolt_target`, and symbolic perception.
+- Added scorer-only `perturb_cameras_and_table(env, seed)` (±3 cm, 1–3° left/right cameras; ±2 cm Z, ±1° tilt rigid table/fixture/parts with synchronized `env.seats`) and `score_camera_localization` in `brain/symskill/perception_scoring.py`, wired to `--perturb-cameras` in `scripts/symskill_hybrid_eval.py`.
+- Extended the AST truth-leak guard in `tests/symskill/test_hybrid.py` to scan `camera_localization` and forbid `.nominal` / `solve_rgb` in `observed_scene`.
+- Fixed four defects surfaced by the initial `565b1a1` perturbed 17×3 run in `9701154`:
+  1. `_standing_bolt_target` calling module-level `fixture_pose_world(poses)` instead of `self.fixture_pose_world(poses)`.
+  2. Tempered Bayesian log-pooling for tracked class distributions in `observed_scene.py` + bound-class propagation into `topple_edge_nut`/`pick_flat_nut`/`seat_nut_pocket` (eliminating single-frame class flicker crashes like `KeyError: 'across_flats'` and negative pocket tolerances).
+  3. Keeping verified encoder-propagated held parts as `Holding` through wrist occlusion and not deadlocking on other occluded table parts while holding a nut.
+  4. Re-evaluating Bayesian `bind_goal_instances` (`_rebind_missing_goals`) for unseated, unheld tracks that vanish after motion (e.g., toppled > 9 cm) across 3 fresh exposures, preserving already-seated and still-observed bindings.
+
+### 3. Final 17-case × 3-seed evaluation at `9701154` (180 s cap, `/tmp/full17_9701154`)
+Camera column runs `--perception-fed --perturb-cameras` (left/right cameras perturbed ±3 cm, 1–3°; table/fixture/parts rigidly perturbed ±2 cm Z, ±1° tilt; online Track E localisation only).
+
+| Case | Oracle (3 seeds) | Oracle mean sim / wall (s) | Perturbed Camera (3 seeds) | Cam mean sim / wall (s) | Left err (mm) | Right err (mm) | Plane err (mm) | Discovery (FP) | Binding |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | 3/3 (100%) | 25.1 / 23.9 | 2/3 (67%) | 35.1 / 100.6 | 1.74 | 2.05 | 0.32 | 7/7 (0) | 3/3 |
+| `on_02_far_nut_to_pocket` | 3/3 (100%) | 24.7 / 24.5 | 3/3 (100%) | 46.8 / 118.0 | 1.80 | 2.38 | 0.37 | 10/10 (0) | 3/3 |
+| `gp_04_mid_nut_pocket_2decoys` | 3/3 (100%) | 24.7 / 24.9 | 3/3 (100%) | 36.0 / 117.6 | 2.13 | 2.92 | 0.52 | 13/13 (0) | 3/3 |
+| `a4_bolt_standing_in_tray` | 1/3 (33%) | 14.3 / 9.0 | 0/3 (0%) | 21.9 / 75.0 | 1.72 | 1.49 | 0.22 | 7/7 (0) | 3/3 |
+| `w_26_ord_two_nuts_pockets` | 3/3 (100%) | 50.9 / 52.3 | 3/3 (100%) | 77.0 / 158.8 | 1.51 | 1.97 | 0.23 | 12/13 (1) | 6/6 |
+| `nc_f3_two_nuts_on_edge_pockets` | 3/3 (100%) | 55.8 / 45.1 | 1/3 (33%) | 73.6 / 149.0 | 2.36 | 3.06 | 0.55 | 9/10 (2) | 5/6 |
+| `nc_a2_large_nut_then_small_nut` | 3/3 (100%) | 42.8 / 44.9 | 2/3 (67%) | 77.2 / 164.1 | 1.72 | 2.20 | 0.29 | 9/10 (1) | 6/6 |
+| `jm_07_short_bolt_stand_tray` | 2/3 (67%) | 17.5 / 12.7 | 0/3 (0%) | 31.2 / 113.0 | 1.86 | 1.93 | 0.39 | 10/10 (0) | 3/3 |
+| `nc_f1_nut_m24_on_edge_pocket` | 3/3 (100%) | 30.2 / 24.4 | 3/3 (100%) | 76.6 / 191.9 | 1.80 | 1.95 | 0.34 | 7/7 (0) | 3/3 |
+| `w_46_near_tray_nut_pocket` | 3/3 (100%) | 31.3 / 28.8 | 3/3 (100%) | 84.8 / 201.3 | 1.50 | 2.08 | 0.23 | 10/10 (0) | 3/3 |
+| `hv_09_bolt_m30_stand_tray` | 2/3 (67%) | 20.9 / 10.4 | 0/3 (0%) | 37.0 / 111.4 | 1.76 | 1.57 | 0.20 | 6/7 (1) | 3/3 |
+| `w_50_near_robot_nut_pocket` | 3/3 (100%) | 30.1 / 18.3 | 1/3 (33%) | 73.6 / 179.5 | 1.27 | 1.93 | 0.15 | 8/10 (1) | 3/3 |
+| `hv_17_nut_m30_pocket_decoy` | 3/3 (100%) | 24.7 / 18.4 | 3/3 (100%) | 46.5 / 147.5 | 2.32 | 2.92 | 0.64 | 10/10 (0) | 3/3 |
+| `hv_18_nut_m24_pocket_2decoys` | 3/3 (100%) | 25.3 / 19.5 | 3/3 (100%) | 40.2 / 138.7 | 2.37 | 2.66 | 0.56 | 13/13 (0) | 3/3 |
+| `w_07_n36_on_edge_pocket` | 3/3 (100%) | 31.3 / 19.7 | 2/3 (67%) | 58.9 / 159.7 | 1.53 | 1.66 | 0.22 | 7/7 (1) | 3/3 |
+| `b3_two_nuts_to_pockets` | 3/3 (100%) | 42.8 / 32.2 | 2/3 (67%) | 73.8 / 175.7 | 1.28 | 1.82 | 0.34 | 10/10 (0) | 6/6 |
+| `nc_f2_nut_m30_on_edge_pocket` | 3/3 (100%) | 32.9 / 22.1 | 3/3 (100%) | 49.1 / 138.1 | 1.41 | 2.15 | 0.32 | 7/7 (0) | 3/3 |
+| **Total** | **47/51 (92.2%), 17/17** | — | **34/51 (66.7%), 14/17** | — | **1.68 med / 3.19 max** | **2.11 med / 4.38 max** | **0.28 med / 1.02 max** | **155/161 (96.3%), 7 FP (95.7% prec)** | **62/63 (98.4%)** |
+
+- **Nuts only**: Oracle **42/42 (100.0%)**; Perturbed Camera **34/42 (81.0%), 14/14 nut cases ≥ 1/3** (8/14 cases at 3/3).
+- **Safety / stability**: 0 crashes, 0 timeouts, 0 protective stops across all 102 episodes.
+- **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **175 passed** (including extended AST leak guards and `test_camera_localization.py`).
+- **Localisation (51/51 initialized, 7.85 s sim time)**: Left median 1.68 mm / 0.131° (max 3.19 mm / 0.266°); Right median 2.11 mm / 0.112° (max 4.38 mm / 0.221°); Table plane median 0.28 mm height / 0.098° tilt (max 1.02 mm / 0.262°).
+
+### 4. What remains
+1. **Camera-fed standing bolts (`a4`, `jm_07`, `hv_09`: 0/9 camera, 5/9 oracle)**: camera-fed standing bolts currently fail at `pick_flat_bolt_head` (`pick failed`), while oracle seeds 1001/1002 fail `vertical axis not measured` during the in-place 95° reorientation.
+2. **Remaining 8/42 perturbed-camera nut failures**: `same motion geometry already failed` (5 episodes: `hv_05` 1002, `nc_f3` 1000, `nc_a2` 1002, `w_50` 1002, `w_07` 1001), `no hybrid plan` (2 episodes: `nc_f3` 1002, `b3` 1002), and 1 symbolic-only seat miss (`w_50` 1000).
+3. **Perturbed-camera discovery tail**: 7 false positives / 6 misses across 51 perturbed scenes (vs 0 FP / 3 misses unperturbed) driven by small residual side-camera error (~2–4 mm) on multi-nut/clutter scenes (`nc_f3`, `w_26`, `w_50`, `nc_a2`, `w_07`, `hv_09`).
+4. **Online refinement during manipulation**: `SideCameraLocalizer` currently runs during the initial 7.85 s scan; feeding later open-arm frames into it could tighten right-camera max error further without adding scan time.
+
