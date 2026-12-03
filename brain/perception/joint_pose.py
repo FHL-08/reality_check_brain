@@ -142,6 +142,16 @@ def _fit_mode_shared_worker(task):
         shm.close()
 
 
+def part_presence(classes):
+    """Detector evidence that any catalogue part is present.
+
+    Part channels are independent sigmoid heads. Class uncertainty splits mass across similar
+    nuts/washers, so the maximum channel is not the foreground probability.
+    """
+    p = np.clip(classes, 0.0, 1.0)
+    return 1.0 - np.prod(1.0 - p, axis=0)
+
+
 def image_modes(frame, maps, T, occluder=None):
     hm, reg = maps
     prob = hm[:len(PARTS)].max(0)
@@ -321,19 +331,25 @@ class JointPose:
             fraction*=((depth<=0)|(z-size/2<=depth))
         return front*(fraction>0)*retained(detection_features(radius,fraction),m.threshold)
 
-    def associate(self, modes, plane, held_centre=None):
+    def associate(self, modes, plane, held_centre=None, calibration_covariance=None):
         """Select mutually exclusive stereo groupings. Unclaimed peaks remain Bernoulli objects."""
         views=list(modes)
         prob={v:m.classes/np.maximum(m.classes.sum(1,keepdims=True),1e-30)@self.confusion for v,m in modes.items()}
         a,b=self.sensor["foreground"]
-        odds={v:a+b*logit(np.clip(m.classes.max(1),1e-7,1-1e-7)) for v,m in modes.items()}
+        presence={v:part_presence(m.classes.T) for v,m in modes.items()}
+        odds={v:a+b*logit(np.clip(presence[v],1e-7,1-1e-7)) for v,m in modes.items()}
         candidates={}; singles={}
         normal=np.r_[-np.array(plane[:2]),1.]
         volume=self.table_size.prod()*self.scene_height
+        def log_detection(X, m, size):
+            detected = float(self.detected_probability(X, m, size)[0])
+            return 0.0 if detected > 0.0 else -np.inf
+
         for v,m in modes.items():
             for i,r in enumerate(m.ray):
                 origin=m.T[:3,3]; name=PARTS[prob[v][i].argmax()]
                 verts=self.cad[name][0]
+                size=np.ptp(verts,axis=0).max()
                 height=(np.ptp(verts[:,1]) if name.startswith("bolt") else np.ptp(verts[:,2]))/2
                 # Gaussian table-height prior plus finite workspace depth handles grazing rays.
                 mu=np.linalg.norm(np.r_[self.table_xy,plane[2]]-origin)
@@ -344,16 +360,31 @@ class JointPose:
                 X=origin+r*max(height,depth)
                 if held_centre is not None:
                     X=origin+r*max(height,(held_centre-origin)@r)
-                missed=sum(np.log1p(-np.clip(self.detected_probability(X,modes[w],np.ptp(verts,axis=0).max())[0],0,1-1e-12))
+                missed=sum(np.log1p(-np.clip(self.detected_probability(X,modes[w],size)[0],0,1-1e-12))
                            for w in views if w!=v)
-                singles[v,i]=(float(odds[v][i]+missed),prob[v][i],X)
+                detected=log_detection(X,m,size)
+                singles[v,i]=(float(odds[v][i]+detected+missed),prob[v][i],X)
 
         def evidence(X,v):
             m=modes[v]
             xy,front=project_points(X[None],m.T,m.K)
             sq=((xy-m.uv)**2).sum(1)
-            _,_,tail=self.center.terms(m.classes.max(1),sq,1)
-            return (odds[v]+np.log(m.grad.shape[1]*m.grad.shape[2]/(2*np.pi*self.center.sigma_px**2))+tail
+            noise=self.center
+            if calibration_covariance is not None and v in ("left", "right"):
+                cols=slice(0,6) if v=="left" else slice(6,12)
+                J=_projection_correction_jacobians(np.atleast_2d(X),m.T,m.K,np.zeros(6))[0]
+                pixel_variance=float(np.trace(J@np.asarray(calibration_covariance)[cols,cols]@J.T)/2)
+                if np.isfinite(pixel_variance) and pixel_variance > 0.0:
+                    noise=LandmarkNoise(self.center.intercept,self.center.logit_gain,
+                                        float(np.sqrt(self.center.sigma_px**2+pixel_variance)),
+                                        self.center.dof,self.center.dimension)
+            _,_,tail=noise.terms(presence[v],sq,1)
+            detected=np.full(len(sq),-np.inf)
+            for i in range(len(sq)):
+                name=PARTS[prob[v][i].argmax()]
+                size=np.ptp(self.cad[name][0],axis=0).max()
+                detected[i]=log_detection(X,m,size)
+            return (odds[v]+detected+np.log(m.grad.shape[1]*m.grad.shape[2]/(2*np.pi*noise.sigma_px**2))+tail
                     if front[0] else np.full(len(sq),-np.inf))
         for a,b in combinations(views,2):
             ma,mb=modes[a],modes[b]
@@ -416,7 +447,7 @@ class JointPose:
     def estimate(self, modes, plane, calibration_covariance, held_centre=None, allowed_classes=None):
         result=[]
         associations=[]
-        for assignment,probability,probs,X in self.associate(modes, plane, held_centre):
+        for assignment,probability,probs,X in self.associate(modes, plane, held_centre, calibration_covariance):
             if held_centre is not None and "wrist" not in assignment:
                 continue
             idx=int(probs.argmax()); name=PARTS[idx]
