@@ -82,6 +82,15 @@ the 9 false refusals are ENV rows, not sca.
   affine width loss that drives the false env-row refusals. Validation must
   cover accel-then-brake maneuvers, not just settled braking, before deletion.
 
+- CONTRACTION VALIDATION RESULT (`/tmp/trackB_stat/probe_contraction.py`, 24
+  tails, multi-joint motion): err[k] <= position_decay[k]*err[0] FAILS
+  per-joint — cross-joint coupling induces error in joints with near-zero
+  initial error (worst ratio huge because joint5 err0 ~ 0 while braking of
+  joints 0/2 injects error later). The simple growth-deletion path is DEAD.
+  Direct along-tail per-joint envelope calibration (owner option 1) is the
+  required construction: it captures cross-coupling magnitudes exactly where
+  cumsum overshoots. Note decay is slow: position_decay[100] ~ 0.5.
+
 ### Aperture termination — root-caused earlier, correct-by-design
 
 Episode admitted at aperture 0.132 m (gripper unsettled/open) vs settled 0.0605 m;
