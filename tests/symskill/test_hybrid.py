@@ -2494,5 +2494,40 @@ def test_control_seats_held_part_when_other_goal_part_temporarily_occluded():
     assert out["actions"][0]["action"].startswith("seat_nut_pocket")
 
 
+def test_topple_edge_nut_retry_reorders_candidates_without_numpy_truth_error():
+    from types import SimpleNamespace
+
+    from brain.symskill.hybrid import HybridExecutor, MoveResult
+
+    drv = object.__new__(HybridExecutor)
+    drv.events = [{"part": "nut", "primitive": "topple_edge_nut", "failure": "still on edge"}]
+    drv.t0 = 0.0
+    drv._bound_classes = {}
+    drv.out_of_time = lambda: False
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.64, 0.08, 0.0]
+    T_nut = np.eye(4)
+    T_nut[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+    T_nut[:3, 3] = [0.60, -0.30, 0.02]
+    poses = {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "nut": ("nut_m36", T_nut, np.zeros((6, 6))),
+    }
+    drv.scene_parts = lambda: poses
+    drv.fixture_state = lambda _p: (np.array([0.64, 0.08]), 0.0)
+    drv._world_pos = lambda T: T[:3, 3]
+    drv.table_z_at = lambda _xy: 0.0
+    drv.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    drv.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
+    drv.yaw_total_cost = lambda _p, _y, _fx, _fy, **_kw: (0.1, 0.1, 0.2)
+    drv.sim = SimpleNamespace(time=lambda: 1.0, gripper=lambda: 1.0, hold=lambda _g, _s, until=None: None)
+    drv.move_pinch_checked = lambda *a, **kw: MoveResult(False, 0.0, 0.0, "stop_after_select")
+    # Must not raise ValueError("The truth value of an array with more than one element is ambiguous")
+    ok = drv.topple_edge_nut("nut", part_class="nut_m36")
+    assert ok is False
+    assert drv.events[-1]["failure"] == "push approach failed"
+
+
+
 
 

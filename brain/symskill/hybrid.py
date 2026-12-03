@@ -3245,9 +3245,10 @@ class HybridExecutor:
         if prior_failures and len(candidates) > 1:
             # Prefer a different push sign on subsequent attempts so continuous feedback produces
             # a genuinely different physical push direction.
-            opp = [c for c in candidates if (c[6] < 0.0) == (prior_failures % 2 == 1)]
+            want_neg = (prior_failures % 2 == 1)
+            opp = [c for c in candidates if (c[6] < 0.0) == want_neg]
             if opp:
-                candidates = opp + [c for c in candidates if c not in opp]
+                candidates = opp + [c for c in candidates if (c[6] < 0.0) != want_neg]
             elif prior_failures % 2:
                 candidates.reverse()
         best = candidates[0] if candidates else None
