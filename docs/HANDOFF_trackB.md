@@ -960,3 +960,21 @@ persist. Relaunched under nohup without timeout.
    refused episodes (list above), expect true refusals unchanged, count flips.
 5. Recalibrate posterior bound on held-out states; report false-viable count.
 6. Final: full tests/control suite + fresh pilot300 with sharpened networks.
+
+## Fit pipeline validated end-to-end (smoke3)
+
+1-epoch env-only smoke on production data completed:
+/tmp/trackB_sharpen/fit_smoke/env.json — train_count 36000, calibration 9984,
+threshold 13.128, holdout false_viable 0/319 accepted, zero shape mismatch:
+fine-tune init from production weights works, production shard format readable.
+Two modal gotchas fixed: scripts/eval_control_modal.py must ship in the fit
+image (commit), and a crashed local modal cli can keep the fit pool lock —
+check fuser /tmp/track-b-modal-*-fit.lock and kill zombies before relaunch.
+
+## Chain automated
+/tmp/trackB_sharpen/chain_fit.sh running: waits for 48 local shards, uploads
+to volume, launches the real 18-epoch env+sca fine-tune. Watch:
+/tmp/trackB_sharpen/chain.log, output lands /tmp/trackB_sharpen/fit_out/.
+Generation pace ~13min/shard-wave, expect all 48 around 03:15-03:30 UTC,
+fit ~1-2h GPU after. Refusal rows at n=144 (pilot300): nominal env[0] 20,
+sca[0] 16 of 62; soft env[0] 14, sca[0] 13 of 64 — sharpening targets these.
