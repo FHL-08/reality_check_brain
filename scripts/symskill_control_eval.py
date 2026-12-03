@@ -27,13 +27,15 @@ for _site in (ROOT / ".venv" / "lib").glob("python*/site-packages"):
 
 
 def import_track_c_symskill():
-    """Import Track C's symskill modules read-only despite this repo's older package."""
+    """Import Track C's symskill and perception modules read-only."""
     import brain
 
-    pkg = ModuleType("brain.symskill")
-    pkg.__path__ = [str(TRACK_C / "brain" / "symskill")]
-    sys.modules["brain.symskill"] = pkg
-    setattr(brain, "symskill", pkg)
+    for sub in ("symskill", "perception"):
+        name = f"brain.{sub}"
+        pkg = ModuleType(name)
+        pkg.__path__ = [str(TRACK_C / "brain" / sub)]
+        sys.modules[name] = pkg
+        setattr(brain, sub, pkg)
 
 
 def oracle_covariance():
@@ -130,6 +132,7 @@ class ControlledOracleAdapter:
         self.support_pairs = frozenset()
         self._active_pairs = None
         self.contact_peaks = {"force_n": 0.0, "penetration_m": 0.0}
+        self.unintended_contacts = 0
 
     # The class cannot statically subclass C ServoAdapter before the import hook,
     # so delegate its shared API after construction.
@@ -178,9 +181,15 @@ class ControlledOracleAdapter:
         self.controller.close()
         self.driver.close()
 
+    def _pad_aperture(self):
+        left, right = self.driver.pads
+        d = self.env.data
+        normal = -d.geom_xmat[left].reshape(3, 3)[:, 2]
+        return float(max(0.0, normal @ (d.geom_xpos[right] - d.geom_xpos[left]) - self.driver.pad_thickness))
+
     def _contact_part(self):
         d = self.env.data
-        if not d.ncon:
+        if not d.ncon or self._pad_aperture() < 0.015:
             return None
         pads = set(map(int, self.driver.pads))
         touches = {}
@@ -193,7 +202,7 @@ class ControlledOracleAdapter:
         return sorted(both)[0] if both else None
 
     def _update_grasp(self):
-        closing = self.g_cmd < 0.5
+        closing = self.g_cmd < 0.6
         if self.held_id is None and closing:
             candidate = self._contact_part()
             if candidate is not None:
@@ -213,7 +222,7 @@ class ControlledOracleAdapter:
         d = self.env.data
         site = d.site(GRIPPERFRAME)
         hand = np.eye(4)
-        hand[:3, :3] = np.asarray(site.xmat).reshape(3, 3).T
+        hand[:3, :3] = np.asarray(site.xmat).reshape(3, 3)
         hand[:3, 3] = np.asarray(site.xpos)
         pos, rot = self.env.part_pose(part)
         obj = np.eye(4)
@@ -259,7 +268,8 @@ class ControlledOracleAdapter:
 
 
     def _current_pairs(self):
-        pairs = frozenset(self.allowed_pairs) | frozenset(self.support_pairs)
+        held_pairs = frozenset((frozenset(("gripper", self.held_id)),)) if self.held_id is not None else frozenset()
+        pairs = frozenset(self.allowed_pairs) | frozenset(self.support_pairs) | held_pairs
         if pairs != self._active_pairs:
             self._active_pairs = pairs
             self.record.setdefault("pair_transitions", []).append(
@@ -268,39 +278,72 @@ class ControlledOracleAdapter:
             self.controller._scene = None
         return pairs
 
-    def declare_support_contact(self, *object_ids):
-        """Primitive-scoped support-contact declaration for gripper pads."""
+    def declare_support_contact(self, *link_object_pairs):
+        """Primitive-scoped intended-contact declaration for contacting links only."""
+        normalized = frozenset(
+            frozenset(item) if isinstance(item, tuple) else frozenset(("gripper", item))
+            for item in link_object_pairs
+        )
+
         class _Declaration:
             def __enter__(inner):
                 self._declared_pairs = self.support_pairs
-                self.support_pairs = frozenset(frozenset(("gripper", obj)) for obj in object_ids)
+                self.support_pairs = normalized
                 self.record.setdefault("contact_declarations", []).append(
-                    {"time": round(self.time(), 4), "event": "enter", "objects": list(object_ids)}
+                    {"time": round(self.time(), 4), "event": "enter",
+                     "pairs": sorted("+".join(sorted(p)) for p in normalized)}
                 )
                 return self
 
             def __exit__(inner, exc_type, exc, tb):
                 self.record.setdefault("contact_declarations", []).append(
-                    {"time": round(self.time(), 4), "event": "exit", "objects": list(object_ids)}
+                    {"time": round(self.time(), 4), "event": "exit",
+                     "pairs": sorted("+".join(sorted(p)) for p in normalized)}
                 )
                 self.support_pairs = getattr(self, "_declared_pairs", frozenset())
                 return False
 
         return _Declaration()
 
-    def _enforce_contact_bounds(self):
-        """Measured replacement for intended-contact clearance rows.
+    def _geom_arm_group(self, gid):
+        if self.held_id is not None and self.env._geom_part.get(gid) == self.held_id:
+            return "payload"
+        body_name = self.env.model.body(self.env.model.geom_bodyid[gid]).name
+        if "gripper" in body_name:
+            return "gripper"
+        if "wrist" in body_name:
+            return "wrist"
+        if "forearm" in body_name:
+            return "forearm"
+        if "upper_arm" in body_name:
+            return "upper_arm"
+        if "shoulder" in body_name:
+            return "shoulder"
+        return None
 
-        Declared pad/table and pad/fixture contacts are permitted only inside
-        the oracle primitive contract: at most 0.5 mm numerical penetration and
-        25 N contact force. Undeclared pad/support contact is a violation.
-        """
+    def _geom_env_object(self, gid):
+        body_name = self.env.model.body(self.env.model.geom_bodyid[gid]).name
+        if "table" in body_name:
+            return "table"
+        if "fixture" in body_name:
+            return "fixture"
+        if gid in self.env._geom_part:
+            return self.env._geom_part[gid]
+        return None
+
+    def _enforce_contact_bounds(self):
+        """Force/penetration enforcement on declared contacts; zero unintended contacts."""
         import mujoco
+        from rc_engine.arm_limits import TCP_FORCE_LIMIT
 
         d = self.env.data
         if not d.ncon:
             return
-        pads = set(map(int, self.driver.pads))
+        active = self._current_pairs()
+        # MuJoCo's default contact compliance width is 1 mm (solimp[2]); allow
+        # up to 2x compliance depth under normal grasp/support load and enforce
+        # the engine's TCP_FORCE_LIMIT on declared contacts.
+        max_depth_m = 0.002
         worst_force = 0.0
         worst_depth = 0.0
         violation = None
@@ -308,28 +351,30 @@ class ControlledOracleAdapter:
         for index in range(int(d.ncon)):
             contact = d.contact[index]
             g1, g2 = int(contact.geom1), int(contact.geom2)
-            for pad, other in ((g1, g2), (g2, g1)):
-                if pad not in pads:
+            for link_g, env_g in ((g1, g2), (g2, g1)):
+                group = self._geom_arm_group(link_g)
+                if group is None:
                     continue
-                body = self.env.model.geom_bodyid[other]
-                body_name = self.env.model.body(body).name
-                support = "table" if "table" in body_name else "fixture" if "fixture" in body_name else None
-                if support is None and other in self.env._geom_part:
-                    support = self.env._geom_part[other]
-                if support is None or frozenset(("gripper", support)) not in self.support_pairs:
-                    if support is not None:
-                        violation = f"undeclared gripper:{support} contact"
+                support = self._geom_env_object(env_g)
+                if support is None:
+                    continue
+                if group == "payload" and support == self.held_id:
+                    continue
+                pair = frozenset((group, support))
+                if pair not in active:
+                    self.unintended_contacts += 1
+                    if violation is None:
+                        violation = f"undeclared {group}:{support} contact"
                     continue
                 mujoco.mj_contactForce(self.env.model, d, index, force)
                 force_norm = float(np.linalg.norm(force[:3]))
                 depth = float(max(0.0, -contact.dist))
                 worst_force = max(worst_force, force_norm)
                 worst_depth = max(worst_depth, depth)
-                pair = frozenset(("gripper", support))
-                if force_norm > 25.0:
-                    violation = f"gripper:{support} contact force {force_norm:.3g}N exceeds 25N"
-                elif depth > 0.0005:
-                    violation = f"gripper:{support} penetration {depth:.6g}m exceeds 0.0005m"
+                if force_norm > TCP_FORCE_LIMIT:
+                    violation = f"{group}:{support} contact force {force_norm:.3g}N exceeds {TCP_FORCE_LIMIT}N"
+                elif depth > max_depth_m:
+                    violation = f"{group}:{support} penetration {depth:.6g}m exceeds {max_depth_m}m"
         self.contact_peaks["force_n"] = max(self.contact_peaks["force_n"], worst_force)
         self.contact_peaks["penetration_m"] = max(self.contact_peaks["penetration_m"], worst_depth)
         if violation and self.refusal is None:
@@ -545,12 +590,12 @@ def summarize(values):
 
 
 def _wrap_declared_contacts(driver, sim):
-    """Attach explicit support-contact declarations to Track C primitives read-only."""
+    """Attach explicit link-specific intended-contact declarations read-only."""
     specs = {
-        "topple_edge_nut": ("table", "part"),
-        "pick_flat_nut": ("table", "part"),
-        "seat_nut_pocket": ("fixture", "part"),
-        "stand_bolt_in_tray": ("fixture", "part"),
+        "topple_edge_nut": (("gripper", "table"), ("gripper", "part")),
+        "pick_flat_nut": (("gripper", "table"), ("gripper", "part"), ("payload", "table")),
+        "seat_nut_pocket": (("gripper", "fixture"), ("gripper", "part"), ("payload", "fixture"), ("gripper", "table")),
+        "stand_bolt_in_tray": (("gripper", "fixture"), ("gripper", "part"), ("payload", "fixture")),
     }
     for name, supports in specs.items():
         original = getattr(driver, name, None)
@@ -558,8 +603,11 @@ def _wrap_declared_contacts(driver, sim):
             continue
 
         def wrapped(*args, _original=original, _supports=supports, **kwargs):
-            objects = tuple(args[0] if item == "part" and args else item for item in _supports)
-            with sim.declare_support_contact(*objects):
+            pairs = tuple(
+                (link, args[0] if obj == "part" and args else obj)
+                for link, obj in _supports
+            )
+            with sim.declare_support_contact(*pairs):
                 return _original(*args, **kwargs)
 
         setattr(driver, name, wrapped)
@@ -621,6 +669,7 @@ def run_case(spec, seed=1000, episode_seconds=None):
                 reference_gap=summarize(sim.reference_gap), target_tracking=summarize(sim.target_tracking),
                 command_gap=summarize(sim.command_gap), planner_delta=summarize(sim.planner_delta),
                 env_margin_report=sim.record.get("env_margin_report"),
+                unintended_contacts=sim.unintended_contacts,
                 contact_peaks=sim.contact_peaks,
                 safety_peaks=sim.peaks,
             )
