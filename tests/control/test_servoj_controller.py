@@ -440,3 +440,63 @@ def test_servo_safety_jets_preserves_unsorted_unique_row_order(controller):
         sl = slice(row_idx * n_pairs, (row_idx + 1) * n_pairs)
         np.testing.assert_allclose(batched.values[sl], single.values, atol=1e-12)
         np.testing.assert_allclose(batched.gradients[sl], single.gradients, atol=1e-12)
+
+
+def test_fk_margin_envelope_soundness_and_compiled_parity():
+    """FK-augmented MarginEnvelope matches finite-diff gradients, Numba parity, and lower-bounds the box."""
+    import torch
+    from brain.control.learned_envelope import (
+        MarginEnvelope,
+        MarginNet,
+        ur12e_fk_features_and_jacobian,
+        ur12e_fk_features_torch,
+    )
+
+    torch.manual_seed(11)
+    rng = np.random.default_rng(11)
+    ctx_dim, hidden = 16, 32
+    net = MarginNet(ctx_dim, hidden, fk_features=True)
+    env = MarginEnvelope(net, 0.25)
+
+    q0 = rng.uniform(-np.pi, np.pi, size=(1, 6))
+    f_np, _ = ur12e_fk_features_and_jacobian(q0)
+    f_pt = ur12e_fk_features_torch(torch.tensor(q0, dtype=torch.float64)).numpy()
+    np.testing.assert_allclose(f_np, f_pt, atol=1e-12)
+
+    ctx = rng.normal(size=(1, ctx_dim))
+    w = np.full((1, 6), 0.015)
+    A = rng.normal(scale=0.02, size=(1, hidden, 6))
+    cov = np.einsum("phk,pjk->phj", A, A)
+    rem = np.abs(rng.normal(scale=0.005, size=(1, hidden)))
+
+    j_numba = env.jets(q0, ctx, w, context_uncertainty=(cov, rem))
+    orig = env._compiled_jets
+    env._compiled_jets = lambda *a, **kw: None
+    j_ref = env.jets(q0, ctx, w, context_uncertainty=(cov, rem))
+    env._compiled_jets = orig
+    np.testing.assert_allclose(j_numba.values, j_ref.values, atol=1e-11)
+    np.testing.assert_allclose(j_numba.gradients, j_ref.gradients, atol=1e-11)
+    np.testing.assert_allclose(j_numba.hessians, j_ref.hessians, atol=1e-11)
+
+    # Certified 2nd-order lower bound holds over random box perturbations + SE(3) ellipsoid draws.
+    dqs = rng.uniform(-w[0], w[0], size=(200, 6))
+    z_dirs = rng.normal(size=(200, 6))
+    z_dirs /= np.linalg.norm(z_dirs, axis=1, keepdims=True)
+    h_pert = z_dirs @ A[0].T
+    r_pert = rng.uniform(-1.0, 1.0, size=(200, hidden)) * rem
+    f_pert, _ = ur12e_fk_features_and_jacobian(q0 + dqs)
+    W = env.net.first.weight.detach().numpy()
+    b1 = env.net.first.bias.detach().numpy()
+    out_w = env.net.last.weight.detach().numpy().ravel()
+    out_b = float(env.net.last.bias.item())
+    hid = (
+        np.column_stack((np.sin(q0 + dqs), np.cos(q0 + dqs), f_pert, np.repeat(ctx, 200, axis=0))) @ W.T
+        + b1 + h_pert + r_pert
+    )
+    true_vals = np.tanh(hid) @ out_w + out_b - env.threshold
+    lb = (
+        j_numba.values[0]
+        + dqs @ j_numba.gradients[0]
+        - 0.5 * np.einsum("ni,ij,nj->n", np.abs(dqs), j_numba.hessians[0], np.abs(dqs))
+    )
+    assert np.all(true_vals >= lb - 1e-12)

@@ -22,7 +22,7 @@ from brain.control.env_viability import (
     _table_input_covariance,
     pose_feature_covariance,
 )
-from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet
+from brain.control.learned_envelope import FK_FEATURE_DIM, MarginEnvelope, MarginJets, MarginNet
 from brain.control.part_symmetry import canonical_rotation
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
@@ -207,7 +207,9 @@ class ServoSafety:
                 raise ValueError("servoJ weights and cuts use different plant or payload domains")
             weights = artifact["state"]
             hidden, width = weights["first.weight"].shape
-            model = MarginNet(width - 12, hidden)
+            fk = bool(artifact.get("fk_features", False))
+            q_dim = 12 + (FK_FEATURE_DIM if fk else 0)
+            model = MarginNet(width - q_dim, hidden, fk_features=fk)
             model.load_state_dict(weights)
             self.models[kind] = MarginEnvelope(model, 0)
             self.support[kind] = artifact["training_support"]
@@ -220,7 +222,7 @@ class ServoSafety:
         names, types, features, drifts, objects = _object_rows(scene, held, self.canonical_symmetry)
         groups, kinds = len(self.groups), len(SCENE_TYPES)
         env_first = self.models["env"].net.first.weight.detach().numpy()
-        pose_start = 12 + groups + kinds
+        pose_start = self.models["env"].q_dim + groups + kinds
         pose_weights = env_first[:, pose_start:pose_start + 9]
         from types import SimpleNamespace
 
@@ -388,7 +390,11 @@ class ServoSafety:
                 tiled_uncertainty = None
                 if uncertainty is not None:
                     covariance, remainder = uncertainty
-                    if np.ndim(covariance) == 3 and np.shape(covariance)[0] == count:
+                    if (
+                        not self.models[kind].fk_features
+                        and np.ndim(covariance) == 3
+                        and np.shape(covariance)[0] == count
+                    ):
                         covariance = np.tile(covariance, (len(q_eval), 1, 1))
                     if np.ndim(remainder) >= 2 and np.shape(remainder)[0] == count:
                         remainder = np.tile(remainder, (len(q_eval),) + (1,) * (np.ndim(remainder) - 1))

@@ -210,17 +210,18 @@ class VPPController:
             return
         try:
             law = self.laws[False]
-            envelope = next(iter(law.models.values()))
-            q = np.zeros((1, 6))
-            context = np.zeros((1, envelope._W.shape[1] - 12))
-            width = np.zeros((1, 6))
-            remainder = np.zeros((1, envelope._W.shape[0]))
-            covariance = np.zeros((1, 0, 0))
-            jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
-                        envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
-            covariance = np.zeros((1, envelope._W.shape[0], envelope._W.shape[0]))
-            jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
-                        envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
+            envelope = next((m for m in law.models.values() if not m.fk_features), None)
+            if envelope is not None:
+                q = np.zeros((1, 6))
+                context = np.zeros((1, envelope._W.shape[1] - 12))
+                width = np.zeros((1, 6))
+                remainder = np.zeros((1, envelope._W.shape[0]))
+                covariance = np.zeros((1, 0, 0))
+                jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
+                            envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
+                covariance = np.zeros((1, envelope._W.shape[0], envelope._W.shape[0]))
+                jets_kernel(q, context, width, envelope._W, envelope._bias, envelope._out_w,
+                            envelope._out_bias, envelope.amplitude, envelope.out_abs, covariance, remainder)
             g, grad, jc = box_geometry(
                 q, np.zeros(3), np.array([0]), np.zeros((1, 3)), np.ones(1),
                 np.zeros(1), np.zeros(6), np.zeros(6), np.zeros(6),

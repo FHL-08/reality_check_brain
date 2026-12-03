@@ -347,3 +347,160 @@ def jets_kernel(q, context, q_width, W, bias, out_w, out_bias, amplitude, out_ab
                     acc += tanh_first[h] * amplitude[h, j]
                 Hout[r, j, j] += acc
     return values, gradients, Hout
+
+
+@njit(cache=True)
+def jets_fk_kernel(q, hidden_all, fk_jac, q_width, W, out_w, out_bias,
+                   trig_amp, amplitude, fk_norms, fk_hess_lever, out_abs,
+                   cov_factor, cov_diag, remainder):
+    """Compiled FK-augmented MarginEnvelope.jets matching the numpy reference exactly.
+
+    hidden_all: (n, H) precomputed preactivations (BLAS gemm).
+    cov_factor: (cov_n, H, r) low-rank PSD factor with cov = F @ F.T (r=0 when no cov).
+    cov_diag: (cov_n, H) diagonal of cov (>= 0).
+    """
+    n = q.shape[0]
+    H = W.shape[0]
+    fk_dim = fk_jac.shape[1]
+    has_cov = cov_factor.ndim == 3 and cov_factor.shape[2] > 0
+    cov_n = cov_factor.shape[0] if has_cov else 1
+    rank = cov_factor.shape[2] if has_cov else 0
+    sine = np.sin(q)
+    cosine = np.cos(q)
+    values = np.empty(n)
+    gradients = np.zeros((n, 6))
+    Hout = np.zeros((n, 6, 6))
+    inv_sqrt3 = 0.5773502691896258
+    tiny = 2.220446049250313e-16
+    for r in range(n):
+        c_idx = r % cov_n
+        hidden = hidden_all[r]
+        ind_hidden = np.empty(H)
+        ind_deriv = np.empty(H)
+        marg = np.empty(H)
+        ind_val = out_bias
+        for h in range(H):
+            m = remainder[r, h]
+            if has_cov:
+                m = np.sqrt(max(0.0, cov_diag[c_idx, h])) + remainder[r, h]
+            marg[h] = m
+            sgn = 1.0 if out_w[h] > 0.0 else (-1.0 if out_w[h] < 0.0 else 0.0)
+            z = hidden[h] - sgn * m
+            ind_hidden[h] = z
+            t = np.tanh(z)
+            ind_val += t * out_w[h]
+            ind_deriv[h] = out_w[h] * (1.0 - t * t)
+        aff_val = -1e30
+        aff_linear = np.zeros(H)
+        if has_cov:
+            constant = out_bias
+            uncorr = 0.0
+            for h in range(H):
+                rad = 0.0
+                for j in range(6):
+                    rad += q_width[r, j] * amplitude[h, j]
+                affine_radius = rad + marg[h]
+                lower_z = hidden[h] - affine_radius
+                upper_z = hidden[h] + affine_radius
+                span = upper_z - lower_z
+                tanh_nom = np.tanh(hidden[h])
+                if span > 0.0:
+                    slope = (np.tanh(upper_z) - np.tanh(lower_z)) / max(span, tiny)
+                else:
+                    slope = 1.0 - tanh_nom * tanh_nom
+                slope = min(1.0, max(tiny, slope))
+                critical = np.arccosh(1.0 / np.sqrt(slope))
+                low_b = 1e30
+                high_b = -1e30
+                c3 = min(max(critical, lower_z), upper_z)
+                c4 = min(max(-critical, lower_z), upper_z)
+                for cand in (lower_z, upper_z, c3, c4):
+                    err = np.tanh(cand) - slope * cand
+                    if err < low_b:
+                        low_b = err
+                    if err > high_b:
+                        high_b = err
+                intercept = low_b if out_w[h] >= 0.0 else high_b
+                lin = out_w[h] * slope
+                aff_linear[h] = lin
+                constant += lin * hidden[h] + out_w[h] * intercept
+                uncorr += abs(lin) * remainder[r, h]
+            quad = 0.0
+            for d in range(rank):
+                acc = 0.0
+                for h in range(H):
+                    acc += cov_factor[c_idx, h, d] * aff_linear[h]
+                quad += acc * acc
+            aff_val = constant - np.sqrt(max(0.0, quad)) - uncorr
+        use_affine = has_cov and aff_val > ind_val
+        values[r] = aff_val if use_affine else ind_val
+        # Gradients: trig + FK chain rule.
+        fk_coeff = np.empty(fk_dim)
+        for f in range(fk_dim):
+            acc = 0.0
+            for h in range(H):
+                coeff = aff_linear[h] if use_affine else ind_deriv[h]
+                acc += coeff * W[h, 12 + f]
+            fk_coeff[f] = acc
+        for j in range(6):
+            accs = 0.0
+            accc = 0.0
+            for h in range(H):
+                coeff = aff_linear[h] if use_affine else ind_deriv[h]
+                accs += coeff * W[h, j]
+                accc += coeff * W[h, 6 + j]
+            grad_j = cosine[r, j] * accs - sine[r, j] * accc
+            for f in range(fk_dim):
+                grad_j += fk_coeff[f] * fk_jac[r, f, j]
+            gradients[r, j] = grad_j
+        if use_affine:
+            for j in range(6):
+                accs = 0.0
+                accc = 0.0
+                for h in range(H):
+                    accs += aff_linear[h] * W[h, j]
+                    accc += aff_linear[h] * W[h, 6 + j]
+                Hout[r, j, j] = np.hypot(accs, accc)
+            for m in range(7):
+                nx = fk_coeff[3 * m]
+                ny = fk_coeff[3 * m + 1]
+                nz = fk_coeff[3 * m + 2]
+                mnorm = np.sqrt(nx * nx + ny * ny + nz * nz)
+                for i in range(6):
+                    for j in range(6):
+                        Hout[r, i, j] += mnorm * fk_hess_lever[m, i, j]
+        else:
+            tanh_first = np.empty(H)
+            tanh_second = np.empty(H)
+            for h in range(H):
+                rad = 0.0
+                for j in range(6):
+                    rad += q_width[r, j] * amplitude[h, j]
+                z_min = ind_hidden[h] - rad
+                z_max = ind_hidden[h] + rad
+                closest = max(z_min, -z_max, 0.0)
+                farthest = max(abs(z_min), abs(z_max))
+                tl = np.tanh(closest)
+                th = np.tanh(farthest)
+                extremum = min(max(inv_sqrt3, tl), th)
+                tanh_first[h] = (1.0 - tl * tl) * out_abs[h]
+                tanh_second[h] = 2.0 * extremum * (1.0 - extremum * extremum) * out_abs[h]
+            for i in range(6):
+                for j in range(6):
+                    acc = 0.0
+                    for h in range(H):
+                        acc += tanh_second[h] * amplitude[h, i] * amplitude[h, j]
+                    Hout[r, i, j] = acc
+            for j in range(6):
+                acc = 0.0
+                for h in range(H):
+                    acc += tanh_first[h] * trig_amp[h, j]
+                Hout[r, j, j] += acc
+            for m in range(7):
+                macc = 0.0
+                for h in range(H):
+                    macc += tanh_first[h] * fk_norms[h, m]
+                for i in range(6):
+                    for j in range(6):
+                        Hout[r, i, j] += macc * fk_hess_lever[m, i, j]
+    return values, gradients, Hout
