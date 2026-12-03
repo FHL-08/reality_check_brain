@@ -3150,14 +3150,66 @@ class HybridSymbolicExecutor:
     execute geometry-checked primitives, then perceive again. Continuous parameters remain in
     HybridExecutor; symbolic schemas remain owned and auditable."""
 
-    def __init__(self, sim, goals: dict[str, str], budget_s: float | None = None, ordered: bool = False):
+    def __init__(self, sim, goals: dict[str, str] | None = None, budget_s: float | None = None,
+                 ordered: bool = False, goal_specifications=None):
         self.driver = HybridExecutor(sim, budget_s)
         self.sim = sim
-        self.goal_seats = dict(goals)
+        self.goal_seats = dict(goals or {})
+        self.goal_specifications = tuple(goal_specifications) if goal_specifications is not None else None
+        self.bindings = []
+        self.binding_history: list[dict] = []
+        self._binding_locked = False
         self.ordered = bool(ordered)
         self.operators = make_operators()
         self.actions: list[dict] = []
         self.events: list[dict] = []
+
+    def _binding_expected_cost(self, scene, obj, seat: str) -> float:
+        """Continuous surrogate for planner cost: travel distance, posture recovery and uncertainty."""
+        try:
+            poses = object_poses(scene)
+            fx, fyaw = self.driver.fixture_state(poses)
+            seat_xy = seat_world_pos(fx, fyaw, seat)
+            xy = float(np.linalg.norm(obj.pose.to_matrix()[:3, 3][:2] - seat_xy[:2]))
+        except Exception:
+            xy = 0.0
+        posture_penalty = 0.0
+        try:
+            if self.driver.nut_posture(obj.pose.to_matrix()) == "edge":
+                posture_penalty = 0.10
+        except Exception:
+            pass
+        cov = np.asarray(getattr(obj, "pose_covariance", np.zeros((6, 6))), dtype=np.float64)
+        uncertainty = math.sqrt(max(float(np.trace(cov[:3, :3])), 0.0)) if cov.shape == (6, 6) else 0.0
+        return xy + posture_penalty + uncertainty
+
+    def _refresh_goal_binding(self) -> None:
+        if self.goal_specifications is None or self._binding_locked:
+            return
+        from brain.symskill.goal_binding import bind_goal_instances  # noqa: PLC0415
+
+        scene = self.sim.scene()
+        bindings = bind_goal_instances(
+            self.goal_specifications, scene,
+            cost_of=lambda obj, seat: self._binding_expected_cost(scene, obj, seat))
+        self.bindings = bindings
+        self.goal_seats = {b.object_id: b.seat for b in bindings if b.object_id is not None}
+        if bindings and all(b.object_id is not None for b in bindings):
+            self._binding_locked = True
+        for binding in bindings:
+            pose = None
+            if binding.object_id is not None:
+                obj = next((o for o in scene.objects if o.id == binding.object_id), None)
+                pose = obj.pose.to_matrix().tolist() if obj is not None else None
+            self.binding_history.append({
+                "goal_index": binding.goal_index, "target_class": binding.target_class,
+                "seat": binding.seat, "object_id": binding.object_id,
+                "posterior": binding.posterior, "class_probability": binding.class_probability,
+                "existence": binding.existence, "assignment_confidence": binding.assignment_confidence,
+                "expected_cost": binding.expected_cost,
+                "alternatives": [dict(a.__dict__) for a in binding.alternatives],
+                "object_pose": pose,
+            })
 
     def _part_fixture_frame(self, T: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> np.ndarray:
         """Part pose in fixture-local/tabletop coordinates, the frame of the CAD seat dimensions."""
@@ -3225,7 +3277,9 @@ class HybridSymbolicExecutor:
             pose_close = float(np.linalg.norm(centre - expected)) <= max(0.012, pose_slack)
         else:
             xy_close = float(np.linalg.norm(centre[:2] - pinch[:2])) <= pose_slack
-            z_close = abs(float(centre[2] - pinch[2])) <= 0.5 * float(PARTS[mid]["thickness"]) + pose_slack
+            thickness = PARTS[mid].get("thickness")
+            z_close = (thickness is None or
+                       abs(float(centre[2] - pinch[2])) <= 0.5 * float(thickness) + pose_slack)
             pose_close = xy_close and z_close
         if not pose_close:
             return False
@@ -3388,14 +3442,29 @@ class HybridSymbolicExecutor:
         raise ValueError(f"unknown hybrid primitive {act.op.name}")
 
     def run(self) -> dict:
+        out = self._run_control()
+        out["bindings"] = list(self.binding_history)
+        return out
+
+    def _run_control(self) -> dict:
         from brain.symskill.planner import ground, plan  # noqa: PLC0415
 
-        goal = self.goal_atoms()
         failed_in_state: dict[tuple, int] = {}
         retryable_verification_failures: set[tuple] = set()
         verification_retry_used: set[str] = set()
         while not self.driver.out_of_time():
+            self._refresh_goal_binding()
+            unbound = [b for b in self.bindings if b.object_id is None]
+            if self.goal_specifications is not None and unbound:
+                newest = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else 0.0
+                if hasattr(self.sim, "wait_for_observation_after") and self.driver._wait_for_observation_after(newest + 1e-9):
+                    continue
+                atoms = self.perceive()
+                return {"success": False, "atoms": atoms, "actions": self.actions,
+                        "events": self.driver.events,
+                        "failure": f"target classes unobserved: {[b.target_class for b in unbound]}"}
             atoms = self.perceive()
+            goal = self.goal_atoms()
             if goal <= atoms:
                 self.driver.hold_gripper(1.0, 1.0)
                 atoms = self.perceive()

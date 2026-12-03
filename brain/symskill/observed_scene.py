@@ -51,20 +51,21 @@ def _part_kind(type_id: str) -> str:
 
 
 class ObservationSceneProvider:
-    """Newest completed camera-derived scene posterior for one task's expected parts."""
+    """Newest completed camera-derived scene posterior, discovered without task inventory."""
 
-    def __init__(self, task_parts, weights: Path | None = None, assets: Path | None = None):
+    def __init__(self, weights: Path | None = None, assets: Path | None = None):
         from brain.symskill import cell  # noqa: PLC0415
         cell.import_engine()
         from brain.perception.joint_multicam_fusion import MultiCamPerception  # noqa: PLC0415
         from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
 
-        self.part_types = {p.name: p.part.part_id for p in task_parts}
         import torch  # noqa: PLC0415
         torch.set_num_threads(4)
         self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
-        self.perception.held_classes = set(self.part_types.values())
-        self.perception.objects.allowed_classes = set(self.part_types.values())
+        # Discovery is catalogue-wide. The detector/joint fit decides class, existence and instance
+        # count; no task manifest restricts or labels those instances.
+        self.perception.held_classes = None
+        self.perception.objects.allowed_classes = None
         # Occlusion masks use GL and therefore must be captured on the control thread. The worker
         # gets these arrays and never touches GL itself, so camera rendering and CNN/CAD fitting overlap safely.
         from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
@@ -85,53 +86,225 @@ class ObservationSceneProvider:
         self.last_update_wall_s = 0.0
         self.recent_update_wall_s = []
         self._static_posteriors = {}
+        self._instance_tracks = {}
+        self._next_instance_id = 1
+
+    def _new_instance_id(self) -> str:
+        object_id = f"perceived_{self._next_instance_id:03d}"
+        self._next_instance_id += 1
+        return object_id
+
+    def _merge_support_duplicates(self, candidates: list[dict]) -> list[dict]:
+        """Merge table/hand detections of one physical instance using only perceived evidence."""
+        remaining = list(candidates)
+        merged = []
+        while remaining:
+            base = remaining.pop(0)
+            group = [base]
+            kept = []
+            for other in remaining:
+                xy = float(np.linalg.norm(base["pose"][:3, 3][:2] - other["pose"][:3, 3][:2]))
+                keys = set(base["class_distribution"]) | set(other["class_distribution"])
+                overlap = sum(min(float(base["class_distribution"].get(k, 0.0)),
+                                  float(other["class_distribution"].get(k, 0.0))) for k in keys)
+                same_class = base["map_class"] == other["map_class"]
+                hand_pair = (base["held_probability"] > 0.2 or other["held_probability"] > 0.2
+                             or any(m.get("support") == "hand" for m in base["modes"] + other["modes"]))
+                if hand_pair and xy <= 0.08 and (same_class or overlap >= 0.2):
+                    group.append(other)
+                else:
+                    kept.append(other)
+            remaining = kept
+            if len(group) == 1:
+                merged.append(base)
+                continue
+            table = next((c for c in group if any(m.get("support") == "table" for m in c["modes"])), group[0])
+            existence = max(float(c["existence"]) for c in group)
+            total = max(sum(float(c["existence"]) for c in group), 1e-12)
+            distribution = {}
+            for cls in set().union(*(c["class_distribution"] for c in group)):
+                distribution[cls] = sum(float(c["existence"]) * float(c["class_distribution"].get(cls, 0.0))
+                                        for c in group) / total
+            out = dict(table)
+            out["class_distribution"] = distribution
+            out["map_class"] = max(distribution, key=lambda k: float(distribution[k]))
+            out["existence"] = existence
+            out["held_probability"] = max(float(c["held_probability"]) for c in group)
+            out["source_id"] = "+".join(str(c["source_id"]) for c in group)
+            modes = [m for c in group for m in c["modes"]]
+            modes.sort(key=lambda m: -float(m.get("weight", 0.0)))
+            out["modes"] = modes
+            merged.append(out)
+        return merged
+
+    def _track_instances(self, candidates: list[dict]) -> list[str]:
+        """Temporally associate catalogue detections into opaque perceived-instance ids.
+
+        Association uses only perceived class posteriors, pose and support. IDs carry no task or
+        truth identity. Static objects use a tight spatial gate; hand-supported objects use a wider
+        gate because the arm can move the part substantially between asynchronous exposures.
+        """
+        from scipy.optimize import linear_sum_assignment  # noqa: PLC0415
+
+        tracks = getattr(self, "_instance_tracks", None)
+        if tracks is None:
+            tracks = {}
+            self._instance_tracks = tracks
+            self._next_instance_id = 1
+        for track in tracks.values():
+            track["missed"] = int(track.get("missed", 0)) + 1
+        assigned: dict[int, str] = {}
+        active = [(tid, tr) for tid, tr in tracks.items() if int(tr.get("missed", 0)) <= 20]
+        if active and candidates:
+            cost = np.full((len(candidates), len(active)), 100.0)
+            for i, candidate in enumerate(candidates):
+                for j, (_tid, track) in enumerate(active):
+                    dp = candidate["pose"][:3, 3] - np.asarray(track["pose"], dtype=np.float64)[:3, 3]
+                    distance = float(np.linalg.norm(dp))
+                    held = candidate["held_probability"] > 0.2 or any(
+                        m.get("support") == "hand" and float(m.get("weight", 0.0)) > 0.2
+                        for m in candidate["modes"])
+                    gate = 0.50 if held else 0.09
+                    if distance > gate:
+                        continue
+                    old = dict(track.get("class_distribution", {}))
+                    new = dict(candidate["class_distribution"])
+                    keys = set(old) | set(new)
+                    overlap = sum(min(float(old.get(k, 0.0)), float(new.get(k, 0.0))) for k in keys)
+                    value = distance + 0.04 * (1.0 - overlap)
+                    if candidate["source_id"] == track.get("source_id"):
+                        value -= 0.01
+                    cost[i, j] = value
+            rows, cols = linear_sum_assignment(cost)
+            used_tracks = set()
+            for row, col in zip(rows, cols, strict=True):
+                if cost[row, col] < 50.0:
+                    assigned[row] = active[col][0]
+                    used_tracks.add(active[col][0])
+        ids = []
+        for index, candidate in enumerate(candidates):
+            object_id = assigned.get(index)
+            is_new = object_id is None
+            if object_id is None:
+                object_id = self._new_instance_id()
+                tracks[object_id] = {}
+            track = tracks[object_id]
+            observed = dict(candidate["class_distribution"])
+            if is_new or "class_evidence" not in track:
+                evidence = {k: max(float(v), 0.0) for k, v in observed.items()}
+            else:
+                # Exponential class evidence filtering: one occluded or contact-corrupted frame may
+                # move the posterior, but cannot rename a tracked physical instance outright.
+                evidence = dict(track.get("class_evidence", {}))
+                keys = set(evidence) | set(observed)
+                evidence = {k: 0.65 * float(evidence.get(k, 0.0)) + 0.35 * float(observed.get(k, 0.0))
+                            for k in keys}
+            total = sum(evidence.values())
+            if total > 0.0:
+                evidence = {k: v / total for k, v in evidence.items()}
+                candidate["class_distribution"] = dict(evidence)
+                candidate["map_class"] = max(evidence, key=lambda k: float(evidence[k]))
+            track["class_evidence"] = dict(candidate["class_distribution"])
+            track.update({
+                "pose": candidate["pose"].copy(),
+                "class_distribution": dict(candidate["class_distribution"]),
+                "source_id": candidate["source_id"],
+                "missed": 0,
+                "candidate": {
+                    "pose": candidate["pose"].copy(),
+                    "pose_covariance": np.asarray(candidate["pose_covariance"]).copy(),
+                    "class_distribution": dict(candidate["class_distribution"]),
+                    "map_class": candidate["map_class"],
+                    "existence": float(candidate["existence"]),
+                    "held_probability": float(candidate["held_probability"]),
+                    "modes": [dict(m) for m in candidate["modes"]],
+                    "source_id": candidate["source_id"],
+                },
+            })
+            ids.append(object_id)
+        stale = [tid for tid, tr in tracks.items() if int(tr.get("missed", 0)) > 20]
+        for tid in stale:
+            del tracks[tid]
+        return ids
 
     def _convert(self, viability) -> Scene:
+        """Convert detector instances to the symskill contract without task-instance renaming."""
         from brain.symskill.cell import base_z, table_top_z_base  # noqa: PLC0415
 
-        by_type: dict[str, list] = {}
         fixture_obj = None
+        candidates = []
+        held_probability = {h.object_id: float(h.probability) for h in viability.held_parts}
         for obj in viability.objects:
             if obj.id == "fixture":
                 fixture_obj = obj
-            else:
-                by_type.setdefault(obj.id.split(":", 1)[0], []).append(obj)
+                continue
+            distribution = dict(getattr(obj, "class_distribution", {}) or {})
+            if not distribution:
+                distribution = {str(obj.id).split(":", 1)[0]: 1.0}
+            map_class = max(distribution, key=lambda k: float(distribution[k]))
+            modes = []
+            for mode in getattr(obj, "pose_modes", ()):
+                m = dict(mode)
+                P = np.asarray(m["pose"], dtype=np.float64).copy()
+                P[2, 3] -= base_z()
+                m["pose"] = P
+                m["source_id"] = obj.id
+                m["source_existence"] = float(obj.existence_probability)
+                m["source_held_probability"] = held_probability.get(obj.id, 0.0)
+                modes.append(m)
+            modes.sort(key=lambda m: -float(m.get("weight", 0.0)))
+            T = obj.pose.to_matrix().copy()
+            T[2, 3] -= base_z()
+            table_modes = [m for m in modes if m.get("support") == "table"]
+            if table_modes:
+                # Before verified lift evidence the table component is the control mean; hand modes
+                # remain in the full posterior and are selected only by contact-critical tracking.
+                mean_mode = max(table_modes, key=lambda m: float(m.get("weight", 0.0)))
+                T = np.asarray(mean_mode["pose"], dtype=np.float64).copy()
+            candidates.append({
+                "source_id": obj.id,
+                "pose": T,
+                "pose_covariance": np.asarray(obj.pose_covariance),
+                "class_distribution": distribution,
+                "map_class": map_class,
+                "existence": float(obj.existence_probability),
+                "held_probability": held_probability.get(obj.id, 0.0),
+                "modes": modes,
+            })
+        candidates = self._merge_support_duplicates(candidates)
+        instance_ids = self._track_instances(candidates)
+        tracked = list(zip(instance_ids, candidates, strict=True))
+        seen = set(instance_ids)
+        tracks = getattr(self, "_instance_tracks", {})
+        for object_id, track in tracks.items():
+            missed = int(track.get("missed", 0))
+            if object_id in seen or missed == 0 or missed > 5 or "candidate" not in track:
+                continue
+            retained = dict(track["candidate"])
+            retained["pose"] = np.asarray(retained["pose"], dtype=np.float64).copy()
+            retained["pose_covariance"] = np.asarray(retained["pose_covariance"], dtype=np.float64) * (1.0 + missed)
+            retained["existence"] = float(retained["existence"]) * (0.85 ** missed)
+            retained["held_probability"] = 0.0
+            retained_modes = []
+            for raw in retained.get("modes", ()):
+                mode = dict(raw)
+                mode["tracked_prediction"] = True
+                mode["source_existence"] = float(mode.get("source_existence", retained["existence"])) * (0.85 ** missed)
+                if "covariance" in mode:
+                    mode["covariance"] = np.asarray(mode["covariance"], dtype=np.float64) * (1.0 + missed)
+                retained_modes.append(mode)
+            retained["modes"] = retained_modes
+            tracked.append((object_id, retained))
         out = []
         source_names = {"fixture": "fixture"}
-        held_probability = {h.object_id: float(h.probability) for h in viability.held_parts}
-        for name, type_id in self.part_types.items():
-            candidates = by_type.get(type_id, [])
-            if not candidates:
-                continue
-
-            def table_mass(obj):
-                return sum(float(m.get("weight", 0.0)) for m in getattr(obj, "pose_modes", ())
-                           if m.get("support") == "table")
-
-            # A wrist-held duplicate can be a false positive before the grasp. The table-supported
-            # interpretation remains the mean until the executor observes lift co-motion; the full
-            # mixture below carries the hand alternative forward for that temporal association.
-            best = max(candidates, key=lambda o: (table_mass(o), float(o.existence_probability)))
-            source_names[best.id] = name
-            T = best.pose.to_matrix().copy()
-            T[2, 3] -= base_z()
-            modes = []
-            for candidate in candidates:
-                for mode in getattr(candidate, "pose_modes", ()):
-                    m = dict(mode)
-                    P = np.asarray(m["pose"], dtype=np.float64).copy()
-                    P[2, 3] -= base_z()
-                    m["pose"] = P
-                    m["source_id"] = candidate.id
-                    m["source_existence"] = float(candidate.existence_probability)
-                    m["source_held_probability"] = held_probability.get(candidate.id, 0.0)
-                    modes.append(m)
-            modes.sort(key=lambda m: -float(m.get("weight", 0.0)))
-            cm = class_model(type_id)
-            out.append(SceneObject(name, type_id, PoseSE3.from_matrix(T), np.asarray(best.pose_covariance),
-                                   {type_id: 1.0},
+        for object_id, candidate in tracked:
+            source_names[candidate["source_id"]] = object_id
+            cm = class_model(candidate["map_class"])
+            out.append(SceneObject(object_id, candidate["map_class"], PoseSE3.from_matrix(candidate["pose"]),
+                                   np.asarray(candidate["pose_covariance"]), dict(candidate["class_distribution"]),
                                    {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order,
-                                    "flip": cm.flip}, tuple(modes)))
+                                    "flip": cm.flip}, tuple(candidate["modes"]),
+                                   float(candidate["existence"])))
         if fixture_obj is None:
             raise ValueError("camera-derived scene lacks the fixture object")
         Tf = fixture_obj.pose.to_matrix().copy()
@@ -180,7 +353,7 @@ class ObservationSceneProvider:
                 out.append(obj)
                 continue
             table_modes = [m for m in obj.pose_modes if m.get("support") == "table"]
-            if not table_modes:
+            if not table_modes or any(m.get("tracked_prediction") for m in table_modes):
                 out.append(obj)
                 continue
             mode = max(table_modes, key=lambda m: float(m.get("weight", 0.0)))
@@ -238,7 +411,8 @@ class ObservationSceneProvider:
                         replaced = True
                 modes.append(m)
             out.append(SceneObject(obj.id, obj.type_id, PoseSE3.from_matrix(posterior_mean), total,
-                                   dict(obj.class_distribution), dict(obj.symmetry_modes), tuple(modes)))
+                                   dict(obj.class_distribution), dict(obj.symmetry_modes), tuple(modes),
+                                   float(getattr(obj, "existence_probability", 1.0))))
             changed = True
         if not changed:
             return scene

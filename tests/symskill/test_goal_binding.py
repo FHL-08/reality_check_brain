@@ -1,0 +1,91 @@
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from brain.symskill.goal_binding import bind_goal_instances, parse_goal_specification
+from brain.symskill.scene import Scene, SceneObject, TablePlane
+from brain.types import PoseSE3
+
+
+class _ExplodingPartGoal:
+    seat = "hex_m30"
+    pose = ""
+
+    @property
+    def part(self):
+        raise AssertionError("instruction parsing read a truth instance name")
+
+
+def _object(object_id, x, class_distribution, existence=1.0):
+    T = np.eye(4)
+    T[:3, 3] = [x, 0.0, 0.01]
+    return SceneObject(object_id, max(class_distribution, key=class_distribution.get),
+                       PoseSE3.from_matrix(T), np.eye(6), class_distribution,
+                       {"family": "D6"}, (), existence)
+
+
+def _scene(objects):
+    table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+    return Scene(tuple(objects), table, {}, {})
+
+
+def test_goal_specification_uses_instruction_and_seat_not_part_names():
+    task = SimpleNamespace(
+        instruction="Seat the smaller nut in the hex pocket that matches its size.",
+        goals=[_ExplodingPartGoal()],
+    )
+    goals = parse_goal_specification(task)
+    assert [g.target_class for g in goals] == ["nut_m30"]
+    assert [g.seat for g in goals] == ["hex_m30"]
+
+
+def test_binding_prefers_maximum_posterior_and_keeps_uncertainty():
+    scene = _scene([
+        _object("perceived_a", 0.1, {"nut_m30": 0.90, "nut_m24": 0.10}, 0.9),
+        _object("perceived_b", 0.2, {"nut_m30": 0.40, "nut_m24": 0.60}, 0.95),
+    ])
+    goals = parse_goal_specification(SimpleNamespace(
+        instruction="Seat the nut in its hex pocket.", goals=[_ExplodingPartGoal()]))
+    binding = bind_goal_instances(goals, scene)[0]
+    assert binding.object_id == "perceived_a"
+    assert binding.class_probability == pytest.approx(0.90)
+    assert binding.existence == pytest.approx(0.9)
+    assert binding.posterior == pytest.approx(0.81)
+    assert binding.assignment_confidence == pytest.approx(0.81 / (0.81 + 0.38))
+    assert len(binding.alternatives) == 2
+
+
+def test_binding_expected_cost_breaks_only_posterior_ambiguity():
+    scene = _scene([
+        _object("near", 0.1, {"nut_m30": 0.60, "nut_m24": 0.40}, 1.0),
+        _object("far", 0.6, {"nut_m30": 0.58, "nut_m24": 0.42}, 1.0),
+    ])
+    goals = parse_goal_specification(SimpleNamespace(
+        instruction="Seat the nut in its hex pocket.", goals=[_ExplodingPartGoal()]))
+
+    def cost(obj, _seat):
+        return 1.0 if obj.id == "far" else 0.0
+
+    binding = bind_goal_instances(goals, scene, cost_of=cost)[0]
+    assert binding.object_id == "near"
+    assert math.isfinite(binding.expected_cost)
+
+
+def test_multiple_goals_cannot_bind_one_perceived_instance_twice():
+    scene = _scene([
+        _object("only_m24", 0.1, {"nut_m24": 0.95}, 1.0),
+        _object("only_m36", 0.2, {"nut_m36": 0.95}, 1.0),
+    ])
+
+    class G:
+        pose = ""
+
+        def __init__(self, seat):
+            self.seat = seat
+
+    task = SimpleNamespace(instruction="Seat each nut in its matching hex pocket.",
+                           goals=[G("hex_m24"), G("hex_m36")])
+    bindings = bind_goal_instances(parse_goal_specification(task), scene)
+    assert [b.object_id for b in bindings] == ["only_m24", "only_m36"]

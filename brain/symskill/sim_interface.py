@@ -273,8 +273,8 @@ class EngineAdapter(ServoAdapter):
 class ObservedEngineAdapter(EngineAdapter):
     """Engine adapter whose runtime scene comes only from RGB plus measured FK.
 
-    Engine object state remains available to EngineAdapter.truth() for scoring/oracle evaluation,
-    but this class never calls it. `scene()` returns the newest completed camera posterior.
+    Engine object state remains available to the oracle adapter for scoring/oracle evaluation,
+    but this class never calls that path. `scene()` returns the newest completed camera posterior.
     """
 
     def __init__(self, env, initial_obs=None, seed: int = 0, on_step=None):
@@ -287,12 +287,9 @@ class ObservedEngineAdapter(EngineAdapter):
         warm_chance_workers()
         self._user_on_step = on_step
         self.on_step = self._observe_step
-        # Fit only manipulation target parts. Clutter classes remain in the keypoint associator's
-        # competing labels, but their exact CAD poses are not control evidence and cost seconds per
-        # bundle without changing any hybrid precondition or collision predicate.
-        goal_parts = {g.part for g in env.task.goals}
-        observed_parts = [p for p in env.task.parts if p.name in goal_parts] or list(env.task.parts)
-        self.provider = ObservationSceneProvider(observed_parts)
+        # Camera discovery owns instance count, class and existence. The instruction/goal
+        # specification is parsed later by the planner; no task inventory is injected here.
+        self.provider = ObservationSceneProvider()
         self.episode_seed = int(seed)
         self.latest_obs = initial_obs if initial_obs is not None else env._obs()
         if not self.latest_obs.images:

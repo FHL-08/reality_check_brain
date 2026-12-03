@@ -38,3 +38,102 @@ def test_static_table_fusion_resets_when_gripper_closes():
     assert provider._static_posteriors
     provider._fuse_static_table_objects(scene, 0.0)
     assert not provider._static_posteriors
+
+
+def test_observed_scene_conversion_discovers_instances_without_task_inventory():
+    from types import SimpleNamespace
+
+    from brain.symskill.cell import base_z
+
+    def obj(object_id, x, class_distribution, existence):
+        T = np.eye(4)
+        T[:3, 3] = [x, -0.4, base_z() + 0.01]
+        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=np.eye(6),
+                               existence_probability=existence, class_distribution=class_distribution,
+                               pose_modes=())
+
+    fixture_T = np.eye(4)
+    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
+                              pose_covariance=np.eye(6), existence_probability=1.0,
+                              class_distribution={"fixture": 1.0}, pose_modes=())
+    viability = SimpleNamespace(
+        objects=(obj("nut_m30:1", 0.60, {"nut_m30": 0.8, "nut_m24": 0.2}, 0.91),
+                 obj("nut_m30:2", 0.72, {"nut_m30": 0.7, "nut_m36": 0.3}, 0.87),
+                 obj("washer_m12:1", 0.50, {"washer_m12": 0.95}, 0.70), fixture),
+        held_parts=(), cross_covariance={}, timestamps={})
+    provider = object.__new__(ObservationSceneProvider)
+    scene = provider._convert(viability)
+    parts = [o for o in scene.objects if o.id != "fixture"]
+    assert len(parts) == 3
+    assert not hasattr(provider, "part_types")
+    assert all(not o.id.startswith(("nut_m30:", "washer_m12:")) for o in parts)
+    nuts = [o for o in parts if o.type_id == "nut_m30"]
+    assert len(nuts) == 2
+    assert {o.existence_probability for o in nuts} == {0.91, 0.87}
+    assert max(o.class_distribution["nut_m30"] for o in nuts) == 0.8
+
+
+def test_observed_scene_retains_recently_occluded_tracked_instance():
+    from types import SimpleNamespace
+
+    from brain.symskill.cell import base_z
+
+    def obj(object_id, x):
+        T = np.eye(4)
+        T[:3, 3] = [x, -0.4, base_z() + 0.01]
+        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=np.eye(6) * 0.01,
+                               existence_probability=0.9,
+                               class_distribution={"nut_m30": 0.8, "nut_m24": 0.2},
+                               pose_modes=({"support": "table", "weight": 1.0, "pose": T.copy(),
+                                            "covariance": np.eye(6) * 0.01},))
+
+    fixture_T = np.eye(4)
+    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
+                              pose_covariance=np.eye(6), existence_probability=1.0,
+                              class_distribution={"fixture": 1.0}, pose_modes=())
+    provider = object.__new__(ObservationSceneProvider)
+    first = provider._convert(SimpleNamespace(objects=(obj("nut_m30:1", 0.6), fixture),
+                                              held_parts=(), cross_covariance={}, timestamps={}))
+    object_id = next(o.id for o in first.objects if o.id != "fixture")
+    second = provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+    retained = next((o for o in second.objects if o.id == object_id), None)
+    assert retained is not None
+    assert retained.existence_probability < 0.9
+    assert np.trace(retained.pose_covariance) > np.trace(np.eye(6) * 0.01)
+    for _ in range(6):
+        scene = provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+    assert object_id not in {o.id for o in scene.objects}
+
+
+def test_instance_track_class_posterior_does_not_flicker_in_one_frame():
+    from types import SimpleNamespace
+
+    from brain.symskill.cell import base_z
+
+    def obj(object_id, distribution):
+        T = np.eye(4)
+        T[:3, 3] = [0.6, -0.4, base_z() + 0.01]
+        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=np.eye(6) * 0.01,
+                               existence_probability=0.95, class_distribution=distribution,
+                               pose_modes=({"support": "table", "weight": 1.0, "pose": T.copy(),
+                                            "covariance": np.eye(6) * 0.01},))
+
+    fixture_T = np.eye(4)
+    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
+                              pose_covariance=np.eye(6), existence_probability=1.0,
+                              class_distribution={"fixture": 1.0}, pose_modes=())
+    provider = object.__new__(ObservationSceneProvider)
+    first = provider._convert(SimpleNamespace(
+        objects=(obj("nut_m36:1", {"nut_m36": 0.9, "bolt_m30x100": 0.1}), fixture),
+        held_parts=(), cross_covariance={}, timestamps={}))
+    object_id = next(o.id for o in first.objects if o.id != "fixture")
+    second = provider._convert(SimpleNamespace(
+        objects=(obj("nut_m36:1", {"nut_m36": 0.2, "bolt_m30x100": 0.8}), fixture),
+        held_parts=(), cross_covariance={}, timestamps={}))
+    tracked = next(o for o in second.objects if o.id == object_id)
+    assert tracked.type_id == "nut_m36"
+    assert tracked.class_distribution["bolt_m30x100"] > 0.2
+    assert tracked.class_distribution["nut_m36"] > tracked.class_distribution["bolt_m30x100"]

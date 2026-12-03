@@ -870,6 +870,54 @@ def test_observed_adapter_scene_never_uses_engine_truth():
     assert ".truth(" not in inspect.getsource(hybrid)
 
 
+def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
+    """AST boundary guard for the camera control path.
+
+    Joint encoders, RGB, gripper aperture, calibration and the public instruction/goal spec are
+    legal runtime inputs. Truth instance inventory and MuJoCo object state are scorer/oracle inputs
+    only. `env.model` may supply static embodiment geometry; live `env.data` object state may not.
+    """
+    import ast
+    import inspect
+    import textwrap
+    from pathlib import Path
+
+    import brain.symskill.goal_binding as goal_binding
+    import brain.symskill.hybrid as hybrid
+    import brain.symskill.observed_scene as observed_scene
+    from brain.symskill.sim_interface import ObservedEngineAdapter
+
+    def dotted(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            base = dotted(node.value)
+            return f"{base}.{node.attr}" if base else node.attr
+        return ""
+
+    def violations(src: str) -> list[str]:
+        tree = ast.parse(textwrap.dedent(src))
+        out = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                name = dotted(node)
+                if (name.endswith(".task.parts") or name.endswith(".task.goals")
+                        or name.endswith("env.data") or name in {"g.part", "goal.part"}):
+                    out.append(name)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "truth":
+                out.append(dotted(node.func))
+        return out
+
+    adapter_src = inspect.getsource(ObservedEngineAdapter)
+    assert violations(adapter_src) == []
+    poisoned = adapter_src + "\nobserved_parts = [p for p in env.task.parts if p.name in goal_parts]\n"
+    assert any(name.endswith("env.task.parts") for name in violations(poisoned))
+    for module in (observed_scene, hybrid, goal_binding):
+        assert violations(inspect.getsource(module)) == []
+    eval_src = Path("scripts/symskill_hybrid_eval.py").read_text()
+    assert violations(eval_src) == []
+
+
 def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
     import threading
     from types import SimpleNamespace
@@ -1311,9 +1359,13 @@ def test_observed_scene_conversion_keeps_table_mean_and_carries_hand_posterior()
         held_parts=(SimpleNamespace(object_id="nut_m30:2", probability=1.0),),
         cross_covariance={}, timestamps={})
     provider = object.__new__(ObservationSceneProvider)
-    provider.part_types = {"nut": "nut_m30"}
     scene = provider._convert(viability)
-    nut = next(o for o in scene.objects if o.id == "nut")
+    nuts = [o for o in scene.objects if o.id != "fixture"]
+    assert len(nuts) == 1
+    nut = nuts[0]
+    assert nut.id.startswith("perceived_")
+    assert nut.type_id == "nut_m30"
+    assert nut.existence_probability == pytest.approx(1.0)
     assert nut.pose.to_matrix()[2, 3] == pytest.approx(0.01)
     assert {m["support"] for m in nut.pose_modes} == {"table", "hand"}
     hand = next(m for m in nut.pose_modes if m["support"] == "hand")

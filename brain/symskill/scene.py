@@ -48,6 +48,7 @@ class SceneObject:
     class_distribution: dict
     symmetry_modes: dict
     pose_modes: tuple = ()
+    existence_probability: float = 1.0
 
 
 @dataclass(frozen=True)

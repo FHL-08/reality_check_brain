@@ -29,6 +29,8 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         cell.import_engine()
         from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
+        from brain.symskill.goal_binding import parse_goal_specification  # noqa: PLC0415
+        from brain.symskill.perception_scoring import score_binding_correctness, score_initial_discovery  # noqa: PLC0415
         from brain.symskill.hybrid import HybridSymbolicExecutor  # noqa: PLC0415
         from brain.symskill.sim_interface import EngineAdapter, NoisyPoseEngineAdapter  # noqa: PLC0415
 
@@ -44,37 +46,55 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if episode_seconds is not None:
                 env.max_steps = int(round(float(episode_seconds) * 20.0))
             initial_obs = env.reset(seed, {"profile": "public"})
-            goals = {g.part: g.seat for g in env.task.goals if g.seat.startswith("hex_")}
-            standing_goals = [g for g in env.task.goals if g.seat == "tray" and getattr(g, "pose", None) == "standing"]
-            if len(goals) != len(env.task.goals) and len(standing_goals) != len(env.task.goals):
-                raise ValueError("hybrid vertical slice supports explicit hex-pocket nut goals and tray-standing bolt goals only")
+            goal_specifications = parse_goal_specification(task)
+            standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
+            if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
+                raise ValueError("hybrid vertical slice supports uniform hex-pocket nut goals or tray-standing bolt goals only")
+            discovery_metrics = None
+            initial_truth_scene = None
             if perception_fed:
                 from brain.symskill.sim_interface import ObservedEngineAdapter  # noqa: PLC0415
                 sim = ObservedEngineAdapter(env, initial_obs=initial_obs, seed=seed)
+                discovery_metrics, initial_truth_scene = score_initial_discovery(sim)
+                out["discovery"] = discovery_metrics
             else:
                 sim = NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17) if noisy_pose else EngineAdapter(env)
-            if standing_goals:
-                ex = HybridSymbolicExecutor(sim, {}, ordered=env.task.ordered)
-                if len(standing_goals) != 1:
+            if standing_goal_specs:
+                if len(standing_goal_specs) != 1:
                     raise ValueError("standing vertical slice currently supports one bolt goal")
-                standing = ex.driver.stand_bolt_in_tray(standing_goals[0].part)
+                ex = HybridSymbolicExecutor(sim, ordered=env.task.ordered, goal_specifications=goal_specifications)
+                ex._refresh_goal_binding()
+                bound_part = ex.bindings[0].object_id if ex.bindings else None
+                if bound_part is None:
+                    raise ValueError("standing bolt target class unobserved")
+                standing = ex.driver.stand_bolt_in_tray(bound_part)
                 if standing.get("ok") and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
                 result = {"success": bool(standing.get("ok")), "atoms": set(), "failure": standing.get("failure"),
                           "events": ex.driver.events}
             else:
-                ex = HybridSymbolicExecutor(sim, goals, ordered=env.task.ordered)
+                ex = HybridSymbolicExecutor(sim, ordered=env.task.ordered, goal_specifications=goal_specifications)
                 result = ex.run()
                 if result["success"] and not sim.done():
                     # let the engine's own geometric success verdict settle; never use it as a control input
                     ex.driver.hold_gripper(1.0, 1.0)
+            if perception_fed and initial_truth_scene is not None:
+                out["discovery"] = discovery_metrics
+                out["binding_score"] = score_binding_correctness(result.get("bindings", []), initial_truth_scene, task)
             out.update(success=bool(sim.success), symbolic_success=bool(result["success"]),
                        seconds=round(sim.time() - ex.driver.t0, 2), protective_stop=sim.stop,
                        safety_peaks=sim.peaks, failure=result["failure"], actions=ex.actions,
-                       events=result["events"], final_atoms=sorted(map(str, result["atoms"])))
+                       events=result["events"], bindings=result.get("bindings", getattr(ex, "binding_history", [])),
+                       final_atoms=sorted(map(str, result["atoms"])))
         except Exception as exc:
             out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}",
                            traceback=traceback.format_exc(limit=8))
+            if "ex" in locals():
+                out["actions"] = getattr(ex, "actions", [])
+                out["events"] = getattr(getattr(ex, "driver", None), "events", [])
+                out["bindings"] = getattr(ex, "binding_history", [])
+                if perception_fed and initial_truth_scene is not None:
+                    out["binding_score"] = score_binding_correctness(out["bindings"], initial_truth_scene, task)
     finally:
         try:
             if env is not None:

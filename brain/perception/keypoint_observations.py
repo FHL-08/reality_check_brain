@@ -16,21 +16,10 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
-PARTS = (
-    "bolt_m16x50",
-    "bolt_m24x70",
-    "bolt_m30x100",
-    "nut_m12",
-    "nut_m16",
-    "nut_m20",
-    "nut_m24",
-    "nut_m30",
-    "nut_m36",
-    "washer_m12",
-    "washer_m16",
-    "washer_m20",
-    "washer_m33",
-)
+from brain.perception.part_catalog import PART_CLASSES
+
+# Checkpoint channel order. Keep the historical public name while the catalogue owns the data.
+PARTS = PART_CLASSES
 
 
 def fixture_points(spec):

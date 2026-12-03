@@ -510,3 +510,40 @@ hv18 mismatch evidence: a dedicated probe completed with engine `success_now=tru
 Camera-extrinsics note: runtime uses nominal side-camera survey extrinsics from the cell model unless online arm-based calibration succeeds; the nominal values come from the simulator/cell survey. That is a real sim-to-real gap under the owner's rule that left/right camera poses are unknown. Track E's arm-localisation path is therefore needed for the real cell. Required work: persist/fit the online calibration from arm keypoints before contact-critical motion, validate its covariance coverage, and fall back honestly when insufficiently constrained. Do not assume simulator left/right extrinsics on hardware.
 
 Not completed in this pass: nc_a2 5x load study, full 17-case oracle/camera rerun, and final repair of standing rigid-grasp verification.
+
+## perception-owned discovery checkpoint (uncommitted until measurements finish)
+
+Session branch `t3/sym-skill-co-invention`, base HEAD `3b63102`. Architectural work in progress in the same worktree.
+
+Implemented but not yet committed:
+- `brain/perception/part_catalog.py` owns the checkpoint's canonical 13-class catalogue; `keypoint_observations.PARTS` aliases it.
+- `ObservationSceneProvider()` no longer takes task parts. `ObservedEngineAdapter` now constructs it without `env.task.parts` or goal names. The exact leak at former `sim_interface.py:293` is removed.
+- Provider conversion keeps detector instances as opaque stable IDs (`perceived_001`, ...), carries per-instance MAP class, full class distribution, pose modes/covariance, and existence in `SceneObject.existence_probability`. Table/hand duplicate detections merge only by perceived pose/class/support evidence. Missed tracks persist at most five frames with decayed existence and inflated covariance; predictions are not fused as fresh static measurements.
+- Temporal instance association uses spatial/class/support evidence. Class evidence is exponentially filtered so one contact/occlusion frame cannot rename a nut as a bolt.
+- New `brain/symskill/goal_binding.py` parses public instruction/seat specification without accessing goal `.part`. Hex pocket references infer exact nut classes; standing tray bolts use explicit instruction class evidence. `bind_goal_instances` injectively assigns goals to perceived instances by target-class posterior (existence × class probability), keeps alternatives/uncertainty, and uses expected manipulation cost only inside a factor-two posterior ambiguity band.
+- `HybridSymbolicExecutor` accepts `goal_specifications`, binds perceived IDs before control, locks the injective assignment once all goals bind, stores binding uncertainty/evidence in `binding_history`, and builds goal atoms only after binding. A pre-binding empty-goal auto-success bug was found by oracle smoke and fixed.
+- `scripts/symskill_hybrid_eval.py` now uses goal specifications rather than `{g.part: g.seat}` for runtime control. New scorer-only module `brain/symskill/perception_scoring.py` is the sole layer joining perceived IDs to truth names for discovery/binding metrics.
+- Guard `test_camera_runtime_never_reads_task_inventory_or_engine_object_state` AST-scans the camera control path. It self-poisons with the exact former `env.task.parts` line and fails. It exempts oracle/scorer modules and permits static `env.model` embodiment geometry while rejecting live `env.data` and task inventory in runtime modules.
+- Oracle smoke results after binding integration: hv05 seed 1000 success in 29.6 s with actions topple/pick/seat; b3 seed 1000 success in 46.8 s with correct class-to-instance binding (`nut_m24→small_nut`, `nut_m36→big_nut`). These oracle runs use truth scene IDs as perceived IDs only because oracle is the sensor stand-in; binding logic does not read their names.
+
+Camera hv05 seed 1000 after first fixes:
+- initial discovery: truth 2, perceived 2 above existence 0.5, matched 2, recall 1.0, precision 1.0; nut position error 1.51 mm, washer clutter error 0.66 mm;
+- binding correctness: 1/1, target `nut_m36` bound to correct perceived instance;
+- task success false. Actions: edge topple done at t=0, pick failed at t=17.7 due co-motion verification (`support_separation` 19 mm, translation error up to 67.8 mm, rotation error up to 1.50 rad, aperture consistent). Final atoms had object `on_edge` and no `AtTable`; planner ended `no hybrid plan` at 44.4 s / wall 74.3 s.
+- binding evidence also showed several very-low-existence transient false-positive tracks (`perceived_003` etc.), correctly below the discovery scoring threshold and not selected.
+
+Important interpretation: discovery/binding architecture is now measurable and correct on hv05 initial scene; remaining hv05 task failure is manipulation/perception tracking, not task-inventory injection. Do not reintroduce class or task-name whitelisting to solve it.
+
+Currently running in parallel at the 3-worker cap (seed 1000, camera-fed, episode cap 75 s): b3, gp04, hv17. hv18 remains. Outputs are `/tmp/binding_camera_{b3,gp04,hv17}.json`; do not commit logs.
+
+Parallel camera measurements completed for seed 1000, episode cap 75 s:
+- b3: discovery 3 truth / 3 perceived / 3 matched, recall 1.0 precision 1.0; binding 2/2 correct. Task false. Big nut pick verified, then seat failed because exact swept held-part clearance had collision probability 1.0 (clearance -47.8 mm, witness held_part at path end). Ended `no hybrid plan` at 39.85 s.
+- gp04: discovery 4/4/4, recall 1.0 precision 1.0; binding 1/1 correct (`nut_m30` mid target). Task false. Topple reported flat, pick failed co-motion: support separation only 1.75 mm despite low instantaneous pose error; fused translation error 59.5 mm. Ended `no hybrid plan` at 43.65 s.
+- hv17: discovery 3/3/3, recall 1.0 precision 1.0; binding 1/1 correct (`nut_m30` smaller target). Task false. Initial edge topple failed (`posture_after=on_edge`) and same-motion retry policy stopped progress at 19.6 s.
+No measured case showed wrong instance binding or discovery loss as the cause. Failures are downstream contact/clearance perception-control problems. hv18 running. `tests/symskill/test_hybrid.py + test_goal_binding.py + test_observed_scene.py`: 89+ passed before the last tracking additions; observed-scene focused tests currently 5/5. `test_hybrid_mujoco.py` running as nearest integration gate.
+
+hv18 seed 1000 completed: discovery 4 truth / 4 perceived / 4 matched, recall 1.0 precision 1.0; binding 1/1 correct (`nut_m24` smallest target). Task false. Topple done, first pick failed verification, one same-geometry verification retry also failed, episode ended `budget or protective stop` at 81.75 s / wall 119.0 s.
+
+Final measured matrix (seed 1000, camera-fed): hv05 discovery 2/2 recall+precision 1.0 binding 1/1 task 0; b3 3/3 binding 2/2 task 0; gp04 4/4 binding 1/1 task 0; hv17 3/3 binding 1/1 task 0; hv18 4/4 binding 1/1 task 0. Thus the new discovery/binding layer meets the measured instance-binding contract on these seeds, while downstream camera manipulation remains unsuccessful on all five. Failure modes are heterogeneous contact problems: grasp co-motion verification (hv05/gp04/hv18), ineffective topple (hv17), and exact swept held-part clearance (b3).
+
+Final focused gates before commit: `tests/symskill/test_hybrid.py tests/symskill/test_goal_binding.py tests/symskill/test_observed_scene.py` = 91 passed; `tests/symskill/test_hybrid_mujoco.py` = 5 passed. `git diff --check` clean. Camera JSON logs remain only in `/tmp` and must not be committed.
