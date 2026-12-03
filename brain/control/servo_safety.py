@@ -356,7 +356,16 @@ class ServoSafety:
             repeated_width = np.repeat(width_eval, count, 0)
             jets = self.models[kind].jets(repeated_q, tiled_context, repeated_width, tiled_radius,
                                          context_uncertainty=tiled_uncertainty)
+            # The cut is constant across braking rows for a given context, so
+            # subtracting it on the deduplicated evaluation rows is identical
+            # to subtracting after expansion — and it is the only ordering
+            # whose shapes line up: evaluation rows are len(q_eval)*count,
+            # expanded rows len(q)*count.
+            adjusted = jets.values - tiled_cut
             if expand is not None:
-                jets = MarginJets(jets.values[expand], jets.gradients[expand], jets.hessians[expand])
-            result.append(MarginJets(jets.values - tiled_cut, jets.gradients, jets.hessians))
+                adjusted = adjusted[expand]
+                jets = MarginJets(adjusted, jets.gradients[expand], jets.hessians[expand])
+                result.append(jets)
+            else:
+                result.append(MarginJets(adjusted, jets.gradients, jets.hessians))
         return tuple(result)
