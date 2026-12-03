@@ -56,6 +56,18 @@ the 9 false refusals are ENV rows, not sca.
   position_table) — both are valid upper bounds so the min is valid; late-tail
   cut ~18%. Insufficient alone to flip the false refusals (loss is 1.3-2.0).
 
+- DECISIVE tail-dynamics probe (`/tmp/trackB_stat/probe_tail_ratio.py`): across
+  16 servo scenarios (stiffness/damping 0.5-1.5, delay 0-2) x v0 0.4/0.8 rad/s,
+  braking-tail error NEVER exceeds its initial value — per-scenario
+  max_k err[k]/err[0] = 1.0 exactly, argmax at tick 0-1, error monotone-decaying
+  (e.g. 0.073 -> 0.039 over 100+ ticks). The cumsum-growth width term is
+  physically unwarranted for pure braking. CAVEAT: probe covers only braking
+  from settled tracking, joint0-dominated motion, no payload; the certificate
+  must also cover acceleration-then-brake maneuvers where growth may be real.
+  This evidence directly motivates owner option 1 (direct along-tail envelope
+  calibration) — replacing cumsum with a measured envelope would remove most
+  of the spurious late-tail width.
+
 ### Aperture termination — root-caused earlier, correct-by-design
 
 Episode admitted at aperture 0.132 m (gripper unsettled/open) vs settled 0.0605 m;
