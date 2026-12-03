@@ -1,3 +1,63 @@
+# Track B handoff — decisive sensitivity evidence (session addendum 2)
+
+HEAD: post cache-fix commits. Tests 101/101.
+
+## SETTLED: servo width does not bind admissions — refusals are raw-network-honest
+
+Decisive counterfactual: full 30+30 persistent-controller pilot with
+RC_WIDTH_SCALE=0.0 (all servo width zeroed in row construction) vs the same
+pilot with production width, same seed 62091, both on the regenerated
+five-level along-tail artifact:
+
+- Admitted episode sets IDENTICAL episode-for-episode in both cases
+  (nominal [1,3,5,6,8,10,12,15,16,18,21,22,23,28], soft 15/30 same set).
+- Same refusal rows, same residuals, same completions (12+15, zero stops,
+  zero contacts).
+
+Interpretation, with the earlier capture instrumentation now known-bogus
+(widthloss numbers were an artifact): at rest admissions the width is honestly
+tiny — initial error settled, level0 tail excess 0.0009-0.0026 rad — so the
+zonotope inflation contributes nothing measurable, and every refusal is the
+raw network vetoing the certified braking tail. The raw-positive-at-rest
+refusals (ep2/9/25 nominal, ep7/13/25 soft) go negative along the tail at
+braking rates — same honest category: the network's viability boundary is the
+binding constraint, exactly the owner's "honest network refusals; do not
+force". No row-construction lever remains. The along-tail excess calibration
+is still the physically correct construction (cumsum growth was unsound
+over-conservatism in principle) and stays, but it cannot flip admissions.
+
+Raw-negative honest refusals (nominal): ep0 env -2.23, ep7 sca -4.89,
+ep11 env -1.84, ep13 sca -3.82, ep14 env -0.15, ep17 env -0.27, ep19 sca
+-7.72, ep24 env -4.2, ep26 env -0.72, ep29 sca -1.09. Soft: ep0 env -4.23,
+ep3 sca -0.1, ep4 env -2.37, ep8 env -2.52, ep14 sca -2.63, ep15 env -4.74,
+ep19 sca -3.27, ep21 sca -0.9. Tail-negative at rate: the remainder.
+
+The lever that remains is training-side: viability-boundary sharpening /
+boundary-near labels — outside this session's scope per owner instruction.
+
+## Two rare completion-path defects found in pilots (1/30 each, open)
+
+- ep10 nominal: SceneSupportError aperture left admitted support at tick 88 —
+  measured aperture drifted 0.131 -> 0.102 inside the admitted interval
+  [0.132, 0.064]; check whether the support test uses the commanded target
+  rather than the measured drift. Rare.
+- ep16 nominal: joint-rate QP failed exitflag=-1 residual 47052 at tick 40 —
+  numerical infeasibility escape. Rare.
+
+## Bugs fixed this session
+
+- servo_safety.jets dedupe: margin cuts must be subtracted on evaluation rows
+  BEFORE expansion (was after, shape-mismatched or misaligned whenever dedupe
+  collapsed rows — masked in production because per-row width profiles rarely
+  dedupe; zero-width sensitivity exposed it).
+- tile cache keyed on id(compiled) could alias recycled ids across episodes;
+  entries now hold a strong reference to their compiled scene.
+- scenario artifact loader backward-compatible with pre-rate_excess artifacts.
+
+## Running at handoff time
+
+- 300-episode persistent pilot (count 150 both cases): /tmp/trackB_stat/pilot300.json
+- quiet pinned 100k RT: /tmp/trackB_stat/rt100k_v3.log
 # Track B handoff — session addendum (along-tail calibration + aperture + RT tail)
 
 HEAD: ace666e + two follow-ups. Tests 101/101.
