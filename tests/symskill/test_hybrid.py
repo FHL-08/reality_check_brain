@@ -1521,6 +1521,34 @@ def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
     assert cov == pytest.approx(zero, abs=1e-15)
 
 
+def test_failed_pick_lift_reopens_gripper_for_replanning():
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    T = np.eye(4)
+    T[:3, 3] = [0.4, 0.2, 0.02]
+    ex.scene_parts = lambda: {"nut": ("nut_m36", T, np.zeros((6, 6))),
+                              "fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
+    ex.capture_visible_table_reference = lambda _part: None
+    ex.fixture_state = lambda poses: (np.array([3.0, 3.0]), 0.0)
+    ex.relative_fixture_covariance = lambda part, poses: np.zeros((6, 6))
+    ex._world_pos = lambda x: x[:3, 3]
+    ex.grasp_tracking = {"nut": {"active": True}}
+    ex.start_grasp_tracking = lambda *_args, **_kwargs: True
+    ex._wait_for_observation_after = lambda _time: True
+    ex._sim_time = lambda: 1.0
+    ex.hold_gripper = lambda *_args, **_kwargs: None
+    moves = iter([MoveResult(True, 0.0, 0.0), MoveResult(True, 0.0, 0.0),
+                  MoveResult(False, 0.01, 0.01, "progress stall")])
+    ex.move_pinch_checked = lambda *args, **kwargs: next(moves)
+    opened = []
+    ex.open_gripper_for_regrasp = lambda: opened.append(True) or True
+    ex.sim = type("Sim", (), {"q": lambda self: np.zeros(6)})()
+    assert not ex.pick_flat_nut("nut", 0.0)
+    assert opened == [True]
+    assert ex.events[-1]["failure"] == "lift motion failed"
+    assert ex.events[-1]["regrasp_observation_ready"] is True
+
+
 def test_failed_topple_reopens_gripper_for_replanning():
     ex = object.__new__(HybridExecutor)
     ex.events = []

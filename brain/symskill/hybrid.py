@@ -1882,13 +1882,15 @@ class HybridExecutor:
         if not lift_move.ok:
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "lift motion failed",
-                                "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err})
+                                "lift_reason": lift_move.reason, "lift_err": lift_move.pos_err,
+                                "regrasp_observation_ready": self.open_gripper_for_regrasp()})
             return False
         lift_end = self._sim_time()
         if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
             self.grasp_tracking.get(part, {})["active"] = False
             self.events.append({"part": part, "primitive": "pick_flat_nut",
-                                "failure": "no fresh observation while lifted", "lift_end": lift_end})
+                                "failure": "no fresh observation while lifted", "lift_end": lift_end,
+                                "regrasp_observation_ready": self.open_gripper_for_regrasp()})
             return False
         T2 = self.scene_parts()[part][1]
         tracked_pose = self.tracked_part_pose_world(part)
