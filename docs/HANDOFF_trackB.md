@@ -1,3 +1,42 @@
+# Track B handoff — thin payload + sharpening program start (session addendum 4)
+
+## RT: identification serialization root-caused and fixed
+
+- Measured: the update clone carried the UNBOUNDED `_seen_ticks` set across
+  the process boundary — 71KB at 20k ticks, growing linearly; pickle round
+  trip 0.55ms at 20k ticks and rising, all GIL-holding, at exact 500-tick
+  completion cadence. This is why p99.9 degraded with run length.
+- Fix: `_slim_identification` copies only the LP inputs (strips, current,
+  config arrays) — 11KB fixed, 0.04ms round trip, bounded. Dispatch-thread
+  deserialization and atomic swap already existed in the architecture.
+- Anatomy probe: observe() is only 0.1-0.5ms of the 2.6-3.3ms spike ticks;
+  the rest was the serialization GIL stall now removed. Spikes also cluster
+  in consecutive-tick bursts (e.g. 1729-1766) — unresolved residual;
+  re-measure quiet after pilot300 finishes.
+- fork()+join of control process measured 15-16ms — persistent workers
+  already avoid per-event fork.
+
+## Rare defects: diagnostics enhanced, reproduction blocked
+
+- ep10 aperture: repro attempt diverged (episode stream changed — ep10 now
+  refused at admission instead; the original pilot ran before the
+  dedupe-cut-ordering fix). Physics analysis: pads are position-controlled
+  and cannot undershoot commanded aperture; termination implies either
+  measurement semantics or slip logic not yet evidenced. SceneSupportError
+  now carries measured/center/radius/excess values for the next occurrence.
+- ep16 QP: exitflag -1 residual 47052 — diagnostics now include rows,
+  finiteness, zero-row count, warm-start flag, b range. Retry-cold-on-warm-
+  failure is a candidate fix once warm= evidence arrives.
+- aperture_trace capture widened to 200 entries + closure_command logged.
+
+## Network sharpening program (in progress)
+
+- Production models: brake servoj-2ms-hold-reference, train_count 36000,
+  fit_seeds 393323-5; original training npz NOT in /tmp — full regeneration
+  impractical. Plan: fine-tune production weights with near-boundary
+  augmentation (hard-boundaries + active-model) plus fresh random base,
+  recalibrate posterior on held-out near-boundary, measure false-viable.
+- Data-gen cost being benchmarked; pilot300 still running.
 # Track B handoff — RT spike attribution (session addendum 3)
 
 ## RT measured state (pinned cores 10-11, continuous motion, zero stops)

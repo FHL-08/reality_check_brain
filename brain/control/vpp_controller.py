@@ -524,7 +524,14 @@ class VPPController:
         variables = np.asarray(solution, dtype=np.float64)
         residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
         if exitflag != 1 or residual > _SOLVER_TOL:
-            raise RuntimeError(f"joint-rate QP failed: exitflag={exitflag}, residual={residual:g}")
+            finite = np.isfinite(a_raw).all() and np.isfinite(b_raw).all() and np.isfinite(p).all()
+            degenerate = int((np.abs(a_raw).sum(axis=1) == 0).sum())
+            raise RuntimeError(
+                f"joint-rate QP failed: exitflag={exitflag}, residual={residual:g} "
+                f"rows={a_raw.shape[0]} finite={finite} zero_rows={degenerate} "
+                f"warm={self._qp_primal_start is not None} "
+                f"b_range=({float(b_raw.min(initial=0)):.4g},{float(b_raw.max(initial=0)):.4g})"
+            )
         self._qp_primal_start = variables.copy()
         u = variables[:6]
         target = q_reference + dt * u
