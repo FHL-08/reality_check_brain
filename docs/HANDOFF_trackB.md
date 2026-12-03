@@ -68,6 +68,20 @@ the 9 false refusals are ENV rows, not sca.
   calibration) — replacing cumsum with a measured envelope would remove most
   of the spurious late-tail width.
 
+- CONSEQUENCE for the redesign: the chart rows represent braking-starting-now
+  tails (the single non-braking tick of action freedom is already charged in
+  q_slope/q_radius), so the growth term models error accumulation during pure
+  braking — exactly what the probe shows does not happen. The cheapest sound
+  redesign needs NO new calibration artifact: validate statistically that
+  err[k] <= position_decay[k]*err[0] + velocity_decay[k]*err_rate[0] holds
+  along braking tails across the full uncertainty draw set (same order
+  statistics as existing tables, hundreds of draws incl payload, multi-joint
+  motion, speeds up to rate cap), then DELETE the cumulative growth term from
+  full_position_profile in vpp_controller._solve_qp. Expected effect: late-tail
+  width drops from ~0.05-0.10 rad to near zero, removing most of the 1.3-2.0
+  affine width loss that drives the false env-row refusals. Validation must
+  cover accel-then-brake maneuvers, not just settled braking, before deletion.
+
 ### Aperture termination — root-caused earlier, correct-by-design
 
 Episode admitted at aperture 0.132 m (gripper unsettled/open) vs settled 0.0605 m;
