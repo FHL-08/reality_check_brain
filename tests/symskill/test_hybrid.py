@@ -1246,6 +1246,34 @@ def test_perceive_missing_camera_object_is_unobserved_not_key_error():
 
 
 
+def test_seat_occupancy_uses_map_existence_posterior():
+    from types import SimpleNamespace
+
+    occupant_T = _local_seated_T(z_offset=-0.00475)
+    state = {"existence": 0.4}
+
+    def parts_with_existence():
+        return {
+            "fixture": ("fixture", np.eye(4), None),
+            "ghost": ("nut_m24", occupant_T, np.zeros((6, 6))),
+        }, {"fixture": 1.0, "ghost": state["existence"]}
+
+    h = object.__new__(HybridSymbolicExecutor)
+    h.goal_seats = {"nut": "hex_m36"}
+    h.ordered = False
+    h.driver = SimpleNamespace(scene_parts_with_existence=parts_with_existence,
+                               scene_parts=lambda: parts_with_existence()[0],
+                               fixture_state=lambda _poses: (np.zeros(2), 0.0),
+                               _world_pos=lambda T: T[:3, 3],
+                               inferred_seats={})
+    h.sim = SimpleNamespace(gripper=lambda: 1.0, g_cmd=1.0)
+    assert ("SeatEmpty", ("hex_m36",)) in h.perceive()
+    assert ("SeatAvailableFor", ("nut", "hex_m36")) in h.perceive()
+    state["existence"] = 0.8
+    assert ("SeatEmpty", ("hex_m36",)) not in h.perceive()
+    assert ("SeatAvailableFor", ("nut", "hex_m36")) not in h.perceive()
+
+
 def test_continuous_upright_observation_requires_two_seconds_and_resets_on_missing():
     from types import SimpleNamespace
 

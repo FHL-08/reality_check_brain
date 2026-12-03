@@ -2020,6 +2020,11 @@ class HybridExecutor:
     def scene_parts(self) -> dict:
         return object_poses(self.sim.scene())
 
+    def scene_parts_with_existence(self) -> tuple[dict, dict]:
+        scene = self.sim.scene()
+        existence = {o.id: float(getattr(o, "existence_probability", 1.0)) for o in scene.objects}
+        return object_poses(scene), existence
+
     def fixture_state(self, poses: dict) -> tuple[np.ndarray, float]:
         Tf = poses["fixture"][1]
         xy = self._world_pos(Tf)[:2]
@@ -3417,7 +3422,12 @@ class HybridSymbolicExecutor:
         return all(self._seat_state(prior, self.goal_seats[prior]) for prior in order[:idx])
 
     def perceive(self) -> frozenset:
-        poses = self.driver.scene_parts()
+        with_existence = getattr(self.driver, "scene_parts_with_existence", None)
+        if with_existence is None:
+            poses = self.driver.scene_parts()
+            existence = {name: 1.0 for name in poses}
+        else:
+            poses, existence = with_existence()
         atoms = set()
         parts = set(self.goal_seats)
         seats = set(self.goal_seats.values())
@@ -3455,24 +3465,30 @@ class HybridSymbolicExecutor:
             if seated[p]:
                 atoms.add(("InSeat", (p, seat)))
         fx, fyaw = self.driver.fixture_state(poses)
-        occupants: dict[str, set[str]] = {seat: set() for seat in seats}
+        overlapping: dict[str, dict[str, float]] = {seat: {} for seat in seats}
         for seat in seats:
             for pname, (pmid, pT, _pcov) in poses.items():
                 if pname == "fixture" or pmid not in PARTS:
                     continue
                 if part_occupies_seat_geometry(pmid, self._part_fixture_frame(pT, fx, fyaw), seat):
-                    occupants[seat].add(pname)
+                    overlapping[seat][pname] = float(existence.get(pname, 1.0))
         for pname, seat in getattr(self.driver, "inferred_seats", {}):
-            if seat in occupants:
-                occupants[seat].add(pname)
+            if seat in overlapping:
+                overlapping[seat][pname] = 1.0
+
+        def independent_union(probabilities) -> float:
+            return float(1.0 - np.prod([1.0 - np.clip(p, 0.0, 1.0) for p in probabilities]))
+
+        occupancy_probability = {seat: independent_union(parts.values()) for seat, parts in overlapping.items()}
         for seat in seats:
-            if not occupants[seat]:
+            if occupancy_probability[seat] < 0.5:
                 atoms.add(("SeatEmpty", (seat,)))
         # SeatEmpty is the geometric void test. SeatAvailableFor is the planning fact: the same goal
         # part may be the sole lip occupant and can be re-grasped without treating its own presence as
         # another part blocking the seat.
         for p, seat in self.goal_seats.items():
-            if occupants.get(seat, set()) <= {p}:
+            others = [probability for name, probability in overlapping.get(seat, {}).items() if name != p]
+            if independent_union(others) < 0.5:
                 atoms.add(("SeatAvailableFor", (p, seat)))
         if self.ordered:
             for pname in self.goal_seats:
