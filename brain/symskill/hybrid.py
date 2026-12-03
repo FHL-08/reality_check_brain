@@ -3296,6 +3296,14 @@ class HybridSymbolicExecutor:
                   round(yaw / math.radians(1.0)))
         return (str(act), digest)
 
+    def latest_pick_verification_event(self, part: str) -> dict | None:
+        """Newest pick co-motion verdict, skipping later recovery/cleanup events."""
+        for event in reversed(self.driver.events):
+            if (event.get("primitive") == "pick_flat_nut" and event.get("part") == part
+                    and "co_motion_verified" in event):
+                return event
+        return None
+
     def execute_action(self, act) -> bool:
         if not self.action_order_allowed(act):
             self.events.append({"failure": "ordered goal precondition violated", "action": str(act)})
@@ -3366,11 +3374,12 @@ class HybridSymbolicExecutor:
                 # failure is partly stochastic contact, so it earns exactly one same-geometry retry;
                 # other failures remain single-shot unless perception changes the geometry.
                 failed_in_state[failure_key] = failure_count + 1
-                last = self.driver.events[-1] if self.driver.events else {}
-                if (act.op.name == "pick_flat_nut" and last.get("primitive") == "pick_flat_nut"
-                        and "co_motion_verified" in last and not last.get("ok", True)
-                        and part not in verification_retry_used):
+                failed_part = act.args.get("?o")
+                last_verification = self.latest_pick_verification_event(failed_part)
+                if (act.op.name == "pick_flat_nut" and last_verification is not None
+                        and not last_verification.get("ok", True)
+                        and failed_part not in verification_retry_used):
                     retryable_verification_failures.add(failure_key)
-                    verification_retry_used.add(part)
+                    verification_retry_used.add(failed_part)
         return {"success": False, "atoms": self.perceive(), "actions": self.actions,
                 "events": self.driver.events, "failure": "budget or protective stop"}

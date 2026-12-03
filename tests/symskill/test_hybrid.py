@@ -1522,6 +1522,17 @@ def test_exact_oracle_covariance_not_inflated_by_attachment_posterior():
     assert cov == pytest.approx(zero, abs=1e-15)
 
 
+def test_pick_retry_uses_verification_event_before_cleanup_event():
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.driver = type("Driver", (), {"events": [
+        {"primitive": "pick_flat_nut", "part": "nut", "co_motion_verified": False, "ok": False},
+        {"primitive": "pick_flat_nut", "part": "nut", "regrasp_observation_ready": True},
+    ]})()
+    event = ex.latest_pick_verification_event("nut")
+    assert event is not None
+    assert event["co_motion_verified"] is False
+
+
 def test_fixture_sdf_batch_matches_scalar_geometry():
     rng = np.random.default_rng(12)
     pts = rng.normal(scale=0.10, size=(200, 3))
