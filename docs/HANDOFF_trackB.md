@@ -1,3 +1,86 @@
+# Track B handoff — session addendum (numba RT + refusal decomposition)
+
+## This session's measured state
+
+HEAD: `1245deb compile jets and box-row hot paths with numba`. Tests 100/100.
+
+### RT hot path (item 2) — improved, target not met
+
+- numba nopython kernels in `brain/control/fastpath.py`: `box_geometry` (42x faster
+  than numpy, max diff 2.2e-16), `box_rows_kernel` (5.7x, exact), `jets_kernel`
+  (exact to ~1e-16 on value/grad/Hessian for both independent and affine-covariance
+  paths). Integrated transparently: `MarginEnvelope.jets` and `hard_barrier.box_rows`
+  take the compiled path when numba imports and shapes fit, numpy reference otherwise.
+- IMPORTANT: weights are re-extracted per call in `_compiled_jets` because tests
+  mutate network weights after construction; caching them breaks
+  `test_envelope_max_preserves_exact_independent_when_it_is_tighter`.
+- Quiet pinned 20k-tick continuous-motion probe (`/tmp/trackB_stat/rt_quiet.py`):
+  mean 1.98 ms, p50 1.90, p99 2.60, p99.9 3.14 ms (baseline before numba:
+  mean 2.38, p50 2.41, p99 2.89, p99.9 3.45). p99.9 < 2 ms NOT met.
+- max_ms 1454 is the one-time numba JIT compile on tick 0; warm up before measuring.
+- Post-numba profile: cost is now Python glue spread thin — `_solve_qp` bytecode,
+  `_compiled_jets` glue (0.1 ms/call in checks/extraction), np.unique x3/step,
+  dq fast_chain, table_lookup. Further gains need whole-step compilation, not
+  kernel work. Env note: `uv sync --all-extras` required (numba+pytest+mujoco).
+
+### Row-label inversion — FIXED and committed earlier (`49fd436`)
+
+`ServoSafety.bind` compiles rows ordered sca then env; controller had them swapped.
+Safety unaffected (union enforced); all historical refusal labels inverted:
+the 9 false refusals are ENV rows, not sca.
+
+### Refusal decomposition (item 1) — evidence gathered, redesign not landed
+
+- Capture with decomposition: `/tmp/trackB_stat/cap/noshare2.json` (seed 62091).
+  CAUTION: capture mixes `margins_at` single-pose evaluations with admission-solve
+  rows in one list; width_max=0 rows are margins_at, not solve rows. Treat exact
+  per-episode attribution as unreliable; only these facts are solid:
+- Posterior/covariance deduction is negligible (~0.00) at refused configs.
+  Recalibrating the posterior would change nothing.
+- The affine width-box deduction is 1.3-2.0 margin units on env rows — dominant
+  certificate loss. Several refused rows also have negative RAW network values
+  (-1.8, -2.7): the learned boundary itself is conservative there; row-construction
+  fixes cannot flip those.
+- Width model evidence (`/tmp/trackB_stat/probe_tail_envelope.py`, npz saved):
+  measured braking-tail error envelope over 12 randomized servo scenarios vs the
+  controller's cumsum-growth prediction: at tail tick 120 measured total 0.072 rad
+  (INCLUDING initial tracking lag) vs cumsum-growth-alone 0.096 — the compounding
+  overestimates late-tail error even before subtracting initial-error decay.
+  Mid-tail the initial tracking lag dominates everything. Position table at
+  (1.0 rad/s, slew) is 0.0787 rad — cumsum exceeds it from ~k=99.
+  Direction confirmed for owner's option 1: direct along-tail measurement will
+  shrink widths late-tail where the affine loss hurts most. The calibration
+  pipeline (`servo_scenarios.py`) currently has no braking-tail rollout;
+  adding it means new artifact + runtime profile lookup + order statistics.
+- Sound cheap cap not yet implemented: width[k] = min(decayed initial + cumsum,
+  position_table) — both are valid upper bounds so the min is valid; late-tail
+  cut ~18%. Insufficient alone to flip the false refusals (loss is 1.3-2.0).
+
+### Aperture termination — root-caused earlier, correct-by-design
+
+Episode admitted at aperture 0.132 m (gripper unsettled/open) vs settled 0.0605 m;
+closure moved measured aperture outside admitted support within 2 ticks.
+Regression tests in tests/control/test_servo_safety.py. Open decision: settle
+gripper before admission or defer admission on unsettled grasp.
+
+### a2 persistent controller — validated earlier this session
+
+Θ shrink chains across episodes (j1 stiffness halfwidth 0.5 -> 0.18), 32/33
+admitted episodes complete, zero stops/contacts. Admission rate does not improve
+with shrink — refusals are not Θ-driven.
+
+## Ordered remaining work
+
+1. Rows: implement direct along-tail error calibration (owner option 1) replacing
+   cumsum growth; then re-measure the 9 false refusals; then ~300-episode pilot.
+   Raw-negative env margins may additionally need boundary-near training labels —
+   measure how much of the refusal set remains after the width fix first.
+2. RT: compile whole-step path or trim glue (jets extraction caching with
+   torch._version invalidation, dedupe np.unique calls) toward p99.9 < 2 ms.
+   Verify numba presence in the judged image before relying on it.
+3. Gripper-settle admission decision.
+4. Then the 300-episode persistent-controller pilot with Clopper-Pearson.
+
 # Track B handoff — 2026-12-02
 
 ## Exact state
