@@ -24,7 +24,7 @@ def _scene():
 
 
 def test_measured_aperture_uncertainty_is_intersected_at_physical_support_boundary():
-    law = ServoSafety(MODEL_DIR / "unladen" / "env.pt", MODEL_DIR / "unladen" / "sca.pt")
+    law = ServoSafety(MODEL_DIR / "unladen" / "sca.pt")
     bound = law.bind(_scene(), frozenset(), None, 1.0, 0.01)
     center, radius = bound.aperture_center_radius
     assert center == pytest.approx(0.995)
@@ -34,7 +34,7 @@ def test_measured_aperture_uncertainty_is_intersected_at_physical_support_bounda
 
 
 def test_measured_aperture_outside_physical_support_still_rejects():
-    law = ServoSafety(MODEL_DIR / "unladen" / "env.pt", MODEL_DIR / "unladen" / "sca.pt")
+    law = ServoSafety(MODEL_DIR / "unladen" / "sca.pt")
     with pytest.raises(SceneSupportError, match="aperture"):
         law.bind(_scene(), frozenset(), None, 1.02, 0.01)
 
@@ -47,7 +47,7 @@ def test_aperture_drift_beyond_admitted_radius_rejects():
     # the admitted interval.
     from types import SimpleNamespace
 
-    law = ServoSafety(MODEL_DIR / "unladen" / "env.pt", MODEL_DIR / "unladen" / "sca.pt")
+    law = ServoSafety(MODEL_DIR / "unladen" / "sca.pt")
     scene = _scene()
     bound = law.bind(scene, frozenset(), None, 0.8, 0.002)
     center, radius = bound.aperture_center_radius

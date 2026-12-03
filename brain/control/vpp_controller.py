@@ -43,7 +43,6 @@ from brain.control.ur_servo import UR_SERVO_DT, ServoJ
 from brain.types import SafetyStatus
 
 DEFAULT_SCA_ENVELOPE_PATH = MODEL_DIR / "unladen" / "sca.pt"
-DEFAULT_ENV_ENVELOPE_PATH = MODEL_DIR / "unladen" / "env.pt"
 _NUMERIC_TOL = np.sqrt(np.finfo(float).eps)
 _SOLVER_TOL = 1e-6
 _a2, _a3 = abs(UR12E_DH_A[1]), abs(UR12E_DH_A[2])
@@ -110,7 +109,7 @@ class VPPController:
 
     def __init__(self, kinematics=None, *, servoj=None, refresh_cpu=None,
                  refresh_cpus=None, disturbance_torque=None,
-                 sca_model_path=DEFAULT_SCA_ENVELOPE_PATH, env_model_path=DEFAULT_ENV_ENVELOPE_PATH):
+                 sca_model_path=DEFAULT_SCA_ENVELOPE_PATH):
         gc.freeze()
         gc.disable()
         self.kin = kinematics if kinematics is not None else UR12eDQKinematics.official_cell()
@@ -120,11 +119,11 @@ class VPPController:
         self.slew = UR_SERVO_DT * UR12E_Q_DDOT_MAX
         self.q_min = np.maximum(self.limits.joint_min, self.kin.q_min)
         self.q_max = np.minimum(self.limits.joint_max, self.kin.q_max)
-        model_paths = {
-            False: (Path(env_model_path), Path(sca_model_path)),
-            True: (MODEL_DIR / "held" / "env.pt", MODEL_DIR / "held" / "sca.pt"),
+        sca_paths = {
+            False: Path(sca_model_path),
+            True: MODEL_DIR / "held" / "sca.pt",
         }
-        self.laws = {held: ServoSafety(*paths) for held, paths in model_paths.items()}
+        self.laws = {held: ServoSafety(path) for held, path in sca_paths.items()}
         self.identification = ServoIdentification(
             self.servo.stiffness, self.servo.damping, torque_limit=UR12E_TAU_MAX,
         )
@@ -201,6 +200,7 @@ class VPPController:
         self.chart = None
         self.receiver_fault = None
         self._certified_tube = None
+        self.last_env_query_ms = 0.0
 
     def _warm_compiled_paths(self):
         """Trigger numba JIT compilation outside the deadline clock."""
@@ -242,7 +242,7 @@ class VPPController:
             self._margin_future = None
         self._margin_worker.shutdown(wait=False, cancel_futures=True)
 
-    def refresh(self, state, scene, allowed_contact_pairs=frozenset(), *, twist_cmd=None):
+    def refresh(self, state, scene, allowed_contact_pairs=frozenset(), *, twist_cmd=None, pair_force_limits=None):
         """Admit a scene phase and synchronize to the receiver's applied target."""
         reference = state.servo_reference
         if reference is None:
@@ -264,16 +264,26 @@ class VPPController:
             aperture = state.gripper_aperture_m
             commanded_aperture = 0.14 * (1 - closure)
             aperture_radius = 0.002 + abs(commanded_aperture - aperture)
-        self._scene = law.bind(scene, allowed_contact_pairs, held, aperture, aperture_radius)
+        self._scene = law.bind(
+            scene, allowed_contact_pairs, held, aperture, aperture_radius,
+            pair_force_limits=pair_force_limits,
+        )
         self._scene.check(scene, state)
-        self._reference = reference.copy()
-        self._last_sent = reference.copy()
-        self._previous_rate = np.zeros(6)
-        self._filtered_target = reference.copy()
-        self._filtered_rate = np.zeros(6)
-        self._outstanding.clear()
-        self._stamp = state.timestamp
-        self._tick = 0
+        continuous = (
+            self._stamp is not None
+            and self._last_sent is not None
+            and 0.0 < (state.timestamp - self._stamp) <= 2.5 * self.limits.dt
+            and np.allclose(reference, self._last_sent, atol=1e-3)
+        )
+        if not continuous:
+            self._reference = reference.copy()
+            self._last_sent = reference.copy()
+            self._previous_rate = np.zeros(6)
+            self._filtered_target = reference.copy()
+            self._filtered_rate = np.zeros(6)
+            self._outstanding.clear()
+            self._stamp = state.timestamp
+            self._tick = 0
         self._pairs = frozenset(allowed_contact_pairs)
         self._scene_twist = self._twist(twist_cmd) if twist_cmd is not None else np.zeros(6)
         self._active_scene = scene
@@ -284,7 +294,7 @@ class VPPController:
         if capture_dir:
             self._capture(capture_dir, state, scene, held, aperture, aperture_radius)
         # Admission is feasibility of the same certified QP, not a separate mode.
-        probe = self._solve_qp(state, self._scene_twist, commit=False)
+        probe = self._solve_qp(state, self._scene_twist, commit=False, gripper_norm=closure)
         self.refresh_times.append(probe[0])
 
     def _capture(self, capture_dir, state, scene, held, aperture, aperture_radius):
@@ -511,10 +521,9 @@ class VPPController:
             if idx < horizon:
                 grid.append(idx)
         abs_cuts = []
-        end_abs = _floor_m(tick_now + horizon - 1, 32)
-        c8 = _ceil_m(tick_now + 16, 8)
-        c16 = _ceil_m(tick_now + 32, 16)
-        c32 = _ceil_m(tick_now + 64, 32)
+        end_abs = _floor_m(tick_now + horizon - 1, 16)
+        c8 = _ceil_m(tick_now + 32, 8)
+        c16 = _ceil_m(tick_now + 96, 16)
         t_cur = _ceil_m(tick_now + 3, 4)
         while t_cur <= min(c8, end_abs):
             abs_cuts.append(t_cur)
@@ -524,13 +533,9 @@ class VPPController:
             abs_cuts.append(t_cur)
             t_cur += 8
         t_cur = max(c16 + 16, _ceil_m(t_cur, 16))
-        while t_cur <= min(c32, end_abs):
-            abs_cuts.append(t_cur)
-            t_cur += 16
-        t_cur = max(c32 + 32, _ceil_m(t_cur, 32))
         while t_cur <= end_abs:
             abs_cuts.append(t_cur)
-            t_cur += 32
+            t_cur += 16
         for t_abs in abs_cuts:
             k = t_abs - tick_now
             if 2 < k < horizon and k > grid[-1]:
@@ -661,34 +666,15 @@ class VPPController:
         box_a, box_b, box_margin = box_rows(self.kin, self.limits, chart, witness, position_profile)
         held = payload_hypothesis(self._active_scene)
         law = self.laws[held is not None]
-        # Jets bound the Hessian and affine tanh envelope over the full
-        # reachable joint box (residual tracking error + action epigraph span).
-        max_speed_delta = float(np.max(chart.width))
-        jets_width = position_profile + (chart.q_slope + chart.q_radius) * chart.width + speed_slope * max_speed_delta
-        jets = law.jets(self._scene.context, chart.q, jets_width)
-        kinds = [entry[0] for entry in self._scene.context]
-        sca_jets = jets[kinds.index("sca")]
-        env_jets = jets[kinds.index("env")]
-        sca_a, sca_b = learned_rows(sca_jets, chart, witness, fixed_error=position_profile, speed_residual_slope=speed_slope)
-        env_a, env_b = learned_rows(env_jets, chart, witness, fixed_error=position_profile, speed_residual_slope=speed_slope)
         active_pairs = getattr(self, "_pairs", frozenset())
         env_pair_labels = [
             f"{group}:{name}" for name in self._scene.names for group in law.groups
-            if frozenset((group, name)) not in active_pairs
         ]
-
         eye = np.eye(6)
         speed_maximum = np.maximum(self.speed_rows @ vmax, self.speed_rows @ vmin)
         speed_active = speed_maximum > self.speed_bounds
         speed_rows = self.speed_rows[speed_active]
         rate_rows = np.vstack((eye, -eye, speed_rows))
-        rows = [np.pad(rate_rows, ((0, 0), (0, 6)))]
-        bounds = [np.r_[vmax, -vmin, self.speed_bounds[speed_active]]]
-        rows.extend((np.column_stack((eye, -eye)), np.column_stack((-eye, -eye)), np.column_stack((np.zeros((6, 6)), eye))))
-        bounds.extend((witness, -witness, chart.width))
-        rows.extend((box_a, sca_a, env_a))
-        bounds.extend((box_b, sca_b, env_b))
-
         # Statistical actuator-effort envelope, represented exactly as the four
         # sign combinations of |u| and |(u-previous)/dt| for each joint.
         torque_rows = []
@@ -703,20 +689,93 @@ class VPPController:
                     UR12E_TAU_MAX[joint] - self.margins.torque_base[joint]
                     + accel_sign * accel_scale[joint] * previous[joint]
                 )
-        rows.append(np.asarray(torque_rows))
-        bounds.append(np.asarray(torque_bounds))
+        torque_rows_arr = np.asarray(torque_rows)
+        torque_bounds_arr = np.asarray(torque_bounds)
+        base_width = chart.width
+        witness_variables = np.r_[witness, np.abs(witness - witness)]
 
-        a_raw = np.asarray(np.vstack(rows), dtype=np.float64)
-        b_raw = np.concatenate(bounds)
-        if not (np.isfinite(a_raw).all() and np.isfinite(b_raw).all()):
-            raise ValueError("QP requires finite constraints")
+        # Update live gripper opening & monotone-stroke uncertainty span in-place so settled
+        # fingers are not penalized by an old opening/closing transition window.
+        if held is None:
+            m_open = 1.0 - float(state.gripper_norm)
+        elif state.gripper_aperture_m is not None:
+            m_open = float(state.gripper_aperture_m) / 0.14
+        else:
+            m_open = 1.0 - float(state.gripper_norm)
+        cmd_open = 1.0 - float(gripper_norm)
+        live_opening = 0.5 * (m_open + cmd_open)
+        live_ap_rad_m = 0.5 * abs(cmd_open - m_open) * 0.14 + 0.002
+        self._scene.geometry.update_aperture(live_opening, live_ap_rad_m)
+
+        # Exact perceived-scene geometry at chart.q depends only on q (independent of
+        # trust_scale), so evaluate signed distances, gradients, and kinematic Hessian
+        # bounds ONCE per tick with stiffness upper bound from the active Θ box.
+        stiffness_max = self.identification.current.stiffness_high * self.identification.nominal_stiffness
+        full_jets_width = (
+            position_profile
+            + (chart.q_slope + chart.q_radius) * base_width
+            + speed_slope * float(np.max(base_width))
+        )
+        env_eval = self._scene.geometry.evaluate_postures(chart.q, full_jets_width, stiffness_max)
+        self.last_env_query_ms = float(env_eval["query_ms"])
+
+        # Shrink the Taylor trust-region around the braking witness only when the
+        # full one-tick action box inflates the SCA affine chord enough to push
+        # the witness outside the linearized kernel; the QP epigraph bound t <= W
+        # enforces the exact same shrunk trust region, preserving 100% soundness.
+        trial_records = []
+        for trust_scale in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.0):
+            trial_width = base_width * trust_scale
+            trial_chart = BrakingChart(
+                chart.q, chart.rate, chart.q_slope, chart.q_radius,
+                chart.rate_slope, chart.rate_radius, trial_width,
+            )
+            max_speed_delta = float(np.max(trial_width))
+            jets_width = position_profile + (trial_chart.q_slope + trial_chart.q_radius) * trial_width + speed_slope * max_speed_delta
+            sca_jets = law.sca_jets(self._scene.sca_context, trial_chart.q, jets_width)
+            sca_a, sca_b = learned_rows(sca_jets, trial_chart, witness, fixed_error=position_profile, speed_residual_slope=speed_slope)
+            env_a, env_b, env_margin_val, worst_env_info = self._scene.geometry.qp_rows(
+                env_eval, trial_chart, witness, position_profile, speed_residual_slope=speed_slope,
+            )
+
+            rows = [np.pad(rate_rows, ((0, 0), (0, 6)))]
+            bounds = [np.r_[vmax, -vmin, self.speed_bounds[speed_active]]]
+            rows.extend((np.column_stack((eye, -eye)), np.column_stack((-eye, -eye)), np.column_stack((np.zeros((6, 6)), eye))))
+            bounds.extend((witness, -witness, trial_width))
+            rows.extend((box_a, sca_a, env_a, torque_rows_arr))
+            bounds.extend((box_b, sca_b, env_b, torque_bounds_arr))
+
+            a_raw = np.asarray(np.vstack(rows), dtype=np.float64)
+            b_raw = np.concatenate(bounds)
+            if not (np.isfinite(a_raw).all() and np.isfinite(b_raw).all()):
+                raise ValueError("QP requires finite constraints")
+            witness_residual = a_raw @ witness_variables - b_raw
+            witness_error = float(np.max(witness_residual))
+            trial_records.append((
+                trust_scale, trial_chart, sca_jets, sca_a, sca_b, env_a, env_b,
+                env_margin_val, worst_env_info, a_raw, b_raw, witness_residual, witness_error,
+            ))
+            if witness_error <= 1e-7:
+                chart = trial_chart
+                break
+        else:
+            # If sub-millimeter facet-normal variation puts the braking witness slightly
+            # outside b_raw (<= 0.5 mm) independent of trust_scale, keep the largest
+            # non-degenerate trust_scale with matching witness error so DAQP can solve
+            # directly into the strictly feasible certified interior a_raw @ x <= b_raw.
+            if witness_error <= 5e-4:
+                for rec in trial_records:
+                    if rec[0] > 0.0 and rec[-1] <= witness_error + 1e-6:
+                        (
+                            trust_scale, chart, sca_jets, sca_a, sca_b, env_a, env_b,
+                            env_margin_val, worst_env_info, a_raw, b_raw, witness_residual, witness_error,
+                        ) = rec
+                        break
+
         row_scale = np.linalg.norm(a_raw, axis=1)
         row_scale = np.where(row_scale > 0.0, row_scale, 1.0)
         a = np.ascontiguousarray(a_raw / row_scale[:, None])
         b = np.ascontiguousarray(b_raw / row_scale)
-        witness_variables = np.r_[witness, np.abs(witness - witness)]
-        witness_residual = a_raw @ witness_variables - b_raw
-        witness_error = float(np.max(witness_residual))
         if self._qp_trace is not None:
             self._qp_trace.append({
                 "a": a_raw.copy(), "b": b_raw.copy(), "witness": witness.copy(),
@@ -724,7 +783,7 @@ class VPPController:
                 "q_dot": np.asarray(state.q_dot).copy(), "q_reference": np.asarray(q_reference).copy(),
                 "witness_error": witness_error,
             })
-        if witness_error > 0.01:
+        if witness_error > 5e-4:
             index = int(np.argmax(witness_residual))
             spans = []
             start_row = 0
@@ -736,8 +795,17 @@ class VPPController:
                 spans.append((name, start_row, start_row + len(group)))
                 start_row += len(group)
             owner = next(f"{name}[{index - lo}]" for name, lo, hi in spans if lo <= index < hi)
+            detail = ""
+            if owner.startswith("env[") and worst_env_info is not None:
+                wi = worst_env_info
+                detail = (
+                    f", pair={wi['pair']}, seg={wi['seg']}/{wi['n_seg']}, "
+                    f"margin={wi['margin']:.5g}m, dist={wi['dist']:.5g}m, "
+                    f"m_pose={wi['m_pose']:.5g}m, p_allow={wi['p_allow']:.5g}m, "
+                    f"fl={wi['fl']:.5g}m, fq={wi['fq']:.5g}m, max_pos_err={wi['max_pos_err']:.4g}rad"
+                )
             raise CommandKernelError(
-                f"braking state outside certified command kernel, residual={witness_error:g}, row={owner}"
+                f"braking state outside certified command kernel, residual={witness_error:g}, row={owner}{detail}"
             )
         jacobian = self.kin.jacobian(state.q)
         scale = np.r_[np.full(3, self.limits.flange_mps), np.full(3, self.rate_cap.sum())]
@@ -750,30 +818,38 @@ class VPPController:
         p[:6, :6] = hessian
         p[6:, 6:] = 1e-9 * np.eye(6)
         cost = np.r_[linear, 1e-6 * np.ones(6)]
-        kwargs = {}
-        if self._qp_primal_start is not None:
-            initial = self._qp_primal_start
-            kwargs["primal_start"] = initial
-            kwargs["sense"] = (a @ initial >= b - 1e-7).astype(np.int32)
-        start = time.perf_counter()
-        solution, _fval, exitflag, info = daqp.solve(
-            p, cost, a, b, **kwargs,
-            primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
-        )
-        warm_retried = False
-        if exitflag != 1 and kwargs:
-            # A warm start whose active-set guess straddles the new constraint
-            # boundary can fail where the identical cold problem solves. The
-            # certificate rows are unchanged by the retry; only the numerical
-            # path differs.
+        if trust_scale == 0.0:
+            # Feasible set is the exact singleton {u == witness, t == 0}.
+            variables = witness_variables.copy()
+            exitflag = 1
+            warm_retried = False
+            qp_ms = 0.0
+            residual = max(0.0, witness_error)
+        else:
+            kwargs = {}
+            if self._qp_primal_start is not None:
+                initial = self._qp_primal_start
+                kwargs["primal_start"] = initial
+                kwargs["sense"] = (a @ initial >= b - 1e-7).astype(np.int32)
+            start = time.perf_counter()
             solution, _fval, exitflag, info = daqp.solve(
-                p, cost, a, b,
+                p, cost, a, b, **kwargs,
                 primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
             )
-            warm_retried = True
-        qp_ms = 1000 * (time.perf_counter() - start)
-        variables = np.asarray(solution, dtype=np.float64)
-        residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
+            warm_retried = False
+            if exitflag != 1 and kwargs:
+                # A warm start whose active-set guess straddles the new constraint
+                # boundary can fail where the identical cold problem solves. The
+                # certificate rows are unchanged by the retry; only the numerical
+                # path differs.
+                solution, _fval, exitflag, info = daqp.solve(
+                    p, cost, a, b,
+                    primal_tol=1e-9, dual_tol=1e-8, iter_limit=1000,
+                )
+                warm_retried = True
+            qp_ms = 1000 * (time.perf_counter() - start)
+            variables = np.asarray(solution, dtype=np.float64)
+            residual = max(0.0, float(np.max(a_raw @ variables - b_raw)))
         if exitflag != 1 or residual > _SOLVER_TOL:
             self.qp_failure_debug = {
                 "a": a_raw.copy(), "b": b_raw.copy(), "p": p.copy(), "cost": cost.copy(),
@@ -801,7 +877,7 @@ class VPPController:
             q_reference if self._filtered_target is None else self._filtered_target, target, self.limits,
         )
         sca_margin = float(sca_jets.values.min())
-        env_margin = float(env_jets.values.min(initial=np.inf))
+        env_margin = float(env_margin_val)
         servo = ServoEstimate(
             positions[-2].copy() if len(positions) > 1 else positions[-1].copy(),
             rates[-1].copy(), state.q - positions[-1], state.q_dot - rates[-1],
@@ -841,12 +917,16 @@ class VPPController:
             self._command_seq += 1
         return qp_ms, command
 
-    def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset()):
+    def step(self, state, twist_cmd, *, scene, allowed_contact_pairs=frozenset(), pair_force_limits=None):
         self._active_scene = scene
         if self._scene is None:
-            self.refresh(state, scene, allowed_contact_pairs, twist_cmd=twist_cmd)
-        elif self._pairs != frozenset(allowed_contact_pairs):
-            raise SceneSupportError("planner permissions require phase admission")
+            self.refresh(
+                state, scene, allowed_contact_pairs,
+                twist_cmd=twist_cmd, pair_force_limits=pair_force_limits,
+            )
+        elif self._pairs != frozenset(allowed_contact_pairs) or pair_force_limits is not None:
+            self._pairs = frozenset(allowed_contact_pairs)
+            self._scene.geometry.update_pair_force_limits(allowed_contact_pairs, pair_force_limits)
         self._scene.check(scene, state)
         try:
             self._receive(state)
@@ -862,7 +942,11 @@ class VPPController:
     def margins_at(self, q):
         if self._scene is None:
             raise SceneSupportError("servoJ scene is not admitted")
+        q_arr = np.asarray(q, dtype=np.float64)[None]
         width = np.zeros((1, 6))
         held = payload_hypothesis(self._active_scene)
-        jets = self.laws[held is not None].jets(self._scene.context, np.asarray(q)[None], width)
-        return np.array([jet.values.min(initial=np.inf) for jet in jets])
+        sca_val = float(self.laws[held is not None].sca_jets(self._scene.sca_context, q_arr, width).values.min())
+        stiffness_max = self.identification.current.stiffness_high * self.identification.nominal_stiffness
+        ev = self._scene.geometry.evaluate_postures(q_arr, width, stiffness_max)
+        env_val = float(ev["min_margin_per_u"][0])
+        return np.array([sca_val, env_val], dtype=np.float64)

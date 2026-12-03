@@ -433,13 +433,17 @@ def test_servo_safety_jets_preserves_unsorted_unique_row_order(controller):
         [0.005, 0.005, 0.005, 0.005, 0.005, 0.005],
         [0.010, 0.010, 0.010, 0.010, 0.010, 0.010],
     ])
-    batched = law.jets(bound.context, q_rows, widths)[1]
-    n_pairs = len(batched.values) // len(q_rows)
+    batched = law.sca_jets(bound.sca_context, q_rows, widths)
     for row_idx in range(len(q_rows)):
-        single = law.jets(bound.context, q_rows[row_idx : row_idx + 1], widths[row_idx : row_idx + 1])[1]
-        sl = slice(row_idx * n_pairs, (row_idx + 1) * n_pairs)
-        np.testing.assert_allclose(batched.values[sl], single.values, atol=1e-12)
-        np.testing.assert_allclose(batched.gradients[sl], single.gradients, atol=1e-12)
+        single = law.sca_jets(bound.sca_context, q_rows[row_idx : row_idx + 1], widths[row_idx : row_idx + 1])
+        np.testing.assert_allclose(batched.values[row_idx : row_idx + 1], single.values, atol=1e-12)
+        np.testing.assert_allclose(batched.gradients[row_idx : row_idx + 1], single.gradients, atol=1e-12)
+    stiff_max = np.array([3000.0, 3000.0, 3000.0, 750.0, 750.0, 750.0])
+    ev_batch = bound.geometry.evaluate_postures(q_rows, widths, stiff_max)
+    for row_idx in range(len(q_rows)):
+        ev_single = bound.geometry.evaluate_postures(q_rows[row_idx : row_idx + 1], widths[row_idx : row_idx + 1], stiff_max)
+        u_i = int(ev_batch["inverse"][row_idx])
+        np.testing.assert_allclose(ev_batch["min_margin_per_u"][u_i], ev_single["min_margin_per_u"][0], atol=1e-12)
 
 
 def test_fk_margin_envelope_soundness_and_compiled_parity():
@@ -502,104 +506,253 @@ def test_fk_margin_envelope_soundness_and_compiled_parity():
     assert np.all(true_vals >= lb - 1e-12)
 
 
-def test_per_role_servo_safety_bind_jets_and_check(tmp_path):
-    """Per-role ServoSafety dispatches each active (object, arm_group) to its own MarginEnvelope."""
-    import hashlib
-    import json
-    import torch
+def test_perceived_scene_geometry_rows_and_pose_support():
+    """Perceived-scene geometry emits exact signed-distance rows with unified per-pair intent."""
     from brain.control.env_viability import (
-        ARM_CONTACT_GROUPS,
-        SCENE_TYPES,
         SceneObject,
         SceneSupportError,
         TablePlane,
         ViabilityScene,
     )
-    from brain.control.learned_envelope import MarginNet
-    from brain.control.servo_safety import ServoSafety
-    from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
+    from brain.control.hard_barrier import BrakingChart
+    from brain.control.servo_safety import MODEL_DIR, ServoSafety
     from brain.types import PoseSE3
 
-    torch.manual_seed(23)
-    n_groups = len(ARM_CONTACT_GROUPS)
-    n_roles = len(SCENE_TYPES) * n_groups
-    hidden = 16
-    role_states = [MarginNet(40, hidden, fk_features=True).state_dict() for _ in range(n_roles)]
-    sca_state = MarginNet(1, hidden, fk_features=False).state_dict()
-    low = torch.full((len(SCENE_TYPES), 39), -1e3, dtype=torch.float32)
-    high = torch.full((len(SCENE_TYPES), 39), 1e3, dtype=torch.float32)
-    env_path = tmp_path / "env.pt"
-    sca_path = tmp_path / "sca.pt"
-    torch.save({
-        "per_role": True,
-        "fk_features": True,
-        "role_states": role_states,
-        "held_part": False,
-        "brake_policy": SERVOJ_BRAKE_POLICY,
-        "canonical_symmetry": True,
-        "training_support": {"scene": (low, high), "aperture": (torch.tensor(0.0), torch.tensor(1.0))},
-    }, env_path)
-    torch.save({
-        "state": sca_state,
-        "held_part": False,
-        "brake_policy": SERVOJ_BRAKE_POLICY,
-        "training_support": {"aperture": (torch.tensor(0.0), torch.tensor(1.0))},
-    }, sca_path)
-    cuts = {
-        "held_part": False,
-        "model_sha256": {
-            "env": hashlib.sha256(env_path.read_bytes()).hexdigest(),
-            "sca": hashlib.sha256(sca_path.read_bytes()).hexdigest(),
-        },
-        "cuts": {"sca": 0.1, "role": [0.05 * (i + 1) for i in range(n_roles)]},
-    }
-    (tmp_path / "cuts.json").write_text(json.dumps(cuts))
-
-    law = ServoSafety(env_path, sca_path)
-    assert law.per_role_env is True
-    assert len(law.role_models) == n_roles
-
+    law = ServoSafety(MODEL_DIR / "unladen" / "sca.pt")
     fixture = SceneObject(
         "fixture", "fixture",
-        PoseSE3(np.array([0.45, 0.0, 0.03]), np.array([1.0, 0.0, 0.0, 0.0])),
+        PoseSE3(np.array([0.45, 0.0, 0.187]), np.array([1.0, 0.0, 0.0, 0.0])),
         np.diag([0.002 ** 2] * 3 + [0.01 ** 2] * 3),
     )
     scene = ViabilityScene(
         (fixture,),
-        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
+        TablePlane(np.array([0.0, 0.0, 1.0]), -0.187, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
     )
-    excluded = frozenset({frozenset(("gripper", "fixture"))})
-    bound = law.bind(scene, excluded, None, 0.8, 0.02)
+    # Unintended vs intended contact uses ONE row form parameterized only by pair_force_limits.
+    bound_no = law.bind(scene, frozenset(), None, 0.8, 0.01)
+    bound_yes = law.bind(scene, frozenset({frozenset(("gripper", "table"))}), None, 0.8, 0.01)
 
-    # Unsorted unique rows + duplicate braking tail preserve exact row ordering.
-    q_rows = np.array([
-        [-1.0, -1.5, -1.8, -1.2, 1.4, 0.2],
-        [-1.2, -1.6, -1.9, -1.1, 1.5, 0.3],
-        [-1.2, -1.6, -1.9, -1.1, 1.5, 0.3],
-    ])
-    widths = np.array([
-        [0.002, 0.002, 0.002, 0.002, 0.002, 0.002],
-        [0.008, 0.008, 0.008, 0.008, 0.008, 0.008],
-        [0.008, 0.008, 0.008, 0.008, 0.008, 0.008],
-    ])
-    batched = law.jets(bound.context, q_rows, widths)[1]
-    n_pairs = 2 * n_groups - 1
-    assert len(batched.values) == len(q_rows) * n_pairs
-    for idx in range(len(q_rows)):
-        single = law.jets(bound.context, q_rows[idx : idx + 1], widths[idx : idx + 1])[1]
-        sl = slice(idx * n_pairs, (idx + 1) * n_pairs)
-        np.testing.assert_allclose(batched.values[sl], single.values, atol=1e-12)
-        np.testing.assert_allclose(batched.gradients[sl], single.gradients, atol=1e-12)
-        np.testing.assert_allclose(batched.hessians[sl], single.hessians, atol=1e-12)
+    q_near = np.array([[-1.57, -1.20, -2.00, -1.50, 1.57, 0.0]])
+    width = np.full((1, 6), 0.005)
+    stiff_max = np.array([3000.0, 3000.0, 3000.0, 750.0, 750.0, 750.0])
+    ev_no = bound_no.geometry.evaluate_postures(q_near, width, stiff_max)
+    ev_yes = bound_yes.geometry.evaluate_postures(q_near, width, stiff_max)
 
-    # ServoSceneBound.check admits the nominal scene and rejects large fixture drift.
+    recs_no = {r[3]: r for r in ev_no["records_per_u"][0]}
+    recs_yes = {r[3]: r for r in ev_yes["records_per_u"][0]}
+    for r in ev_no["records_per_u"][0]:
+        assert r[6] == 0.0
+    if "gripper:table" in recs_yes:
+        assert recs_yes["gripper:table"][6] > 0.0
+        assert recs_yes["gripper:table"][0] > recs_no["gripper:table"][0]
+
+    for margin, grad, H, label, dist, m_pose, p_allow in ev_no["records_per_u"][0][:3]:
+        assert np.all(np.isfinite(grad))
+        assert np.all(H >= -1e-12)
+        np.testing.assert_allclose(H, H.T, atol=1e-12)
+
+    chart = BrakingChart(
+        q=q_near, rate=np.zeros((1, 6)),
+        q_slope=np.full((1, 6), 0.01), q_radius=np.full((1, 6), 0.001),
+        rate_slope=np.zeros((1, 6)), rate_radius=np.zeros((1, 6)),
+        width=np.full(6, 0.02),
+    )
+    a, b, min_m, _ = bound_no.geometry.qp_rows(ev_no, chart, np.zeros(6), width)
+    assert a.shape[1] == 12
+    assert len(b) == len(a)
+    assert np.isfinite(a).all() and np.isfinite(b).all()
+
     nominal_state = type("State", (), {"gripper_norm": 0.2, "gripper_aperture_m": 0.1})()
-    bound.check(scene, nominal_state)
+    bound_no.check(scene, nominal_state)
     drifted = SceneObject(
         "fixture", "fixture",
-        PoseSE3(np.array([0.65, 0.0, 0.03]), np.array([1.0, 0.0, 0.0, 0.0])),
+        PoseSE3(np.array([0.65, 0.0, 0.187]), np.array([1.0, 0.0, 0.0, 0.0])),
         np.diag([0.002 ** 2] * 3 + [0.01 ** 2] * 3),
     )
     drifted_scene = ViabilityScene((drifted,), scene.table)
     with pytest.raises(SceneSupportError):
-        bound.check(drifted_scene, nominal_state)
+        bound_no.check(drifted_scene, nominal_state)
+
+
+def test_certificate_selection_quadratic_margin_and_numba_parity():
+    """Affine vs independent selection maximizes val - 0.5*w^T H w and matches Numba."""
+    from brain.control.learned_envelope import ur12e_fk_features_and_jacobian
+
+    rng = np.random.default_rng(77)
+    for fk in (False, True):
+        torch.manual_seed(17 if fk else 13)
+        net = MarginNet(40, 64, fk_features=fk)
+        env = MarginEnvelope(net, 0.0)
+        q = rng.uniform(-1.5, 1.5, size=(6, 6))
+        ctx = rng.normal(0.0, 0.3, size=(6, 40))
+        q_width = np.full((6, 6), 0.08, dtype=np.float64)
+        # Correlated low-rank covariance + small remainder to exercise affine vs independent
+        fac = rng.normal(0.0, 0.04, size=(6, 64, 4))
+        cov = np.einsum("nhk,njk->nhj", fac, fac)
+        rem = rng.uniform(0.0, 0.01, size=(6, 64))
+        rad = np.sqrt(np.maximum(0.0, np.diagonal(cov, axis1=1, axis2=2))) + rem
+
+        compiled = env.jets(q, ctx, q_width, context_radius=rad, context_uncertainty=(cov, rem))
+        orig = env._compiled_jets
+        env._compiled_jets = lambda *a, **kw: None
+        try:
+            ref = env.jets(q, ctx, q_width, context_radius=rad, context_uncertainty=(cov, rem))
+        finally:
+            env._compiled_jets = orig
+        np.testing.assert_allclose(compiled.values, ref.values, atol=1e-11, rtol=1e-11)
+        np.testing.assert_allclose(compiled.gradients, ref.gradients, atol=1e-11, rtol=1e-11)
+        np.testing.assert_allclose(compiled.hessians, ref.hessians, atol=1e-11, rtol=1e-11)
+
+        if fk:
+            fk_feat, fk_jac = ur12e_fk_features_and_jacobian(q)
+            pre = env.jets(
+                q, ctx, q_width, context_radius=rad, context_uncertainty=(cov, rem),
+                precomputed_fk=(fk_feat, fk_jac),
+            )
+            np.testing.assert_allclose(pre.values, compiled.values, atol=1e-12)
+            np.testing.assert_allclose(pre.gradients, compiled.gradients, atol=1e-12)
+            np.testing.assert_allclose(pre.hessians, compiled.hessians, atol=1e-12)
+
+
+def test_learned_rows_speed_residual_quadratic_soundness():
+    """learned_rows bounds quadratic Hessian cross-terms from speed_residual_slope."""
+    from brain.control.hard_barrier import BrakingChart, learned_rows
+
+    rng = np.random.default_rng(41)
+    horizon = 3
+    q = rng.uniform(-1.0, 1.0, size=(horizon, 6))
+    q_slope = rng.uniform(0.02, 0.12, size=(horizon, 6))
+    q_radius = np.full((horizon, 6), 0.005)
+    zeros = np.zeros((horizon, 6))
+    width = np.full(6, 0.08)
+    chart = BrakingChart(
+        q=q, q_slope=q_slope, q_radius=q_radius,
+        rate=zeros, rate_slope=zeros, rate_radius=zeros, width=width,
+    )
+
+    values = np.full(horizon, 0.35)
+    gradients = rng.normal(0.0, 3.0, size=(horizon, 6))
+    raw_h = rng.uniform(0.0, 40.0, size=(horizon, 6, 6))
+    hessians = 0.5 * (raw_h + np.swapaxes(raw_h, 1, 2))
+    jets = MarginJets(values=values, gradients=gradients, hessians=hessians)
+
+    witness = rng.uniform(-0.2, 0.2, size=6)
+    fixed = np.full((horizon, 6), 0.004)
+    ss = np.full((horizon, 6), 0.05)
+
+    a, b = learned_rows(jets, chart, witness, fixed_error=fixed, speed_residual_slope=ss)
+    assert len(b) == horizon
+    for _ in range(40):
+        du = rng.uniform(-width, width)
+        u = witness + du
+        t = np.abs(du)
+        x = np.r_[u, t]
+        qp_lb = b - a @ x
+        e_max = fixed + ss * float(np.max(t))
+        dq_abs = q_slope * t + q_radius * t + e_max
+        quad = 0.5 * np.einsum("ni,nij,nj->n", dq_abs, hessians, dq_abs)
+        lin = np.sum(gradients * (q_slope * du), axis=1) - np.sum(np.abs(gradients) * (q_radius * t + e_max), axis=1)
+        exact_lb = values + lin - quad
+        assert np.all(qp_lb <= exact_lb + 1e-10)
+
+
+def test_continuous_refresh_preserves_servo_filter_state():
+    """Mid-trajectory refresh() on the same continuous servo stream keeps filter state."""
+    from brain.control.dq_kinematics import UR12eDQKinematics
+    from brain.control.env_viability import TablePlane, ViabilityScene
+
+    kin = UR12eDQKinematics.official_cell()
+    servo = ServoJ.cell_model()
+    ctrl = vpp.VPPController(kin, servoj=servo)
+    try:
+        q0 = CELL_HOME_Q.copy()
+        scene = ViabilityScene(
+            (),
+            TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
+        )
+        st0 = RobotState(q0, np.zeros(6), kin.fk_ee(q0), 0.0, 0.0, servo_reference=q0.copy(), gripper_aperture_m=0.14)
+        ctrl.refresh(st0, scene, frozenset())
+        dt = ctrl.limits.dt
+        ctrl._tick = 42
+        ctrl._stamp = 42 * dt
+        ctrl._previous_rate = np.full(6, 0.05)
+        ctrl._filtered_rate = np.full(6, 0.04)
+        ctrl._last_sent = q0 + 1e-4
+
+        st1 = RobotState(
+            q0 + 1e-4, np.full(6, 0.04), kin.fk_ee(q0 + 1e-4), 0.0, 43 * dt,
+            servo_reference=ctrl._last_sent.copy(), gripper_aperture_m=0.14,
+        )
+        ctrl.refresh(st1, scene, frozenset())
+        assert ctrl._tick == 42
+        np.testing.assert_allclose(ctrl._previous_rate, np.full(6, 0.05))
+        np.testing.assert_allclose(ctrl._filtered_rate, np.full(6, 0.04))
+
+        st2 = RobotState(q0, np.zeros(6), kin.fk_ee(q0), 0.0, 10.0, servo_reference=q0.copy(), gripper_aperture_m=0.14)
+        ctrl.refresh(st2, scene, frozenset())
+        assert ctrl._tick == 0
+        np.testing.assert_allclose(ctrl._previous_rate, np.zeros(6))
+        np.testing.assert_allclose(ctrl._filtered_rate, np.zeros(6))
+    finally:
+        ctrl.close()
+
+
+def test_scene_geometry_pruning_and_directional_finger_sweep_soundness():
+    """u=0 triangle-inequality pruning is exact, and directional 4-bar sweep bounds all openings."""
+    from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene
+    from brain.control.servo_safety import MODEL_DIR, ServoSafety
+    from brain.types import PoseSE3
+
+    law = ServoSafety(MODEL_DIR / "unladen" / "sca.pt")
+    nut = SceneObject(
+        "nut", "nut_m36",
+        PoseSE3(np.array([0.45, -0.05, 0.205]), np.array([1.0, 0.0, 0.0, 0.0])),
+        np.diag([0.001 ** 2] * 3 + [0.005 ** 2] * 3),
+        catalogue_id="nut_m36",
+    )
+    fixture = SceneObject(
+        "fixture", "fixture",
+        PoseSE3(np.array([0.55, -0.07, 0.187]), np.array([1.0, 0.0, 0.0, 0.0])),
+        np.diag([0.001 ** 2] * 3 + [0.005 ** 2] * 3),
+        catalogue_id="fixture",
+    )
+    scene = ViabilityScene(
+        (fixture, nut),
+        TablePlane(np.array([0.0, 0.0, 1.0]), -0.187, np.diag([0.0, 0.0, 0.0, 0.0005 ** 2])),
+    )
+    stiff_max = np.array([3000.0, 3000.0, 3000.0, 750.0, 750.0, 750.0])
+
+    # 1. Exact u=0 triangle-inequality pruning parity vs per-posture single evaluation
+    bound = law.bind(scene, frozenset(), None, 0.65, 0.05)
+    q0 = np.array([-0.15, -1.25, 1.85, -2.17, -1.57, 0.2])
+    q_rows = np.array([q0 + 0.004 * i * np.array([0.3, 0.4, -0.5, 0.6, 0.4, 0.8]) for i in range(10)])
+    widths = np.array([np.full(6, 0.004 + 0.002 * i) for i in range(10)])
+    ev_batch = bound.geometry.evaluate_postures(q_rows, widths, stiff_max)
+    for i in range(len(q_rows)):
+        u_i = int(ev_batch["inverse"][i])
+        ev_single = bound.geometry.evaluate_postures(q_rows[i : i + 1], widths[i : i + 1], stiff_max)
+        np.testing.assert_allclose(ev_batch["min_margin_per_u"][u_i], ev_single["min_margin_per_u"][0], atol=1e-12)
+
+    # 2. Directional 4-bar finger sweep bounds exact distance across the full opening interval [0.3, 1.0]
+    bound_sweep = law.bind(scene, frozenset(), None, 0.65, 0.35)  # opening 0.65 +/- 0.35 -> [0.3, 1.0]
+    q_check = q0[None]
+    w_check = np.full((1, 6), 0.04)
+    ev_sweep = bound_sweep.geometry.evaluate_postures(q_check, w_check, stiff_max)
+    m_sweep = float(ev_sweep["min_margin_per_u"][0])
+
+    # Compare against exact zero-radius margin at 15 dense openings across [0.3, 1.0]
+    dense_min = float("inf")
+    for op in np.linspace(0.3, 1.0, 15):
+        bound_sweep.geometry.update_aperture(float(op), 0.0)
+        ev_op = bound_sweep.geometry.evaluate_postures(q_check, w_check, stiff_max)
+        dense_min = min(dense_min, float(ev_op["min_margin_per_u"][0]))
+    assert m_sweep <= dense_min + 1e-4
+
+    # 3. update_aperture tightens margin once gripper settles at opening=1.0
+    bound_sweep.geometry.update_aperture(1.0, 0.002)
+    assert bound_sweep.geometry.opening == 1.0
+    assert bound_sweep.geometry.aperture_radius_m == 0.002
+    ev_settled = bound_sweep.geometry.evaluate_postures(q_check, w_check, stiff_max)
+    assert float(ev_settled["min_margin_per_u"][0]) >= m_sweep - 1e-6
+
+

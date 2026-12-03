@@ -2145,3 +2145,84 @@ margin covers only the residual: the Θ-uncertainty in that decay plus
 unmodelled coupling, delay and saturation error. If a hard worst-case guarantee
 over Θ is ever needed later, integral quadratic constraints (IQC) are the route
 to replace the statistical scenario residual bound.
+
+## Exact perceived-scene geometry replacing learned environment model
+
+The learned environment envelope (\(\Gamma_{\text{env}}\), `env.pt`) has been
+removed from the 500 Hz runtime control path and replaced by exact convex CAD
+signed-distance queries on a standalone perceived-scene MuJoCo model
+(`brain/control/scene_geometry.py`), while retaining the certified learned
+self-collision (SCA) model (`sca.pt` + `cuts.json`).
+
+### Rationale
+
+A learned global environment model is structurally conservative precisely where
+manipulation happens: tight clearances during grasping, pocket seating, and
+adjacent-part clearance require millimeter-level geometric resolution across
+arbitrary multi-object poses and orientations, where conformal calibration over
+a global network's approximation error inflates margins into false refusals. By
+contrast, the planner already builds a standalone perceived-scene MuJoCo model
+from the static CAD (`rc_engine.embodiment`, `rc_engine.tasks.fixture`,
+`rc_engine.tasks.tabletop.KIT`) at the perceived poses supplied with the scene.
+Sharing one exact collision geometry model between planner and controller
+eliminates approximation-error conservatism while keeping zero access to live
+simulator state. Self-collision (`sca.pt`) remains learned and certified because
+arm-to-arm geometry is fixed and already satisfies its certificate cleanly.
+
+### Unified single-row formulation (no mode switches or fallbacks)
+
+Every robot–scene pair \((r, s)\) at each braking-chart posture \(q\) enters
+the QP in one identical affine row form (`BoundSceneGeometry.evaluate_postures`
+and `BoundSceneGeometry.qp_rows`):
+
+\[
+d_{r,s}(q) - m_{\text{pose}}(q) - m_{\text{servo}}(q, u) \ge -p_{\text{allow}}(r, s).
+\]
+
+- \(d_{r,s}(q)\) is the exact signed distance from `mujoco.mj_geomDistance` on
+  the standalone perceived-scene CAD model, with analytical point-Jacobian
+  gradient \(g = (a_j \times (p_r - x_j)) \cdot n\) and exact symmetric
+  kinematic Hessian bound \(H_{ij} = \|p_r - x_{\max(i,j)}\| + r_{\text{geom}}\).
+  A non-finite distance query raises immediately; there is no fallback model.
+- \(m_{\text{pose}}(q)\) tightens the distance at chance-constraint level
+  \(\varepsilon = 10^{-3}\) (union-bounded over the \(N\) scene objects via
+  \(z = \Phi^{-1}(\varepsilon / N)\)): normal-projected Gaussian variance from
+  the perceived \(4\times 4\) table-plane covariance, \(6\times 6\) rigid-object
+  and held-payload covariances, second-order matrix-exponential rotational
+  remainders, passive translation drift, and an exact directional 4-bar finger
+  sweep bound in the `gripper/base_mount` frame over the monotone opening
+  interval between measured and commanded aperture.
+- \(m_{\text{servo}}(q, u)\) is the exact kinematic first-order plus quadratic
+  Hessian tracking-residual and action-epigraph margin from the active
+  braking chart (`BrakingChart`) and statistical servo residual envelope.
+- \(p_{\text{allow}}(r, s) = F_{\text{allow}}(r, s)\,(g^\top K_{q,\max}^{-1} g)\)
+  is parameterized purely by the plan's per-pair force intent
+  `pair_force_limits`: identically \(0\) for every unintended pair, and the
+  compliance-bounded penetration derived from the protective contact force limit
+  (`TCP_FORCE_LIMIT`) and identified upper-bound servo stiffness \(K_{q,\max}\)
+  only for pairs declared as intended contact. Updating plan contact intent
+  modifies `pair_force_limits` in-place with no mode switch, no swapped
+  constraint set, and no task- or primitive-specific branching.
+
+### Query pruning and 3-case Track C integration
+
+`BoundSceneGeometry.evaluate_postures` evaluates `mj_kinematics` once per unique
+chart posture, computes exact posture-specific Taylor bounds
+\(q_{\text{bound}}[u, r] = L_{\text{cur}}^\top W + \tfrac12 W^\top H_{\text{upper}} W\)
+and exact Hausdorff displacement bounds from \(u=0\), and prunes all pairs whose
+\(u=0\) exact distance cannot drop below cutoff at any braking segment. All
+surviving hits and `qp_rows` assemble in vectorized NumPy.
+
+On the 3-case Track C oracle integration (`scripts/symskill_control_eval.py`,
+seed `1000`, 3 concurrent workers), all three tasks complete with `0` unintended
+contacts, `0` protective stops, and `0` refusals:
+
+| Case | Success | Admissions / Refusals | \(\alpha\) mean / p10 | Unintended / Stops | Episode time (vs C alone) | `env_query_ms` mean / p50 / max | `qp_ms` mean / max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | True | 16 / 0 | 0.919 / 0.830 | 0 / 0 | 37.40 s (29.6 s) | 2.04 / 0.71 / 39.0 ms | 0.037 / 0.44 ms |
+| `w_07_n36_on_edge_pocket` | True | 16 / 0 | 0.915 / 0.801 | 0 / 0 | 37.65 s (29.8 s) | 2.01 / 0.75 / 37.6 ms | 0.036 / 0.31 ms |
+| `b3_two_nuts_to_pockets` | True | 19 / 0 | 0.915 / 0.802 | 0 / 0 | 59.20 s (46.8 s) | 1.96 / 0.55 / 44.4 ms | 0.034 / 0.96 ms |
+
+The full `tests/control` suite passes (`116 passed`). Learned-environment
+training scripts remain on disk for archival reproducibility but are not
+imported anywhere in the runtime path.

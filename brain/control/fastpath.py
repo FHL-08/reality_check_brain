@@ -297,7 +297,52 @@ def jets_kernel(q, context, q_width, W, bias, out_w, out_bias, amplitude, out_ab
                     acc += covariance[r, h1, h2] * aff_linear[h2]
                 quad += aff_linear[h1] * acc
             aff_val = constant - np.sqrt(max(0.0, quad)) - uncorr
-        use_affine = has_cov and aff_val > ind_val
+        use_affine = False
+        aff_H = np.zeros((6, 6))
+        ind_H = np.zeros((6, 6))
+        have_ind_H = False
+        if has_cov:
+            aff_quad = 0.0
+            for j in range(6):
+                accs = 0.0
+                accc = 0.0
+                for h in range(H):
+                    accs += aff_linear[h] * W[h, j]
+                    accc += aff_linear[h] * W[h, 6 + j]
+                dj = np.hypot(accs, accc)
+                aff_H[j, j] = dj
+                aff_quad += 0.5 * q_width[r, j] * dj * q_width[r, j]
+            if aff_val - aff_quad >= ind_val:
+                use_affine = True
+            else:
+                have_ind_H = True
+                tanh_first = np.empty(H)
+                tanh_second = np.empty(H)
+                for h in range(H):
+                    rad = 0.0
+                    for j in range(6):
+                        rad += q_width[r, j] * amplitude[h, j]
+                    z_min = ind_hidden[h] - rad
+                    z_max = ind_hidden[h] + rad
+                    closest = max(z_min, -z_max, 0.0)
+                    farthest = max(abs(z_min), abs(z_max))
+                    tl = np.tanh(closest)
+                    th = np.tanh(farthest)
+                    extremum = min(max(inv_sqrt3, tl), th)
+                    tanh_first[h] = (1.0 - tl * tl) * out_abs[h]
+                    tanh_second[h] = 2.0 * extremum * (1.0 - extremum * extremum) * out_abs[h]
+                ind_quad = 0.0
+                for i in range(6):
+                    for j in range(6):
+                        acc = 0.0
+                        for h in range(H):
+                            acc += tanh_second[h] * amplitude[h, i] * amplitude[h, j]
+                        if i == j:
+                            for h in range(H):
+                                acc += tanh_first[h] * amplitude[h, j]
+                        ind_H[i, j] = acc
+                        ind_quad += 0.5 * q_width[r, i] * acc * q_width[r, j]
+                use_affine = (aff_val - aff_quad) >= (ind_val - ind_quad)
         values[r] = aff_val if use_affine else ind_val
         # Gradients: trig chain rule of the selected preactivation weights.
         for j in range(6):
@@ -311,13 +356,13 @@ def jets_kernel(q, context, q_width, W, bias, out_w, out_bias, amplitude, out_ab
                 accc += coeff * W[h, 6 + j]
             gradients[r, j] = cosine[r, j] * acc - sine[r, j] * accc
         if use_affine:
-            for j in range(6):
-                accs = 0.0
-                accc = 0.0
-                for h in range(H):
-                    accs += aff_linear[h] * W[h, j]
-                    accc += aff_linear[h] * W[h, 6 + j]
-                Hout[r, j, j] = np.hypot(accs, accc)
+            for i in range(6):
+                for j in range(6):
+                    Hout[r, i, j] = aff_H[i, j]
+        elif have_ind_H:
+            for i in range(6):
+                for j in range(6):
+                    Hout[r, i, j] = ind_H[i, j]
         else:
             # trig_hessian over the independent shifted hidden range.
             tanh_first = np.empty(H)
@@ -432,16 +477,90 @@ def jets_fk_kernel(q, hidden_all, fk_jac, q_width, W, out_w, out_bias,
                     acc += cov_factor[c_idx, h, d] * aff_linear[h]
                 quad += acc * acc
             aff_val = constant - np.sqrt(max(0.0, quad)) - uncorr
-        use_affine = has_cov and aff_val > ind_val
+        use_affine = False
+        aff_H = np.zeros((6, 6))
+        ind_H = np.zeros((6, 6))
+        have_ind_H = False
+        fk_coeff_aff = np.empty(fk_dim)
+        if has_cov:
+            for f in range(fk_dim):
+                acc = 0.0
+                for h in range(H):
+                    acc += aff_linear[h] * W[h, 12 + f]
+                fk_coeff_aff[f] = acc
+            for j in range(6):
+                accs = 0.0
+                accc = 0.0
+                for h in range(H):
+                    accs += aff_linear[h] * W[h, j]
+                    accc += aff_linear[h] * W[h, 6 + j]
+                aff_H[j, j] = np.hypot(accs, accc)
+            for m in range(7):
+                nx = fk_coeff_aff[3 * m]
+                ny = fk_coeff_aff[3 * m + 1]
+                nz = fk_coeff_aff[3 * m + 2]
+                mnorm = np.sqrt(nx * nx + ny * ny + nz * nz)
+                for i in range(6):
+                    for j in range(6):
+                        aff_H[i, j] += mnorm * fk_hess_lever[m, i, j]
+            aff_quad = 0.0
+            for i in range(6):
+                for j in range(6):
+                    aff_quad += 0.5 * q_width[r, i] * aff_H[i, j] * q_width[r, j]
+            if aff_val - aff_quad >= ind_val:
+                use_affine = True
+            else:
+                have_ind_H = True
+                tanh_first = np.empty(H)
+                tanh_second = np.empty(H)
+                for h in range(H):
+                    rad = 0.0
+                    for j in range(6):
+                        rad += q_width[r, j] * amplitude[h, j]
+                    z_min = ind_hidden[h] - rad
+                    z_max = ind_hidden[h] + rad
+                    closest = max(z_min, -z_max, 0.0)
+                    farthest = max(abs(z_min), abs(z_max))
+                    tl = np.tanh(closest)
+                    th = np.tanh(farthest)
+                    extremum = min(max(inv_sqrt3, tl), th)
+                    tanh_first[h] = (1.0 - tl * tl) * out_abs[h]
+                    tanh_second[h] = 2.0 * extremum * (1.0 - extremum * extremum) * out_abs[h]
+                for i in range(6):
+                    for j in range(6):
+                        acc = 0.0
+                        for h in range(H):
+                            acc += tanh_second[h] * amplitude[h, i] * amplitude[h, j]
+                        ind_H[i, j] = acc
+                for j in range(6):
+                    acc = 0.0
+                    for h in range(H):
+                        acc += tanh_first[h] * trig_amp[h, j]
+                    ind_H[j, j] += acc
+                for m in range(7):
+                    macc = 0.0
+                    for h in range(H):
+                        macc += tanh_first[h] * fk_norms[h, m]
+                    for i in range(6):
+                        for j in range(6):
+                            ind_H[i, j] += macc * fk_hess_lever[m, i, j]
+                ind_quad = 0.0
+                for i in range(6):
+                    for j in range(6):
+                        ind_quad += 0.5 * q_width[r, i] * ind_H[i, j] * q_width[r, j]
+                use_affine = (aff_val - aff_quad) >= (ind_val - ind_quad)
         values[r] = aff_val if use_affine else ind_val
         # Gradients: trig + FK chain rule.
         fk_coeff = np.empty(fk_dim)
-        for f in range(fk_dim):
-            acc = 0.0
-            for h in range(H):
-                coeff = aff_linear[h] if use_affine else ind_deriv[h]
-                acc += coeff * W[h, 12 + f]
-            fk_coeff[f] = acc
+        if use_affine:
+            for f in range(fk_dim):
+                fk_coeff[f] = fk_coeff_aff[f]
+        else:
+            for f in range(fk_dim):
+                acc = 0.0
+                for h in range(H):
+                    acc += ind_deriv[h] * W[h, 12 + f]
+                fk_coeff[f] = acc
         for j in range(6):
             accs = 0.0
             accc = 0.0
@@ -454,21 +573,13 @@ def jets_fk_kernel(q, hidden_all, fk_jac, q_width, W, out_w, out_bias,
                 grad_j += fk_coeff[f] * fk_jac[r, f, j]
             gradients[r, j] = grad_j
         if use_affine:
-            for j in range(6):
-                accs = 0.0
-                accc = 0.0
-                for h in range(H):
-                    accs += aff_linear[h] * W[h, j]
-                    accc += aff_linear[h] * W[h, 6 + j]
-                Hout[r, j, j] = np.hypot(accs, accc)
-            for m in range(7):
-                nx = fk_coeff[3 * m]
-                ny = fk_coeff[3 * m + 1]
-                nz = fk_coeff[3 * m + 2]
-                mnorm = np.sqrt(nx * nx + ny * ny + nz * nz)
-                for i in range(6):
-                    for j in range(6):
-                        Hout[r, i, j] += mnorm * fk_hess_lever[m, i, j]
+            for i in range(6):
+                for j in range(6):
+                    Hout[r, i, j] = aff_H[i, j]
+        elif have_ind_H:
+            for i in range(6):
+                for j in range(6):
+                    Hout[r, i, j] = ind_H[i, j]
         else:
             tanh_first = np.empty(H)
             tanh_second = np.empty(H)

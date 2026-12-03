@@ -218,7 +218,7 @@ class MarginEnvelope:
         self._out_w = np.ascontiguousarray(net.last.weight.detach().numpy().ravel())
         self._out_bias = float(net.last.bias.item())
 
-    def _compiled_jets(self, q, context, q_width, context_radius, context_uncertainty):
+    def _compiled_jets(self, q, context, q_width, context_radius, context_uncertainty, precomputed_fk=None):
         """Numba fast path mirroring jets exactly; None outside its envelope."""
         try:
             from brain.control.fastpath import jets_fk_kernel, jets_kernel
@@ -277,10 +277,13 @@ class MarginEnvelope:
             self._kernel_weights = cached
         _, W, bias, out_w, out_bias, trig_amp, amplitude, fk_norms, out_abs = cached
         if self.fk_features:
-            unique_q, inv_q = np.unique(q, axis=0, return_inverse=True)
-            fk_u, fk_jac_u = ur12e_fk_features_and_jacobian(unique_q)
-            fk_feat = np.ascontiguousarray(fk_u[inv_q])
-            fk_jac = np.ascontiguousarray(fk_jac_u[inv_q])
+            if precomputed_fk is not None:
+                fk_feat, fk_jac = precomputed_fk
+            else:
+                unique_q, inv_q = np.unique(q, axis=0, return_inverse=True)
+                fk_u, fk_jac_u = ur12e_fk_features_and_jacobian(unique_q)
+                fk_feat = np.ascontiguousarray(fk_u[inv_q])
+                fk_jac = np.ascontiguousarray(fk_jac_u[inv_q])
             if covariance.ndim == 3 and covariance.shape[1] > 0:
                 cov_cache = getattr(self, "_cov_factor_cache", None)
                 if cov_cache is None or cov_cache[0] is not covariance:
@@ -332,8 +335,11 @@ class MarginEnvelope:
         q_width: np.ndarray,
         context_radius: np.ndarray | None = None,
         context_uncertainty: tuple[np.ndarray, np.ndarray] | None = None,
+        precomputed_fk: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> MarginJets:
-        compiled = self._compiled_jets(q, context, q_width, context_radius, context_uncertainty)
+        compiled = self._compiled_jets(
+            q, context, q_width, context_radius, context_uncertainty, precomputed_fk=precomputed_fk,
+        )
         if compiled is not None:
             return compiled
         first, last = self.net.first, self.net.last
@@ -451,7 +457,9 @@ class MarginEnvelope:
                 fk_lin = (linear @ fk_w).reshape(len(q), 7, 3)
                 fk_lin_norms = np.linalg.norm(fk_lin, axis=2)
                 affine_H += np.einsum("nm,mij->nij", fk_lin_norms, FK_HESSIAN_LEVER)
-            use_affine = affine_values > independent_values
+            aff_quad = 0.5 * np.einsum("ni,nij,nj->n", q_width, affine_H, q_width)
+            ind_quad = 0.5 * np.einsum("ni,nij,nj->n", q_width, independent_H, q_width)
+            use_affine = (affine_values - aff_quad) >= (independent_values - ind_quad)
             values = np.where(use_affine, affine_values, independent_values)
             gradients = np.where(use_affine[:, None], affine_gradients, independent_gradients)
             H = np.where(use_affine[:, None, None], affine_H, independent_H)

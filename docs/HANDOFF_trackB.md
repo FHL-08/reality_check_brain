@@ -1,3 +1,65 @@
+# Track B handoff — exact perceived-scene geometry & 3/3 Track C integration (session addendum 5)
+
+## Summary
+
+Per owner decision, the learned environment model (\(\Gamma_{\text{env}}\),
+`env.pt`) has been removed from the 500 Hz runtime control path and replaced by
+exact convex CAD signed-distance geometry on a standalone perceived-scene MuJoCo
+model (`brain/control/scene_geometry.py`), while retaining the certified learned
+SCA (`sca.pt` + `cuts.json`) model for fixed arm self-collision.
+
+- **Single unified row form (no mode switches, no fallbacks, no task/primitive
+  branches):** Every robot–scene pair uses
+  `d(q) - m_pose(q) - m_servo(q, u) >= -p_allow(pair)` in
+  `BoundSceneGeometry.evaluate_postures()` / `qp_rows()`. `p_allow` is `0.0` for
+  all unintended pairs and `F_allow * (g^T K_{q,max}^{-1} g)` for plan-declared
+  intended contacts via in-place `update_pair_force_limits()`.
+- **Chance-constrained uncertainty (`ε = 1e-3`):** Union-bounded normal-projected
+  Gaussian variance across perceived table (`4x4`), rigid object (`6x6`), and
+  held-payload (`6x6`) covariances, plus 2nd-order rotational remainder, passive
+  drift, and exact directional 4-bar finger sweep in `gripper/base_mount` frame
+  updated live via `update_aperture()`.
+- **Zero learned env in runtime path:** Removed `env.pt`, `per_role_env`, and
+  `DEFAULT_ENV_ENVELOPE_PATH` from `brain/control/servo_safety.py` and
+  `brain/control/vpp_controller.py`. Training scripts are untouched and
+  unimported.
+- **Additional soundness & integration fixes:**
+  - Quadratic affine-vs-independent certificate selection in `learned_envelope.py`
+    and `fastpath.py` (Numba parity tested).
+  - Exact quadratic Hessian terms for `speed_residual_slope` in `hard_barrier.py`.
+  - Continuous `refresh()` preserving 500 Hz servo filter state, trust-region
+    halving with sub-mm facet-jitter QP feasibility preservation in
+    `vpp_controller.py`, and `sca_jets` `np.unique` row-order fix in
+    `servo_safety.py`.
+  - Fixed gravity-lag positive-feedback runaway in `scripts/symskill_control_eval.py`
+    by computing desired rate relative to `state.servo_reference` instead of `state.q`.
+
+## Acceptance results
+
+### 3-case Track C oracle integration (`scripts/symskill_control_eval.py`, seed `1000`, 3 workers)
+
+| Case | Success | Symbolic | Admissions / Refusals | α mean / p10 | Unintended / Stops | Time (vs C alone) | `env_query_ms` mean / p50 / p90 / max | `qp_ms` mean / max | `tick_ms` mean / p50 / max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | True | True | 16 / 0 | 0.919 / 0.830 | 0 / 0 | 37.40 s (29.6 s) | 2.04 / 0.71 / 6.32 / 39.0 ms | 0.037 / 0.44 ms | 4.14 / 2.19 / 45.5 ms |
+| `w_07_n36_on_edge_pocket` | True | True | 16 / 0 | 0.915 / 0.801 | 0 / 0 | 37.65 s (29.8 s) | 2.01 / 0.75 / 6.39 / 37.6 ms | 0.036 / 0.31 ms | 4.11 / 2.24 / 44.2 ms |
+| `b3_two_nuts_to_pockets` | True | True | 19 / 0 | 0.915 / 0.802 | 0 / 0 | 59.20 s (46.8 s) | 1.96 / 0.55 / 3.98 / 44.4 ms | 0.034 / 0.96 ms | 3.86 / 1.96 / 52.0 ms |
+
+- Peak TCP force across all 3 episodes: `1.90–2.06 N` (limit `150 N`); peak
+  declared contact force `15.8–17.2 N`, penetration `0.68–0.84 mm`.
+- Control unit suite: `pytest tests/control -q` -> **116 passed** (`12.09 s`).
+- Learned SCA (`unladen/sca.pt`, `held/sca.pt` + `cuts.json`) remains intact and
+  SHA-256 verified against its frozen calibration cuts.
+
+## Notes for next work
+
+- `env_query_ms` p50 is `0.55–0.75 ms` and mean is `1.96–2.04 ms` under 3-worker
+  CPU contention, with `38–44 ms` worst-case spikes when the gripper is adjacent
+  to the 294-geom fixture during wide braking tails. If hard 2 ms (500 Hz)
+  worst-case RT budget is later needed on hardware, moving the Pass 1/2
+  `mj_geomDistance` loop over fixture geoms into a small C/Cython/Numba CFFI
+  wrapper or bounding-volume hierarchy over the fixture's 294 geoms will cut the
+  Python loop overhead (`~7 ms` of the spike) to `< 0.5 ms`.
+
 # Track B handoff — thin payload + sharpening program start (session addendum 4)
 
 ## RT: identification serialization root-caused and fixed

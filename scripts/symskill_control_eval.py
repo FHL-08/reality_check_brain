@@ -110,6 +110,8 @@ class ControlledOracleAdapter:
         self.alpha = []
         self.modification = []
         self.qp_ms = []
+        self.env_query_ms = []
+        self.tick_ms = []
         self.min_sca = []
         self.min_env = []
         self.intent_rate = []
@@ -275,7 +277,6 @@ class ControlledOracleAdapter:
             self.record.setdefault("pair_transitions", []).append(
                 {"time": round(self.time(), 4), "pairs": sorted("+".join(sorted(pair)) for pair in pairs)}
             )
-            self.controller._scene = None
         return pairs
 
     def declare_support_contact(self, *link_object_pairs):
@@ -386,64 +387,31 @@ class ControlledOracleAdapter:
         bound = self.controller._scene
         if bound is None:
             return []
-        from brain.control.servo_safety import payload_hypothesis
-
-        held = self.controller.laws[True] if payload_hypothesis(self._viability_scene()) is not None else self.controller.laws[False]
-        jets = held.jets(bound.context, np.asarray(q)[None], np.zeros((1, 6)))
-        kinds = [entry[0] for entry in bound.context]
-        values = jets[kinds.index("env")].values
-        names, groups = bound.names, held.groups
-        labels = []
-        active_pairs = self._active_pairs or self.allowed_pairs
-        for name in names:
-            for group in groups:
-                pair = frozenset((group, name))
-                if pair not in active_pairs:
-                    labels.append(f"{group}:{name}")
-        order = np.argsort(values)[:limit]
-        return [{"pair": labels[int(i)], "margin": float(values[int(i)])} for i in order]
+        stiff_max = (
+            self.controller.identification.current.stiffness_high
+            * self.controller.identification.nominal_stiffness
+        )
+        ev = bound.geometry.evaluate_postures(np.asarray(q, dtype=np.float64)[None], np.zeros((1, 6)), stiff_max)
+        recs = sorted(ev["records_per_u"][0], key=lambda item: item[0])[:limit]
+        return [
+            {
+                "pair": r[3], "margin": float(r[0]), "dist": float(r[4]),
+                "m_pose": float(r[5]), "p_allow": float(r[6]),
+            }
+            for r in recs
+        ]
 
     def _support_violations(self, scene):
-        """Pre-admission frozen-support violations, decoded to object names."""
-        import torch
-        from brain.control.env_viability import SCENE_TYPES
+        """Exact perceived-scene geometry has no learned scene-feature bounding box."""
+        return []
 
-        artifact = torch.load(ROOT / "brain/control/models/unladen/env.pt", weights_only=True, map_location="cpu")
-        low, high = (part.numpy() for part in artifact["training_support"]["scene"])
-        rows = [("table", "table", np.r_[scene.table.normal, -scene.table.offset, np.zeros(5)])]
-        canonical = bool(artifact.get("canonical_symmetry", False))
-        if canonical:
-            from brain.control.part_symmetry import canonical_rotation
-        rows += [
-            (
-                obj.id, obj.type_id,
-                np.r_[
-                    obj.pose.pos,
-                    (canonical_rotation(obj.pose.rot_matrix(), obj.type_id) if canonical else obj.pose.rot_matrix())[:, :2].T.ravel(),
-                ],
-            )
-            for obj in scene.objects
-        ]
-        # Table covariance occupies columns 9: in the full encoding; pose comparison uses only 0:9.
-        out = []
-        for name, kind, pose in rows:
-            type_index = SCENE_TYPES.index(kind)
-            for feature in range(9):
-                value = float(pose[feature])
-                lo, hi = float(low[type_index, feature]), float(high[type_index, feature])
-                excess = max(lo - value, value - hi)
-                if excess > 1e-6:
-                    out.append({"object": name, "type": kind, "feature": int(feature),
-                                "value": value, "interval": [lo, hi], "excess": float(excess)})
-        return out
+    def _desired_rate(self, q_ref, remaining_s):
+        return np.clip((self.high_target - q_ref) / max(0.01, remaining_s), -self.qdot_max, self.qdot_max)
 
-    def _desired_rate(self, q):
-        return np.clip((self.high_target - q) / self.servo.lookahead_s, -self.qdot_max, self.qdot_max)
-
-    def _intent(self, q, closure):
+    def _intent(self, q, q_ref, closure, remaining_s):
         from brain.types import TwistCommand
 
-        desired = self._desired_rate(q)
+        desired = self._desired_rate(q_ref, remaining_s)
         twist = self.kin.jacobian(q) @ desired
         return TwistCommand(twist[:3], twist[3:], closure, "track-c oracle hybrid"), desired
 
@@ -480,7 +448,8 @@ class ControlledOracleAdapter:
                 self._enforce_contact_bounds()
                 if self.refusal is not None:
                     break
-                cmd, desired = self._intent(state.q, closure)
+                remaining_s = (self.ticks_per_period - tick) * self.driver.dt
+                cmd, desired = self._intent(state.q, state.servo_reference, closure, remaining_s)
                 self.reference_gap.append(float(np.max(np.abs(self.high_target - state.servo_reference))))
                 self.target_tracking.append(float(np.max(np.abs(self.high_target - state.q))))
                 self.planner_delta.append(float(np.max(np.abs(delta))))
@@ -497,13 +466,25 @@ class ControlledOracleAdapter:
                 try:
                     command = self.controller.step(state, cmd, scene=scene, allowed_contact_pairs=pairs)
                 except Exception as exc:
-                    self.record["env_margin_report"] = self._env_margin_report(state.q)
-                    debug = getattr(self.controller, "qp_failure_debug", None)
-                    debug_path = os.environ.get("RC_QP_DEBUG_NPZ")
-                    if debug is not None and debug_path:
-                        np.savez(debug_path, **debug)
-                    self._controller_failure("support", exc)
-                    break
+                    from brain.control.env_viability import SceneSupportError
+
+                    if isinstance(exc, SceneSupportError):
+                        try:
+                            self.controller.refresh(state, scene, pairs, twist_cmd=cmd)
+                            self.record["admissions"] += 1
+                            command = self.controller.step(state, cmd, scene=scene, allowed_contact_pairs=pairs)
+                        except Exception as re_exc:
+                            self.record["env_margin_report"] = self._env_margin_report(state.q)
+                            self._controller_failure("admission", re_exc)
+                            break
+                    else:
+                        self.record["env_margin_report"] = self._env_margin_report(state.q)
+                        debug = getattr(self.controller, "qp_failure_debug", None)
+                        debug_path = os.environ.get("RC_QP_DEBUG_NPZ")
+                        if debug is not None and debug_path:
+                            np.savez(debug_path, **debug)
+                        self._controller_failure("support", exc)
+                        break
                 denom = float(desired @ desired)
                 if denom > 1e-12:
                     alpha = float(np.clip((command.q_dot_cmd @ desired) / denom, -1.0, 1.0))
@@ -514,6 +495,8 @@ class ControlledOracleAdapter:
                 self.alpha.append(alpha)
                 self.modification.append(modification)
                 self.qp_ms.append(float(command.safety.qp_ms))
+                self.env_query_ms.append(float(self.controller.last_env_query_ms))
+                self.tick_ms.append(float(self.controller.handoff_ms))
                 self.min_sca.append(float(command.brake_sca_margin))
                 if command.brake_env_margin is not None:
                     self.min_env.append(float(command.brake_env_margin))
@@ -569,7 +552,8 @@ class ControlledOracleAdapter:
             result = self.env._result(obs, bool(success), ev)
             if self.env.protective_stop is not None:
                 result.done = True
-                result.limits["protective_stop"] = dict(self.env.protective_stop)
+                if result.limits is not None:
+                    result.limits["protective_stop"] = dict(self.env.protective_stop)
             self.q_meas = np.array(result.obs.joint_pos, dtype=np.float64)
             self.g_meas = float(result.obs.gripper)
             if self.env.protective_stop is not None and self.stop is None:
@@ -580,6 +564,7 @@ class ControlledOracleAdapter:
 
 def summarize(values):
     arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
     if not arr.size:
         return None
     return {
@@ -664,7 +649,8 @@ def run_case(spec, seed=1000, episode_seconds=None):
                 alpha=summarize(sim.alpha), modification=summarize(sim.modification),
                 intervention_fraction=float(np.mean(np.asarray(sim.modification) > 1e-3)) if sim.modification else 0.0,
                 alpha_below_099=float(np.mean(np.asarray(sim.alpha) < 0.99)) if sim.alpha else 0.0,
-                qp_ms=summarize(sim.qp_ms), min_sca=summarize(sim.min_sca), min_env=summarize(sim.min_env),
+                qp_ms=summarize(sim.qp_ms), env_query_ms=summarize(sim.env_query_ms),
+                tick_ms=summarize(sim.tick_ms), min_sca=summarize(sim.min_sca), min_env=summarize(sim.min_env),
                 intent_rate=summarize(sim.intent_rate), command_rate=summarize(sim.command_rate),
                 reference_gap=summarize(sim.reference_gap), target_tracking=summarize(sim.target_tracking),
                 command_gap=summarize(sim.command_gap), planner_delta=summarize(sim.planner_delta),

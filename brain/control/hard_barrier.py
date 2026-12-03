@@ -259,8 +259,13 @@ def learned_rows(
             raise ValueError("speed residual slope must match braking chart length")
         ss_rep = np.repeat(ss, count, axis=0)
         # Cross-joint coupling: any joint accelerating increases max_j |u_j| by
-        # at most sum_j t_j, enlarging every joint's tail residual linearly.
-        penalty = penalty + np.sum(np.abs(grad) * ss_rep, axis=1, keepdims=True)
+        # at most sum_j t_j, enlarging every joint's tail residual linearly
+        # (both linear gradient and quadratic Hessian remainder).
+        max_du = float(np.max(chart.width))
+        fixed_2d = fixed if fixed.ndim == 2 else np.broadcast_to(fixed, ss_rep.shape)
+        ss_quad = np.einsum("ni,nij,nj->n", fixed_2d + 0.5 * ss_rep * max_du, jets.hessians, ss_rep)
+        ss_cross = np.einsum("ni,nij,nj->n", displacement, jets.hessians, ss_rep)
+        penalty = penalty + (np.sum(np.abs(grad) * ss_rep, axis=1) + ss_quad + ss_cross)[:, None]
     deduction = fixed_linear + fixed_quadratic
     if one_tick_reach is not None:
         reach = np.asarray(one_tick_reach, dtype=float)
