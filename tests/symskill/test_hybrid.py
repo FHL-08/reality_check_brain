@@ -521,6 +521,12 @@ def test_post_release_seat_verification_rejects_lip_rest():
         h.move_pinch_checked = lambda *args, **kwargs: MoveResult(True, 0.001, 0.01)
         h.current_tool_rotation = lambda: R_down_with_yaw(math.pi / 2)
         h.pinch_pos_world = lambda: np.array([0.4, 0.0, 0.25])
+        Rsel = R_down_with_yaw(math.pi / 2)
+        high = np.array([0.07735, -0.005, 0.265])
+        descent = np.array([0.07735, -0.005, 0.133])
+        h.seat_release_motion = lambda *args: {"yaw": math.pi / 2, "R": Rsel, "high": high,
+                                                "descent": descent, "z_above": 0.018,
+                                                "chance": {"probability": 0.0}}
         assert h.seat_nut_pocket("nut", "hex_m36") is expected
 
 
@@ -1428,6 +1434,39 @@ def test_grasp_co_motion_rejects_empty_aperture_false_positive():
     h.grasp_tracking = {"nut": {"rel": np.eye(4), "samples": [(0.001, 0.01)], "active": True}}
     assert h.verify_grasp_co_motion("nut")
     assert h.grasp_evidence["nut"]["aperture_consistent"] is True
+
+
+def test_grasp_aperture_uses_fused_attachment_uncertainty():
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_evidence = {}
+    T = np.eye(4)
+    T[2, 3] = 0.20
+    h.scene_parts = lambda: {"nut": ("nut_m36", T, np.zeros((6, 6)))}
+    h.support_separation_m = lambda _part: 0.05
+    h.current_tool_rotation = lambda: np.eye(3)
+
+    bad_rotation = np.array([[0.79383416, -0.20014289, -0.57425617],
+                             [0.45962789, -0.42086546, 0.78205785],
+                             [-0.39820791, -0.88476838, -0.24210612]])
+    rel = np.eye(4)
+    rel[:3, :3] = bad_rotation
+    cov = np.diag([2.0e-5, 2.0e-5, 1.0e-8, 1.0e-8, 1.0e-8, 1.0e-8])
+    samples = []
+    for i in range(3):
+        tool = np.eye(4)
+        tool[:3, 3] = [0.0, 0.0, 0.05 * i]
+        samples.append({"translation": np.zeros(3), "rotvec": np.zeros(3),
+                        "terr": 0.0, "rerr": 0.0,
+                        "part_pose": tool @ rel, "tool_pose": tool,
+                        "measurement_covariance": cov,
+                        "exposure_time": float(i + 1)})
+    h.grasp_tracking = {"nut": {"rel": rel.copy(), "samples": samples, "active": True}}
+    h.sim = SimpleNamespace(gripper=lambda: g2f_cmd_for_gap(0.047))
+
+    assert not h.verify_grasp_co_motion("nut")
+    assert h.grasp_evidence["nut"]["aperture_consistent"] is False
 
 
 def test_visible_table_reference_prefers_confident_table_mode_over_occluded_ghost():

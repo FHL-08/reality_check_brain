@@ -1759,7 +1759,11 @@ class HybridExecutor:
                 proj = (part_hull_points(_mid) @ Rpart.T) @ axis
                 aperture_width = float(np.max(proj) - np.min(proj))
                 measured_gap = gap_for_g2f_cmd(float(sim.gripper()))
-                aperture_slack = aperture_slack_m(cov)
+                attachment_cov = tr.get("attachment_covariance")
+                aperture_cov = (np.asarray(attachment_cov, dtype=np.float64)
+                                if attachment_cov is not None and np.asarray(attachment_cov).shape == (6, 6)
+                                else cov)
+                aperture_slack = aperture_slack_m(aperture_cov)
                 aperture_consistent = (aperture_width - GRASP_CONTACT_COMPRESSION_M - aperture_slack
                                        <= measured_gap <= aperture_width + aperture_slack)
             except (AttributeError, TypeError, ValueError):
@@ -2232,6 +2236,44 @@ class HybridExecutor:
         target[:2] -= self.grasp_part_offset_world(part, R_tool)[:2]
         return target
 
+    def seat_release_motion(self, part: str, part_class: str, seat_p: np.ndarray,
+                            base_yaw: float, fx: np.ndarray, fyaw: float,
+                            gripper: float, covariance: np.ndarray | None) -> dict | None:
+        """Choose hex-equivalent tool yaw and release height by the same swept-CAD chance constraint.
+
+        Hex symmetry makes several wrist rotations equivalent for the nut, but not for the camera
+        bracket or gripper body. Lower release is preferred only when the exact posterior chance
+        predicate proves that descent feasible; otherwise the safe higher release remains authoritative.
+        """
+        measured = getattr(self, "grasp_tracking", {}).get(part, {}).get("rel")
+        if measured is None:
+            measured = getattr(self, "grasp_evidence", {}).get(part, {}).get("rel")
+        if measured is None:
+            return None
+        measured = np.asarray(measured, dtype=np.float64)
+        part_rel = (measured[:3, :3].copy(), measured[:3, 3].copy())
+        gap = gap_for_g2f_cmd(float(gripper))
+        candidates = []
+        for z_above in (0.010, 0.014, 0.018):
+            for k in range(6):
+                yaw = (base_yaw + k * math.pi / 3.0 + math.pi) % (2.0 * math.pi) - math.pi
+                R = R_down_with_yaw(yaw)
+                high = self.seat_pinch_target(part, seat_p, 0.15, R)
+                descent = self.seat_pinch_target(part, seat_p, z_above, R)
+                chance = chance_swept_fixture_clearance(
+                    high, R, descent, R, fx, fyaw, gap, part_class,
+                    part_rel=part_rel, covariance=covariance)
+                rotation_cost = self.rotation_error_to(R, high)
+                candidates.append({"z_above": z_above, "yaw": yaw, "R": R, "high": high,
+                                   "descent": descent, "chance": chance,
+                                   "rotation_cost": rotation_cost})
+        for z_above in (0.010, 0.014, 0.018):
+            feasible = [c for c in candidates if c["z_above"] == z_above and c["chance"]["feasible"]]
+            if feasible:
+                return min(feasible, key=lambda c: (float(c["chance"]["probability"]),
+                                                    float(c["rotation_cost"])))
+        return None
+
     def seat_nut_pocket(self, part: str, seat: str) -> bool:
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
@@ -2308,9 +2350,21 @@ class HybridExecutor:
             Tpart_now = self.part_pose_world(poses_now[part][1])
         Rcur = self.current_tool_rotation()
         current_yaw = math.atan2(float(Rcur[1, 0]), float(Rcur[0, 0]))
-        yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
-        R = R_down_with_yaw(yaw)
-        align = self.move_pinch_checked(self.seat_pinch_target(part, seat_p, 0.15, R), R, close, 0.002, 0.025, 0.12, 0.8,
+        base_yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
+        release_motion = self.seat_release_motion(part, poses[part][0], seat_p, base_yaw,
+                                                  fx, fyaw, close, rel_cov)
+        if release_motion is None:
+            self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                                "failure": "no chance-feasible seat release motion"})
+            return False
+        yaw = float(release_motion["yaw"])
+        R = np.asarray(release_motion["R"], dtype=np.float64)
+        self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
+                            "release_height": float(release_motion["z_above"]),
+                            "release_yaw": yaw,
+                            "release_collision_probability": float(release_motion["chance"]["probability"])})
+        align = self.move_pinch_checked(np.asarray(release_motion["high"], dtype=np.float64), R, close,
+                                        0.002, 0.025, 0.12, 0.8,
                                         part_class=poses[part][0], part_name=part,
                                         uncertainty_cov=rel_cov)
         if not align.ok:
@@ -2318,7 +2372,7 @@ class HybridExecutor:
                                 "failure": "seat alignment failed", "reason": align.reason,
                                 "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
-        descent_target = self.seat_pinch_target(part, seat_p, 0.010, R)
+        descent_target = np.asarray(release_motion["descent"], dtype=np.float64)
         predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
         centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
         r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
