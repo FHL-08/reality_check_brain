@@ -438,3 +438,54 @@ Measured/fixture results after `5fe427f`:
 - Topple verification requires a strictly post-settle exposure; equality can reuse a closed-jaw/stale-cache exposure at the same 20 Hz timestamp.
 
 Focused regression before commit: 76 passed (`test_hybrid.py`, `test_camera_association.py`, and the fixture-robot penetration regression).
+
+## 8125680 frozen-table continuation
+
+HEAD `8125680 Preserve exact oracle covariance in standing placement`. Prior commits in this round:
+- `5fe427f` held-perception duplicate-work removal and attachment-frame covariance fusion;
+- `e9e11d9` reopen gripper after failed topple;
+- `ee4f40e` conservative static-table cache, rolling freshness timeout, exact MuJoCo robot/fixture endpoint filtering, reduced release opening.
+- `8125680` exact oracle covariance is no longer replaced by empirical attachment covariance; release-candidate ordering puts chance feasibility/probability before endpoint height.
+
+Measured focused proofs before the final table:
+- camera-fed hv05 conservative cache: success, 37.0 action s / 107.6 wall s;
+- oracle hv09: success, 25.8 action s / 67.8 wall s;
+- oracle a4: success, 21.0 action s / 81.1 wall s;
+- oracle jm07 before exact-covariance fix: descent rejected at collision probability 0.252, yaw variance 0.000601;
+- oracle jm07 after exact-covariance fix: success, 21.1 action s / 85.6 wall s, settled tilt 0.048 deg.
+
+Frozen oracle table at `8125680`: **17/17 success**. All 14 nut cases succeed and all 3 standing-bolt cases succeed. Raw artifacts `/tmp/oracle_180_8125680`; driver `/tmp/oracle_180_8125680.driver`. Wall times are machine-load dependent because other project jobs share the host.
+
+The `8125680` camera table was superseded by later recovery, collision-performance and held-transform fixes. Do not use it as the final result.
+
+## Final f6691ec table checkpoint
+
+Final source commit: `f6691ec Propagate verified grasp through wrist occlusion`. Relevant final-chain commits:
+- `2fddfd8` exact swept-collision acceleration;
+- `6effe38` measured grasp-verification retry;
+- `f6691ec` stale-table rejection and occlusion-tolerant rigid attachment propagation.
+
+Focused validation before the frozen table:
+- full focused regression: 81 passed;
+- oracle hv05 after the oracle/camera fallback split: success, 29.6 action s / 12.9 wall s;
+- camera nc_a2 after the occlusion fix: physical and symbolic success, 125.7 action s / 156.5 wall s (`/tmp/nca2_occlusion.json`). The earlier same-seed run without occlusion-tolerant propagation hit the budget after `no fresh observation during seat transport`; the still earlier fallback version produced impossible low-Z held-part collision witnesses because the tracker accepted the stale table mean.
+
+Frozen oracle table at `f6691ec`: **17/17 success**, total wall 92.0 s. All 14 nut cases and all 3 standing-bolt cases pass. Raw artifacts `/tmp/oracle_180_f6691ec`; driver `/tmp/oracle_180_f6691ec.driver`.
+
+Frozen camera table at `f6691ec`: **12/17 physical success**, **13/17 symbolic success**, total wall 442.9 s, exactly 3 concurrent camera workers. Raw artifacts `/tmp/camera_180_f6691ec`; driver `/tmp/camera_180_f6691ec.driver`; markdown table `/tmp/final_table_f6691ec.md`.
+
+Camera successes: b3, w26, nc_f3, hv05, hv17, w07, gp04, nc_f1, nc_f2, on02, w46, w50. Every single-nut case passes physically. Two of three multi-nut cases pass physically.
+
+Remaining camera failures:
+1. Standing bolts hv09/a4/jm07, 0/3. Oracle standing is 3/3, so this is camera-posterior/grasp evidence rather than missing nominal geometry. Final-row evidence is heterogeneous: hv09 physically slipped during lift (`co_motion_verified=False`, bolt displacement -35.7 mm); a4 was conservatively rejected by swept chance (`p=0.292`, epsilon 0.001, gripper-body witness, nominal clearance 7.31 mm); jm07 had no clearance-feasible grasp yaw at final descent. Next root attack is temporal covariance fusion/calibration decomposition for static fixture and bolt observations, not tolerance relaxation.
+2. nc_a2 hit the 180 s budget after large-nut seat alignment stalled. In that concurrent row the wrist was occluded and the verified attachment was propagated. Focused nc_a2 succeeded with the same source, so this is a robustness/latency flake rather than a deterministic planner absence. The previous hard blocker—stale table fallback corrupting the held transform—is fixed.
+3. hv18 is a verification/ground-truth mismatch: symbolic success and occluded release capture pass (`centre_error=0.165 mm`, tilt 0.053 rad), but engine physical success is false. Treat this as release-transform truth error or an intermittent physical drop defect; do not count it as a clean camera success.
+
+Latency evidence and state:
+- nc_f1 nontermination is fixed. It now completes in 37.1 action s / 60.4 wall s in the final concurrent camera table.
+- Main DINO is batched across three views on CUDA at roughly 60 ms. Symbolic planning is negligible. Table CAD fitting and freshness waiting were the multi-part bottleneck.
+- Persistent shared-memory fit workers remain the validated fit optimization: exact output, steady fit about 0.23 s versus about 0.49-0.81 s serial.
+- Exact swept-collision acceleration reduced oracle table wall from 234.7 s at `2fddfd8` to 92.0 s at `f6691ec` (also benefiting from exact-zero covariance fast paths). Collision semantics were not relaxed.
+- Static table-object caching remains conservative: open-jaw free-space frames may reuse cached fits; closed/contact and post-contact settling frames refit.
+
+Do not loosen collision epsilon, seat capture tolerances or grasp verification to improve the table. The correct next attacks are temporal posterior fusion for static objects/fixture, release-transform validation against physical truth, and the remaining concurrent-camera latency/stall flake in nc_a2.
