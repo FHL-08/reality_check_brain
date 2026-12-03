@@ -287,8 +287,14 @@ class MultiCamPerception:
             contact_seen = True
         post_contact = contact_pending and not wrist_closed
         settling = exposure_time < settle_until
-        if (contact_seen and cached_table is not None and not wrist_closed
-                and not post_contact and not settling):
+        grasp_context = self.held_class_prior is not None
+        if ((contact_seen and cached_table is not None and not wrist_closed
+                and not post_contact and not settling)
+                or (grasp_context and wrist_closed and cached_table is not None)):
+            # During an intentional closed grasp the table pixels are occluded and the manipulated
+            # instance is represented by the held estimator. Refitting every catalogue-wide static
+            # object there is both unreliable and the dominant camera-pipeline latency. Keep the
+            # last open-jaw static fit; reopening explicitly triggers post-contact remeasurement.
             objects = deepcopy(cached_table)
         else:
             objects = self.objects.estimate(modes,calibration.plane,calibration.covariance)

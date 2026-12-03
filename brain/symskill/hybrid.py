@@ -1288,7 +1288,7 @@ SCHEMAS = {
         frozenset({("GripperOpen",), ("AtTable", "part")}), True, math.pi / 3.0),
     "topple_edge_nut": PrimitiveSchema(
         "topple_edge_nut", ("part",),
-        frozenset({("GripperOpen",), ("AtTable", "part"), ("Posture", "part", "on_edge")}),
+        frozenset({("GripperOpen",), ("Posture", "part", "on_edge")}),
         frozenset({("AtTable", "part"), ("Posture", "part", "flat")}),
         frozenset({("Posture", "part", "on_edge")}), True, math.pi),
     "seat_nut_pocket": PrimitiveSchema(
@@ -3182,7 +3182,7 @@ def make_operators():
                  frozenset({("GripperOpen", ()), ("GraspableFlat", ("?o",)), ("AtTable", ("?o",))}),
                  0, {"hand": 1}),
         Operator("topple_edge_nut", "topple", ("?o",), {"?o": nut_classes},
-                 frozenset({("GripperOpen", ()), ("AtTable", ("?o",)), ("Posture", ("?o", "on_edge"))}),
+                 frozenset({("GripperOpen", ()), ("Posture", ("?o", "on_edge"))}),
                  frozenset({("Posture", ("?o", "flat")), ("GraspableFlat", ("?o",))}),
                  frozenset({("Posture", ("?o", "on_edge"))}),
                  0, {"hand": 1}),

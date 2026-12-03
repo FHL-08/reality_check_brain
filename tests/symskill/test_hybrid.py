@@ -1857,3 +1857,9 @@ def test_grasp_rotation_tolerance_uses_measurement_covariance():
 
     assert executor(1.0).verify_grasp_co_motion("nut")
     assert not executor(0.0).verify_grasp_co_motion("nut")
+
+
+def test_topple_schema_admits_edge_recovery_off_table_plane():
+    topple = next(op for op in make_operators() if op.name == "topple_edge_nut")
+    assert ("AtTable", ("?o",)) not in topple.pre
+    assert ("Posture", ("?o", "on_edge")) in topple.pre

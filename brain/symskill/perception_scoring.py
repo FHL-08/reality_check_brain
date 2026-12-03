@@ -55,6 +55,12 @@ def score_initial_discovery(sim, position_tolerance: float = 0.05, existence_thr
         "matches": matches,
         "missed_truth_ids": [o.id for o in truth if o.id not in matched_truth],
         "false_positive_ids": [o.id for o in perceived if o.id not in matched_perceived],
+        "perceived_instances": [{
+            "perceived_id": o.id, "class": o.type_id,
+            "existence": float(getattr(o, "existence_probability", 1.0)),
+            "position": o.pose.to_matrix()[:3, 3].tolist(),
+            "class_distribution": dict(getattr(o, "class_distribution", {}) or {}),
+        } for o in perceived],
     }
     return metrics, truth_scene
 
