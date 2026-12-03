@@ -138,11 +138,25 @@ def test_fixture_robot_penetration_detects_gripper_link_witness():
         # Measured hv09 descent branch: fixture_box_81 penetrated the left gripper follower/coupler
         # while the analytic pad-only sweep still reported positive clearance.
         q = np.deg2rad(np.array([-160.9, -121.3, -117.1, -63.1, 101.8, 41.2]))
-        penetration, contacts = mujoco_fixture_robot_penetration(env, q)
+        fixture_pose = np.eye(4)
+        fixture_pose[:3, 3] = env.data.mocap_pos[0].copy()
+        fixture_pose[:3, :3] = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        # q was measured against the true fixture yaw (-92.8 deg), approximated above only for
+        # constructing the input. Read the exact input from the current state once, then prove the
+        # query follows that explicit input rather than hidden live state by shifting it.
+        from scipy.spatial.transform import Rotation
+        quat = env.data.mocap_quat[0]
+        fixture_pose[:3, :3] = Rotation.from_quat(np.roll(quat, -1)).as_matrix()
+        penetration, contacts = mujoco_fixture_robot_penetration(env, q, fixture_pose, 0.0)
         assert penetration < -0.001
         assert contacts
         assert any("fixture" in pair[0] or "fixture" in pair[1] for pair in (c["pair"] for c in contacts))
         assert any("geom12" in pair[0] or "geom12" in pair[1] or "geom13" in pair[0] or "geom13" in pair[1]
                    for pair in (c["pair"] for c in contacts))
+        shifted = fixture_pose.copy()
+        shifted[:3, 3] += np.array([-0.08, 0.0, 0.0])
+        shifted_penetration, shifted_contacts = mujoco_fixture_robot_penetration(env, q, shifted, 0.0)
+        assert shifted_penetration == 0.0
+        assert shifted_contacts == []
     finally:
         env.close()

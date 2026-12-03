@@ -27,6 +27,29 @@ def default_weights_root() -> Path:
             / "snapshots/8561eea0c3a344dfbe0c4e2542c827af8ff00b45")
 
 
+def _psd(covariance: np.ndarray) -> np.ndarray:
+    c = 0.5 * (np.asarray(covariance, dtype=np.float64) + np.asarray(covariance, dtype=np.float64).T)
+    w, v = np.linalg.eigh(c)
+    return (v * np.maximum(w, 1e-12)) @ v.T
+
+
+def _apply_tangent(pose: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+    out = np.asarray(pose, dtype=np.float64).copy()
+    out[:3, 3] += delta[:3]
+    out[:3, :3] = Rotation.from_rotvec(delta[3:]).as_matrix() @ out[:3, :3]
+    return out
+
+
+def _part_kind(type_id: str) -> str:
+    if type_id.startswith("bolt"):
+        return "bolt"
+    if type_id.startswith("washer"):
+        return "washer"
+    return "nut"
+
+
 class ObservationSceneProvider:
     """Newest completed camera-derived scene posterior for one task's expected parts."""
 
@@ -61,6 +84,7 @@ class ObservationSceneProvider:
         self.failure_count = 0
         self.last_update_wall_s = 0.0
         self.recent_update_wall_s = []
+        self._static_posteriors = {}
 
     def _convert(self, viability) -> Scene:
         from brain.symskill.cell import base_z, table_top_z_base  # noqa: PLC0415
@@ -134,6 +158,92 @@ class ObservationSceneProvider:
             # observations are unavailable. Runtime control still never reads engine object truth.
             return
 
+    def _fuse_static_table_objects(self, scene: Scene, opening: float) -> Scene:
+        """Fuse repeated independent table-object measurements while the jaws are open.
+
+        CAD-fit covariance is deliberately conservative: it contains independent per-exposure noise
+        plus rig/calibration covariance shared by every exposure. Static objects therefore use a
+        random-effects Kalman update on the independent component only. The shared component remains
+        in the published covariance and in fixture/object cross-covariance, so it is not averaged
+        away falsely. A closed gripper may contact any nearby object, so the conservative world
+        model drops these static tracks until the next open exposure.
+        """
+        if float(opening) < 0.8:
+            self._static_posteriors.clear()
+            return scene
+        from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
+
+        out = []
+        changed = False
+        for obj in scene.objects:
+            if obj.id == "fixture" or not obj.pose_modes:
+                out.append(obj)
+                continue
+            table_modes = [m for m in obj.pose_modes if m.get("support") == "table"]
+            if not table_modes:
+                out.append(obj)
+                continue
+            mode = max(table_modes, key=lambda m: float(m.get("weight", 0.0)))
+            z = np.asarray(mode["pose"], dtype=np.float64)
+            total_mode = _psd(np.asarray(mode.get("covariance", obj.pose_covariance), dtype=np.float64))
+            shared = _psd(np.asarray(mode.get("shared_covariance", np.zeros((6, 6))), dtype=np.float64))
+            if "local_covariance" in mode:
+                measurement = _psd(np.asarray(mode["local_covariance"], dtype=np.float64))
+            else:
+                measurement = _psd(total_mode - shared)
+            kind = _part_kind(obj.type_id)
+            prior = self._static_posteriors.get(obj.id)
+            if prior is None:
+                posterior_mean = z.copy()
+                posterior_local = measurement.copy()
+                samples = 1
+            else:
+                posterior_mean = np.asarray(prior["mean"], dtype=np.float64).copy()
+                posterior_local = _psd(np.asarray(prior["local_covariance"], dtype=np.float64))
+                innovation = quotient_error(z, posterior_mean, kind)
+                information_sum = posterior_local + measurement
+                try:
+                    innovation_cov_solve = np.linalg.solve(information_sum, innovation)
+                    mahalanobis2 = float(innovation @ innovation_cov_solve)
+                except np.linalg.LinAlgError:
+                    mahalanobis2 = float("inf")
+                if not np.isfinite(mahalanobis2) or mahalanobis2 > 30.0:
+                    # A jump is evidence of motion, mode switching or wrong association, not a
+                    # static measurement. Restarting is conservative and avoids mean drag.
+                    posterior_mean = z.copy()
+                    posterior_local = measurement.copy()
+                    samples = 1
+                else:
+                    gain = posterior_local @ np.linalg.inv(information_sum)
+                    correction = gain @ innovation
+                    posterior_mean = _apply_tangent(posterior_mean, correction)
+                    posterior_local = _psd((np.eye(6) - gain) @ posterior_local)
+                    samples = int(prior.get("samples", 1)) + 1
+            self._static_posteriors[obj.id] = {
+                "mean": posterior_mean,
+                "local_covariance": posterior_local,
+                "shared_covariance": shared,
+                "samples": samples,
+            }
+            total = _psd(posterior_local + shared)
+            modes = []
+            replaced = False
+            for raw in obj.pose_modes:
+                m = dict(raw)
+                if not replaced and m.get("support") == "table" and np.asarray(m["pose"]).shape == (4, 4):
+                    if np.allclose(np.asarray(m["pose"]), z, atol=1e-12, rtol=0.0):
+                        m["pose"] = posterior_mean.copy()
+                        m["covariance"] = total.copy()
+                        m["fusion_samples"] = samples
+                        replaced = True
+                modes.append(m)
+            out.append(SceneObject(obj.id, obj.type_id, PoseSE3.from_matrix(posterior_mean), total,
+                                   dict(obj.class_distribution), dict(obj.symmetry_modes), tuple(modes)))
+            changed = True
+        if not changed:
+            return scene
+        return Scene(tuple(out), scene.table, dict(scene.timestamps), scene.cross_covariance)
+
     def _measure(self, packed):
         from brain.perception.scene_contract import Exposure  # noqa: PLC0415
 
@@ -147,6 +257,7 @@ class ObservationSceneProvider:
         record, arrays = self.perception.raw_scene(bundle, self.calibration, int(packed["episode"]),
                                                    occluders=packed["occluders"])
         scene = self._convert(self.perception.publish(record, arrays))
+        scene = self._fuse_static_table_objects(scene, float(packed["wrist"][2]))
         return scene, time.time() - t0
 
     def _capture_occluders(self, obs):

@@ -489,3 +489,24 @@ Latency evidence and state:
 - Static table-object caching remains conservative: open-jaw free-space frames may reuse cached fits; closed/contact and post-contact settling frames refit.
 
 Do not loosen collision epsilon, seat capture tolerances or grasp verification to improve the table. The correct next attacks are temporal posterior fusion for static objects/fixture, release-transform validation against physical truth, and the remaining concurrent-camera latency/stall flake in nc_a2.
+
+## Post-f6691ec blocker audit (2025-12-03)
+
+The independent audit was correct: `mujoco_fixture_robot_penetration` copied live `env.data`, including true fixture and object state. The endpoint query now starts from clean `MjData` and inserts only candidate arm joints, aperture-derived gripper linkage kinematics and the measured fixture pose. The regression test now also proves that shifting the explicit measured fixture input changes the query result; hidden simulator state no longer controls it.
+
+Measured standing-blocker evidence after the leak fix:
+
+1. Temporal static fusion was implemented for camera-fed table objects. It fuses only the independent CAD-fit covariance component and preserves shared rig/calibration covariance plus cross-covariance. A static probe on a4 showed covariance shrinking over five exposures, e.g. bolt yaw variance `1.085 -> 0.219`; truth error did not shrink in a fixed-view probe, so this is uncertainty calibration, not proof of mean convergence.
+2. The larger a4/jm07 planning defect was covariance scope: unloaded gripper-versus-fixture collision queries included bolt-pose uncertainty. Bolt uncertainty affects target quality, not robot/fixture collision geometry. Pick yaw/descent queries now use fixture covariance only. a4's first rejection fell from about `p=0.292` to progress past the former approach/descent gates.
+3. A verification-lift query still used relative part covariance even when the decisive witness was gripper body versus fixture. It now uses fixture covariance for that vertical verification lift. This is scoped to that lift; a complete future fix should evaluate robot-only and held-part collision uncertainty as separate chance terms and union them honestly.
+4. Closure starvation was fixed: a missing/slow closed-jaw exposure no longer prevents the verification lift. The pre-closure visible reference plus encoder-propagated tool motion forms the initial attachment hypothesis; wrist co-motion remains the verification evidence.
+5. hv09 camera evidence after these fixes: physical lift reached `z=0.231 m`, support separation `+57 mm`, aperture evidence consistent (`gap=42.5 mm`, projected width `54.6 mm`, slack `23.9 mm`), but rigid verification still failed (`translation error 23.0 mm vs 17.8 mm`, rotation error `2.14 rad`). This is no longer simple "bolt never leaves table" slip. It is either partial slip/reseat or biased pre-closure attachment evidence. The next correct attack is held-pose-reference validation/repair, not blind epsilon relaxation.
+6. A shaft-centred grasp experiment was measured and rejected for now: oracle hv09 physically lifted the bolt (`+164 mm`) but rigid co-motion verification failed, so the experiment did not preserve the oracle control. It was reverted.
+7. jm07 still reports `no clearance-feasible grasp yaw at final descent` in camera mode. This is covariance/perception-driven, not the oracle endpoint leak: oracle jm07 remains successful.
+8. hv05 camera regression control passed after the cache/fusion changes: physical+symbolic success, `76.3 action s / 115.2 wall s` under concurrent load.
+
+hv18 mismatch evidence: a dedicated probe completed with engine `success_now=true`, `pose_ok/released/at_rest/met=true`, quality `0.884`. Therefore the final-table hv18 physical failure is intermittent physical/settling behaviour or a timing-sensitive truth-capture mismatch, not a deterministic disagreement between the engine criterion and the release estimate.
+
+Camera-extrinsics note: runtime uses nominal side-camera survey extrinsics from the cell model unless online arm-based calibration succeeds; the nominal values come from the simulator/cell survey. That is a real sim-to-real gap under the owner's rule that left/right camera poses are unknown. Track E's arm-localisation path is therefore needed for the real cell. Required work: persist/fit the online calibration from arm keypoints before contact-critical motion, validate its covariance coverage, and fall back honestly when insufficiently constrained. Do not assume simulator left/right extrinsics on hardware.
+
+Not completed in this pass: nc_a2 5x load study, full 17-case oracle/camera rerun, and final repair of standing rigid-grasp verification.

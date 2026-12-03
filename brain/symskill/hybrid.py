@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -833,21 +834,65 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             best = (cl, witness)
     return best
 
-def mujoco_fixture_robot_penetration(env, q: np.ndarray, tolerance: float = -0.0002) -> tuple[float, list[dict]]:
-    """Most-negative fixture penetration of robot/gripper geometry at joint configuration q.
+@lru_cache(maxsize=16)
+def _gripper_joint_state(opening: float) -> dict:
+    """Nominal articulated-gripper joint positions for a measured normalized opening.
 
-    The analytic swept CAD check covers pads, camera bracket, gripper-body sphere and held part.
-    Robotiq's articulated couplers/followers are collision-active outside that approximation, and
-    the measured standing-bolt stall was exactly fixture contact with those links. Use MuJoCo's
-    own collision broadphase on a copied state for endpoint candidate selection. Held/table parts
-    are ignored here; this predicate is specifically robot-or-gripper versus fixture.
+    The individual coupler/follower joints are not separate encoders on the real cell. They are a
+    deterministic function of the measured aperture in the embodiment model, so using the design
+    kinematics is not object-state leakage.
+    """
+    from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
+
+    ref = ArmReference()
+    try:
+        ref.set_joints(np.zeros(6), float(opening))
+        out = {}
+        for joint in range(ref.model.njnt):
+            name = ref.model.joint(joint).name
+            if name.startswith("gripper/"):
+                out[name] = float(ref.data.qpos[ref.model.jnt_qposadr[joint]])
+        return out
+    finally:
+        ref.close()
+
+
+def fixture_pose_world(poses: dict) -> np.ndarray:
+    """Measured fixture pose in engine/world coordinates (not simulator truth)."""
+    T = np.asarray(poses["fixture"][1], dtype=np.float64).copy()
+    T[:3, 3] += np.array([0.0, 0.0, BASE_Z])
+    return T
+
+
+def mujoco_fixture_robot_penetration(env, q: np.ndarray, fixture_pose: np.ndarray,
+                                     gripper_opening: float,
+                                     tolerance: float = -0.0002) -> tuple[float, list[dict]]:
+    """Most-negative measured-fixture penetration of robot/gripper geometry at joints q.
+
+    The collision query must be reproducible on the real cell. It therefore starts from a clean
+    model state, inserts only candidate arm joints, aperture-derived gripper linkage positions and
+    the measured fixture pose. It must never copy live object/part/fixture state from env.data.
+    Held/table parts are absent here; this predicate is specifically robot-or-gripper versus fixture.
     """
     import mujoco  # noqa: PLC0415
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
     model = env.model
     data = mujoco.MjData(model)
-    mujoco.mj_copyData(data, model, env.data)
     data.qpos[:6] = np.asarray(q, dtype=np.float64)
+    gripper_state = _gripper_joint_state(round(float(gripper_opening), 6))
+    for joint in range(model.njnt):
+        name = model.joint(joint).name
+        if name in gripper_state:
+            data.qpos[model.jnt_qposadr[joint]] = gripper_state[name]
+    T = np.asarray(fixture_pose, dtype=np.float64)
+    fixture_body = model.body("fixture").id
+    mocap_id = int(model.body_mocapid[fixture_body])
+    if mocap_id < 0:
+        raise ValueError("fixture endpoint query requires a mocap fixture body")
+    data.mocap_pos[mocap_id] = T[:3, 3]
+    quat_xyzw = Rotation.from_matrix(T[:3, :3]).as_quat()
+    data.mocap_quat[mocap_id] = np.roll(quat_xyzw, 1)
     mujoco.mj_forward(model, data)
     worst = 0.0
     contacts = []
@@ -1785,7 +1830,9 @@ class HybridExecutor:
                 env = getattr(self.sim, "env", None)
                 if env is not None:
                     free_branches = [q for q in branches
-                                     if mujoco_fixture_robot_penetration(env, q)[0] == 0.0]
+                                     if mujoco_fixture_robot_penetration(
+                                         env, q, collision_context["fixture_pose"],
+                                         collision_context["gripper_opening"])[0] == 0.0]
                     if free_branches:
                         branches = free_branches
                 q_goal = ur_ik.nearest_branch(branches, q_now)[0]
@@ -1924,7 +1971,9 @@ class HybridExecutor:
                                 "witness": witness, "target": np.asarray(p_world).tolist()})
             return MoveResult(False, float("inf"), float("inf"), "swept collision chance violation")
         collision_context = {"fixture_xy": fx, "fixture_yaw": fyaw, "part_class": part_class,
-                             "part_rel": part_rel, "margin": sweep_margin, "part_name": part_name}
+                             "part_rel": part_rel, "margin": sweep_margin, "part_name": part_name,
+                             "fixture_pose": fixture_pose_world(poses),
+                             "gripper_opening": float(gripper)}
         return self.move_pinch(p_world, R_tool, gripper, pos_tol, ori_tol, max_lin, max_ang,
                                collision_context=collision_context)
 
@@ -2424,10 +2473,13 @@ class HybridExecutor:
             # A downward gripper can close only across the horizontal perpendicular to the shaft.
             # Rotating that opening by 60 degrees is not a bolt-head symmetry: hex rotation about
             # the shaft is fixed by the measured part pose. Only the sign of the same axis is free.
+            # This unloaded collision predicate is robot-versus-fixture; bolt-pose uncertainty affects
+            # target placement quality, not fixture collision geometry, so it must not enter here.
+            fixture_cov = poses["fixture"][2]
             out = []
             for cand0 in (base_yaw, base_yaw + math.pi):
                 cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, rel_cov)
+                chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
                 if not chance["feasible"]:
                     continue
                 cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
@@ -2490,7 +2542,7 @@ class HybridExecutor:
                 preopen = g2f_cmd_for_gap(width + 0.024)
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         r = (self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11,
-                                     uncertainty_cov=rel_cov, fresh_observation=True)
+                                     uncertainty_cov=poses["fixture"][2], fresh_observation=True)
              if high.ok else MoveResult(False, float("inf"), float("inf"), "high approach failed"))
         lift = MoveResult(False, float("inf"), float("inf"), "not attempted")
         attached = False
@@ -2498,21 +2550,26 @@ class HybridExecutor:
         if r.ok:
             self.hold_gripper(close, 0.55)
             closed_at = self._sim_time()
-            if not self._wait_for_observation_after(closed_at):
-                lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after gripper closure")
-            else:
+            closure_fresh = self._wait_for_observation_after(closed_at)
+            if closure_fresh:
                 bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
-                try:
-                    self.start_grasp_tracking(part, reference=reference)
-                    self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
-                except AttributeError:
-                    pass
-                lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
-                                               part_class=poses[part][0], part_name=part)
-                if lift.ok:
-                    lift_end = self._sim_time()
-                    if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
-                        lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
+            # A closed-jaw exposure can be occluded or slow. That absence must not starve the
+            # primitive: the pre-closure visible reference plus encoder-propagated tool motion is
+            # the initial attachment hypothesis, and wrist co-motion during the lift decides whether
+            # it is physically valid.
+            try:
+                self.start_grasp_tracking(part, reference=reference)
+                self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
+                self.grasp_tracking[part]["closure_fresh"] = bool(closure_fresh)
+            except AttributeError:
+                pass
+            lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
+                                           part_class=poses[part][0], part_name=part,
+                                           uncertainty_cov=poses["fixture"][2])
+            if lift.ok:
+                lift_end = self._sim_time()
+                if not self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end):
+                    lift = MoveResult(False, float("inf"), float("inf"), "no fresh observation after verification lift")
             if lift.ok:
                 try:
                     attached = self.verify_grasp_co_motion(part)
@@ -2521,7 +2578,10 @@ class HybridExecutor:
         self.motion_observer = old_observer
         bolt_z1 = float(self._world_pos(self.scene_parts()[part][1])[2])
         bolt_displacement = bolt_z1 - bolt_z_close
+        evidence = dict(getattr(self, "grasp_evidence", {}).get(part, {}))
+        evidence.pop("rel", None)
         out = {"part": part, "primitive": "pick_flat_bolt_head", "ok": bool(r.ok and lift.ok and attached),
+               "grasp_evidence": evidence,
                "approach_err": r.pos_err, "lift_err": lift.pos_err, "lift_reason": lift.reason,
                "lift_ok": bool(lift.ok and attached), "support_separation": self.support_separation_m(part),
                "co_motion_verified": bool(attached),
@@ -2743,7 +2803,8 @@ class HybridExecutor:
             for q in ur_ik.ik_tcp_all(tcp_target):
                 if not robot_limits_ok(q):
                     continue
-                penetration, witness = mujoco_fixture_robot_penetration(env, q)
+                penetration, witness = mujoco_fixture_robot_penetration(
+                    env, q, fixture_pose_world(poses), close)
                 if penetration == 0.0:
                     free = True
                 elif witness:

@@ -240,13 +240,17 @@ class MultiCamPerception:
         # released objects settle. Only open-jaw frames after that interval use the cached fit.
         cached_table = getattr(self, "_table_object_cache", None)
         contact_pending = bool(getattr(self, "_table_contact_pending", False))
+        contact_seen = bool(getattr(self, "_table_contact_seen", False))
         settle_until = float(getattr(self, "_table_settle_until", -1.0))
         exposure_time = max((float(f.timestamp) for f in bundle), default=0.0)
         if wrist_closed:
             self._table_contact_pending = True
+            self._table_contact_seen = True
+            contact_seen = True
         post_contact = contact_pending and not wrist_closed
         settling = exposure_time < settle_until
-        if cached_table is not None and not wrist_closed and not post_contact and not settling:
+        if (contact_seen and cached_table is not None and not wrist_closed
+                and not post_contact and not settling):
             objects = deepcopy(cached_table)
         else:
             objects = self.objects.estimate(modes,calibration.plane,calibration.covariance)
