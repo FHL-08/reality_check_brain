@@ -96,10 +96,14 @@ def g2f_cmd_for_gap(gap_m: float) -> float:
     return float(np.clip(np.interp(gap_m, _G2F_GAP[1:], _G2F_CMD[1:]), 0.0, 1.0))
 
 
-def seat_world_pos(fixture_xy: np.ndarray, fixture_yaw: float, seat_id: str) -> np.ndarray:
+def seat_world_pos(fixture_xy: np.ndarray, fixture_yaw: float, seat_id: str,
+                   fixture_pose: np.ndarray | None = None) -> np.ndarray:
     s = FIXTURE_SEATS_LOCAL[seat_id]
-    c, sn = math.cos(fixture_yaw), math.sin(fixture_yaw)
     lx, ly = s["xy"]
+    if fixture_pose is not None:
+        T = np.asarray(fixture_pose, dtype=np.float64)
+        return (T[:3, :3] @ np.array([lx, ly, float(s["top_z"])], dtype=np.float64) + T[:3, 3]).copy()
+    c, sn = math.cos(fixture_yaw), math.sin(fixture_yaw)
     return np.array([fixture_xy[0] + c * lx - sn * ly,
                      fixture_xy[1] + sn * lx + c * ly, float(s["top_z"])], dtype=np.float64)
 
@@ -330,17 +334,22 @@ def sd_extruded_xy_shape_batch(points: np.ndarray, floor_z: float, top_z: float,
     return np.where(inside, np.maximum(xysd, zsd), outside)
 
 
-def fixture_sdf_batch(points_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> np.ndarray:
+def fixture_sdf_batch(points_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float,
+                      fixture_pose: np.ndarray | None = None) -> np.ndarray:
     """Vectorized CAD fixture signed distance, numerically equivalent to repeated fixture_sdf."""
     pts = np.asarray(points_world, dtype=np.float64)
     if pts.ndim == 1:
         pts = pts[None, :]
-    c, sn = math.cos(fyaw), math.sin(fyaw)
-    dx = pts[:, 0] - float(fixture_xy[0])
-    dy = pts[:, 1] - float(fixture_xy[1])
-    lx = c * dx + sn * dy
-    ly = -sn * dx + c * dy
-    p = np.column_stack([lx, ly, pts[:, 2]])
+    if fixture_pose is not None:
+        T = np.asarray(fixture_pose, dtype=np.float64)
+        p = (pts - T[:3, 3]) @ T[:3, :3]
+    else:
+        c, sn = math.cos(fyaw), math.sin(fyaw)
+        dx = pts[:, 0] - float(fixture_xy[0])
+        dy = pts[:, 1] - float(fixture_xy[1])
+        lx = c * dx + sn * dy
+        ly = -sn * dx + c * dy
+        p = np.column_stack([lx, ly, pts[:, 2]])
     lo = np.array([FIXTURE_BLOCK_MIN[0], FIXTURE_BLOCK_MIN[1], 0.0])
     hi = np.array([FIXTURE_BLOCK_MAX[0], FIXTURE_BLOCK_MAX[1], FIXTURE_TOP_Z])
     sd = sd_box3_batch(p, lo, hi)
@@ -695,7 +704,9 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
                             fixture_xy: np.ndarray, fyaw: float, gap_m: float,
                             part_class: str | None = None, step_m: float = SWEEP_STEP_M,
                             part_rel: tuple[np.ndarray, np.ndarray] | None = None,
-                            gap1_m: float | None = None) -> tuple[float, dict]:
+                            gap1_m: float | None = None,
+                            fixture_pose: np.ndarray | None = None,
+                            table_plane: tuple[np.ndarray, float] | None = None) -> tuple[float, dict]:
     """Minimum fixture/table clearance along the swept pose path of tool and optional held nut.
 
     Linear translation and SLERP rotation sample the continuous path at <=10 mm translation. The
@@ -713,11 +724,24 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([R0, R1])))
     rots = slerp(times)
     colliders = fixture_colliders_local()
-    c, sn = math.cos(float(fyaw)), math.sin(float(fyaw))
-    fixture_R = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
-    fixture_t = np.array([float(fixture_xy[0]), float(fixture_xy[1]), 0.0])
+    if fixture_pose is not None:
+        Tf = np.asarray(fixture_pose, dtype=np.float64)
+        fixture_R = Tf[:3, :3].copy()
+        fixture_t = Tf[:3, 3].copy()
+        fixture_top_world_z = float(fixture_t[2]) + FIXTURE_TOP_Z + 0.015
+    else:
+        c, sn = math.cos(float(fyaw)), math.sin(float(fyaw))
+        fixture_R = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+        fixture_t = np.array([float(fixture_xy[0]), float(fixture_xy[1]), 0.0])
+        fixture_top_world_z = FIXTURE_TOP_Z
     fixture_inv_R = fixture_R.T
     fixture_inv_t = -fixture_t @ fixture_R
+    if table_plane is not None:
+        tbl_n = np.asarray(table_plane[0], dtype=np.float64)
+        tbl_d = float(table_plane[1])
+    else:
+        tbl_n = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        tbl_d = 0.0
     part_data = None
     if part_class is not None and part_class in PARTS and PARTS[part_class]["kind"] in ("nut", "bolt"):
         part_data = part_hull_collision_data(part_class)
@@ -757,11 +781,11 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             part_entry = (shape, world, transform_convex_data(shape, fixture_inv_R, fixture_inv_t))
         states.append({"t": float(a), "spheres": spheres, "pads": pad_entries, "part": part_entry})
 
-    sphere_sdf = (fixture_sdf_batch(np.asarray(sphere_points, dtype=np.float64), fixture_xy, fyaw)
+    sphere_sdf = (fixture_sdf_batch(np.asarray(sphere_points, dtype=np.float64), fixture_xy, fyaw, fixture_pose=fixture_pose)
                   if sphere_points else np.empty(0))
-    pad_sdf = (fixture_sdf_batch(np.concatenate(pad_points), fixture_xy, fyaw)
+    pad_sdf = (fixture_sdf_batch(np.concatenate(pad_points), fixture_xy, fyaw, fixture_pose=fixture_pose)
                if pad_points else np.empty(0))
-    part_sdf = (fixture_sdf_batch(np.concatenate(part_points), fixture_xy, fyaw)
+    part_sdf = (fixture_sdf_batch(np.concatenate(part_points), fixture_xy, fyaw, fixture_pose=fixture_pose)
                 if part_points else np.empty(0))
 
     best = (float("inf"), {"kind": "none"})
@@ -774,26 +798,26 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
     for state in states:
         a = state["t"]
         for centre, rad, kind in state["spheres"]:
-            raw_tbl = float(centre[2] - rad)
+            raw_tbl = float(np.dot(centre, tbl_n) + tbl_d - rad)
             tbl = raw_tbl + TABLE_CONTACT_SLOP_M
             # Fast exact-sign broadphase: above the highest fixture solid there can be no fixture
             # contact. The positive value is a lower-bound surrogate only; negative/edge cases still
             # use the detailed CAD signed distance. Contact slop applies to the table only, never
             # to this fixture-height broadphase.
-            if raw_tbl > FIXTURE_TOP_Z:
-                cl = min(raw_tbl - FIXTURE_TOP_Z, tbl)
+            if float(centre[2] - rad) > fixture_top_world_z:
+                cl = min(float(centre[2] - rad) - fixture_top_world_z, tbl)
             else:
                 cl = min(float(sphere_sdf[sphere_index]) - rad, tbl)
             sphere_index += 1
             if cl < best[0]:
                 best = (cl, {"kind": kind, "point": centre.tolist(), "radius": rad, "t": float(a)})
         for shape, shape_centre, shape_fixture in state["pads"]:
-            min_corner_z = float(np.min(shape["vertices"][:, 2]))
+            min_corner_tbl = float(np.min(shape["vertices"] @ tbl_n + tbl_d))
             lo = pad_index * pad_vertex_count
             pad_index += 1
             sdf_hint = float(np.min(pad_sdf[lo:lo + pad_vertex_count]))
             fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
-            cl = min(fixture_cl, min_corner_z + TABLE_CONTACT_SLOP_M)
+            cl = min(fixture_cl, min_corner_tbl + TABLE_CONTACT_SLOP_M)
             if cl < best[0]:
                 best = (cl, {"kind": "finger_pad", "point": shape_centre.tolist(), "t": float(a)})
         if state["part"] is not None:
@@ -803,15 +827,16 @@ def swept_fixture_clearance(p0: np.ndarray, R0: np.ndarray, p1: np.ndarray, R1: 
             world_sdf = part_sdf[lo:lo + part_vertex_count]
             sdf_hint = float("inf")
             min_z = float(np.min(world[:, 2]))
+            min_tbl = float(np.min(world @ tbl_n + tbl_d))
             min_j = 0
-            low = np.nonzero(world[:, 2] <= FIXTURE_TOP_Z)[0]
+            low = np.nonzero(world[:, 2] <= fixture_top_world_z)[0]
             if len(low):
                 sdf_hint = float(np.min(world_sdf[low]))
                 min_j = int(low[-1])
             if sdf_hint == float("inf"):
-                sdf_hint = min_z - FIXTURE_TOP_Z
+                sdf_hint = min_z - fixture_top_world_z
             fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
-            cl = min(fixture_cl, min_z + TABLE_CONTACT_SLOP_M)
+            cl = min(fixture_cl, min_tbl + TABLE_CONTACT_SLOP_M)
             if part_initial_clearance is None:
                 part_initial_clearance = cl
             # A verification lift starts with the grasped part resting on its support. That initial
@@ -1044,17 +1069,28 @@ class SweptFixtureClearanceCall:
     """Picklable swept-CAD clearance task for persistent chance-sample workers."""
 
     def __init__(self, p0, R0, p1, R1, fixture_xy, fyaw: float, gap_m: float,
-                 part_class: str | None = None, part_rel=None, gap1_m: float | None = None):
+                 part_class: str | None = None, part_rel=None, gap1_m: float | None = None,
+                 fixture_pose: np.ndarray | None = None,
+                 table_plane: tuple[np.ndarray, float] | None = None):
         self.args = (np.asarray(p0, dtype=np.float64), np.asarray(R0, dtype=np.float64),
                      np.asarray(p1, dtype=np.float64), np.asarray(R1, dtype=np.float64),
                      np.asarray(fixture_xy, dtype=np.float64), float(fyaw), float(gap_m),
-                     part_class, part_rel, gap1_m)
+                     part_class, part_rel, gap1_m,
+                     None if fixture_pose is None else np.asarray(fixture_pose, dtype=np.float64),
+                     None if table_plane is None else (np.asarray(table_plane[0], dtype=np.float64), float(table_plane[1])))
 
     def __call__(self, delta):
-        p0, R0, p1, R1, fixture_xy, fyaw, gap_m, part_class, part_rel, gap1_m = self.args
+        (p0, R0, p1, R1, fixture_xy, fyaw, gap_m, part_class, part_rel, gap1_m,
+         fixture_pose, table_plane) = self.args
         d = np.asarray(delta, dtype=np.float64)
+        perturbed_pose = None
+        if fixture_pose is not None:
+            perturbed_pose = fixture_pose.copy()
+            perturbed_pose[:3, :3] = rz(float(d[2])) @ fixture_pose[:3, :3]
+            perturbed_pose[:3, 3] = fixture_pose[:3, 3] + np.array([float(d[0]), float(d[1]), 0.0])
         return swept_fixture_clearance(p0, R0, p1, R1, fixture_xy + d[:2], fyaw + float(d[2]),
-                                       gap_m, part_class, part_rel=part_rel, gap1_m=gap1_m)[0]
+                                       gap_m, part_class, part_rel=part_rel, gap1_m=gap1_m,
+                                       fixture_pose=perturbed_pose, table_plane=table_plane)[0]
 
 
 _CHANCE_POOL = None
@@ -1250,12 +1286,15 @@ def chance_swept_fixture_clearance(p0, R0, p1, R1, fixture_xy, fyaw: float, gap_
                                    part_class: str | None = None, part_rel=None,
                                    covariance: np.ndarray | None = None,
                                    gap1_m: float | None = None,
-                                   eps: float = CHANCE_COLLISION_EPS) -> dict:
+                                   eps: float = CHANCE_COLLISION_EPS,
+                                   fixture_pose: np.ndarray | None = None,
+                                   table_plane: tuple[np.ndarray, float] | None = None) -> dict:
     """Chance-constrained exact swept-CAD clearance under the relative pose posterior."""
     fixture = np.asarray(fixture_xy, dtype=np.float64)
 
     sweep = SweptFixtureClearanceCall(p0, R0, p1, R1, fixture, fyaw, gap_m,
-                                      part_class, part_rel=part_rel, gap1_m=gap1_m)
+                                      part_class, part_rel=part_rel, gap1_m=gap1_m,
+                                      fixture_pose=fixture_pose, table_plane=table_plane)
     return clearance_chance(sweep, covariance, eps, parallel=True)
 
 
@@ -1586,14 +1625,42 @@ class HybridExecutor:
         self.update_grasp_tracking(part)
         return fresh_count() >= minimum_samples
 
+    def table_plane_world(self) -> tuple[np.ndarray, float]:
+        """Measured tabletop plane (normal, offset) in tabletop world coordinates (n.p + d = 0)."""
+        sim = getattr(self, "sim", None)
+        if sim is not None and hasattr(sim, "scene"):
+            try:
+                table = getattr(sim.scene(), "table", None)
+                if table is not None:
+                    n = np.asarray(table.normal, dtype=np.float64)
+                    norm = float(np.linalg.norm(n))
+                    if norm > 1e-9 and abs(float(n[2])) > 1e-6:
+                        n = n / norm
+                        d_base = float(table.offset) / norm
+                        if n[2] < 0.0:
+                            n = -n
+                            d_base = -d_base
+                        return n, float(d_base - n[2] * BASE_Z)
+            except Exception:
+                pass
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64), 0.0
+
+    def table_z_at(self, xy) -> float:
+        """Measured tabletop world Z at horizontal point xy."""
+        n, d = self.table_plane_world()
+        xy = np.asarray(xy, dtype=np.float64)
+        return float(-(n[0] * xy[0] + n[1] * xy[1] + d) / n[2])
+
     def support_separation_m(self, part: str) -> float:
         """Observed clearance of the lowest hull point above the highest possible fixture support."""
-        mid, T, _cov = self.scene_parts()[part]
+        poses = self.scene_parts()
+        mid, T, _cov = poses[part]
         Tw = self.tracked_part_pose_world(part)
         if Tw is None:
             Tw = self.part_pose_world(T)
         pts = part_hull_points(mid) @ Tw[:3, :3].T + Tw[:3, 3]
-        return float(np.min(pts[:, 2])) - FIXTURE_TOP_Z
+        fixture_z = float(fixture_pose_world(poses)[2, 3]) if "fixture" in poses else 0.0
+        return float(np.min(pts[:, 2])) - (fixture_z + FIXTURE_TOP_Z)
 
     def tracked_part_pose_world(self, part: str) -> np.ndarray | None:
         """Propagate the verified fused part-in-tool attachment to the present tool pose."""
@@ -1926,7 +1993,9 @@ class HybridExecutor:
                     cur_p, cur_R, cand_p, cand_R,
                     collision_context["fixture_xy"], collision_context["fixture_yaw"],
                     cur_gap, collision_context.get("part_class"),
-                    part_rel=collision_context.get("part_rel"), gap1_m=cand_gap)
+                    part_rel=collision_context.get("part_rel"), gap1_m=cand_gap,
+                    fixture_pose=collision_context.get("fixture_pose"),
+                    table_plane=collision_context.get("table_plane"))
                 if clearance < collision_context.get("margin", -0.0002):
                     self.events.append({"primitive": "swept_clearance", "failure": "candidate joint path intersects fixture or table",
                                         "clearance": clearance, "witness": witness})
@@ -1956,6 +2025,8 @@ class HybridExecutor:
             self._wait_for_observation_after(self._sim_time())
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses)
+        tplane = self.table_plane_world()
         p0 = self.pinch_pos_world()
         R0 = self.current_tool_rotation()
         gap = gap_for_g2f_cmd(float(gripper))
@@ -1986,10 +2057,12 @@ class HybridExecutor:
                                else poses.get("fixture", (None, None, None))[2])
         chance = chance_swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
                                                 fx, fyaw, gap, part_class, part_rel=part_rel,
-                                                covariance=uncertainty_cov)
+                                                covariance=uncertainty_cov,
+                                                fixture_pose=fpose, table_plane=tplane)
         if not chance["feasible"]:
             clearance, witness = swept_fixture_clearance(p0, R0, np.asarray(p_world, dtype=np.float64), R_tool,
-                                                         fx, fyaw, gap, part_class, part_rel=part_rel)
+                                                         fx, fyaw, gap, part_class, part_rel=part_rel,
+                                                         fixture_pose=fpose, table_plane=tplane)
             self.events.append({"primitive": "swept_clearance",
                                 "failure": "swept-path collision chance exceeds tolerance",
                                 "collision_probability": chance["probability"],
@@ -1998,7 +2071,7 @@ class HybridExecutor:
             return MoveResult(False, float("inf"), float("inf"), "swept collision chance violation")
         collision_context = {"fixture_xy": fx, "fixture_yaw": fyaw, "part_class": part_class,
                              "part_rel": part_rel, "margin": sweep_margin, "part_name": part_name,
-                             "fixture_pose": fixture_pose_world(poses),
+                             "fixture_pose": fpose, "table_plane": tplane,
                              "gripper_opening": float(gripper)}
         return self.move_pinch(p_world, R_tool, gripper, pos_tol, ori_tol, max_lin, max_ang,
                                collision_context=collision_context)
@@ -2119,7 +2192,9 @@ class HybridExecutor:
         nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
         preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
-        horizontally_exposed = grasp_bottom_z <= FIXTURE_TOP_Z + PINCH_POSE_ALLOWANCE_M
+        fixture_top_z = (float(fixture_pose_world(poses)[2, 3]) + FIXTURE_TOP_Z
+                         if "fixture" in poses else FIXTURE_TOP_Z)
+        horizontally_exposed = grasp_bottom_z <= fixture_top_z + PINCH_POSE_ALLOWANCE_M
         for k in range(6):
             cand = (preferred_yaw + k * math.pi / 3.0 + math.pi) % (2 * math.pi) - math.pi
             # Horizontal footprint filtering is needed only when the pad volume reaches fixture
@@ -2243,7 +2318,9 @@ class HybridExecutor:
 
     def seat_release_motion(self, part: str, part_class: str, seat_p: np.ndarray,
                             base_yaw: float, fx: np.ndarray, fyaw: float,
-                            gripper: float, covariance: np.ndarray | None) -> dict | None:
+                            gripper: float, covariance: np.ndarray | None,
+                            fixture_pose: np.ndarray | None = None,
+                            table_plane: tuple[np.ndarray, float] | None = None) -> dict | None:
         """Choose hex-equivalent tool yaw and release height by the same swept-CAD chance constraint.
 
         Hex symmetry makes several wrist rotations equivalent for the nut, but not for the camera
@@ -2272,7 +2349,8 @@ class HybridExecutor:
                 descent = self.seat_pinch_target(part, seat_p, z_above, R)
                 chance = chance_swept_fixture_clearance(
                     high, R, descent, R, fx, fyaw, gap, part_class,
-                    part_rel=part_rel, covariance=covariance)
+                    part_rel=part_rel, covariance=covariance,
+                    fixture_pose=fixture_pose, table_plane=table_plane)
                 rotation_cost = self.rotation_error_to(R, high)
                 candidates.append({"z_above": z_above, "yaw": yaw, "R": R, "high": high,
                                    "descent": descent, "chance": chance,
@@ -2287,8 +2365,10 @@ class HybridExecutor:
     def seat_nut_pocket(self, part: str, seat: str) -> bool:
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        tplane = self.table_plane_world()
         rel_cov = self.relative_fixture_covariance(part, poses)
-        seat_p = seat_world_pos(fx, fyaw, seat)
+        seat_p = seat_world_pos(fx, fyaw, seat, fixture_pose=fpose)
         # Correct the wrist rotation by the measured held-nut hex yaw. Hexagonal symmetry makes every
         # 60-degree rotation equivalent, but it does not make an arbitrary grasp alignment correct.
         preferred = fyaw + math.pi / 2.0
@@ -2362,7 +2442,7 @@ class HybridExecutor:
         current_yaw = math.atan2(float(Rcur[1, 0]), float(Rcur[0, 0]))
         base_yaw = seat_tool_yaw_for_measured_nut(Tpart_now, fyaw, current_yaw)
         release_motion = self.seat_release_motion(part, poses[part][0], seat_p, base_yaw,
-                                                  fx, fyaw, close, rel_cov)
+                                                  fx, fyaw, close, rel_cov, fpose, tplane)
         if release_motion is None:
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "no chance-feasible seat release motion"})
@@ -2402,11 +2482,14 @@ class HybridExecutor:
         release_pose = self.tracked_part_pose_world(part)
         release_diag = None
         if release_pose is not None:
-            c0, sn0 = math.cos(fyaw), math.sin(fyaw)
-            Rfix0 = np.array([[c0, -sn0, 0.0], [sn0, c0, 0.0], [0.0, 0.0, 1.0]])
-            Trelease_local = np.eye(4)
-            Trelease_local[:3, :3] = Rfix0.T @ release_pose[:3, :3]
-            Trelease_local[:3, 3] = Rfix0.T @ (release_pose[:3, 3] - np.array([fx[0], fx[1], 0.0]))
+            if fpose is not None:
+                Trelease_local = np.linalg.inv(fpose) @ release_pose
+            else:
+                c0, sn0 = math.cos(fyaw), math.sin(fyaw)
+                Rfix0 = np.array([[c0, -sn0, 0.0], [sn0, c0, 0.0], [0.0, 0.0, 1.0]])
+                Trelease_local = np.eye(4)
+                Trelease_local[:3, :3] = Rfix0.T @ release_pose[:3, :3]
+                Trelease_local[:3, 3] = Rfix0.T @ (release_pose[:3, 3] - np.array([fx[0], fx[1], 0.0]))
             release_diag = nut_seat_geometry_diagnostics(poses[part][0], Trelease_local, seat)
         self.hold_gripper(1.0, 0.75)
         released_at = self._sim_time()
@@ -2452,16 +2535,24 @@ class HybridExecutor:
             return False
         mid2, T2, _cov2 = poses2[part]
         fx2, fyaw2 = self.fixture_state(poses2)
+        fpose2 = fixture_pose_world(poses2) if "fixture" in poses2 else None
         p = self._world_pos(T2)
-        c, sn = math.cos(fyaw2), math.sin(fyaw2)
-        Rfix = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
-        Tlocal = np.eye(4)
-        Tlocal[:3, :3] = Rfix.T @ T2[:3, :3]
-        Tlocal[:3, 3] = Rfix.T @ (p - np.array([fx2[0], fx2[1], 0.0]))
+        if fpose2 is not None:
+            T2_world = np.eye(4)
+            T2_world[:3, :3] = T2[:3, :3]
+            T2_world[:3, 3] = p
+            Tlocal = np.linalg.inv(fpose2) @ T2_world
+        else:
+            c, sn = math.cos(fyaw2), math.sin(fyaw2)
+            Rfix = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+            Tlocal = np.eye(4)
+            Tlocal[:3, :3] = Rfix.T @ T2[:3, :3]
+            Tlocal[:3, 3] = Rfix.T @ (p - np.array([fx2[0], fx2[1], 0.0]))
         seated = nut_seat_geometry_ok(mid2, Tlocal, seat)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "post_release_in_seat": bool(seated),
                             **{f"seat_{k}": v for k, v in nut_seat_geometry_diagnostics(mid2, Tlocal, seat).items()}})
+        self._clear_held_class_prior()
         return bool(seated)
 
     def open_after_failed_push(self) -> None:
@@ -2510,7 +2601,7 @@ class HybridExecutor:
         # fingers span the push direction, closed pads push
         R = R_down_with_yaw(yaw)
         af = float(spec["across_flats"])
-        zpush = 0.78 * af + 0.0055
+        zpush = self.table_z_at(center[:2]) + 0.78 * af + 0.0055
         start = np.array([center[0] - 0.055 * d[0], center[1] - 0.055 * d[1], zpush])
         end = np.array([center[0] + 0.040 * d[0], center[1] + 0.040 * d[1], zpush])
         r = self.move_pinch_checked(start + [0, 0, 0.12], R, 0.0, 0.005, 0.10, 0.24,
@@ -2545,8 +2636,8 @@ class HybridExecutor:
         settled_at = self._sim_time()
         fresh = self._wait_for_observation_after(settled_at + 1e-9)
         obs_time = float(self.sim.observation_time())
-        T2 = self.scene_parts()[part][1]
-        post = self.nut_posture(T2) if fresh else "unobserved"
+        poses_after = self.scene_parts()
+        post = self.nut_posture(poses_after[part][1]) if (fresh and part in poses_after) else "unobserved"
         self.events.append({"part": part, "primitive": "topple_edge_nut", "posture_after": post,
                             "push_sign": push_sign, "push_direction_xy": [float(d[0]), float(d[1])],
                             "settled_at": settled_at, "observation_time": obs_time,
@@ -2704,7 +2795,8 @@ class HybridExecutor:
                 except AttributeError:
                     attached = False
         self.motion_observer = old_observer
-        bolt_z1 = float(self._world_pos(self.scene_parts()[part][1])[2])
+        poses_after = self.scene_parts()
+        bolt_z1 = float(self._world_pos(poses_after[part][1])[2]) if part in poses_after else bolt_z_close
         bolt_displacement = bolt_z1 - bolt_z_close
         evidence = dict(getattr(self, "grasp_evidence", {}).get(part, {}))
         evidence.pop("rel", None)
@@ -2740,14 +2832,14 @@ class HybridExecutor:
         Tpart = self.part_pose_world(Tpart_meas)
         Ttool = self.tool_pose_world()
         rel = np.linalg.inv(Ttool) @ Tpart
-        fx, fyaw = self.fixture_state(poses)
+        Tf = self.fixture_pose_world(poses)
         tray = FIXTURE_SEATS_LOCAL["tray"]
         spec = PARTS[_mid]
         local_xy = (np.asarray(tray["xy"], dtype=np.float64) if tray_local_xy is None
                     else np.asarray(tray_local_xy, dtype=np.float64))
-        xy = np.asarray(fx, dtype=np.float64) + rz(fyaw)[:2, :2] @ local_xy
         centre_height = 0.5 * (float(spec["length"]) + float(spec["head_height"]))
-        target_pos = np.array([xy[0], xy[1], float(tray["floor_z"]) + centre_height])
+        local_pt = np.array([local_xy[0], local_xy[1], float(tray["floor_z"]) + centre_height, 1.0])
+        target_pos = (Tf @ local_pt)[:3]
         rzdelta = Rotation.from_euler("z", float(yaw_delta)).as_matrix()
         Tpt = np.eye(4)
         Tpt[:3, :3] = rzdelta @ Tpart[:3, :3]
@@ -3339,9 +3431,15 @@ class HybridSymbolicExecutor:
                 "object_pose": pose,
             })
 
-    def _part_fixture_frame(self, T: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> np.ndarray:
+    def _part_fixture_frame(self, T: np.ndarray, fixture_xy: np.ndarray, fyaw: float,
+                            fixture_pose: np.ndarray | None = None) -> np.ndarray:
         """Part pose in fixture-local/tabletop coordinates, the frame of the CAD seat dimensions."""
         p = self.driver._world_pos(T)
+        if fixture_pose is not None:
+            Tworld = np.eye(4)
+            Tworld[:3, :3] = T[:3, :3]
+            Tworld[:3, 3] = p
+            return np.linalg.inv(np.asarray(fixture_pose, dtype=np.float64)) @ Tworld
         c, sn = math.cos(fyaw), math.sin(fyaw)
         Rfix = np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
         out = np.eye(4)
@@ -3360,7 +3458,13 @@ class HybridSymbolicExecutor:
         if not fitting_seat(mid, seat):
             return False
         fx, fyaw = self.driver.fixture_state(poses)
-        return nut_seat_geometry_ok(mid, self._part_fixture_frame(T, fx, fyaw), seat)
+        world_pos = getattr(self.driver, "_world_pos", None)
+        fpose = None
+        if world_pos is not None:
+            Tf = np.asarray(poses["fixture"][1], dtype=np.float64).copy()
+            Tf[:3, 3] = world_pos(Tf)
+            fpose = Tf
+        return nut_seat_geometry_ok(mid, self._part_fixture_frame(T, fx, fyaw, fpose), seat)
 
     def _holding_state(self, part: str) -> bool:
         """Observable grasp belief: calibrated aperture, no-load tracking, pad-relative pose and
@@ -3441,6 +3545,13 @@ class HybridSymbolicExecutor:
         grip_open = float(getattr(self.sim, "g_cmd", self.sim.gripper())) > 0.8
         if grip_open:
             atoms.add(("GripperOpen", ()))
+        fpose = None
+        world_pos = getattr(self.driver, "_world_pos", None)
+        if "fixture" in poses and world_pos is not None:
+            Tf = np.asarray(poses["fixture"][1], dtype=np.float64).copy()
+            Tf[:3, 3] = world_pos(Tf)
+            fpose = Tf
+        table_z_fn = getattr(self.driver, "table_z_at", lambda _xy: 0.0)
         for p in parts:
             if p not in poses:
                 if seated[p]:
@@ -3449,10 +3560,11 @@ class HybridSymbolicExecutor:
             mid, T, _cov = poses[p]
             seat = self.goal_seats[p]
             atoms.add(("FitsSeat", (p, seat)))
-            z = float(self.driver._world_pos(T)[2])
+            pw = self.driver._world_pos(T)
+            z_above_table = float(pw[2]) - float(table_z_fn(pw[:2]))
             holding = self._holding_state(p)
             fx, fyaw = self.driver.fixture_state(poses)
-            Tfix = self._part_fixture_frame(T, fx, fyaw)
+            Tfix = self._part_fixture_frame(T, fx, fyaw, fpose)
             mouth_resting = (not seated[p] and fitting_seat(mid, seat)
                              and part_occupies_seat_geometry(mid, Tfix, seat))
             if holding:
@@ -3460,13 +3572,13 @@ class HybridSymbolicExecutor:
             else:
                 posture = self.driver.nut_posture(T)
                 atoms.add(("Posture", (p, posture)))
-                if z < 0.055 and not seated[p]:
+                if z_above_table < 0.055 and not seated[p]:
                     atoms.add(("AtTable", (p,)))
                 if mouth_resting:
                     atoms.add(("OnSeatMouth", (p, seat)))
                 # Lip resting is an explicit supported-flat state. The same pick schema can re-grasp
                 # it; there is no recovery-only action or hidden retry branch.
-                if posture == "flat" and not seated[p] and (z < 0.055 or mouth_resting):
+                if posture == "flat" and not seated[p] and (z_above_table < 0.055 or mouth_resting):
                     atoms.add(("GraspableFlat", (p,)))
             if seated[p]:
                 atoms.add(("InSeat", (p, seat)))
@@ -3476,7 +3588,7 @@ class HybridSymbolicExecutor:
             for pname, (pmid, pT, _pcov) in poses.items():
                 if pname == "fixture" or pmid not in PARTS:
                     continue
-                if part_occupies_seat_geometry(pmid, self._part_fixture_frame(pT, fx, fyaw), seat):
+                if part_occupies_seat_geometry(pmid, self._part_fixture_frame(pT, fx, fyaw, fpose), seat):
                     overlapping[seat][pname] = float(existence.get(pname, 1.0))
         for pname, seat in getattr(self.driver, "inferred_seats", {}):
             if seat in overlapping:

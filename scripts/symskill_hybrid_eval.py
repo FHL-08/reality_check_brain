@@ -18,7 +18,8 @@ sys.path.insert(0, str(REPO))
 
 
 def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool = False,
-               perception_fed: bool = False, episode_seconds: float | None = None) -> dict:
+               perception_fed: bool = False, episode_seconds: float | None = None,
+               perturb_cameras: bool = False) -> dict:
     t0 = time.time()
     old_safety = os.environ.get("RC_SAFETY_STOP")
     os.environ["RC_SAFETY_STOP"] = safety
@@ -30,7 +31,12 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
         from brain.symskill.goal_binding import parse_goal_specification  # noqa: PLC0415
-        from brain.symskill.perception_scoring import score_binding_correctness, score_initial_discovery  # noqa: PLC0415
+        from brain.symskill.perception_scoring import (  # noqa: PLC0415
+            perturb_cameras_and_table,
+            score_binding_correctness,
+            score_camera_localization,
+            score_initial_discovery,
+        )
         from brain.symskill.hybrid import HybridSymbolicExecutor  # noqa: PLC0415
         from brain.symskill.sim_interface import EngineAdapter, NoisyPoseEngineAdapter  # noqa: PLC0415
 
@@ -38,6 +44,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
                "safety_stop_mode": safety,
                "episode_cap_s": episode_seconds,
+               "perturbed_cameras": bool(perturb_cameras),
                "pose_mean_mode": ("camera_posterior" if perception_fed else
                                   "sampled_mode_aware_posterior_oracle" if noisy_pose else "oracle_truth_mean")}
         try:
@@ -46,6 +53,11 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if episode_seconds is not None:
                 env.max_steps = int(round(float(episode_seconds) * 20.0))
             initial_obs = env.reset(seed, {"profile": "public"})
+            perturbation = None
+            if perturb_cameras:
+                perturbation = perturb_cameras_and_table(env, seed)
+                if perception_fed:
+                    initial_obs = env._obs()
             goal_specifications = parse_goal_specification(task)
             standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
             if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
@@ -55,6 +67,13 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if perception_fed:
                 from brain.symskill.sim_interface import ObservedEngineAdapter  # noqa: PLC0415
                 sim = ObservedEngineAdapter(env, initial_obs=initial_obs, seed=seed)
+                out["camera_localization"] = score_camera_localization(
+                    sim, env, None if perturbation is None else perturbation["true_plane"])
+                if perturbation is not None:
+                    out["camera_localization"]["perturbation"] = {
+                        "cameras": perturbation["camera_deltas"],
+                        "table": perturbation["table_delta"],
+                    }
                 discovery_metrics, initial_truth_scene = score_initial_discovery(sim)
                 out["discovery"] = discovery_metrics
             else:
@@ -71,7 +90,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 if standing.get("ok") and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
                 result = {"success": bool(standing.get("ok")), "atoms": set(), "failure": standing.get("failure"),
-                          "events": ex.driver.events}
+                          "events": ex.driver.events, "bindings": ex.binding_history}
             else:
                 ex = HybridSymbolicExecutor(sim, ordered=env.task.ordered, goal_specifications=goal_specifications)
                 result = ex.run()
@@ -125,7 +144,8 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--noisy-pose", action="store_true")
     ap.add_argument("--perception-fed", action="store_true")
+    ap.add_argument("--perturb-cameras", action="store_true")
     ap.add_argument("--episode-seconds", type=float, default=None)
     a = ap.parse_args()
     print(json.dumps(run_hybrid(a.spec, a.seed, noisy_pose=a.noisy_pose, perception_fed=a.perception_fed,
-               episode_seconds=a.episode_seconds), indent=1, default=str))
+               episode_seconds=a.episode_seconds, perturb_cameras=a.perturb_cameras), indent=1, default=str))

@@ -511,6 +511,7 @@ def test_post_release_seat_verification_rejects_lip_rest():
         T = _local_seated_T(z_offset=z_offset)
         T[2, 3] -= 0.187  # scene poses are robot-base relative; _world_pos adds BASE_Z
         Tf = np.eye(4)
+        Tf[2, 3] = -0.187
         h.scene_parts = lambda T=T, Tf=Tf: {"nut": ("nut_m36", T, None), "fixture": ("fixture", Tf, None)}
         h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
         h._world_pos = lambda x: x[:3, 3] + np.array([0.0, 0.0, 0.187])
@@ -889,6 +890,7 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     import textwrap
     from pathlib import Path
 
+    import brain.perception.camera_localization as camera_localization
     import brain.symskill.goal_binding as goal_binding
     import brain.symskill.hybrid as hybrid
     import brain.symskill.observed_scene as observed_scene
@@ -919,8 +921,11 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     assert violations(adapter_src) == []
     poisoned = adapter_src + "\nobserved_parts = [p for p in env.task.parts if p.name in goal_parts]\n"
     assert any(name.endswith("env.task.parts") for name in violations(poisoned))
-    for module in (observed_scene, hybrid, goal_binding):
+    for module in (observed_scene, hybrid, goal_binding, camera_localization):
         assert violations(inspect.getsource(module)) == []
+    obs_src = inspect.getsource(observed_scene)
+    assert ".nominal" not in obs_src
+    assert "solve_rgb" not in obs_src
     eval_src = Path("scripts/symskill_hybrid_eval.py").read_text()
     assert violations(eval_src) == []
 

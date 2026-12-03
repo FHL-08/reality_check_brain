@@ -56,8 +56,8 @@ class ObservationSceneProvider:
     def __init__(self, weights: Path | None = None, assets: Path | None = None):
         from brain.symskill import cell  # noqa: PLC0415
         cell.import_engine()
+        from brain.perception.camera_localization import SideCameraLocalizer  # noqa: PLC0415
         from brain.perception.joint_multicam_fusion import MultiCamPerception  # noqa: PLC0415
-        from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
 
         import torch  # noqa: PLC0415
         torch.set_num_threads(4)
@@ -66,21 +66,25 @@ class ObservationSceneProvider:
         # count; no task manifest restricts or labels those instances.
         self.perception.held_classes = None
         self.perception.objects.allowed_classes = None
-        # Occlusion masks use GL and therefore must be captured on the control thread. The worker
-        # gets these arrays and never touches GL itself, so camera rendering and CNN/CAD fitting overlap safely.
+        # Occlusion masks and inverse-rendered camera localisation use GL and therefore run strictly
+        # on the control thread. The worker receives those arrays/poses and never touches GL itself.
         from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
         self.occlusion_ref = ArmReference()
-        cov = np.array(json.loads(Path("brain/perception/calibration_systematic.json").read_text())["covariance"])
-        # The fixed camera rig and table plane are calibration/survey data. Fixture and part poses are
-        # still estimated from RGB; no engine object state enters this fit.
-        self.calibration = RGBFit(dict(self.perception.ref.nominal), np.zeros(3), {}, cov,
-                                  np.ones(15), [], {})
+        if self.perception._held_kp is None:
+            raise FileNotFoundError("SideCameraLocalizer requires the trained DINOv3 keypoint/surface weights")
+        self.localizer = SideCameraLocalizer(
+            self.perception._held_kp,
+            reference=self.occlusion_ref,
+            scene_points=self.perception.local,
+        )
+        # Side-camera poses and the table plane come solely from online localisation, never stored
+        # nominal extrinsics. `calibration` stays None until motion-stereo localisation initialises.
+        self.calibration = None
         self._lock = threading.Lock()
         self._latest_scene = None
         self._latest_raw = None
         self._worker = None
         self._closed = False
-        self._calibration_attempted = False
         self.update_count = 0
         self.failure_count = 0
         self.last_update_wall_s = 0.0
@@ -357,21 +361,44 @@ class ObservationSceneProvider:
         for (first, second), covariance in getattr(viability, "cross_covariance", {}).items():
             if first in source_names and second in source_names:
                 cross[(source_names[first], source_names[second])] = np.asarray(covariance, dtype=np.float64)
-        table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
+        vtable = getattr(viability, "table", None)
+        if vtable is not None:
+            n_table = np.asarray(vtable.normal, dtype=np.float64)
+            offset_base = float(vtable.offset) + float(n_table[2]) * base_z()
+            table = TablePlane(n_table, offset_base, np.asarray(vtable.covariance, dtype=np.float64))
+        else:
+            table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
         return Scene(tuple(out), table, dict(viability.timestamps), cross)
 
-    def _calibrate_once(self, bundle, episode: int) -> None:
-        if self._calibration_attempted or self.calibration.fixtures:
-            return
-        self._calibration_attempted = True
-        try:
-            observations = [self.perception.observe(episode, frame)[0] for frame in bundle]
-            self.calibration = self.perception.calibrate(observations, self.perception.ref.nominal,
-                                                         np.zeros(3))
-        except (FileNotFoundError, KeyError, ValueError):
-            # Nominal cameras remain the honest fallback when the arm calibration weights or
-            # observations are unavailable. Runtime control still never reads engine object truth.
-            return
+    def localize_cameras(self, obs, episode: int, timestamp: float) -> dict:
+        """Update online side-camera and table-plane localisation from one synchronous exposure.
+
+        Runs strictly on the control thread so inverse rendering never crosses GL contexts.
+        Publishes no substitute pose before motion-stereo initialisation succeeds.
+        """
+        from brain.perception.camera_localization import CameraFrame  # noqa: PLC0415
+        from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
+
+        q = np.asarray(obs.joint_pos, dtype=float)
+        opening = float(obs.gripper)
+        frames = []
+        for view in ("wrist", "left", "right"):
+            K, _ = self.occlusion_ref.camera(view)
+            frames.append(CameraFrame(view, np.array(obs.images[view], copy=True), K, q.copy(), opening, float(timestamp)))
+        poses = self.localizer.update_bundle(frames)
+        initialized = bool(self.localizer.initialized and poses.get("left") is not None and poses.get("right") is not None)
+        converged = False
+        if initialized:
+            side = {view: poses[view].pose.copy() for view in ("left", "right")}
+            plane, _plane_cov = self.localizer.plane()
+            cov = self.localizer.fusion_covariance()
+            fixtures = {}
+            fpose = self.localizer.fixture_pose()
+            if fpose is not None:
+                fixtures[int(episode)] = fpose.copy()
+            self.calibration = RGBFit(side, plane.copy(), fixtures, cov.copy(), np.ones(15), [], {})
+            converged = bool(poses["left"].converged and poses["right"].converged)
+        return {"initialized": initialized, "converged": converged, "frames_seen": int(self.localizer.frames_seen)}
 
     def _fuse_static_table_objects(self, scene: Scene, opening: float,
                                    pinch_base: np.ndarray | None = None) -> Scene:
@@ -501,14 +528,16 @@ class ObservationSceneProvider:
         from brain.symskill import ur_ik  # noqa: PLC0415
         from brain.symskill.hybrid import PINCH_BEYOND_TCP  # noqa: PLC0415
 
+        calibration = packed["calibration"]
+        if calibration is None:
+            raise RuntimeError("side-camera localisation must initialise before measuring a scene")
         bundle = []
         for view in VIEWS:
             K, _ = self.perception.ref.camera(view)
             rgb, q, opening, timestamp = packed[view]
             bundle.append(Exposure(view, rgb, K, q, opening, timestamp))
-        self._calibrate_once(bundle, int(packed["episode"]))
         t0 = time.time()
-        record, arrays = self.perception.raw_scene(bundle, self.calibration, int(packed["episode"]),
+        record, arrays = self.perception.raw_scene(bundle, calibration, int(packed["episode"]),
                                                    occluders=packed["occluders"])
         scene = self._convert(self.perception.publish(record, arrays))
         Ttcp = ur_ik.fk_tcp(np.asarray(packed["wrist"][1], dtype=np.float64))
@@ -517,6 +546,8 @@ class ObservationSceneProvider:
         return scene, time.time() - t0
 
     def _capture_occluders(self, obs):
+        if self.calibration is None:
+            raise RuntimeError("side-camera localisation must initialise before rendering occluders")
         out = {}
         q = np.asarray(obs.joint_pos, dtype=float)
         for view in VIEWS:
@@ -530,6 +561,7 @@ class ObservationSceneProvider:
         packed = {view: (np.array(obs.images[view], copy=True), np.array(obs.joint_pos, copy=True),
                          float(obs.gripper), float(timestamp)) for view in VIEWS}
         packed["episode"] = int(episode)
+        packed["calibration"] = getattr(self, "calibration", None)
         packed["occluders"] = self._capture_occluders(obs)
         return packed
 

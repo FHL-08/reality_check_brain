@@ -294,10 +294,66 @@ class ObservedEngineAdapter(EngineAdapter):
         self.latest_obs = initial_obs if initial_obs is not None else env._obs()
         if not self.latest_obs.images:
             raise ValueError("observation-fed runtime requires env.render=True")
+        self._localizing = True
+        self.localization_seconds = 0.0
+        try:
+            self._localize_cameras()
+        finally:
+            self._localizing = False
+        if self.provider.calibration is None:
+            raise RuntimeError("online side-camera localisation did not initialise")
+        self.localization_seconds = float(self.time())
         self.provider.update(self.latest_obs, self.episode_seed, self.time(), block=True)
         # Cameras are rendered only for frames the asynchronous perception worker can consume.
         # Unused high-rate frames carry no information into the policy and are not worth CPU cost.
         self.env.render = False
+
+    def _localize_cameras(self) -> None:
+        """Estimate left/right camera extrinsics and table plane from wrist motion stereo and arm contours.
+
+        Drives ordinary limit-checked joint motion around the start configuration, feeding
+        synchronous RGB/encoder bundles into Track E's SideCameraLocalizer at the calibrated
+        10-step (0.5 s) stride. No nominal or true camera pose is read.
+        """
+        q0 = self.q()
+        self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
+        offsets = (
+            np.array([0.35, -0.28, 0.22, 0.18, -0.32, 0.20]),
+            np.array([-0.28, 0.24, -0.25, -0.15, 0.30, -0.18]),
+            np.array([0.20, 0.12, -0.18, 0.24, 0.18, 0.15]),
+            np.array([-0.22, -0.16, 0.26, -0.22, -0.20, 0.18]),
+            np.zeros(6),
+        )
+        step_counter = 0
+        stride = 10
+        for offset in offsets:
+            target = q0 + offset
+            for _ in range(50):
+                if self.done():
+                    return
+                delta = target - self.q()
+                if float(np.max(np.abs(delta))) < 0.015:
+                    break
+                step = self._admissible_step(delta)
+                if not np.any(step):
+                    break
+                step_counter += 1
+                capture = (step_counter % stride == 0)
+                self.env.render = capture
+                try:
+                    super()._send(self.q_meas + step - self.target(), 1.0)
+                finally:
+                    self.env.render = False
+                if capture and self.latest_obs.images:
+                    self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
+        # Ensure one final rendered observation at the returned home pose for initial scene discovery.
+        self.env.render = True
+        try:
+            super()._send(np.zeros(6), 1.0)
+        finally:
+            self.env.render = False
+        if self.latest_obs.images:
+            self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
 
     def _perception_due(self) -> bool:
         worker = self.provider._worker
@@ -317,7 +373,8 @@ class ObservedEngineAdapter(EngineAdapter):
     def _observe_step(self, res, g):
         if res.obs.images:
             self.latest_obs = res.obs
-            self.provider.update(res.obs, self.episode_seed, self.time(), block=False)
+            if not getattr(self, "_localizing", False):
+                self.provider.update(res.obs, self.episode_seed, self.time(), block=False)
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 

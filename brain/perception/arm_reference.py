@@ -12,6 +12,7 @@ class ArmReference:
         import mujoco
         from rc_engine import cell
         from rc_engine.embodiment import robot_spec
+        from rc_engine.tasks.fixture import BODY_MESH
 
         spec = robot_spec()
         spec.body("base_link").pos = [0, 0, cell.BASE_Z]
@@ -22,8 +23,18 @@ class ArmReference:
             name="footprint",
             type=mujoco.mjtGeom.mjGEOM_BOX,
             size=[tab["size"][0] / 2, tab["size"][1] / 2, hz],
-            pos=[*tab["centre_xy"], -hz],
+            pos=[*tab["centre_xy"], -hz - 1.0],
             quat=np.roll(Rotation.from_euler("z", tab["yaw_deg"], degrees=True).as_quat(), 1),
+        )
+        spec.add_mesh(name="reference_fixture_body", file=str(BODY_MESH), scale=[0.001, 0.001, 0.001])
+        fixture_body = spec.worldbody.add_body(name="reference_fixture", mocap=True)
+        fixture_body.add_geom(
+            name="reference_fixture_visual",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="reference_fixture_body",
+            contype=0,
+            conaffinity=0,
+            density=0,
         )
         for v, (pos, axes, fovy) in cell.side_cameras().items():
             spec.worldbody.add_camera(name=v, pos=pos, xyaxes=axes, fovy=fovy)
@@ -37,6 +48,10 @@ class ArmReference:
             return self._pad_gap()
         self.first_contact = (brentq(separation,*self.driver_range) if separation(self.driver_range[0]) < 0
                               else self.driver_range[0])
+        self.fixture_mocap = int(self.model.body_mocapid[self.model.body("reference_fixture").id])
+        self.fixture_geom = int(self.model.geom("reference_fixture_visual").id)
+        self.fixture_ids = {self.fixture_geom}
+        self.set_fixture(np.eye(4))
         self.set_joints(np.zeros(6), 1.)
         self.nominal = {v: self.camera(v)[1] for v in ("left", "right")}
 
@@ -96,6 +111,20 @@ class ArmReference:
                 self.data.qpos[sides[side][suffix]] = value
         mujoco.mj_forward(self.model, self.data)
 
+    def set_fixture(self, pose):
+        """Place the reference fixture mesh at a full world pose for inverse rendering."""
+        import mujoco
+
+        pose = np.asarray(pose, dtype=float)
+        if pose.shape != (4, 4):
+            raise ValueError("fixture pose must be 4x4")
+        mid = self.fixture_mocap
+        self.data.mocap_pos[mid] = pose[:3, 3]
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, pose[:3, :3].reshape(9))
+        self.data.mocap_quat[mid] = quat
+        mujoco.mj_forward(self.model, self.data)
+
     def camera(self, view):
         cid = self.model.camera(view).id
         f = 180 / np.tan(np.deg2rad(self.model.cam_fovy[cid]) / 2)
@@ -123,8 +152,33 @@ class ArmReference:
         seg = r.render().copy()
         r.disable_segmentation_rendering()
         table = seg[:, :, 0] == self.model.geom("footprint").id
-        valid = (seg[:, :, 1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & ~table
+        geom_id = seg[:, :, 0]
+        fixture = np.isin(geom_id, list(self.fixture_ids))
+        valid = (seg[:, :, 1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & ~table & ~fixture
         return np.where(valid, depth, 0), table
+
+    def render_fixture(self, view, side, fixture_pose):
+        """Visible cyan-fixture silhouette under a candidate camera and fixture pose."""
+        import mujoco
+
+        self.set_fixture(fixture_pose)
+        if view != "wrist":
+            cid = self.model.camera(view).id
+            self.model.cam_pos[cid] = side[view][:3, 3]
+            R = side[view][:3, :3] @ np.diag([1, -1, -1])
+            self.model.cam_quat[cid] = np.roll(Rotation.from_matrix(R).as_quat(), 1)
+            mujoco.mj_forward(self.model, self.data)
+        r = self.renderer
+        r.enable_depth_rendering()
+        r.update_scene(self.data, camera=view)
+        depth = r.render().copy()
+        r.disable_depth_rendering()
+        r.enable_segmentation_rendering()
+        r.update_scene(self.data, camera=view)
+        seg = r.render().copy()
+        r.disable_segmentation_rendering()
+        mask = seg[:, :, 0] == self.fixture_geom
+        return np.where(mask, depth, 0), mask
 
     def close(self):
         self.renderer.close()
