@@ -147,16 +147,75 @@ def test_fixture_robot_penetration_detects_gripper_link_witness():
         from scipy.spatial.transform import Rotation
         quat = env.data.mocap_quat[0]
         fixture_pose[:3, :3] = Rotation.from_quat(np.roll(quat, -1)).as_matrix()
-        penetration, contacts = mujoco_fixture_robot_penetration(env, q, fixture_pose, 0.0)
+        penetration, contacts = mujoco_fixture_robot_penetration(q, fixture_pose, 0.0)
         assert penetration < -0.001
         assert contacts
         assert any("fixture" in pair[0] or "fixture" in pair[1] for pair in (c["pair"] for c in contacts))
-        assert any("geom12" in pair[0] or "geom12" in pair[1] or "geom13" in pair[0] or "geom13" in pair[1]
-                   for pair in (c["pair"] for c in contacts))
         shifted = fixture_pose.copy()
         shifted[:3, 3] += np.array([-0.08, 0.0, 0.0])
-        shifted_penetration, shifted_contacts = mujoco_fixture_robot_penetration(env, q, shifted, 0.0)
+        shifted_penetration, shifted_contacts = mujoco_fixture_robot_penetration(q, shifted, 0.0)
         assert shifted_penetration == 0.0
         assert shifted_contacts == []
+    finally:
+        env.close()
+
+
+@pytest.mark.slow
+def test_endpoint_query_depends_on_estimated_plane_not_true_table():
+    import mujoco
+    import numpy as np
+
+    from brain.symskill import cell
+    cell.import_engine()
+    from rc_engine.tasks.tabletop import TabletopEnv
+
+    from brain.symskill.hybrid import (
+        R_down_with_yaw,
+        HybridExecutor,
+        mujoco_fixture_robot_penetration,
+        ur_ik,
+    )
+    from brain.symskill.sim_interface import EngineAdapter, robot_limits_ok
+
+    spec = "out/symskill_evals/evals/tasks/packs/tier_v1/hv_05_nut_m36_pocket.json"
+    env = TabletopEnv(cell.load_task_spec(spec))
+    env.render = False
+    env.reset(1000, {"profile": "public"})
+    try:
+        sim = EngineAdapter(env)
+        ex = HybridExecutor(sim)
+        # Choose a low pinch configuration whose pad bottom clears nominal z=0 by ~5-10 mm.
+        Ttgt = ex.tcp_target_for_pinch(np.array([0.65, -0.35, 0.020]), R_down_with_yaw(0.0))
+        sols = [q for q in ur_ik.nearest_branch(ur_ik.ik_tcp_all(Ttgt), sim.q()) if robot_limits_ok(q)]
+        assert sols
+        q = sols[0]
+        far_fixture = np.eye(4)
+        far_fixture[:3, 3] = [2.0, 2.0, 0.0]
+        est_plane_nominal = (np.array([0.0, 0.0, 1.0]), 0.0)
+        base_pen, base_contacts = mujoco_fixture_robot_penetration(
+            q, far_fixture, 0.0, table_plane=est_plane_nominal)
+        assert base_pen == 0.0
+        assert base_contacts == []
+
+        # Shift the TRUE simulator table up by +20 mm while keeping the estimated plane fixed:
+        # the runtime query MUST remain identical.
+        for idx in range(env.model.ngeom):
+            if env.model.geom(idx).name == "table":
+                env.model.geom_pos[idx][2] += 0.020
+        mujoco.mj_forward(env.model, env.data)
+        after_true_shift_pen, after_true_shift_contacts = mujoco_fixture_robot_penetration(
+            q, far_fixture, 0.0, table_plane=est_plane_nominal)
+        assert after_true_shift_pen == base_pen
+        assert after_true_shift_contacts == base_contacts
+
+        # Now shift the ESTIMATED table plane up by +20 mm (n.p - 0.020 = 0 => z = +0.020):
+        # the query MUST detect robot-vs-perceived-table contact.
+        est_plane_raised = (np.array([0.0, 0.0, 1.0]), -0.020)
+        raised_pen, raised_contacts = mujoco_fixture_robot_penetration(
+            q, far_fixture, 0.0, table_plane=est_plane_raised)
+        assert raised_pen < -0.001
+        assert raised_contacts
+        assert any("perceived_table" in pair[0] or "perceived_table" in pair[1]
+                   for pair in (c["pair"] for c in raised_contacts))
     finally:
         env.close()

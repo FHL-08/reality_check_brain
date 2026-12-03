@@ -879,22 +879,22 @@ def test_observed_adapter_scene_never_uses_engine_truth():
 
 
 def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
-    """AST boundary guard for the camera control path.
+    """AST boundary guard across EVERY runtime module under brain/ (perception, symskill, and
+    transitive imports).
 
-    Joint encoders, RGB, gripper aperture, calibration and the public instruction/goal spec are
-    legal runtime inputs. Truth instance inventory and MuJoCo object state are scorer/oracle inputs
-    only. `env.model` may supply static embodiment geometry; live `env.data` object state may not.
+    Joint encoders, RGB, gripper aperture, online calibration, static CAD assets and the public
+    instruction/goal spec are legal runtime inputs. Truth instance inventory, live `env.data`,
+    live `env.model`, and surveyed nominal fixture poses are forbidden in runtime modules.
     """
     import ast
     import inspect
     import textwrap
     from pathlib import Path
 
-    import brain.perception.camera_localization as camera_localization
-    import brain.symskill.goal_binding as goal_binding
-    import brain.symskill.hybrid as hybrid
-    import brain.symskill.observed_scene as observed_scene
-    from brain.symskill.sim_interface import ObservedEngineAdapter
+    from brain.symskill.sim_interface import EngineAdapter, ObservedEngineAdapter
+
+    repo_root = Path(__file__).resolve().parents[2]
+    brain_root = repo_root / "brain"
 
     def dotted(node):
         if isinstance(node, ast.Name):
@@ -904,29 +904,97 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
             return f"{base}.{node.attr}" if base else node.attr
         return ""
 
-    def violations(src: str) -> list[str]:
+    def violations(src: str, *, allow_own_cad_camera: bool = False) -> list[str]:
         tree = ast.parse(textwrap.dedent(src))
         out = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 name = dotted(node)
                 if (name.endswith(".task.parts") or name.endswith(".task.goals")
-                        or name.endswith("env.data") or name in {"g.part", "goal.part"}):
+                        or name.endswith("env.data") or name.endswith("env.model")
+                        or name in {"g.part", "goal.part"}
+                        or name.endswith("env.part_pose") or name.endswith("env.fixture_pose")):
                     out.append(name)
+                elif (name.endswith(".cam_xpos") or name.endswith(".cam_xmat")):
+                    if not (allow_own_cad_camera and name.startswith("self.data.")):
+                        out.append(name)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "truth":
                 out.append(dotted(node.func))
         return out
 
+    # Explicit oracle / scorer / offline-teacher modules excluded from runtime scan.
+    non_runtime_symskill = {
+        "perception_scoring.py",
+        "scene.py",
+        "evaluation.py",
+        "teacher.py",
+        "executor.py",
+        "sim_interface.py",  # scanned below excluding oracle-only truth()/scene()/NoisyPoseEngineAdapter
+        "isaac_cell.py",
+    }
+
+    runtime_files: set[Path] = set()
+    # 1. Every perception module under brain/perception/.
+    for path in sorted((brain_root / "perception").rglob("*.py")):
+        runtime_files.add(path)
+    # 2. Every runtime symskill module under brain/symskill/.
+    for path in sorted((brain_root / "symskill").rglob("*.py")):
+        if path.name not in non_runtime_symskill:
+            runtime_files.add(path)
+    # 3. Transitive closure of every `brain.*` import from runtime modules.
+    queue = list(runtime_files) + [brain_root / "symskill" / "sim_interface.py"]
+    seen_queue = set(queue)
+    while queue:
+        current = queue.pop()
+        tree = ast.parse(current.read_text())
+        for node in ast.walk(tree):
+            mods = []
+            if isinstance(node, ast.Import):
+                mods = [alias.name for alias in node.names if alias.name.startswith("brain.")]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("brain"):
+                mods = [node.module]
+            for mod in mods:
+                candidate = repo_root / Path(*mod.split(".")).with_suffix(".py")
+                if (candidate.exists() and candidate.name not in non_runtime_symskill
+                        and candidate not in runtime_files):
+                    runtime_files.add(candidate)
+                    if candidate not in seen_queue:
+                        seen_queue.add(candidate)
+                        queue.append(candidate)
+
+    assert (brain_root / "perception" / "joint_pose.py") in runtime_files
+    assert (brain_root / "perception" / "joint_multicam_fusion.py") in runtime_files
+    assert (brain_root / "perception" / "camera_localization.py") in runtime_files
+    assert (brain_root / "symskill" / "hybrid.py") in runtime_files
+
+    for path in sorted(runtime_files):
+        rel = path.relative_to(repo_root)
+        found = violations(path.read_text(), allow_own_cad_camera=(path.name == "arm_reference.py"))
+        assert found == [], f"Leak guard violation in {rel}: {found}"
+
+    # Scan ObservedEngineAdapter and EngineAdapter.__init__ (excluding oracle-only truth()/scene()).
+    assert violations(inspect.getsource(ObservedEngineAdapter)) == []
+    assert violations(inspect.getsource(EngineAdapter.__init__)) == []
+
+    # Self-poisoning proof: inject truth reads into ObservedEngineAdapter AND brain/perception/joint_pose.py.
     adapter_src = inspect.getsource(ObservedEngineAdapter)
-    assert violations(adapter_src) == []
-    poisoned = adapter_src + "\nobserved_parts = [p for p in env.task.parts if p.name in goal_parts]\n"
-    assert any(name.endswith("env.task.parts") for name in violations(poisoned))
-    for module in (observed_scene, hybrid, goal_binding, camera_localization):
-        assert violations(inspect.getsource(module)) == []
-    obs_src = inspect.getsource(observed_scene)
+    poisoned_adapter = adapter_src + "\nobserved_parts = [p for p in env.task.parts if p.name in goal_parts]\n"
+    assert any(name.endswith("env.task.parts") for name in violations(poisoned_adapter))
+
+    joint_pose_src = (brain_root / "perception" / "joint_pose.py").read_text()
+    poisoned_joint_pose = joint_pose_src + "\ndef _leaked(env):\n    return env.data.qpos, env.part_pose('nut')\n"
+    jp_violations = violations(poisoned_joint_pose)
+    assert any(name.endswith("env.data") for name in jp_violations)
+    assert any(name.endswith(".part_pose") for name in jp_violations)
+
+    # Forbid nominal side-camera poses, solve_rgb, and surveyed nominal fixture poses in runtime perception.
+    obs_src = (brain_root / "symskill" / "observed_scene.py").read_text()
     assert ".nominal" not in obs_src
     assert "solve_rgb" not in obs_src
-    eval_src = Path("scripts/symskill_hybrid_eval.py").read_text()
+    jmf_src = (brain_root / "perception" / "joint_multicam_fusion.py").read_text()
+    assert '["fixture"]["nominal"]' not in jmf_src
+
+    eval_src = (repo_root / "scripts" / "symskill_hybrid_eval.py").read_text()
     assert violations(eval_src) == []
 
 

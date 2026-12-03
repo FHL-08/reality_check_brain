@@ -194,7 +194,7 @@ class ServoAdapter:
 class EngineAdapter(ServoAdapter):
     """The a4979fc engine (RC_SAFETY_STOP governs protective stops): 20 Hz joint deltas."""
 
-    def __init__(self, env, on_step: Callable | None = None):
+    def __init__(self, env, on_step: Callable | None = None, initial_obs=None):
         super().__init__()
         from rc_engine.arm_limits import JOINT_STEP_CLAMP  # noqa: PLC0415
         from rc_engine.tasks.tabletop import CONTROL_DT  # noqa: PLC0415
@@ -205,8 +205,9 @@ class EngineAdapter(ServoAdapter):
         self.on_step = on_step
         steps = env.max_steps if getattr(env, "max_steps", None) is not None else env.spec.episode_length
         self.budget_s = float(steps) * self.PERIOD
-        self.q_meas = np.array(env.data.qpos[:6], dtype=np.float64)
-        self.g_meas = 1.0
+        obs0 = initial_obs if initial_obs is not None else env._obs()
+        self.q_meas = np.array(obs0.joint_pos, dtype=np.float64)
+        self.g_meas = float(obs0.gripper)
         self.g_cmd = 1.0
         self.peaks: dict = {}
 
@@ -277,8 +278,11 @@ class ObservedEngineAdapter(EngineAdapter):
     but this class never calls that path. `scene()` returns the newest completed camera posterior.
     """
 
+    PERCEPTION_STRIDE_STEPS = 10
+
     def __init__(self, env, initial_obs=None, seed: int = 0, on_step=None):
-        super().__init__(env, on_step=on_step)
+        obs0 = initial_obs if initial_obs is not None else env._obs()
+        super().__init__(env, on_step=on_step, initial_obs=obs0)
         from brain.symskill.observed_scene import ObservationSceneProvider  # noqa: PLC0415
         from brain.symskill.hybrid import warm_chance_workers  # noqa: PLC0415
 
@@ -291,7 +295,7 @@ class ObservedEngineAdapter(EngineAdapter):
         # specification is parsed later by the planner; no task inventory is injected here.
         self.provider = ObservationSceneProvider()
         self.episode_seed = int(seed)
-        self.latest_obs = initial_obs if initial_obs is not None else env._obs()
+        self.latest_obs = obs0
         if not self.latest_obs.images:
             raise ValueError("observation-fed runtime requires env.render=True")
         self._localizing = True
@@ -304,8 +308,9 @@ class ObservedEngineAdapter(EngineAdapter):
             raise RuntimeError("online side-camera localisation did not initialise")
         self.localization_seconds = float(self.time())
         self.provider.update(self.latest_obs, self.episode_seed, self.time(), block=True)
-        # Cameras are rendered only for frames the asynchronous perception worker can consume.
-        # Unused high-rate frames carry no information into the policy and are not worth CPU cost.
+        self._last_perception_step = int(self.env.step_count)
+        # Cameras are rendered strictly on deterministic sim-time cadence boundaries so episode
+        # observations and timing do not depend on CPU/GPU wall-clock latency.
         self.env.render = False
 
     def _localize_cameras(self) -> None:
@@ -356,25 +361,22 @@ class ObservedEngineAdapter(EngineAdapter):
             self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
 
     def _perception_due(self) -> bool:
-        worker = self.provider._worker
-        return not (worker is not None and worker.is_alive())
+        last_step = getattr(self, "_last_perception_step", -self.PERCEPTION_STRIDE_STEPS)
+        return (int(self.env.step_count) + 1 - int(last_step)) >= int(self.PERCEPTION_STRIDE_STEPS)
 
     def _send(self, delta, g):
-        wall0 = time.monotonic()
         self.env.render = self._perception_due()
         try:
             super()._send(delta, g)
         finally:
             self.env.render = False
-        remaining = self.PERIOD - (time.monotonic() - wall0)
-        if remaining > 0.0:
-            time.sleep(remaining)
 
     def _observe_step(self, res, g):
         if res.obs.images:
             self.latest_obs = res.obs
             if not getattr(self, "_localizing", False):
-                self.provider.update(res.obs, self.episode_seed, self.time(), block=False)
+                self._last_perception_step = int(self.env.step_count)
+                self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 
@@ -413,14 +415,10 @@ class ObservedEngineAdapter(EngineAdapter):
     def wait_for_observation_after(self, exposure_time: float) -> bool:
         """Hold the arm until a post-`exposure_time` camera bundle reaches the posterior.
 
-        The timeout is derived from the measured sensor pipeline latency: in the worst case a stale
-        measurement must finish before the new exposure is even submitted, so two pipeline latencies
-        bound the wait. The hold still advances the simulator and produces render frames.
+        Driven strictly on the deterministic sim-time perception cadence so waiting time and
+        observed exposures are invariant to CPU/GPU wall-clock latency.
         """
-        recent = getattr(self.provider, "recent_update_wall_s", [])
-        measured = max([float(self.provider.last_update_wall_s)] + [float(x) for x in recent])
-        latency = max(measured, self.PERIOD)
-        deadline = self.time() + 2.0 * latency + 2.0 * self.PERIOD
+        deadline = self.time() + float(self.PERCEPTION_STRIDE_STEPS + 2) * self.PERIOD
         while not self.done() and self.time() <= deadline:
             if self.observation_time() >= float(exposure_time):
                 return True

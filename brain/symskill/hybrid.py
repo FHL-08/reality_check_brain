@@ -607,6 +607,20 @@ def part_hull_collision_data(part_class: str) -> dict:
     return _PART_CONVEX_CACHE[part_class]
 
 
+def pad_contact_part_width(part_class: str, rel_pose: np.ndarray) -> float:
+    """Part width along the gripper jaw-opening axis (tool X) within the CAD pad contact volume.
+
+    For nuts the entire hull lies between the pads; for long bolts grasped at the hex head,
+    restricting to vertices within the 2F-140 pad envelope excludes the protruding shaft tip.
+    """
+    rel = np.asarray(rel_pose, dtype=np.float64)
+    pts_tool = part_hull_points(part_class) @ rel[:3, :3].T + rel[:3, 3]
+    in_pad = ((np.abs(pts_tool[:, 1]) <= PAD_HALF_WIDTH_Y + 0.015)
+              & (np.abs(pts_tool[:, 2]) <= 0.0325 + 0.015))
+    subset = pts_tool[in_pad] if int(np.count_nonzero(in_pad)) >= 2 else pts_tool
+    return float(np.max(subset[:, 0]) - np.min(subset[:, 0]))
+
+
 def pad_box_collision_data() -> dict:
     """Compiled 2F-140 pad collision box in pinch coordinates.
 
@@ -889,51 +903,151 @@ def fixture_pose_world(poses: dict) -> np.ndarray:
     return T
 
 
-def mujoco_fixture_robot_penetration(env, q: np.ndarray, fixture_pose: np.ndarray,
-                                     gripper_opening: float,
-                                     tolerance: float = -0.0002) -> tuple[float, list[dict]]:
-    """Most-negative measured-fixture penetration of robot/gripper geometry at joints q.
+@lru_cache(maxsize=1)
+def _perceived_scene_query_model() -> dict:
+    """Compile a standalone robot+gripper+fixture+table MuJoCo model strictly from static CAD.
 
-    The collision query must be reproducible on the real cell. It therefore starts from a clean
-    model state, inserts only candidate arm joints, aperture-derived gripper linkage positions and
-    the measured fixture pose. It must never copy live object/part/fixture state from env.data.
-    Held/table parts are absent here; this predicate is specifically robot-or-gripper versus fixture.
+    Never touches any live simulator `env.model` or `env.data`. Runtime endpoint queries update
+    only the arm/gripper joints, the estimated fixture pose, and the estimated table plane.
+    """
+    import mujoco  # noqa: PLC0415
+    from brain.symskill import cell as symskill_cell  # noqa: PLC0415
+
+    symskill_cell.import_engine()
+    from rc_engine import cell as engine_cell  # noqa: PLC0415
+    from rc_engine.embodiment import robot_spec  # noqa: PLC0415
+    from rc_engine.tasks.fixture import add_fixture  # noqa: PLC0415
+
+    spec = robot_spec()
+    spec.body("base_link").pos = [0.0, 0.0, float(engine_cell.BASE_Z)]
+    add_fixture(spec)
+    tab = engine_cell.TABLE
+    hz = 0.5 * float(tab["thickness"])
+    table_body = spec.worldbody.add_body(name="perceived_table", mocap=True)
+    table_body.add_geom(
+        name="perceived_table_top",
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[0.5 * float(tab["size"][0]), 0.5 * float(tab["size"][1]), hz],
+        pos=[0.0, 0.0, -hz],
+        contype=1,
+        conaffinity=1,
+    )
+    model = spec.compile()
+    data = mujoco.MjData(model)
+
+    base_body_id = int(model.body("base_link").id)
+    fixture_body_id = int(model.body("fixture").id)
+    table_body_id = int(model.body("perceived_table").id)
+
+    def _descendants(root_id: int) -> set[int]:
+        out = {root_id}
+        for bid in range(int(model.nbody)):
+            cur = bid
+            while cur > 0:
+                if cur == root_id:
+                    out.add(bid)
+                    break
+                cur = int(model.body_parentid[cur])
+        return out
+
+    robot_bodies = _descendants(base_body_id)
+    perceived_env_bodies = _descendants(fixture_body_id) | _descendants(table_body_id)
+    robot_geom_ids = {gid for gid in range(int(model.ngeom)) if int(model.geom_bodyid[gid]) in robot_bodies}
+    perceived_env_geom_ids = {
+        gid for gid in range(int(model.ngeom)) if int(model.geom_bodyid[gid]) in perceived_env_bodies
+    }
+    gripper_joint_adr = {
+        model.joint(j).name: int(model.jnt_qposadr[j])
+        for j in range(int(model.njnt))
+        if model.joint(j).name.startswith("gripper/")
+    }
+    return {
+        "model": model,
+        "data": data,
+        "robot_geom_ids": frozenset(robot_geom_ids),
+        "perceived_env_geom_ids": frozenset(perceived_env_geom_ids),
+        "fixture_mocap": int(model.body_mocapid[fixture_body_id]),
+        "table_mocap": int(model.body_mocapid[table_body_id]),
+        "table_centre_xy": np.asarray(tab["centre_xy"], dtype=np.float64),
+        "table_yaw": math.radians(float(tab["yaw_deg"])),
+        "gripper_joint_adr": gripper_joint_adr,
+    }
+
+
+def _table_plane_mocap_pose(table_plane: tuple[np.ndarray, float] | None,
+                            centre_xy: np.ndarray, table_yaw: float) -> tuple[np.ndarray, np.ndarray]:
+    """Convert tabletop-frame plane (n.p + d = 0) to mocap pos and wxyz quat for perceived_table."""
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+    if table_plane is None:
+        n = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        d = 0.0
+    else:
+        n = np.asarray(table_plane[0], dtype=np.float64)
+        norm = float(np.linalg.norm(n))
+        if norm <= 1e-9 or abs(float(n[2])) <= 1e-6:
+            n = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            d = 0.0
+        else:
+            n = n / norm
+            d = float(table_plane[1]) / norm
+            if n[2] < 0.0:
+                n = -n
+                d = -d
+    cx, cy = float(centre_xy[0]), float(centre_xy[1])
+    cz = -(n[0] * cx + n[1] * cy + d) / n[2]
+    pos = np.array([cx, cy, cz], dtype=np.float64)
+    x0 = np.array([math.cos(table_yaw), math.sin(table_yaw), 0.0], dtype=np.float64)
+    x_axis = x0 - float(np.dot(x0, n)) * n
+    x_axis /= max(float(np.linalg.norm(x_axis)), 1e-9)
+    y_axis = np.cross(n, x_axis)
+    R = np.column_stack([x_axis, y_axis, n])
+    quat_wxyz = np.roll(Rotation.from_matrix(R).as_quat(), 1)
+    return pos, quat_wxyz
+
+
+def mujoco_fixture_robot_penetration(q: np.ndarray, fixture_pose: np.ndarray,
+                                     gripper_opening: float,
+                                     table_plane: tuple[np.ndarray, float] | None = None,
+                                     tolerance: float = -0.0002) -> tuple[float, list[dict]]:
+    """Most-negative penetration of robot/gripper geometry against perceived fixture & table at q.
+
+    Built strictly from static robot/gripper/fixture CAD plus the estimated fixture pose and
+    estimated tabletop plane. Never accesses live simulator `env.model` or `env.data`, and counts
+    only contacts between robot/gripper geoms and perceived environment geoms.
     """
     import mujoco  # noqa: PLC0415
     from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
-    model = env.model
-    data = mujoco.MjData(model)
+    qctx = _perceived_scene_query_model()
+    model = qctx["model"]
+    data = qctx["data"]
+    mujoco.mj_resetData(model, data)
     data.qpos[:6] = np.asarray(q, dtype=np.float64)
     gripper_state = _gripper_joint_state(round(float(gripper_opening), 6))
-    for joint in range(model.njnt):
-        name = model.joint(joint).name
+    for name, qadr in qctx["gripper_joint_adr"].items():
         if name in gripper_state:
-            data.qpos[model.jnt_qposadr[joint]] = gripper_state[name]
+            data.qpos[qadr] = gripper_state[name]
     T = np.asarray(fixture_pose, dtype=np.float64)
-    fixture_body = model.body("fixture").id
-    mocap_id = int(model.body_mocapid[fixture_body])
-    if mocap_id < 0:
-        raise ValueError("fixture endpoint query requires a mocap fixture body")
-    data.mocap_pos[mocap_id] = T[:3, 3]
+    data.mocap_pos[qctx["fixture_mocap"]] = T[:3, 3]
     quat_xyzw = Rotation.from_matrix(T[:3, :3]).as_quat()
-    data.mocap_quat[mocap_id] = np.roll(quat_xyzw, 1)
+    data.mocap_quat[qctx["fixture_mocap"]] = np.roll(quat_xyzw, 1)
+    tpos, tquat = _table_plane_mocap_pose(table_plane, qctx["table_centre_xy"], qctx["table_yaw"])
+    data.mocap_pos[qctx["table_mocap"]] = tpos
+    data.mocap_quat[qctx["table_mocap"]] = tquat
     mujoco.mj_forward(model, data)
+    robot_geoms = qctx["robot_geom_ids"]
+    env_geoms = qctx["perceived_env_geom_ids"]
     worst = 0.0
     contacts = []
     for i in range(int(data.ncon)):
         c = data.contact[i]
         g1 = int(c.geom1)
         g2 = int(c.geom2)
+        if not ((g1 in robot_geoms and g2 in env_geoms) or (g2 in robot_geoms and g1 in env_geoms)):
+            continue
         n1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"geom{g1}"
         n2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"geom{g2}"
-        f1 = "fixture" in n1
-        f2 = "fixture" in n2
-        if f1 == f2:
-            continue
-        other = n2 if f1 else n1
-        if other.startswith("part_"):
-            continue
         dist = float(c.dist)
         worst = min(worst, dist)
         contacts.append({"pair": [n1, n2], "dist": dist,
@@ -1580,11 +1694,15 @@ class HybridExecutor:
             # Closure can rotate or seat the part within the pads. The pre-closure table pose is a
             # useful acquisition reference, but it is not the post-contact rigid attachment. The
             # first closed-grasp exposure therefore rebases that attachment; subsequent exposures
-            # remain independent co-motion evidence.
-            tr["rel"] = np.linalg.inv(Ttool) @ Tpart
-            tr["attachment_rebased"] = True
-            tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
-            pred = Ttool @ tr["rel"]
+            # remain independent co-motion evidence. For non-flip-symmetric bolts, reject rebasing
+            # onto a 180-degree head/tip flip relative to the pre-closure acquisition reference.
+            flip_reject = (PARTS.get(mid, {}).get("kind") == "bolt"
+                           and float(np.dot(Tpart[:3, 0], pred[:3, 0])) < -0.5)
+            if not flip_reject:
+                tr["rel"] = np.linalg.inv(Ttool) @ Tpart
+                tr["attachment_rebased"] = True
+                tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
+                pred = Ttool @ tr["rel"]
         terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
@@ -1821,10 +1939,7 @@ class HybridExecutor:
         sim = getattr(self, "sim", None)
         if sim is not None and hasattr(sim, "gripper") and isinstance(tr.get("rel"), np.ndarray):
             try:
-                Rpart = self.current_tool_rotation() @ tr["rel"][:3, :3]
-                axis = self.current_tool_rotation()[:, 0]
-                proj = (part_hull_points(_mid) @ Rpart.T) @ axis
-                aperture_width = float(np.max(proj) - np.min(proj))
+                aperture_width = pad_contact_part_width(_mid, tr["rel"])
                 measured_gap = gap_for_g2f_cmd(float(sim.gripper()))
                 attachment_cov = tr.get("attachment_covariance")
                 aperture_cov = (np.asarray(attachment_cov, dtype=np.float64)
@@ -1920,12 +2035,12 @@ class HybridExecutor:
             q_now = self.sim.q()
             branches = [q for q in ur_ik.ik_tcp_all(Ttgt) if robot_limits_ok(q)]
             if branches and collision_context is not None:
-                env = getattr(self.sim, "env", None)
-                if env is not None:
+                if collision_context.get("fixture_pose") is not None:
                     free_branches = [q for q in branches
                                      if mujoco_fixture_robot_penetration(
-                                         env, q, collision_context["fixture_pose"],
-                                         collision_context["gripper_opening"])[0] == 0.0]
+                                         q, collision_context["fixture_pose"],
+                                         collision_context["gripper_opening"],
+                                         table_plane=collision_context.get("table_plane"))[0] == 0.0]
                     if free_branches:
                         branches = free_branches
                 q_goal = ur_ik.nearest_branch(branches, q_now)[0]
@@ -2156,7 +2271,8 @@ class HybridExecutor:
         The posterior is runtime camera evidence carried by that instance. It is not a task-part
         name and it does not reveal which truth object was assigned in the scene.
         """
-        setter = getattr(self.sim, "set_held_class_prior", None)
+        sim = getattr(self, "sim", None)
+        setter = getattr(sim, "set_held_class_prior", None) if sim is not None else None
         if setter is None:
             return
         try:
@@ -2705,6 +2821,7 @@ class HybridExecutor:
 
     def pick_flat_bolt_head(self, part: str) -> dict:
         """Vertical-slice bolt pick approach. Returns approach metrics, including minimum pinch height."""
+        self._set_held_class_prior_for_part(part)
         reference = self.capture_visible_table_reference(part)
         head, preferred_yaw, width = self.flat_bolt_head_target(part)
         poses = self.scene_parts()
@@ -2790,21 +2907,24 @@ class HybridExecutor:
         attached = False
         bolt_z_close = bolt_z0
         if r.ok:
-            self.hold_gripper(close, 0.55)
-            closed_at = self._sim_time()
-            closure_fresh = self._wait_for_observation_after(closed_at)
-            if closure_fresh:
-                bolt_z_close = float(self._world_pos(self.scene_parts()[part][1])[2])
-            # A closed-jaw exposure can be occluded or slow. That absence must not starve the
-            # primitive: the pre-closure visible reference plus encoder-propagated tool motion is
-            # the initial attachment hypothesis, and wrist co-motion during the lift decides whether
-            # it is physically valid.
+            descended_at = self._sim_time()
+            self._wait_for_observation_after(descended_at)
             try:
                 self.start_grasp_tracking(part, reference=reference)
-                self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
-                self.grasp_tracking[part]["closure_fresh"] = bool(closure_fresh)
             except AttributeError:
                 pass
+            self.hold_gripper(close, 0.55)
+            closed_at = self._sim_time()
+            if part in getattr(self, "grasp_tracking", {}):
+                self.grasp_tracking[part]["motion_start_time"] = closed_at
+            closure_fresh = self.collect_grasp_observations(part, minimum_samples=1,
+                                                            after_time=closed_at, max_exposures=1)
+            if closure_fresh and part in self.scene_parts():
+                tracked_close = self.tracked_part_pose_world(part)
+                bolt_z_close = float(tracked_close[2, 3] if tracked_close is not None
+                                     else self._world_pos(self.scene_parts()[part][1])[2])
+            if part in getattr(self, "grasp_tracking", {}):
+                self.grasp_tracking[part]["closure_fresh"] = bool(closure_fresh)
             lift = self.move_pinch_checked(head + [0.0, 0.0, 0.17], R, close, 0.006, 0.08, 0.18,
                                            part_class=poses[part][0], part_name=part,
                                            uncertainty_cov=poses["fixture"][2])
@@ -2819,11 +2939,18 @@ class HybridExecutor:
                     attached = False
         self.motion_observer = old_observer
         poses_after = self.scene_parts()
-        bolt_z1 = float(self._world_pos(poses_after[part][1])[2]) if part in poses_after else bolt_z_close
+        tracked_after = self.tracked_part_pose_world(part)
+        if tracked_after is not None:
+            bolt_z1 = float(tracked_after[2, 3])
+        elif part in poses_after:
+            bolt_z1 = float(self._world_pos(poses_after[part][1])[2])
+        else:
+            bolt_z1 = bolt_z_close
         bolt_displacement = bolt_z1 - bolt_z_close
         evidence = dict(getattr(self, "grasp_evidence", {}).get(part, {}))
         evidence.pop("rel", None)
-        out = {"part": part, "primitive": "pick_flat_bolt_head", "ok": bool(r.ok and lift.ok and attached),
+        ok = bool(r.ok and lift.ok and attached)
+        out = {"part": part, "primitive": "pick_flat_bolt_head", "ok": ok,
                "grasp_evidence": evidence,
                "approach_err": r.pos_err, "lift_err": lift.pos_err, "lift_reason": lift.reason,
                "lift_ok": bool(lift.ok and attached), "support_separation": self.support_separation_m(part),
@@ -2831,6 +2958,10 @@ class HybridExecutor:
                "bolt_z_before": bolt_z0, "bolt_z_at_closure": bolt_z_close, "bolt_z_after": bolt_z1,
                "bolt_displacement": bolt_displacement,
                "min_pinch_z": zmin[0], "low_xy_travel": low_xy[0], "yaw": yaw, "close_cmd": close}
+        if not ok:
+            if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
+                self.open_gripper_for_regrasp()
+            self._clear_held_class_prior()
         self.events.append(out)
         return out
 
@@ -3035,11 +3166,10 @@ class HybridExecutor:
         ygrid = np.linspace(ylo, yhi, 5)
         release_hi = max(0.0, float(tray_spec["top_z"]) - float(tray_spec["floor_z"]))
         height_grid = np.linspace(0.0, release_hi, 9)
-        env = getattr(self.sim, "env", None)
+        fpose_tray = fixture_pose_world(poses)
+        tplane_tray = self.table_plane_world()
 
         def endpoint_robot_free_for(cp: np.ndarray, cR: np.ndarray) -> tuple[bool, list[dict]]:
-            if env is None:
-                return True, []
             tcp_target = self.tcp_target_for_pinch(cp, cR)
             contacts = []
             free = False
@@ -3047,7 +3177,7 @@ class HybridExecutor:
                 if not robot_limits_ok(q):
                     continue
                 penetration, witness = mujoco_fixture_robot_penetration(
-                    env, q, fixture_pose_world(poses), close)
+                    q, fpose_tray, close, table_plane=tplane_tray)
                 if penetration == 0.0:
                     free = True
                 elif witness:

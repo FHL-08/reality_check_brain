@@ -71,8 +71,7 @@ class MultiCamPerception:
         self.objects = JointPose(assets)
         self.ref = ArmReference()
         self.local = fixture_points(json.loads((assets / "fixture/fixture_v3.json").read_text()))
-        survey = json.loads((assets / "cell/cell.json").read_text())["fixture"]["nominal"]
-        self.fixture0 = np.r_[survey["xy"], np.deg2rad(survey["yaw_deg"])]
+        self._uninformative_fixture = np.r_[self.objects.table_xy, 0.0]
         self._fixture = None
         self._profiles = (json.loads(Path(__file__).with_name("calibration_sensor.json").read_text())
                           if sensor_profiles is None else sensor_profiles)
@@ -128,7 +127,7 @@ class MultiCamPerception:
         return obs, maps
 
     def calibrate(self, observations, nominal, plane):
-        keypoints = solve_rgb(observations, nominal, plane, self.local, self.fixture0, self.arm_noise)
+        keypoints = solve_rgb(observations, nominal, plane, self.local, self._uninformative_fixture, self.arm_noise)
         updated = []
         for o in observations:
             f = o.frame
@@ -144,7 +143,7 @@ class MultiCamPerception:
             hits, scores = peaks(gradients(f.rgb), uv, normals, radius)
             updated.append(replace(o, contour=(pts,hits,normals,scores,self.edge_noise,radius,
                                                self.observation_model["arm_rho"])))
-        result=solve_rgb(updated, keypoints.side, keypoints.plane, self.local, self.fixture0, self.arm_noise)
+        result=solve_rgb(updated, keypoints.side, keypoints.plane, self.local, self._uninformative_fixture, self.arm_noise)
         result.covariance += self._systematic
         return result
 
@@ -342,26 +341,37 @@ class MultiCamPerception:
         return publish(self.objects,record,arrays,model)
 
     def track_fixture(self,episode,cal,modes,pixels):
-        prior=self.fixture0
-        if self._fixture is not None and self._fixture[0]==episode:
-            prior=self._fixture[1]
-        elif episode in cal.fixtures:
-            F=cal.fixtures[episode]
-            prior=np.r_[F[:2,3],np.arctan2(F[1,0],F[0,0])]
-        scale=np.r_[self.objects.table_size.max()/np.sqrt(12)*np.ones(2),np.pi/np.sqrt(3)]
+        cal_z = None
+        if episode in cal.fixtures:
+            F0 = cal.fixtures[episode]
+            cal_z = np.r_[F0[:2,3], np.arctan2(F0[1,0], F0[0,0])]
+        # Prior comes strictly from the camera-localisation filter's estimated fixture pose or an
+        # uninformative tabletop-centred prior; never from a surveyed nominal fixture pose.
+        prior_mean = cal_z if cal_z is not None else self._uninformative_fixture
+        prev_z = self._fixture[1] if (self._fixture is not None and self._fixture[0]==episode) else None
+        scale=np.r_[self.objects.table_size.max()/np.sqrt(12)*np.ones(2), np.pi/np.sqrt(3)]
         def residual(z,shared):
             F=contact_pose(cal.plane+shared[12:],z)
             xyz=self.local@F[:3,:3].T+F[:3,3]
             # The previous pose is an initializer only. Retrying a bundle cannot count it twice.
-            out=[(z-(self.fixture0 if modes else prior))/scale]
+            anchor = prior_mean if modes else (prev_z if prev_z is not None else prior_mean)
+            diff = np.array([z[0]-anchor[0], z[1]-anchor[1],
+                             np.arctan2(np.sin(z[2]-anchor[2]), np.cos(z[2]-anchor[2]))])
+            out=[diff/scale]
             for v,m in modes.items():
                 T=m.T if v=="wrist" else retract(m.T,shared[:6] if v=="left" else shared[6:12])
                 uv,s,n=pixels[v]
                 out.append(fixture_factor(xyz,T,m.K,uv,s,(360,640),n)[0].ravel())
             return np.concatenate(out)
         zero=np.zeros(15)
-        # A prior pose is an initializer, not another exposure. Restart from survey too after a move.
-        fits=[least_squares(residual,z,args=(zero,),x_scale="jac") for z in (prior,self.fixture0)]
+        seeds = []
+        if prev_z is not None:
+            seeds.append(prev_z)
+        if cal_z is not None:
+            seeds.append(cal_z)
+        if not seeds:
+            seeds = [np.r_[self.objects.table_xy, yaw] for yaw in (0.0, 0.5*np.pi, np.pi, -0.5*np.pi)]
+        fits=[least_squares(residual,z,args=(zero,),x_scale="jac") for z in seeds]
         fit=min(fits,key=lambda f:f.cost)
         z=fit.x; F=contact_pose(cal.plane,z); self._fixture=(episode,z.copy())
         def tangent(z,dc):
