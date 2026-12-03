@@ -103,15 +103,26 @@ class MarginEnvelope:
         if remainder.shape[0] != n or remainder.shape[-1] != H:
             return None
         first, last = self.net.first, self.net.last
-        W = np.ascontiguousarray(first.weight.detach().numpy())
-        bias = np.ascontiguousarray(first.bias.detach().numpy())
-        out_w = np.ascontiguousarray(last.weight.detach().numpy().ravel())
-        amplitude = np.ascontiguousarray(np.hypot(W[:, :6], W[:, 6:12]))
-        out_abs = np.ascontiguousarray(np.abs(last.weight.detach().numpy()[0]))
+        # torch extraction dominates the glue cost; weights are frozen in
+        # production but tests mutate them, so key the cache on tensor versions.
+        version = (
+            first.weight._version, first.bias._version,
+            last.weight._version, last.bias._version,
+        )
+        cached = getattr(self, "_kernel_weights", None)
+        if cached is None or cached[0] != version:
+            W = np.ascontiguousarray(first.weight.detach().numpy())
+            bias = np.ascontiguousarray(first.bias.detach().numpy())
+            out_w = np.ascontiguousarray(last.weight.detach().numpy().ravel())
+            amplitude = np.ascontiguousarray(np.hypot(W[:, :6], W[:, 6:12]))
+            out_abs = np.ascontiguousarray(np.abs(last.weight.detach().numpy()[0]))
+            cached = (version, W, bias, out_w, float(last.bias.item()), amplitude, out_abs)
+            self._kernel_weights = cached
+        _, W, bias, out_w, out_bias, amplitude, out_abs = cached
         values, gradients, hessians = jets_kernel(
             np.ascontiguousarray(q), np.ascontiguousarray(context),
             np.ascontiguousarray(q_width), W, bias, out_w,
-            float(last.bias.item()), amplitude, out_abs,
+            out_bias, amplitude, out_abs,
             np.ascontiguousarray(covariance), np.ascontiguousarray(remainder),
         )
         return MarginJets(values - self.threshold, gradients, hessians)
