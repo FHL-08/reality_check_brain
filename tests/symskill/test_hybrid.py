@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from brain.symskill import hybrid
+from brain.perception.joint_multicam_fusion import MultiCamPerception
 from brain.symskill.hybrid import (
     MIN_HORIZONTAL_CLEARANCE_M,
     choose_clear_yaw,
@@ -1592,6 +1593,29 @@ def test_lifted_tracker_rejects_stale_table_fallback():
     assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction, prefer_hand=True) is not None
 
 
+def test_lifted_tracker_rejects_tracked_prediction_as_measurement():
+    ex = object.__new__(HybridExecutor)
+    T = np.eye(4)
+    hand = np.eye(4)
+    hand[:3, 3] = [0.6, -0.4, 0.18]
+    stale_mode = {"support": "hand", "pose": hand, "covariance": np.eye(6), "weight": 1.0,
+                  "tracked_prediction": True}
+    fresh_mode = dict(stale_mode, tracked_prediction=False)
+    obj = type("Obj", (), {"id": "nut", "type_id": "nut_m36", "pose": T,
+                           "pose_covariance": np.eye(6), "pose_modes": (stale_mode,)})()
+    scene = type("Scene", (), {"objects": (obj,), "timestamps": {}})()
+    ex._scene_object = lambda _scene, _part: obj
+    ex.scene_parts = lambda: {"nut": ("nut_m36", T, np.eye(6))}
+    ex.part_pose_world = lambda x: x
+    prediction = np.eye(4)
+    prediction[:3, 3] = [0.6, -0.4, 0.18]
+    assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction,
+                                          prefer_hand=True) is None
+    obj.pose_modes = (fresh_mode,)
+    assert ex._posterior_part_measurement(scene, "nut", "nut_m36", prediction=prediction,
+                                          prefer_hand=True) is not None
+
+
 def test_pick_retry_uses_verification_event_before_cleanup_event():
     ex = object.__new__(HybridSymbolicExecutor)
     ex.driver = type("Driver", (), {"events": [
@@ -1649,6 +1673,7 @@ def test_failed_pick_lift_reopens_gripper_for_replanning():
     ex._world_pos = lambda x: x[:3, 3]
     ex.grasp_tracking = {"nut": {"active": True}}
     ex.start_grasp_tracking = lambda *_args, **_kwargs: True
+    ex.collect_grasp_observations = lambda *_args, **_kwargs: True
     ex._wait_for_observation_after = lambda _time: True
     ex._sim_time = lambda: 1.0
     ex.hold_gripper = lambda *_args, **_kwargs: None
@@ -1686,3 +1711,128 @@ def test_failed_topple_reopens_gripper_for_replanning():
     assert not ex.topple_edge_nut("nut")
     assert holds == [(1.0, 0.45)]
     assert ex.events[-1]["failure"] == "push stroke failed"
+
+
+def test_held_tracker_class_prior_uses_bound_instance_posterior_over_heat():
+    from brain.perception.joint_multicam_fusion import MultiCamPerception, held_class_index
+    from brain.perception.keypoint_observations import PARTS
+
+    perception = object.__new__(MultiCamPerception)
+    perception._held_tracker = object()
+    perception._held_tracker_class = "washer_m12"
+    perception.set_held_class_prior({"nut_m36": 0.80, "washer_m12": 0.20})
+    assert "nut_m36" in perception.held_classes
+    assert "washer_m12" in perception.held_classes
+    assert perception._held_tracker is not None  # weak posterior evidence stays in the mixture
+
+    perception.set_held_class_prior({"nut_m36": 0.996, "washer_m12": 0.004})
+    assert perception.held_classes == frozenset({"nut_m36"})
+    assert perception._held_tracker is None
+    assert perception._held_tracker_class is None
+
+    heat = np.zeros((len(PARTS), 90, 160))
+    heat[PARTS.index("washer_m12")] = 0.9
+    heat[PARTS.index("nut_m36")] = 0.1
+    allowed = np.array([PARTS.index("washer_m12"), PARTS.index("nut_m36")])
+    assert PARTS[held_class_index(heat, allowed)] == "washer_m12"
+    assert PARTS[held_class_index(heat, allowed, perception.held_class_prior)] == "nut_m36"
+
+
+def test_pick_grasp_context_passes_per_instance_class_distribution_not_task_inventory():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    distribution = {"nut_m36": 0.91, "nut_m30": 0.09}
+    obj = SceneObject("perceived_001", "nut_m36", PoseSE3.identity(), np.zeros((6, 6)),
+                      distribution, {})
+    table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+    scene = Scene((obj,), table, {"left": 0.0}, {})
+    calls = []
+    sim = SimpleNamespace(scene=lambda: scene,
+                          set_held_class_prior=lambda d: calls.append(dict(d)))
+    h = object.__new__(HybridExecutor)
+    h.sim = sim
+    h._set_held_class_prior_for_part("perceived_001")
+    assert calls == [distribution]
+
+
+def test_held_network_disabled_until_grasp_class_prior():
+    perception = object.__new__(MultiCamPerception)
+    perception._held_net = object()
+    perception._held_kp = object()
+    perception.held_class_prior = None
+    assert perception.network_held_candidate(object(), object(), object(), 0.4) is None
+
+
+def test_clear_held_class_prior_resets_tracker_and_disables_network():
+    perception = object.__new__(MultiCamPerception)
+    perception._held_net = object()
+    perception._held_kp = object()
+    perception.held_class_prior = {"nut_m30": 1.0}
+    perception.held_classes = {"nut_m30"}
+    perception._held_tracker = object()
+    perception._held_tracker_class = "nut_m30"
+    perception.clear_held_class_prior()
+    assert perception.held_class_prior is None
+    assert perception.held_classes is None
+    assert perception._held_tracker is None
+    assert perception.network_held_candidate(object(), object(), object(), 0.4) is None
+
+
+def test_closed_grasp_exposure_rebases_preclosure_attachment_before_co_motion():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    def scene_at(t, part_pose):
+        obj = SceneObject("nut", "nut_m36", PoseSE3.from_matrix(part_pose), np.zeros((6, 6)),
+                          {"nut_m36": 1.0}, {},
+                          pose_modes=({"support": "hand", "weight": 1.0, "pose": part_pose.copy(),
+                                       "covariance": np.zeros((6, 6))},))
+        table = TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4)))
+        return Scene((obj,), table, {"left": t, "right": t, "wrist": t})
+
+    correct_rel = np.eye(4)
+    correct_rel[:3, 3] = [0.01, -0.02, 0.05]
+    wrong_preclosure_rel = np.eye(4)
+    wrong_preclosure_rel[:3, :3] = rz(0.8)
+    wrong_preclosure_rel[:3, 3] = [0.04, 0.0, 0.02]
+
+    tool0 = np.eye(4)
+    tool0[:3, 3] = [0.4, -0.2, 0.2]
+    part0 = tool0 @ correct_rel
+    state = {"tool": tool0, "scene": scene_at(5.1, part0)}
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {"nut": {"rel": wrong_preclosure_rel.copy(), "samples": [], "active": True,
+                                "stamp": (), "start_time": 4.5, "motion_start_time": 5.0,
+                                "attachment_rebased": False}}
+    h.part_pose_world = lambda T: T
+    h.observed_scene_and_tool_pose = lambda: (state["scene"], state["tool"])
+    h.sim = SimpleNamespace(observation_time=lambda: state["scene"].timestamps["left"])
+
+    h.update_grasp_tracking("nut")
+    tr = h.grasp_tracking["nut"]
+    assert tr["attachment_rebased"] is True
+    assert tr["rel"] == pytest.approx(correct_rel)
+    assert tr["samples"][-1]["terr"] == pytest.approx(0.0)
+    assert tr["samples"][-1]["rerr"] == pytest.approx(0.0)
+
+    tool1 = np.eye(4)
+    tool1[:3, 3] = [0.4, -0.2, 0.36]
+    state["tool"] = tool1
+    state["scene"] = scene_at(6.0, tool1 @ correct_rel)
+    h.update_grasp_tracking("nut")
+    assert tr["samples"][-1]["terr"] == pytest.approx(0.0)
+    assert tr["samples"][-1]["rerr"] == pytest.approx(0.0)
+    assert len(tr["samples"]) == 2
+
+
+def test_held_covariance_scales_empirical_spread_as_fused_standard_error():
+    local = np.diag([1e-8] * 3 + [1e-8] * 3)
+    pair = [_grasp_cov_sample(0.0, rz(0.10), local),
+            _grasp_cov_sample(0.0, rz(-0.10), local)]
+    two = _grasp_covariance_executor(pair).update_grasp_covariance("nut")
+    four = _grasp_covariance_executor(pair + pair).update_grasp_covariance("nut")
+    assert float(four[5, 5]) < 0.65 * float(two[5, 5])

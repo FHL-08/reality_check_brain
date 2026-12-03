@@ -137,3 +137,30 @@ def test_instance_track_class_posterior_does_not_flicker_in_one_frame():
     assert tracked.type_id == "nut_m36"
     assert tracked.class_distribution["bolt_m30x100"] > 0.2
     assert tracked.class_distribution["nut_m36"] > tracked.class_distribution["bolt_m30x100"]
+
+
+def test_hand_supported_lift_association_prefers_lifted_instance_over_static_ghost():
+    provider = object.__new__(ObservationSceneProvider)
+    provider._instance_tracks = {
+        "perceived_001": {
+            "pose": np.array([[1.0, 0.0, 0.0, 0.60], [0.0, 1.0, 0.0, -0.30],
+                              [0.0, 0.0, 1.0, -0.17], [0.0, 0.0, 0.0, 1.0]]),
+            "class_distribution": {"nut_m30": 1.0}, "source_id": "nut_m30:1", "missed": 0,
+        }
+    }
+    provider._next_instance_id = 2
+
+    def candidate(x, z, support, source):
+        pose = np.eye(4)
+        pose[:3, 3] = [x, -0.30, z]
+        mode = {"support": support, "weight": 1.0, "pose": pose.copy()}
+        return {"source_id": source, "pose": pose, "pose_covariance": np.eye(6),
+                "class_distribution": {"nut_m30": 1.0}, "map_class": "nut_m30",
+                "existence": 0.9, "held_probability": 1.0 if support == "hand" else 0.0,
+                "modes": (mode,)}
+
+    ghost = candidate(0.60, -0.17, "table", "nut_m30:9")
+    lifted = candidate(0.62, 0.01, "hand", "nut_m30:2")
+    ids = provider._track_instances([ghost, lifted])
+    assert ids[1] == "perceived_001"
+    assert ids[0] != "perceived_001"

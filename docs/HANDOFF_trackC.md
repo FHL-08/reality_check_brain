@@ -547,3 +547,42 @@ hv18 seed 1000 completed: discovery 4 truth / 4 perceived / 4 matched, recall 1.
 Final measured matrix (seed 1000, camera-fed): hv05 discovery 2/2 recall+precision 1.0 binding 1/1 task 0; b3 3/3 binding 2/2 task 0; gp04 4/4 binding 1/1 task 0; hv17 3/3 binding 1/1 task 0; hv18 4/4 binding 1/1 task 0. Thus the new discovery/binding layer meets the measured instance-binding contract on these seeds, while downstream camera manipulation remains unsuccessful on all five. Failure modes are heterogeneous contact problems: grasp co-motion verification (hv05/gp04/hv18), ineffective topple (hv17), and exact swept held-part clearance (b3).
 
 Final focused gates before commit: `tests/symskill/test_hybrid.py tests/symskill/test_goal_binding.py tests/symskill/test_observed_scene.py` = 91 passed; `tests/symskill/test_hybrid_mujoco.py` = 5 passed. `git diff --check` clean. Camera JSON logs remain only in `/tmp` and must not be committed.
+
+## regression trace before repair (uncommitted)
+
+Probe `/tmp/probe_hv05_trace.json` instrumented hv05 without source edits. Evidence for the first suspect:
+- unrestricted held-network class selection is unstable and wrong during contact: `nut_m30` at t=1.6 while the actual target is `nut_m36`, then washer classes in several closed/partly closed frames;
+- tracker first initializes as `nut_m30`, switches to correct `nut_m36` only at t=29.75 immediately before lift verification;
+- first grasp samples use `held_net` source `nut_m36:2` under the bound `perceived_001`, so instance association did reach the bound object in those samples;
+- nevertheless translation error is 157-168 mm and the median part-in-tool z becomes 167 mm, physically impossible for a grasped flat nut; verification correctly rejects it;
+- scene tails also show separate low-existence hand tracks (`perceived_034`) in some frames, so ID continuity is not yet guaranteed in every frame, but the measured first failure already occurs when the hand mode is associated with the bound ID.
+Conclusion before edit: unrestricted/wrong-CAD held tracking is a measured regression input. ID merging also needs hardening after the class prior is fixed. Do not loosen co-motion thresholds.
+
+## regression repair evidence (uncommitted)
+
+Two independent regression mechanisms are now measured and patched in the working tree:
+
+1. Held-tracker class evidence. Before repair the unrestricted tracker initialized as `nut_m30` and washer classes while the actual/bound target was `nut_m36`; verification translation error was 157-168 mm. A grasp-time camera-evidence prior now passes the bound instance's class posterior to the held tracker through `set_held_class_prior`. With that patch, the same hv05 probe selected `nut_m36`, translation error fell to 7.8 mm, support separation was +68 mm, and pick verification passed. This is not task inventory: the input is the posterior carried by the perceived instance.
+2. Occlusion persistence masquerading as measurement. After the first successful pick, transport samples reused the exact same world part pose at t=38.85 through later exposures. Those modes were retained `tracked_prediction` modes, but grasp tracking treated them as fresh hand measurements. Median attachment correction then absorbed stale evidence and swept clearance aimed at an impossible target (`0.486,0.196,0.133`) far from the measured seat (`0.599,-0.073,0.115`), with nominal clearance -48.5 mm. `_posterior_part_measurement` now rejects `tracked_prediction` hand modes when preferring hand evidence. Occlusion remains absence of evidence and propagates the verified encoder attachment, restoring the f6691ec semantics.
+
+Regression proofs added locally: posterior class prior beats misleading heat; pick passes the per-instance distribution; tracked-prediction hand modes are rejected while fresh hand modes remain valid. Next measurement: repeat hv05 probe, then required matrix.
+
+## instance-continuity evidence and repair (uncommitted)
+
+Instrumented hv17 showed correct `nut_m30` held-network output through the lift (`z` 0.020 -> 0.195) but zero grasp samples. The bound `perceived_002` was later stolen by false static fits near the old table pose (`nut_m16`, then `nut_m36` sources), while the real lifted hand evidence spawned/competed as another detection. Cause: temporal association charged the legal 180 mm lift as ordinary 3D motion, so a zero-displacement table ghost always won the Hungarian assignment. Repair: hand-supported candidates use mostly xy continuity plus a small vertical penalty, and strong hand evidence receives a support-continuity bonus. Regression test proves the lifted candidate keeps `perceived_001` against an exact static ghost. `tracked_prediction` modes remain rejected as measurements.
+
+## held-estimator activation repair (uncommitted)
+
+The gp04 trace showed the topple track itself being stolen before any pick: with jaws closed for the push, the unrestricted wrist network hallucinated a `nut_m20` hand object, association merged it into `perceived_003`, and retention then propagated that ghost as a high `tracked_prediction` hand mode. The target consequently lost `AtTable` even when physical toppling succeeded. Held estimation is action-contextual, not always-on: no network or geometric held candidate is produced until a grasp class prior is set; `topple_edge_nut` explicitly clears that context. This uses robot action intent/proprioception, not task inventory or truth. Unit tests cover disabled default and clear/reset semantics.
+
+## grasp attachment baseline repair (uncommitted)
+
+r3 gp04 reached lift with translation co-motion 7 mm, correct aperture width/gap, and 66 mm support separation, but failed rotation co-motion (fused 0.624 rad, max 1.248 rad). Code inspection exposed the causal defect: `start_grasp_tracking` captures the part-in-tool transform before closure, while closure can rotate or seat the nut in the pads. Samples before closure are already time-filtered, but all valid post-closure samples were still compared against that pre-contact transform. Repair: after closure and before lift, require one fresh closed-grasp exposure; rebase the rigid attachment to that measurement; use later lift exposures as independent co-motion evidence. Regression test proves a 0.8 rad preclosure error is discarded while two rigid post-closure exposures produce zero error.
+
+## camera wait budget repair (uncommitted)
+
+r4 showed pick verification passing hv05 seeds 1000/1001, but seating consumed the rest of the 180 s budget before alignment. The apparent `progress stall` values were exactly `1e9`, meaning no control iteration ran. Cause: transport refinement looped whenever fresh scenes arrived without a valid hand mode, so the documented occluded-attachment fallback was never reached. `collect_grasp_observations` is now bounded to three exposures by default and one exposure during transport; absence of hand evidence falls back to the verified encoder-propagated attachment instead of eating the episode budget.
+
+## seat chance-covariance repair (uncommitted at note time)
+
+r5 hv05 seed 1001 reached real seating evidence. Grasp passed with correct aperture, but descent was rejected by the chance constraint: nominal clearance only 0.13 mm and collision probability 0.720. Relative yaw variance was 0.038 rad² (about 11° sigma), versus 0.0115 rad² in the successful r3 hv05 insertion. Cause: repeated wrist-orientation measurement spread was added at full strength to the fused attachment covariance. That spread is measurement noise; the fused attachment centre has standard error scaled by the number of independent exposures. Empirical dispersion is now divided by sample count. Regression proof shows duplicated independent exposure pairs reduce the fused yaw variance accordingly.

@@ -33,7 +33,7 @@ def bolt_endpoint_offsets(part):
     return np.array([(part["length"]+part["head_height"])/2,-(part["length"]+part["head_height"])/2])
 
 
-def held_class_index(heat, allowed):
+def held_class_index(heat, allowed, class_prior=None):
     """Strongest allowed part heat inside the fixed wrist crop used by the held-pose network.
 
     The network never sees pixels outside that crop. Static clutter elsewhere in the wrist image
@@ -51,6 +51,11 @@ def held_class_index(heat, allowed):
     if crop.size == 0:
         raise ValueError("held-pose crop does not intersect the keypoint heat map")
     flat = crop.reshape(len(PARTS), -1).max(1)
+    if class_prior:
+        # Camera heat is object-presence evidence, not reliable size evidence: nut/washer peaks in
+        # the wrist crop are often within a few percent. The perceived instance posterior is the
+        # class evidence; heat only breaks exact posterior ties.
+        return int(max(allowed, key=lambda i: (float(class_prior.get(PARTS[i], 0.0)), float(flat[i]))))
     return int(allowed[np.argmax(flat[allowed])])
 
 
@@ -77,6 +82,7 @@ class MultiCamPerception:
         self._held_tracker = None
         self._held_tracker_class = None
         self.held_classes = None
+        self.held_class_prior = None
         local_weights = Path(__file__).resolve().parents[2] / "out/perception_models"
         held_root = local_weights / "held_pose_net"
         self._held_kp = None
@@ -148,16 +154,48 @@ class MultiCamPerception:
             close_objects()
         self.ref.close()
 
+    def clear_held_class_prior(self):
+        """Disable held-part estimation until the next intentional grasp context."""
+        self.held_classes = None
+        self.held_class_prior = None
+        self._held_tracker = None
+        self._held_tracker_class = None
+
+    def set_held_class_prior(self, class_distribution):
+        """Restrict held tracking using the perceived posterior of the instance being grasped.
+
+        This is instance evidence supplied by the planner-bound scene object, not task inventory.
+        Confident posterior mass chooses the tracker CAD; lower-probability classes remain allowed
+        when they carry at least one fifth of the MAP probability, so uncertain evidence does not
+        collapse to an overconfident class.
+        """
+        positive = {str(k): max(float(v), 0.0) for k, v in dict(class_distribution or {}).items()
+                    if str(k) in PARTS and float(v) > 0.0}
+        total = sum(positive.values())
+        if total <= 0.0:
+            self.held_classes = None
+            self.held_class_prior = None
+            return
+        normalised = {k: v / total for k, v in positive.items()}
+        map_probability = max(normalised.values())
+        keep = {k: v for k, v in normalised.items() if v >= max(0.02, 0.2 * map_probability)}
+        self.held_class_prior = dict(keep)
+        self.held_classes = frozenset(keep)
+        if self._held_tracker_class is not None and self._held_tracker_class not in keep:
+            self._held_tracker = None
+            self._held_tracker_class = None
+
     def network_held_candidate(self, frame, maps, hand, occluder=None):
         """Amortised held-object candidate in the world-frame form publication already owns."""
-        if frame is None or maps is None or self._held_net is None or self._held_kp is None:
+        if (frame is None or maps is None or self._held_net is None or self._held_kp is None
+                or self.held_class_prior is None):
             return None
         heat = maps.heat[:len(PARTS)]
         allowed = np.arange(len(PARTS)) if self.held_classes is None else np.array(
             [i for i, n in enumerate(PARTS) if n in self.held_classes], dtype=int)
         if len(allowed) == 0:
             return None
-        idx = held_class_index(heat, allowed)
+        idx = held_class_index(heat, allowed, self.held_class_prior)
         name = PARTS[idx]
         vertices, part = self.objects.cad[name]
         kind = part["kind"]
@@ -270,8 +308,10 @@ class MultiCamPerception:
             # A nearly open gripper cannot be holding any fastener in this cell. Keep the same
             # geometric gate as the amortised held-pose network and skip the expensive multi-mode fit.
             held=(self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
-                                        held_centre=hands[reference]["pad_centre"])
-                  if wrist_frame is not None and float(wrist_frame.opening) <= 0.8 else [])
+                                        held_centre=hands[reference]["pad_centre"],
+                                        allowed_classes=self.held_classes)
+                  if (wrist_frame is not None and float(wrist_frame.opening) <= 0.8
+                      and self.held_class_prior is not None) else [])
             injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference],None if occluders is None else occluders.get("wrist"))
             if injected is not None:
                 held.append(injected)

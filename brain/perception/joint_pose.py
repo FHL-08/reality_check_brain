@@ -413,14 +413,15 @@ class JointPose:
                  sum(w*c for w,c in items)/sum(w for w,_ in items) if sum(w for w,_ in items)>0 else candidates[g][1],
                  candidates[g][2]) for g,items in owned.items()]
 
-    def estimate(self, modes, plane, calibration_covariance, held_centre=None):
+    def estimate(self, modes, plane, calibration_covariance, held_centre=None, allowed_classes=None):
         result=[]
         associations=[]
         for assignment,probability,probs,X in self.associate(modes, plane, held_centre):
             if held_centre is not None and "wrist" not in assignment:
                 continue
             idx=int(probs.argmax()); name=PARTS[idx]
-            if self.allowed_classes is not None and name not in self.allowed_classes:
+            allowed = self.allowed_classes if allowed_classes is None else allowed_classes
+            if allowed is not None and name not in allowed:
                 continue
             associations.append((assignment,probability,probs,X,name))
         multiview={name for assignment,_,_,_,name in associations if len(assignment)>1}

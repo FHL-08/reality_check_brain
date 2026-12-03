@@ -1420,7 +1420,8 @@ class HybridExecutor:
             return fallback
         obj = self._scene_object(scene, part)
         modes = list(getattr(obj, "pose_modes", ()) or ()) if obj is not None else []
-        candidates = [m for m in modes if m.get("support") == "hand"]
+        candidates = [m for m in modes if m.get("support") == "hand"
+                      and not bool(m.get("tracked_prediction", False))]
         if not candidates:
             # Oracle scenes have no table/hand decomposition; their object mean is the authoritative
             # dynamic measurement. Camera scenes do. There, accepting the table mean during a verified
@@ -1505,6 +1506,7 @@ class HybridExecutor:
                                      "samples": [], "active": True,
                                      "stamp": stamp,
                                      "start_time": start_time,
+                                     "attachment_rebased": False,
                                      "reference": reference}
         return True
 
@@ -1533,9 +1535,21 @@ class HybridExecutor:
             tr["stamp"] = stamp
             return
         Tpart, measurement_cov, mode = measured
+        if (float(tr.get("motion_start_time", 0.0)) > 0.0
+                and not bool(tr.get("attachment_rebased", False))
+                and mode.get("support") in {"hand", "mean"}):
+            # Closure can rotate or seat the part within the pads. The pre-closure table pose is a
+            # useful acquisition reference, but it is not the post-contact rigid attachment. The
+            # first closed-grasp exposure therefore rebases that attachment; subsequent exposures
+            # remain independent co-motion evidence.
+            tr["rel"] = np.linalg.inv(Ttool) @ Tpart
+            tr["attachment_rebased"] = True
+            tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
+            pred = Ttool @ tr["rel"]
         terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
         tr["samples"].append({"translation": Tpart[:3, 3] - pred[:3, 3],
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
+                              "attachment_baseline": bool(len(tr["samples"]) == 0 and tr.get("attachment_rebased", False)),
                               "part_pose": Tpart.copy(), "tool_pose": Ttool.copy(),
                               "measurement_covariance": np.asarray(measurement_cov).copy(),
                               "mode_support": mode.get("support"), "mode_label": mode.get("label"),
@@ -1544,7 +1558,7 @@ class HybridExecutor:
         tr["stamp"] = stamp
 
     def collect_grasp_observations(self, part: str, minimum_samples: int = 1,
-                                   after_time: float | None = None) -> bool:
+                                   after_time: float | None = None, max_exposures: int = 3) -> bool:
         tr = getattr(self, "grasp_tracking", {}).get(part)
         if tr is None:
             return False
@@ -1552,19 +1566,23 @@ class HybridExecutor:
 
         def fresh_count() -> int:
             if after_time is None:
-                return len(tr["samples"])
+                return len(tr.get("samples", []))
             return sum(x.get("exposure_time", float("inf")) >= float(after_time)
-                       for x in tr["samples"] if isinstance(x, dict))
+                       for x in tr.get("samples", []) if isinstance(x, dict))
 
         if sim is None or not hasattr(sim, "wait_for_observation_after"):
             return fresh_count() >= minimum_samples
+        exposures = 0
         while fresh_count() < minimum_samples and not self.out_of_time():
             self.update_grasp_tracking(part)
             if fresh_count() >= minimum_samples:
                 return True
+            if exposures >= max_exposures:
+                return False
             newest = float(sim.observation_time())
             if not self._wait_for_observation_after(newest + 1e-9):
                 return False
+            exposures += 1
         self.update_grasp_tracking(part)
         return fresh_count() >= minimum_samples
 
@@ -1652,7 +1670,10 @@ class HybridExecutor:
                 np.array([x[:3, 3] - reference[:3, 3] for x in rel_samples], dtype=np.float64),
                 np.array([e[1] for e in errors], dtype=np.float64)])
             empirical = np.cov(deviations.T)
-            fused_cov = fused_cov + 0.5 * (empirical + empirical.T)
+            # Dispersion across repeated measurements estimates noise in each measurement. The
+            # fused attachment uses their robust centre, so its standard error scales down with
+            # the number of independent exposures rather than retaining one sample's full spread.
+            fused_cov = fused_cov + 0.5 * (empirical + empirical.T) / len(rel_samples)
         fused_cov = fused_cov + 1e-12 * np.eye(6)
         vals, vecs = np.linalg.eigh(0.5 * (fused_cov + fused_cov.T))
         fused_cov = (vecs * np.maximum(vals, 0.0)) @ vecs.T
@@ -2040,12 +2061,36 @@ class HybridExecutor:
             cross = None
         return clearance_pose_covariance(cov, fixture_cov, cross)
 
+    def _clear_held_class_prior(self) -> None:
+        sim = getattr(self, "sim", None)
+        clear = getattr(sim, "clear_held_class_prior", None)
+        if clear is not None:
+            clear()
+
+    def _set_held_class_prior_for_part(self, part: str) -> None:
+        """Give the held tracker the bound instance's perceived class posterior.
+
+        The posterior is runtime camera evidence carried by that instance. It is not a task-part
+        name and it does not reveal which truth object was assigned in the scene.
+        """
+        setter = getattr(self.sim, "set_held_class_prior", None)
+        if setter is None:
+            return
+        try:
+            scene = self.sim.scene()
+        except (AttributeError, TypeError):
+            return
+        obj = self._scene_object(scene, part)
+        if obj is not None:
+            setter(dict(getattr(obj, "class_distribution", {}) or {}))
+
     def pick_flat_nut(self, part: str, preferred_yaw: float) -> bool:
         poses = self.scene_parts()
         if part not in poses:
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "part unobserved"})
             return False
         mid, T, cov = poses[part]
+        self._set_held_class_prior_for_part(part)
         reference = self.capture_visible_table_reference(part)
         if reference is not None:
             T = np.asarray(reference["pose"], dtype=np.float64).copy()
@@ -2114,6 +2159,13 @@ class HybridExecutor:
             return False
         self.hold_gripper(close, 0.65)
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
+        closed_at = float(self.grasp_tracking[part]["motion_start_time"])
+        if not self.collect_grasp_observations(part, minimum_samples=1, after_time=closed_at):
+            self.grasp_tracking.get(part, {})["active"] = False
+            self.events.append({"part": part, "primitive": "pick_flat_nut",
+                                "failure": "no fresh closed-grasp observation before lift",
+                                "regrasp_observation_ready": self.open_gripper_for_regrasp()})
+            return False
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part,
                                             uncertainty_cov=rel_cov)
@@ -2223,7 +2275,8 @@ class HybridExecutor:
             return False
         transport_end = self._sim_time()
         if tr is not None:
-            fresh_transport = self.collect_grasp_observations(part, minimum_samples=1, after_time=transport_end)
+            fresh_transport = self.collect_grasp_observations(part, minimum_samples=1, after_time=transport_end,
+                                                              max_exposures=1)
         else:
             fresh_transport = self._wait_for_observation_after(transport_end)
         if not fresh_transport:
@@ -2352,6 +2405,7 @@ class HybridExecutor:
         self.hold_gripper(1.0, 0.45)
 
     def topple_edge_nut(self, part: str) -> bool:
+        self._clear_held_class_prior()
         poses = self.scene_parts()
         mid, T, cov = poses[part]
         spec = PARTS[mid]

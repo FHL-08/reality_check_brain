@@ -89,6 +89,13 @@ class ObservationSceneProvider:
         self._instance_tracks = {}
         self._next_instance_id = 1
 
+    def clear_held_class_prior(self):
+        self.perception.clear_held_class_prior()
+
+    def set_held_class_prior(self, class_distribution):
+        """Pass the bound instance's perceived class posterior to the held-part tracker."""
+        self.perception.set_held_class_prior(class_distribution)
+
     def _new_instance_id(self) -> str:
         object_id = f"perceived_{self._next_instance_id:03d}"
         self._next_instance_id += 1
@@ -160,10 +167,13 @@ class ObservationSceneProvider:
             for i, candidate in enumerate(candidates):
                 for j, (_tid, track) in enumerate(active):
                     dp = candidate["pose"][:3, 3] - np.asarray(track["pose"], dtype=np.float64)[:3, 3]
-                    distance = float(np.linalg.norm(dp))
                     held = candidate["held_probability"] > 0.2 or any(
                         m.get("support") == "hand" and float(m.get("weight", 0.0)) > 0.2
                         for m in candidate["modes"])
+                    # A hand-supported continuation is expected to move vertically during a lift.
+                    # Penalising that z displacement like table drift lets a false static detection
+                    # at the empty pre-grasp pose steal the instance ID from the real lifted part.
+                    distance = float(np.linalg.norm(dp[:2]) + 0.1 * abs(dp[2])) if held else float(np.linalg.norm(dp))
                     gate = 0.50 if held else 0.09
                     if distance > gate:
                         continue
@@ -172,6 +182,11 @@ class ObservationSceneProvider:
                     keys = set(old) | set(new)
                     overlap = sum(min(float(old.get(k, 0.0)), float(new.get(k, 0.0))) for k in keys)
                     value = distance + 0.04 * (1.0 - overlap)
+                    if held:
+                        hand_weight = max([float(candidate["held_probability"])] + [
+                            float(m.get("weight", 0.0)) for m in candidate["modes"]
+                            if m.get("support") == "hand"] + [0.0])
+                        value -= 0.08 * min(1.0, hand_weight)
                     if candidate["source_id"] == track.get("source_id"):
                         value -= 0.01
                     cost[i, j] = value

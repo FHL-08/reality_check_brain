@@ -321,6 +321,13 @@ class ObservedEngineAdapter(EngineAdapter):
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 
+    def clear_held_class_prior(self):
+        self.provider.clear_held_class_prior()
+
+    def set_held_class_prior(self, class_distribution):
+        """Camera-only grasp context: class evidence belonging to the bound perceived instance."""
+        self.provider.set_held_class_prior(class_distribution)
+
     def scene(self):
         """Newest completed camera-derived posterior; never simulator object truth."""
         return self.provider.scene()
