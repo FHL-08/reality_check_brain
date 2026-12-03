@@ -172,7 +172,7 @@ class MultiCamPerception:
                 self._held_net, self._held_kp, self.ref, vertices, name, kind,
                 bolt_endpoint_offsets(part) if kind == "bolt" else None)
             self._held_tracker_class = name
-        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening, occluder)
+        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening, occluder, keypoint_maps=maps)
         H = np.asarray(hand["H"])
         T_world = H @ state["T_hand_object"]
         # Network sigma is (rotation, translation); pose_distribution covariance is

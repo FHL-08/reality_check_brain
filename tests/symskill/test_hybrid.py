@@ -1423,3 +1423,50 @@ def test_oracle_adapter_scene_has_exact_covariance():
     adapter.truth = lambda: scene
     out = adapter.scene()
     assert np.asarray(out.objects[0].pose_covariance) == pytest.approx(np.zeros((6, 6)))
+
+
+def _grasp_covariance_executor(samples):
+    ex = object.__new__(HybridExecutor)
+    ex.grasp_tracking = {"nut": {"samples": samples}}
+    ex.scene_parts = lambda: {"nut": ("nut_m24", np.eye(4), np.zeros((6, 6)))}
+    return ex
+
+
+def _grasp_cov_sample(tool_yaw, rel_rotation, measurement_cov_local):
+    R_tool = rz(tool_yaw)
+    tool = np.eye(4)
+    tool[:3, :3] = R_tool
+    tool[:3, 3] = [0.4, 0.1, 0.2]
+    rel = np.eye(4)
+    rel[:3, :3] = rel_rotation
+    rel[:3, 3] = [0.01, -0.005, 0.03]
+    part = tool @ rel
+    A = np.zeros((6, 6))
+    A[:3, :3] = R_tool
+    A[3:, 3:] = R_tool
+    return {"tool_pose": tool, "part_pose": part,
+            "measurement_covariance": A @ measurement_cov_local @ A.T}
+
+
+def test_held_covariance_fuses_in_attachment_frame_not_world_direction_mixture():
+    local = np.diag([1e-6, 4e-6, 1e-6, 1e-4, 4e-4, 9e-4])
+    samples = [_grasp_cov_sample(0.0, np.eye(3), local),
+               _grasp_cov_sample(math.pi / 2.0, np.eye(3), local)]
+    cov = _grasp_covariance_executor(samples).update_grasp_covariance("nut")
+    # Two independent exposures halve the measurement covariance. World-frame averaging would
+    # instead rotate x/y noise into both directions and inflate the minimum eigen-direction.
+    assert cov[:3, :3] == pytest.approx(local[:3, :3] / 2.0, rel=1e-5, abs=1e-10)
+    assert cov[3:, 3:] == pytest.approx(local[3:, 3:] / 2.0, rel=1e-5, abs=1e-10)
+
+
+def test_held_covariance_quotients_c6_symmetry_aliases():
+    local = np.diag([1e-6] * 3 + [1e-4] * 3)
+    alias = rz(math.pi / 3.0)
+    exact = _grasp_covariance_executor([
+        _grasp_cov_sample(0.0, np.eye(3), local),
+        _grasp_cov_sample(0.4, alias, local)]).update_grasp_covariance("nut")
+    assert exact[5, 5] == pytest.approx(local[5, 5] / 2.0, rel=1e-5, abs=1e-10)
+    real = _grasp_covariance_executor([
+        _grasp_cov_sample(0.0, np.eye(3), local),
+        _grasp_cov_sample(0.4, rz(math.pi / 6.0), local)]).update_grasp_covariance("nut")
+    assert float(np.sqrt(real[5, 5])) > float(np.sqrt(exact[5, 5]))

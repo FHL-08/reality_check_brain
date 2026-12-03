@@ -1318,36 +1318,72 @@ class HybridExecutor:
         newest = max(samples, key=lambda x: float(x.get("exposure_time", float("-inf"))))
         return self.tool_pose_world() @ np.linalg.inv(newest["tool_pose"]) @ newest["part_pose"]
 
+    @staticmethod
+    def _pose_rotation_block(R: np.ndarray) -> np.ndarray:
+        out = np.zeros((6, 6))
+        out[:3, :3] = R
+        out[3:, 3:] = R
+        return out
+
+    @classmethod
+    def _covariance_world_to_tool(cls, covariance: np.ndarray, tool_pose: np.ndarray) -> np.ndarray:
+        """Small-error object-pose covariance expressed in the rigid tool/attachment frame."""
+        A = cls._pose_rotation_block(np.asarray(tool_pose, dtype=np.float64)[:3, :3])
+        return A.T @ np.asarray(covariance, dtype=np.float64) @ A
+
+    @classmethod
+    def _covariance_tool_to_world(cls, covariance: np.ndarray, tool_rotation: np.ndarray) -> np.ndarray:
+        A = cls._pose_rotation_block(np.asarray(tool_rotation, dtype=np.float64))
+        return A @ np.asarray(covariance, dtype=np.float64) @ A.T
+
     def update_grasp_covariance(self, part: str) -> np.ndarray | None:
-        """Fuse repeated rigid-attachment exposures into a conservative held-pose covariance."""
+        """Fuse repeated rigid-attachment exposures in the attachment frame.
+
+        World-frame covariances from different wrist orientations must not be averaged directly:
+        rotating one hand-frame uncertainty into many world directions creates artificial spread.
+        The rigid quantity is the part-in-tool error, so both measurement covariance and empirical
+        transform dispersion are fused in that frame. Symmetry aliases are quotient errors, not motion.
+        """
         tr = getattr(self, "grasp_tracking", {}).get(part)
         if tr is None:
             return None
         samples = [x for x in tr.get("samples", [])
-                   if isinstance(x, dict) and "translation" in x and "rotvec" in x
+                   if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x
                    and "measurement_covariance" in x]
         if not samples:
             return None
-        measurement_covs = [np.asarray(x["measurement_covariance"], dtype=np.float64)
-                            for x in samples
-                            if np.asarray(x["measurement_covariance"]).shape == (6, 6)]
+        measurement_covs = []
+        rel_samples = []
+        for x in samples:
+            cov = np.asarray(x["measurement_covariance"], dtype=np.float64)
+            tool = np.asarray(x["tool_pose"], dtype=np.float64)
+            if cov.shape != (6, 6) or tool.shape != (4, 4):
+                continue
+            measurement_covs.append(self._covariance_world_to_tool(cov, tool))
+            rel_samples.append(np.linalg.inv(tool) @ np.asarray(x["part_pose"], dtype=np.float64))
         if not measurement_covs:
             return None
         cov = sum(measurement_covs) / len(measurement_covs)
-        n = max(1, len(samples))
+        n = max(1, len(measurement_covs))
         fused_cov = cov / n
-        translations = np.array([x["translation"] for x in samples], dtype=np.float64)
-        rotvecs = np.array([x["rotvec"] for x in samples], dtype=np.float64)
-        if len(samples) > 1:
-            deviations = np.column_stack([translations - np.median(translations, axis=0),
-                                          rotvecs - np.median(rotvecs, axis=0)])
+        if len(rel_samples) > 1:
+            parts = getattr(self, "scene_parts", lambda: {})()
+            mid = parts.get(part, ("nut", None, None))[0] if isinstance(parts, dict) else "nut"
+            reference = np.eye(4)
+            reference[:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
+            medoid = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], mid)
+            reference[:3, :3] = medoid if medoid is not None else rel_samples[-1][:3, :3]
+            errors = [quotient_part_error(x, reference, mid) for x in rel_samples]
+            deviations = np.column_stack([
+                np.array([x[:3, 3] - reference[:3, 3] for x in rel_samples], dtype=np.float64),
+                np.array([e[1] for e in errors], dtype=np.float64)])
             empirical = np.cov(deviations.T)
             fused_cov = fused_cov + 0.5 * (empirical + empirical.T)
         fused_cov = fused_cov + 1e-12 * np.eye(6)
         vals, vecs = np.linalg.eigh(0.5 * (fused_cov + fused_cov.T))
         fused_cov = (vecs * np.maximum(vals, 0.0)) @ vecs.T
-        tr["world_covariance"] = fused_cov.tolist()
-        tr["world_covariance_sample_count"] = len(samples)
+        tr["attachment_covariance"] = fused_cov.tolist()
+        tr["world_covariance_sample_count"] = len(measurement_covs)
         return fused_cov
 
     def verify_grasp_co_motion(self, part: str) -> bool:
@@ -1706,8 +1742,9 @@ class HybridExecutor:
         cov = poses.get(part, (None, None, None))[2]
         evidence = getattr(self, "grasp_evidence", {}).get(part, {})
         tr = getattr(self, "grasp_tracking", {}).get(part, {})
-        if evidence.get("verified") and tr.get("world_covariance") is not None:
-            cov = np.asarray(tr["world_covariance"], dtype=np.float64)
+        if evidence.get("verified") and tr.get("attachment_covariance") is not None:
+            cov = self._covariance_tool_to_world(np.asarray(tr["attachment_covariance"], dtype=np.float64),
+                                                 self.current_tool_rotation())
         fixture_cov = poses.get("fixture", (None, None, None))[2]
         cross = None
         try:

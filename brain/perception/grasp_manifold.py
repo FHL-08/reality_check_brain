@@ -43,6 +43,7 @@ class ViewEvidence:
     view: str
     part_probability: np.ndarray
     usability: np.ndarray
+    usability_full: np.ndarray
     robot_depth: np.ndarray | None = None
     gradient: np.ndarray | None = None
 
@@ -85,10 +86,11 @@ def bolt_pose(sign, theta, slide_x, slide_z, pad_centre):
 
 def make_evidence(rgb,K,T,q,opening,view,maps,robot_depth=None):
     part=maps.surface[SURFACES.index("part")].astype(np.float32)
-    use=cv2.resize(exposure_usability(rgb),(part.shape[1],part.shape[0]),interpolation=cv2.INTER_AREA)
+    use_full=exposure_usability(rgb)
+    use=cv2.resize(use_full,(part.shape[1],part.shape[0]),interpolation=cv2.INTER_AREA)
     if robot_depth is not None:
         robot_depth=cv2.resize(robot_depth.astype(np.float32),(part.shape[1],part.shape[0]),interpolation=cv2.INTER_NEAREST)
-    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,robot_depth,gradients(rgb))
+    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,use_full,robot_depth,gradients(rgb))
 
 
 def projected_mask(vertices,T_world_object,evidence,out_shape=(90,160)):
@@ -124,9 +126,8 @@ def edge_score(vertices,T_world_object,e,radius=5,n=32):
     if visible.sum()<4:
         return -1.
     uv=uv[visible];normals=normals[visible]
-    use=exposure_usability(e.rgb)
     ij=np.clip(np.rint(uv).astype(int),0,[639,359])
-    valid=use[ij[:,1],ij[:,0]]>.05
+    valid=e.usability_full[ij[:,1],ij[:,0]]>.05
     if valid.sum()<4:
         return -1.
     _,concentration=peaks(e.gradient,uv[valid],normals[valid],radius)
