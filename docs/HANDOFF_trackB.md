@@ -1,3 +1,34 @@
+# Track B handoff — RT spike attribution (session addendum 3)
+
+## RT measured state (pinned cores 10-11, continuous motion, zero stops)
+
+100k ticks: mean 1.63 ms, p50 1.62, p99 2.14, p99.9 3.28, max 17.5,
+deadline drops 3291 (previous best: mean 1.86 / p99.9 4.03 / max 183 /
+drops 20508). NOTE: a 300-episode pilot was running concurrently on other
+cores; a fully quiet rerun should be somewhat better.
+
+Spike attribution, measured:
+- Spikes cluster at 500-tick boundaries (X499/X999), exactly the
+  identification min_new_samples=500 LP completion cadence.
+- Probe with identification window disabled (min_new_samples=1e9): spikes
+  collapse from ~30/20k ticks to 4 (one is tick-0 warmup), p99.9 2.61 -> 2.2.
+  CONCLUSION: identification update completion handling in the control
+  process — not the LP itself (already async in a persistent fork worker)
+  is the residual spike source: clone serialization through the dispatch
+  pipe plus .result() unpickling on the control thread.
+- fork()+join of a torch+numba control process measured at 15-16 ms — the
+  persistent ProcessPoolExecutor workers avoid this per event; do not
+  regress to per-event fork.
+- Fix direction: move result deserialization into the dispatch thread so
+  the control thread only swaps a reference; or shrink the clone payload
+  (strips dicts are the bulk). Then re-measure quiet (nothing else running).
+
+## Width verdict final
+
+Zero-width counterfactual identical episode-for-episode -> servo width does
+not bind admissions at all. Refusals are raw network vetoes at certified
+braking states. Training-side boundary sharpening is the only remaining
+admission lever. Along-tail excess artifact stays as the sound construction.
 # Track B handoff — decisive sensitivity evidence (session addendum 2)
 
 HEAD: post cache-fix commits. Tests 101/101.
