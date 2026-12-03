@@ -870,3 +870,66 @@ Offline evidence over the 23 refused starts of the final pilot:
    pinned deadline-drop measurement.
 3. Rare aperture-support termination in shared-controller chains (1/33
    admitted episodes); investigate bind-time vs measured aperture.
+# Track B handoff — session addendum 4 (quiet RT attribution + sharpening pipeline)
+
+## RT — quiet pinned attribution complete, target not met
+
+100k ticks continuous motion, quiet machine, pinned cores 10-11
+(/tmp/trackB_stat/rt100k_v4.log):
+mean 1.758 ms, p50 1.754, p99 2.393, p99.9 2.908, max 18.83,
+deadline drops 10279, zero stops/errors, 22 identification updates.
+
+Isolation probe, identification fully disabled, same machine, 20k ticks
+(/tmp/trackB_stat/rtprobe_noid_v2.log):
+mean 1.581, p50 1.636, p99 1.772, p99.9 2.127, max 19.0 (tick-0 warmup),
+drops 31/20000, spikes at ticks 265/524/7119/19660 — no periodic cadence.
+
+Attribution, quantified:
+- identification completion path adds ~0.8 ms to p99.9 (2.91 vs 2.13) and
+  ~0.1 ms to p50 (1.75 vs 1.64) even after the thin-payload fix.
+- the residual floor p99.9 ~2.1 ms exists with identification disabled:
+  OS/Python jitter on a non-RT kernel, not controller work.
+- target p99.9 < 2 ms unmet; remaining levers: reduce update frequency,
+  move result pickup fully off-step, or accept the floor. Owner decision.
+
+## Network boundary sharpening — production pipeline reconstructed
+
+Production training ran on Modal (docs/control_design.md lines 1075-1160):
+- train servoj-2ms-v3-held-train (12000 trials/aperture x3, seed 393323),
+  pilot cal servoj-2ms-v3-held-pilot-cal, validation -pilot-hold.
+- all shards retained in modal volume track-b-dynamic-labels — verified present.
+- original protocol: --geometry --held-part, posterior orientations, copies 2,
+  brake servoj-2ms-hold-reference. env net [96,81], sca [80,13] — input dims
+  derive from data features (scene geometry + held payload), so the Modal
+  fit path is shape-coherent with production checkpoints.
+
+Fine-tune support added to scripts/eval_control_train_modal.py (commit e1906dc):
+FINE_TUNE_WEIGHTS_DIR ships env.pt/sca.pt into the fit image; --existing-model
+initializes from production weights; train= accepts comma-separated run lists,
+so sharpening data mixes in as another run.
+
+Sharpening augmentation servoj-2ms-v4-held-sharpen: 4000 samples/population x3,
+seed 510001, production protocol (held-part, posterior orientations, copies 2),
+generating on Modal now (app ap-7g3i3ZLOD7NJpdGXmghf81, 22 containers).
+Next when generation completes:
+  FINE_TUNE_WEIGHTS_DIR=/tmp/trackB_sharpen/ft_weights uv run --extra modal \
+    modal run scripts/eval_control_train_modal.py::main --geometry --held-part \
+    --train servoj-2ms-v3-held-train,servoj-2ms-v4-held-sharpen \
+    --pilot-calibration servoj-2ms-v3-held-pilot-cal \
+    --validation servoj-2ms-v3-held-pilot-hold \
+    --output /tmp/trackB_sharpen/fit_out --fine-tune-dir /tmp/trackB_sharpen/ft_weights
+Then: swap candidate weights locally, re-probe the refused episode list
+(nominal ep0/7/11/13/14/17/19/24/26/29, soft ep0/3/4/8/14/15/19/21),
+report flips; 13 true refusals must stay refused.
+
+## pilot300 relaunched
+/tmp/trackB_stat/pilot300_driver.sh: 12 chunks x 12 episodes x 2 plants,
+persistent controller (--share), seeds 100000+i*5000. Previous silent death
+cause unknown; this launch captures per-chunk logs and driver.log.
+Merge when chunks complete; report admitted/completed/stops/contacts with
+Clopper-Pearson bounds.
+
+## Prior failure note
+First Modal sharpening launch died: `modal run --detach` does not keep
+client-side starmap orchestration alive; the local driver process must
+persist. Relaunched under nohup without timeout.
