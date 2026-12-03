@@ -33,7 +33,7 @@ from brain.control.dq_kinematics import (
 )
 from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import SceneSupportError
-from brain.control.hard_barrier import box_rows, braking_chart, learned_rows
+from brain.control.hard_barrier import BrakingChart, box_rows, braking_chart, learned_rows
 from brain.control.rigid_dynamics import RigidToolInertia
 from brain.control.servo_filter import ServoEstimate, filtered_substeps
 from brain.control.servo_identification import ServoIdentification
@@ -200,6 +200,7 @@ class VPPController:
         self._stamp = None
         self.chart = None
         self.receiver_fault = None
+        self._certified_tube = None
 
     def _warm_compiled_paths(self):
         """Trigger numba JIT compilation outside the deadline clock."""
@@ -275,6 +276,8 @@ class VPPController:
         self._pairs = frozenset(allowed_contact_pairs)
         self._scene_twist = self._twist(twist_cmd) if twist_cmd is not None else np.zeros(6)
         self._active_scene = scene
+        self._certified_tube = None
+        self._qp_primal_start = None
         self.chart = SimpleNamespace(reference_width=np.zeros(6), reference_rate=self.rate_cap.copy())
         capture_dir = os.environ.get("RC_CAPTURE_DIR")
         if capture_dir:
@@ -374,12 +377,20 @@ class VPPController:
         accel = np.where(speed > 0.0, self.slew / self.limits.dt, 0.0)
         position = self.margins.position(speed, accel)
         if state is not None and reference is not None:
-            initial = np.abs(state.q - reference)
-            initial_rate = np.abs(state.q_dot - braking_rate)
-            position = (
-                self.margins.position_decay[1] * initial
-                + self.margins.velocity_decay[1] * initial_rate
+            e0 = np.asarray(state.q, dtype=float) - reference
+            v0 = np.asarray(state.q_dot, dtype=float)
+            signed_center = (
+                self.margins.position_decay_center[1] * e0
+                + self.margins.velocity_decay_center[1] * v0
+            )
+            residual_radius = (
+                self.margins.position_decay_radius[1] * np.abs(e0)
+                + self.margins.velocity_decay_radius[1] * np.abs(v0)
                 + self.margins.growth(speed, accel)
+            )
+            position = (
+                np.maximum(0.0, signed_center + residual_radius),
+                np.maximum(0.0, -signed_center + residual_radius),
             )
         return (
             position,
@@ -387,6 +398,193 @@ class VPPController:
             speed,
             accel,
         )
+
+    def _physical_braking_chart(self, state, q_reference, ref_chart, witness, vmin, vmax, dt):
+        """Propagate the measured signed tracking lag through the servo decay model.
+
+        The signed tracking error e0 = q - r and velocity v0 are known state,
+        propagated through the midpoint servo decay envelope over the braking
+        and settling horizon. The statistical scenario margin covers only the
+        residual: Θ-uncertainty in that decay plus calibrated unmodelled tail
+        error. Intersecting with the shifted prior certified tube enforces
+        forward nesting of the braking witness across consecutive ticks.
+        """
+        n_brake = len(ref_chart.q)
+        phi_p_c = self.margins.position_decay_center
+        phi_p_r = self.margins.position_decay_radius
+        phi_v_c = self.margins.velocity_decay_center
+        phi_v_r = self.margins.velocity_decay_radius
+        witness_speed = float(np.max(np.abs(witness)))
+        box_speed = float(np.max(np.maximum(np.abs(vmin), np.abs(vmax))))
+        res_table, res_speed_slope = self.margins.tail_residual_envelope(witness_speed, box_speed)
+        n_decay = len(phi_p_c)
+        horizon = max(n_decay, n_brake)
+        if horizon > n_decay:
+            pad = horizon - n_decay
+            phi_p_c = np.vstack((phi_p_c, np.repeat(phi_p_c[-1:], pad, axis=0)))
+            phi_p_r = np.vstack((phi_p_r, np.repeat(phi_p_r[-1:], pad, axis=0)))
+            phi_v_c = np.vstack((phi_v_c, np.repeat(phi_v_c[-1:], pad, axis=0)))
+            phi_v_r = np.vstack((phi_v_r, np.repeat(phi_v_r[-1:], pad, axis=0)))
+            res_table = np.vstack((res_table, np.repeat(res_table[-1:], pad, axis=0)))
+            res_speed_slope = np.vstack((res_speed_slope, np.repeat(res_speed_slope[-1:], pad, axis=0)))
+
+        e0 = np.asarray(state.q, dtype=float) - q_reference
+        v0 = np.asarray(state.q_dot, dtype=float)
+        step_c = 1.0 - phi_p_c
+        step_pos = np.maximum(step_c, 0.0)
+        step_neg = np.minimum(step_c, 0.0)
+        dr_w = dt * ref_chart.rate
+        abs_dr_w = np.abs(dr_w)
+        dr_smin = dt * (ref_chart.rate_slope - ref_chart.rate_radius)
+        dr_smax = dt * (ref_chart.rate_slope + ref_chart.rate_radius)
+
+        q_mid = np.empty((horizon, 6), dtype=float)
+        q_rad = np.empty((horizon, 6), dtype=float)
+        smin = np.empty((horizon, 6), dtype=float)
+        smax = np.empty((horizon, 6), dtype=float)
+        rad_slope = np.empty((horizon, 6), dtype=float)
+        for joint in range(6):
+            q_mid[:, joint] = (
+                q_reference[joint]
+                + phi_p_c[:, joint] * e0[joint]
+                + phi_v_c[:, joint] * v0[joint]
+                + np.convolve(dr_w[:, joint], step_c[:, joint])[:horizon]
+            )
+            q_rad[:, joint] = (
+                phi_p_r[:, joint] * abs(e0[joint])
+                + phi_v_r[:, joint] * abs(v0[joint])
+                + np.convolve(abs_dr_w[:, joint], phi_p_r[:, joint])[:horizon]
+                + res_table[:, joint]
+            )
+            smin[:, joint] = (
+                np.convolve(dr_smin[:, joint], step_pos[:, joint])[:horizon]
+                + np.convolve(dr_smax[:, joint], step_neg[:, joint])[:horizon]
+            )
+            smax[:, joint] = (
+                np.convolve(dr_smax[:, joint], step_pos[:, joint])[:horizon]
+                + np.convolve(dr_smin[:, joint], step_neg[:, joint])[:horizon]
+            )
+            rad_slope[:, joint] = np.convolve(dr_smax[:, joint], phi_p_r[:, joint])[:horizon]
+
+        # Offline sensitivity instrumentation only; must remain unset in production.
+        if "RC_WIDTH_SCALE" in os.environ:
+            scale_w = float(os.environ["RC_WIDTH_SCALE"])
+            q_rad = q_rad * scale_w
+            rad_slope = rad_slope * scale_w
+            res_speed_slope = res_speed_slope * scale_w
+
+        # Forward-invariant nesting: for the same fixed episode parameter in Θ,
+        # the physical trajectory under witness = brake(u_{t-1}) lies in both
+        # tick t's fresh residual tube and tick (t-1)'s shifted certified tube.
+        if (
+            self._certified_tube is not None
+            and np.allclose(witness, brake(self._previous_rate, self.slew), atol=1e-12)
+        ):
+            prev_lo, prev_hi, prev_stop_lo, prev_stop_hi = self._certified_tube
+            if len(prev_lo) > 1:
+                pad = max(0, horizon - (len(prev_lo) - 1))
+                sh_lo = np.vstack((prev_lo[1:], np.repeat(prev_stop_lo[None, :], pad, axis=0)))[:horizon]
+                sh_hi = np.vstack((prev_hi[1:], np.repeat(prev_stop_hi[None, :], pad, axis=0)))[:horizon]
+            else:
+                sh_lo = np.repeat(prev_stop_lo[None, :], horizon, axis=0)
+                sh_hi = np.repeat(prev_stop_hi[None, :], horizon, axis=0)
+            fresh_lo = q_mid - q_rad
+            fresh_hi = q_mid + q_rad
+            inter_lo = np.maximum(fresh_lo, sh_lo)
+            inter_hi = np.minimum(fresh_hi, sh_hi)
+            valid = inter_lo <= inter_hi + 1e-9
+            q_mid = np.where(valid, 0.5 * (inter_lo + inter_hi), q_mid)
+            q_rad = np.where(valid, 0.5 * np.maximum(0.0, inter_hi - inter_lo), q_rad)
+
+        # Dense prefix (k=0, 1 exact — zero decimation hole for recursive
+        # feasibility) followed by exact bounding boxes over [k_i, k_{i+1})
+        # covering the entire braking + settling horizon through terminal rest.
+        base_grid = (0, 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, horizon - 1)
+        grid = []
+        for idx in base_grid:
+            if idx < horizon and (not grid or idx > grid[-1]):
+                grid.append(idx)
+        if grid[-1] != horizon - 1:
+            grid.append(horizon - 1)
+
+        seg_q = []
+        seg_rad = []
+        seg_smin = []
+        seg_smax = []
+        seg_rslope = []
+        seg_speed_slope = []
+        seg_rate = []
+        seg_rs = []
+        seg_rr = []
+        for start, stop in zip(grid[:-1], grid[1:], strict=True):
+            if stop == start + 1:
+                seg_q.append(q_mid[start])
+                seg_rad.append(q_rad[start])
+                seg_smin.append(smin[start])
+                seg_smax.append(smax[start])
+                seg_rslope.append(rad_slope[start])
+                seg_speed_slope.append(res_speed_slope[start])
+            else:
+                lo_box = (q_mid[start:stop] - q_rad[start:stop]).min(axis=0)
+                hi_box = (q_mid[start:stop] + q_rad[start:stop]).max(axis=0)
+                seg_q.append(0.5 * (lo_box + hi_box))
+                seg_rad.append(0.5 * (hi_box - lo_box))
+                seg_smin.append(smin[start:stop].min(axis=0))
+                seg_smax.append(smax[start:stop].max(axis=0))
+                seg_rslope.append(rad_slope[start:stop].max(axis=0))
+                seg_speed_slope.append(res_speed_slope[start:stop].max(axis=0))
+            r_idx = min(start, n_brake - 1)
+            seg_rate.append(ref_chart.rate[r_idx])
+            seg_rs.append(ref_chart.rate_slope[r_idx])
+            seg_rr.append(ref_chart.rate_radius[r_idx])
+
+        # Settling tail box covering [horizon - 1, inf] and exact terminal rest.
+        r_stop = ref_chart.q[-1]
+        r_smin = ref_chart.q_slope[-1] - ref_chart.q_radius[-1]
+        r_smax = ref_chart.q_slope[-1] + ref_chart.q_radius[-1]
+        r_rad = res_table[-1]
+        r_rslope = res_speed_slope[-1]
+        if "RC_WIDTH_SCALE" in os.environ:
+            r_rad = r_rad * float(os.environ["RC_WIDTH_SCALE"])
+        tail_lo = np.minimum(q_mid[-1] - q_rad[-1], r_stop - r_rad)
+        tail_hi = np.maximum(q_mid[-1] + q_rad[-1], r_stop + r_rad)
+        seg_q.append(0.5 * (tail_lo + tail_hi))
+        seg_rad.append(0.5 * (tail_hi - tail_lo))
+        seg_smin.append(np.minimum(smin[-1], r_smin))
+        seg_smax.append(np.maximum(smax[-1], r_smax))
+        seg_rslope.append(rad_slope[-1])
+        seg_speed_slope.append(r_rslope)
+        seg_rate.append(ref_chart.rate[-1])
+        seg_rs.append(ref_chart.rate_slope[-1])
+        seg_rr.append(ref_chart.rate_radius[-1])
+
+        seg_q.append(r_stop)
+        seg_rad.append(r_rad)
+        seg_smin.append(r_smin)
+        seg_smax.append(r_smax)
+        seg_rslope.append(np.zeros(6))
+        seg_speed_slope.append(r_rslope)
+        seg_rate.append(ref_chart.rate[-1])
+        seg_rs.append(ref_chart.rate_slope[-1])
+        seg_rr.append(ref_chart.rate_radius[-1])
+
+        smin_arr = np.asarray(seg_smin)
+        smax_arr = np.asarray(seg_smax)
+        rslope_arr = np.asarray(seg_rslope)
+        phys_chart = BrakingChart(
+            np.asarray(seg_q),
+            np.asarray(seg_rate),
+            0.5 * (smin_arr + smax_arr),
+            0.5 * (smax_arr - smin_arr) + rslope_arr,
+            np.asarray(seg_rs),
+            np.asarray(seg_rr),
+            ref_chart.width,
+        )
+        tube_state = (
+            q_mid, q_rad, smin, smax, rad_slope, res_speed_slope,
+            r_stop, ref_chart.q_slope[-1], ref_chart.q_radius[-1], r_rad, r_rslope,
+        )
+        return phys_chart, np.asarray(seg_rad), np.asarray(seg_speed_slope), tube_state
 
     def _solve_qp(self, state, twist, *, commit=True, gripper_norm=0.0):
         dt = self.limits.dt
@@ -414,72 +612,34 @@ class VPPController:
             )
         )
         position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax, state, q_reference)
+        upper_err, lower_err = position_error if isinstance(position_error, tuple) else (position_error, position_error)
         vmax = np.minimum(
             vmax,
-            stoppable_rate(np.maximum(0, upper_gap - substep_travel - position_error), self.slew, dt),
+            stoppable_rate(np.maximum(0, upper_gap - substep_travel - upper_err), self.slew, dt),
         )
         vmin = np.maximum(
             vmin,
-            -stoppable_rate(np.maximum(0, lower_gap - substep_travel - position_error), self.slew, dt),
+            -stoppable_rate(np.maximum(0, lower_gap - substep_travel - lower_err), self.slew, dt),
         )
-        position_error, velocity_error, lookup_speed, lookup_accel = self._scenario_error(vmin, vmax, state, q_reference)
         witness = brake(previous, self.slew)
         witness = np.minimum(np.maximum(witness, vmin), vmax)
-        chart = braking_chart(q_reference, witness, vmin, vmax, self.slew, dt, 1)
-        full_speed = np.abs(chart.rate)
-        full_accel = np.where(full_speed > 0.0, self.slew / dt, 0.0)
-        # Direct along-tail excess envelope replaces per-tick increment
-        # compounding. The statistical guarantee is unchanged: both are
-        # order-statistic maxima over the same scenario draws, but the direct
-        # measurement does not assume worst-case increments can compound every
-        # tick — measured braking-tail error never exceeds its initial value.
-        # Levels are ceiling-binned on the fastest rate in the action box so
-        # cross-joint coupling at any covered maneuver intensity is included.
-        # Braking-tail error is history-dependent, not state-dependent: a slow
-        # state late in a fast tail carries the tail's accumulated error. The
-        # certificate is re-solved every tick, so the braking entry speed of
-        # any certified trajectory is bounded by the current braking witness
-        # plus one slew tick of action freedom; sustained acceleration is
-        # recharged at the higher witness on the next tick. Binning the direct
-        # along-tail envelope by that entry speed keeps slow rest admissions
-        # on slow evidence while hard braking keeps its honest magnitudes.
-        initial_speed = float(np.max(np.abs(witness)) + np.max(self.slew))
-        excess_table = self.margins.tail_excess_profile(initial_speed)
-        tail_index = np.minimum(np.arange(len(chart.q)), excess_table.shape[0] - 1)
-        tail_profile = excess_table[tail_index]
-        decay_index = np.minimum(np.arange(len(chart.q)), len(self.margins.position_decay) - 1)
-        initial_position_error = np.abs(state.q - q_reference)
-        initial_velocity_error = np.abs(state.q_dot - witness)
-        full_position_profile = (
-            self.margins.position_decay[decay_index] * initial_position_error
-            + self.margins.velocity_decay[decay_index] * initial_velocity_error
-            + tail_profile
+        ref_chart = braking_chart(q_reference, witness, vmin, vmax, self.slew, dt, 1)
+        chart, position_profile, speed_slope, tube_state = self._physical_braking_chart(
+            state, q_reference, ref_chart, witness, vmin, vmax, dt,
         )
-        # Offline sensitivity instrumentation only; must remain unset in production.
-        import os as _os
-        if "RC_WIDTH_SCALE" in _os.environ:
-            full_position_profile = full_position_profile * float(_os.environ["RC_WIDTH_SCALE"])
-        stride = 8
-        indices = np.arange(0, len(chart.q), stride)
-        if indices[-1] != len(chart.q) - 1:
-            indices = np.r_[indices, len(chart.q) - 1]
-        rate_bound = np.maximum(np.abs(vmin), np.abs(vmax))
-        interpolation_error = rate_bound * dt * (stride - 1)
-        chart = _decimate_chart(chart, stride)
-        position_profile = full_position_profile[indices] + interpolation_error
-        # Ownership split: learned jets already lower-bound the posterior margin
-        # over the action-independent servo tracking displacement. The braking
-        # rows below own only the action-dependent epigraph displacement.
         box_a, box_b, box_margin = box_rows(self.kin, self.limits, chart, witness, position_profile)
         held = payload_hypothesis(self._active_scene)
         law = self.laws[held is not None]
-        jets = law.jets(self._scene.context, chart.q, position_profile)
+        # Jets bound the Hessian and affine tanh envelope over the full
+        # reachable joint box (residual tracking error + action epigraph span).
+        max_speed_delta = float(np.max(chart.width))
+        jets_width = position_profile + (chart.q_slope + chart.q_radius) * chart.width + speed_slope * max_speed_delta
+        jets = law.jets(self._scene.context, chart.q, jets_width)
         kinds = [entry[0] for entry in self._scene.context]
         sca_jets = jets[kinds.index("sca")]
         env_jets = jets[kinds.index("env")]
-        one_tick_reach = dt * rate_bound
-        sca_a, sca_b = learned_rows(sca_jets, chart, witness, one_tick_reach=one_tick_reach)
-        env_a, env_b = learned_rows(env_jets, chart, witness, one_tick_reach=one_tick_reach)
+        sca_a, sca_b = learned_rows(sca_jets, chart, witness, fixed_error=position_profile, speed_residual_slope=speed_slope)
+        env_a, env_b = learned_rows(env_jets, chart, witness, fixed_error=position_profile, speed_residual_slope=speed_slope)
         active_pairs = getattr(self, "_pairs", frozenset())
         env_pair_labels = [
             f"{group}:{name}" for name in self._scene.names for group in law.groups
@@ -626,6 +786,21 @@ class VPPController:
             float(box_margin), sca_margin, env_margin, residual, servo, positions[-1].copy(),
         )
         if commit:
+            (
+                q_mid, q_rad, smin, smax, rad_slope, res_speed_slope,
+                r_stop, r_slope, r_qrad, r_rad, r_rslope,
+            ) = tube_state
+            du = u - witness
+            abs_du = np.abs(du)
+            max_abs_du = float(np.max(abs_du))
+            center_u = q_mid + 0.5 * (smin + smax) * du
+            rad_u = q_rad + (0.5 * (smax - smin) + rad_slope) * abs_du + res_speed_slope * max_abs_du
+            stop_u = r_stop + r_slope * du
+            stop_rad_u = r_rad + r_qrad * abs_du + r_rslope * max_abs_du
+            self._certified_tube = (
+                center_u - rad_u, center_u + rad_u,
+                stop_u - stop_rad_u, stop_u + stop_rad_u,
+            )
             self._last_sent = target.copy()
             self._previous_rate = u.copy()
             self._filtered_target = positions[-1].copy()

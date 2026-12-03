@@ -223,6 +223,7 @@ def learned_rows(
     anchor: np.ndarray,
     fixed_error: np.ndarray | None = None,
     one_tick_reach: np.ndarray | None = None,
+    speed_residual_slope: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply interval chain-rule and certified Hessian remainder to learned margins."""
     count = len(jets.values) // len(chart.q)
@@ -239,23 +240,37 @@ def learned_rows(
     grad = jets.gradients
     penalty = np.abs(grad) * radius + curvature
     normal = grad * scale
-    fixed_linear = np.sum(np.abs(grad) * fixed, axis=1) if fixed.ndim == 2 else np.abs(grad) @ fixed
+    if fixed.ndim == 2:
+        fixed_linear = np.sum(np.abs(grad) * fixed, axis=1)
+        fixed_quadratic = 0.5 * np.einsum("ni,nij,nj->n", fixed, jets.hessians, fixed)
+        fixed_cross = np.einsum("nij,nj->ni", jets.hessians, fixed) * max_slope
+    else:
+        fixed_linear = np.abs(grad) @ fixed
+        fixed_quadratic = 0.5 * np.einsum("i,nij,j->n", fixed, jets.hessians, fixed)
+        fixed_cross = np.einsum("nij,j->ni", jets.hessians, fixed) * max_slope
     # For symmetric Hessian bounds, (z+e)^T H (z+e)/2 expands to
     # z^T H z/2 + z^T H e + e^T H e/2. Since |z_i| <= max_slope_i t_i,
-    # the cross term is an epigraph coefficient, not a constant charge at
-    # the zero-deviation witness.
-    deduction = fixed_linear
+    # the cross term z^T H e enters the epigraph coefficient on t, while
+    # |grad|·e + e^T H e/2 is the constant deduction at the witness (t = 0).
+    penalty = penalty + fixed_cross
+    if speed_residual_slope is not None:
+        ss = np.asarray(speed_residual_slope, dtype=float)
+        if len(ss) != len(chart.q):
+            raise ValueError("speed residual slope must match braking chart length")
+        ss_rep = np.repeat(ss, count, axis=0)
+        # Cross-joint coupling: any joint accelerating increases max_j |u_j| by
+        # at most sum_j t_j, enlarging every joint's tail residual linearly.
+        penalty = penalty + np.sum(np.abs(grad) * ss_rep, axis=1, keepdims=True)
+    deduction = fixed_linear + fixed_quadratic
     if one_tick_reach is not None:
         reach = np.asarray(one_tick_reach, dtype=float)
         if reach.shape != anchor.shape:
             raise ValueError("one-tick reach must match the joint count")
         reach = np.repeat(reach[None, :], len(jets.values), axis=0)
         # Re-solving one tick later shifts every reachable posture by at most
-        # dt|u|. Tighten each learned margin by its certified first-order
+        # one_tick_reach. Tighten each learned margin by its certified first-order
         # change plus the same elementwise Hessian remainder used for the
-        # action epigraph. This is the recursive-feasibility reserve: a row
-        # admitted at tick k cannot become empty solely from that one-tick
-        # model evolution at tick k+1.
+        # action epigraph.
         quadratic = 0.5 * np.einsum("ni,nij,nj->n", reach, jets.hessians, reach)
         recursion = np.sum(np.abs(grad) * reach, axis=1) + quadratic
         deduction = deduction + recursion

@@ -326,3 +326,78 @@ def test_learned_rows_reserve_covers_captured_one_tick_reachable_qp_box():
     expected = 2.0 * reach[0] + 0.5 * 3.0 * reach[0] ** 2
     assert b0[0] - b1[0] == pytest.approx(expected, rel=0, abs=1e-14)
     assert expected > 0
+
+
+def test_signed_lag_and_recursive_feasibility_from_qp_failure_capture(controller):
+    """Regression from /tmp/trackB_orientation/qp_failure.npz.
+
+    At the captured state (10-15 mrad steady servo tracking lag behind q_ref),
+    treating the measured signed lag as known state keeps the initial braking
+    pose near measured q with sub-mrad residual radius rather than charging
+    symmetric +/-15 mrad around q_ref, and consecutive closed-loop ticks stay
+    recursively feasible without an empty QP kernel.
+    """
+    from brain.control.env_viability import SceneObject, TablePlane, ViabilityScene
+    from brain.control.hard_barrier import braking_chart
+    from brain.control.ur_servo import UR_SERVO_DT
+    from brain.types import PoseSE3
+
+    q = np.array([-3.30473139, -1.65373999, -2.16364861, -0.89873241, 1.55135706, 0.26034116])
+    q_dot = np.array([-0.10099746, -0.15310279, 0.02046539, 0.13553302, 0.00345817, -0.09741429])
+    q_ref = np.array([-3.31454089, -1.66855539, -2.16165657, -0.88550669, 1.55173738, 0.25084636])
+    witness = np.array([-0.08278788, -0.11973668, 0.0, 0.10511849, 0.0, -0.04145135])
+    vmin = np.array([-0.10678788, -0.14373668, -0.00728245, 0.10511849, -0.02500538, -0.08145135])
+    vmax = np.array([-0.08278788, -0.11973668, 0.02471755, 0.14511849, 0.01499462, -0.04145135])
+
+    # 1. Signed tracking lag propagation keeps k=0 near measured q with small residual.
+    state = RobotState(q, q_dot, controller.kin.fk_ee(q), 0.0, 0.0, servo_reference=q_ref.copy())
+    ref_chart = braking_chart(q_ref, witness, vmin, vmax, controller.slew, UR_SERVO_DT, 1)
+    controller._certified_tube = None
+    phys_chart, pos_profile, _speed_slope, _tube = controller._physical_braking_chart(
+        state, q_ref, ref_chart, witness, vmin, vmax, UR_SERVO_DT,
+    )
+    assert np.max(np.abs(phys_chart.q[0] - q)) < 0.001
+    assert np.max(np.abs(phys_chart.q[0] - q_ref)) > 0.010
+    assert np.max(pos_profile[0]) < 0.001
+
+    # 2. Continuous tail_residual_envelope has no discontinuity across bin edges and
+    #    always upper-bounds the calibrated ceiling profile.
+    for edge in (0.1, 0.4, 0.8):
+        lo_val, _ = controller.margins.tail_residual_envelope(edge - 1e-6, edge - 1e-6)
+        hi_val, _ = controller.margins.tail_residual_envelope(edge + 1e-6, edge + 1e-6)
+        assert np.max(np.abs(hi_val - lo_val)) < 1e-4
+        assert np.all(lo_val + 1e-12 >= controller.margins.tail_residual_profile(edge - 1e-6))
+
+    # 3. Consecutive closed-loop ticks from this state against a close fixture stay
+    #    recursively feasible with zero QP failures.
+    cov = np.diag(np.r_[np.full(3, 0.002), np.deg2rad(np.full(3, 1.0))] ** 2)
+    fixture = SceneObject(
+        "fixture", "fixture",
+        PoseSE3.from_pos_rot(
+            np.array([0.60749422, 0.00390008, 0.0]),
+            np.array([[-0.04801823, 0.99884646, 0.0],
+                      [-0.99884646, -0.04801823, 0.0],
+                      [0.0, 0.0, 1.0]]),
+        ),
+        cov, 0.0, None,
+    )
+    scene = ViabilityScene(
+        (fixture,),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.diag([0.0, 0.0, 0.0, 0.00051 ** 2])),
+    )
+    controller.reset()
+    admit_state = RobotState(q, q_dot, controller.kin.fk_ee(q), 0.0, 0.0, servo_reference=q_ref.copy())
+    twist = TwistCommand(np.array([0.0, 0.0, -0.15]), np.zeros(3), 0.0, "approach")
+    controller.refresh(admit_state, scene, frozenset(), twist_cmd=twist)
+    controller._previous_rate = np.array([-0.09478788, -0.13173668, 0.00871755, 0.12511849, -0.00500538, -0.06145135])
+    cur_q, cur_v, cur_r = q.copy(), q_dot.copy(), q_ref.copy()
+    alpha = UR_SERVO_DT / (controller.servo.lookahead_s + UR_SERVO_DT)
+    for tick in range(1, 40):
+        st = RobotState(cur_q, cur_v, controller.kin.fk_ee(cur_q), 0.0, tick * UR_SERVO_DT, servo_reference=cur_r.copy())
+        cmd = controller.step(st, twist, scene=scene, allowed_contact_pairs=frozenset())
+        assert cmd.safety.solver_status == "daqp:1"
+        assert cmd.max_constraint_residual <= 1e-6
+        cur_r = cmd.q_cmd.copy()
+        next_q = cur_q + alpha * (cur_r - cur_q)
+        cur_v = (next_q - cur_q) / UR_SERVO_DT
+        cur_q = next_q

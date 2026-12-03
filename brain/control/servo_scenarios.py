@@ -67,6 +67,28 @@ class ScenarioMargins:
     stiffness_high: np.ndarray
     damping_low: np.ndarray
     damping_high: np.ndarray
+    position_decay_center: np.ndarray | None = None
+    position_decay_radius: np.ndarray | None = None
+    velocity_decay_center: np.ndarray | None = None
+    velocity_decay_radius: np.ndarray | None = None
+    tail_residual: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.position_decay_center is None:
+            pad_p = np.vstack((
+                self.position_decay,
+                np.repeat(self.position_decay[-1:], max(0, TAIL_TICKS - len(self.position_decay)), axis=0),
+            ))[:TAIL_TICKS]
+            pad_v = np.vstack((
+                self.velocity_decay,
+                np.repeat(self.velocity_decay[-1:], max(0, TAIL_TICKS - len(self.velocity_decay)), axis=0),
+            ))[:TAIL_TICKS]
+            object.__setattr__(self, "position_decay_center", np.zeros((TAIL_TICKS, 6)))
+            object.__setattr__(self, "position_decay_radius", pad_p)
+            object.__setattr__(self, "velocity_decay_center", np.zeros((TAIL_TICKS, 6)))
+            object.__setattr__(self, "velocity_decay_radius", pad_v)
+        if self.tail_residual is None:
+            object.__setattr__(self, "tail_residual", np.asarray(self.tail_excess, dtype=float).copy())
 
     def covers(self, uncertainty: ServoUncertaintySet) -> bool:
         return bool(
@@ -117,6 +139,44 @@ class ScenarioMargins:
         index = min(index, len(TAIL_LEVELS) - 1)
         return self.tail_excess[index]
 
+    def tail_residual_profile(self, initial_speed: float) -> np.ndarray:
+        """Along-tail unmodelled residual envelope (TAIL_TICKS, 6) around signed
+        midpoint decay propagation. Ceiling-binned identically to tail_excess."""
+        index = int(np.searchsorted(TAIL_LEVELS, float(initial_speed), side="left"))
+        index = min(index, len(TAIL_LEVELS) - 1)
+        return self.tail_residual[index]
+
+    def tail_residual_envelope(self, witness_speed: float, max_speed: float) -> tuple[np.ndarray, np.ndarray]:
+        """Continuous upper bound on tail_residual(v) >= tail_residual_profile(v).
+
+        Connects the top-left corners (0, R_0), (L_0, R_1), ..., (L_{m-2}, R_{m-1})
+        of the monotone ceiling step function so every speed in (L_{i-1}, L_i]
+        is bounded above by at least R_i with zero discontinuities across bin
+        edges. Returns (value_at_witness, secant_slope_over_[witness, max]).
+        """
+        monotone = np.maximum.accumulate(self.tail_residual, axis=0)
+        levels = np.r_[0.0, TAIL_LEVELS]
+        knots = np.concatenate((monotone, monotone[-1:]), axis=0)
+
+        def eval_at(v: float) -> np.ndarray:
+            v = float(np.clip(v, 0.0, levels[-1]))
+            idx = int(np.searchsorted(levels, v, side="right")) - 1
+            idx = max(0, min(idx, len(levels) - 2))
+            span = levels[idx + 1] - levels[idx]
+            frac = (v - levels[idx]) / span if span > 0 else 0.0
+            return knots[idx] + frac * (knots[idx + 1] - knots[idx])
+
+        v0 = float(max(0.0, witness_speed))
+        v1 = float(max(v0, max_speed))
+        val0 = eval_at(v0)
+        if v1 <= v0 + 1e-12:
+            return val0, np.zeros_like(val0)
+        slope = np.maximum(0.0, (eval_at(v1) - val0) / (v1 - v0))
+        for knot_v in levels:
+            if v0 + 1e-12 < knot_v < v1:
+                slope = np.maximum(slope, (eval_at(knot_v) - val0) / (knot_v - v0))
+        return val0, slope
+
     def save(self, path=MARGIN_PATH):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,10 +207,11 @@ class ScenarioMargins:
             value = np.asarray(getattr(self, name))
             if value.shape != table_shape or not np.isfinite(value).all() or np.any(value < 0):
                 raise ValueError(f"scenario margin {name} requires a nonnegative {table_shape} table")
-        tail = np.asarray(self.tail_excess)
         tail_shape = (len(TAIL_LEVELS), TAIL_TICKS, 6)
-        if tail.shape != tail_shape or not np.isfinite(tail).all() or np.any(tail < 0):
-            raise ValueError(f"scenario margin tail_excess requires a nonnegative {tail_shape} table")
+        for name in ("tail_excess", "tail_residual"):
+            tail = np.asarray(getattr(self, name))
+            if tail.shape != tail_shape or not np.isfinite(tail).all() or np.any(tail < 0):
+                raise ValueError(f"scenario margin {name} requires a nonnegative {tail_shape} table")
         rex = np.asarray(self.rate_excess)
         rex_shape = (len(EXCESS_RATE_EDGES), 6)
         if rex.shape != rex_shape or not np.isfinite(rex).all() or np.any(rex < 0):
@@ -159,6 +220,14 @@ class ScenarioMargins:
             value = np.asarray(getattr(self, name))
             if value.shape != (DECAY_TICKS, 6) or not np.isfinite(value).all() or np.any(value < 0):
                 raise ValueError(f"scenario margin {name} requires a nonnegative {(DECAY_TICKS, 6)} table")
+        for name in ("position_decay_center", "velocity_decay_center"):
+            value = np.asarray(getattr(self, name))
+            if value.shape != (TAIL_TICKS, 6) or not np.isfinite(value).all():
+                raise ValueError(f"scenario margin {name} requires a finite {(TAIL_TICKS, 6)} table")
+        for name in ("position_decay_radius", "velocity_decay_radius"):
+            value = np.asarray(getattr(self, name))
+            if value.shape != (TAIL_TICKS, 6) or not np.isfinite(value).all() or np.any(value < 0):
+                raise ValueError(f"scenario margin {name} requires a nonnegative {(TAIL_TICKS, 6)} table")
 
 
 def _target_profile(rng, ticks=PROFILE_TICKS):
@@ -262,8 +331,76 @@ def _scenario_worker_init():
     }
 
 
+def _run_homogeneous_probes(cell, stiffness_scale, damping_scale, payload_ratio):
+    """Run signed position and velocity homogeneous probes for TAIL_TICKS."""
+    mujoco = cell["mujoco"]
+    model = cell["model"]
+    qadr = cell["qadr"]
+    dofs = cell["dofs"]
+    actuators = cell["actuators"]
+    mount = cell["mount"]
+    model.actuator_gainprm[actuators] = cell["base_gain"]
+    model.actuator_biasprm[actuators] = cell["base_bias"]
+    model.actuator_gainprm[actuators, 0] *= stiffness_scale
+    model.actuator_biasprm[actuators, 1] *= stiffness_scale
+    model.actuator_biasprm[actuators, 2] *= damping_scale
+    extra = payload_ratio * MAX_PAYLOAD_MASS
+    model.body_mass[mount] = cell["base_mass"] + extra
+    model.body_inertia[mount] = cell["base_inertia"] + extra * 1e-4
+    HOME_Q = cell["home"]
+    signs = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    signed_position = np.zeros((TAIL_TICKS, 6))
+    signed_velocity = np.zeros((TAIL_TICKS, 6))
+    for mode in ("position", "velocity"):
+        probe = mujoco.MjData(model)
+        probe.qpos[qadr] = HOME_Q
+        probe.ctrl[actuators] = HOME_Q
+        amplitude = 0.02 if mode == "position" else 0.2
+        if mode == "position":
+            probe.qpos[qadr] += signs * amplitude
+            output = signed_position
+        else:
+            probe.qvel[dofs] += signs * amplitude
+            output = signed_velocity
+        for tick in range(TAIL_TICKS):
+            probe.ctrl[actuators] = HOME_Q
+            mujoco.mj_step(model, probe)
+            output[tick] = (probe.qpos[qadr] - HOME_Q) / (signs * amplitude)
+    return signed_position, signed_velocity
+
+
+def _nominal_decay_envelope(uncertainty: ServoUncertaintySet):
+    """Compute the midpoint signed decay and corner half-width across Θ."""
+    if _WORKER_CELL is None:
+        _scenario_worker_init()
+    cell = _WORKER_CELL
+    pmin = np.full((TAIL_TICKS, 6), np.inf)
+    pmax = np.full((TAIL_TICKS, 6), -np.inf)
+    vmin = np.full((TAIL_TICKS, 6), np.inf)
+    vmax = np.full((TAIL_TICKS, 6), -np.inf)
+    for k_high in (False, True):
+        for d_high in (False, True):
+            for payload in (0.0, 1.0):
+                ks = uncertainty.stiffness_high if k_high else uncertainty.stiffness_low
+                ds = uncertainty.damping_high if d_high else uncertainty.damping_low
+                sp, sv = _run_homogeneous_probes(cell, ks, ds, payload)
+                pmin = np.minimum(pmin, sp)
+                pmax = np.maximum(pmax, sp)
+                vmin = np.minimum(vmin, sv)
+                vmax = np.maximum(vmax, sv)
+    return (
+        0.5 * (pmin + pmax),
+        0.5 * (pmax - pmin),
+        0.5 * (vmin + vmax),
+        0.5 * (vmax - vmin),
+    )
+
+
 def _simulate_one(args):
-    stiffness_ratio, damping_ratio, delay, payload_ratio, profile_seed = args
+    (
+        stiffness_ratio, damping_ratio, delay, payload_ratio, profile_seed,
+        phi_p_center, phi_p_rad0, phi_v_center, phi_v_rad0,
+    ) = args
     if _WORKER_CELL is None:
         _scenario_worker_init()
     cell = _WORKER_CELL
@@ -325,35 +462,24 @@ def _simulate_one(args):
             counts[si, ai] += 1
         previous_error = error.copy()
 
-    # Dedicated homogeneous probes. Fixed finite perturbations avoid division
-    # noise and include coupling/parameter effects; statistical linearity is
-    # conservative for the small measured errors admitted by the controller.
-    position_decay = np.zeros((DECAY_TICKS, 6))
-    velocity_decay = np.zeros_like(position_decay)
-    signs = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
-    for mode in ("position", "velocity"):
-        probe = mujoco.MjData(model)
-        probe.qpos[qadr] = HOME_Q
-        probe.ctrl[actuators] = HOME_Q
-        amplitude = 0.02 if mode == "position" else 0.2
-        if mode == "position":
-            probe.qpos[qadr] += signs * amplitude
-        else:
-            probe.qvel[dofs] += signs * amplitude
-        output = position_decay if mode == "position" else velocity_decay
-        for tick in range(DECAY_TICKS):
-            probe.ctrl[actuators] = HOME_Q
-            mujoco.mj_step(model, probe)
-            output[tick] = np.abs(HOME_Q - probe.qpos[qadr]) / amplitude
+    # Dedicated signed homogeneous probes over the full braking+settling horizon.
+    # The signed center propagates measured tracking lag as known state; the
+    # radius captures only Θ-uncertainty in that decay across scenarios.
+    signed_pos, signed_vel = _run_homogeneous_probes(cell, stiffness_scale, damping_scale, payload_ratio)
+    position_decay = np.abs(signed_pos[:DECAY_TICKS])
+    velocity_decay = np.abs(signed_vel[:DECAY_TICKS])
+    position_decay_radius = np.abs(signed_pos - phi_p_center)
+    velocity_decay_radius = np.abs(signed_vel - phi_v_center)
 
     # Direct along-braking-tail error envelopes. Every level excites all joints
-    # simultaneously with mixed signs, so the measured excess includes the
-    # cross-joint coupling that per-tick increment compounding overestimates.
-    # The excess is the part not explained by homogeneous decay of the initial
-    # tracking error: what remains is genuinely new error created along braking.
+    # simultaneously with mixed signs, so the measured residual includes cross-
+    # joint coupling, delay, saturation and unmodelled error beyond the signed
+    # decay model and its Θ-uncertainty radius.
     slew = UR_SERVO_DT * UR12E_Q_DDOT_MAX
     tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
+    tail_residual = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
     rate_excess = np.zeros((len(EXCESS_RATE_EDGES), 6))
+    step_center = 1.0 - phi_p_center
     braking_rates_seen = {}
     for level_index, level in enumerate(TAIL_LEVELS):
         tail = mujoco.MjData(model)
@@ -363,10 +489,6 @@ def _simulate_one(args):
             mujoco.mj_step(model, tail)
         signs = np.where(rng.random(6) < 0.5, -1.0, 1.0)
         rate = signs * level
-        # References stay inside the joint range exactly as the controller's
-        # own clamped commands do; unclamped braking references would drive the
-        # arm into its physical end stops and measure limit-contact forces as
-        # tracking error.
         range_lo = np.array([model.joint(jnt).range[0] for jnt in joints]) + 0.02
         range_hi = np.array([model.joint(jnt).range[1] for jnt in joints]) - 0.02
         target = np.asarray(HOME_Q, dtype=float).copy()
@@ -377,19 +499,28 @@ def _simulate_one(args):
             applied = queue.pop(0) if delay else target.copy()
             tail.ctrl[actuators] = applied
             mujoco.mj_step(model, tail)
+        q0 = tail.qpos[qadr].copy()
+        v0 = tail.qvel[dofs].copy()
+        r0 = target.copy()
+        e0 = q0 - r0
         braking_rate = rate.copy()
         errors = np.zeros((TAIL_TICKS, 6))
+        qs = np.zeros((TAIL_TICKS, 6))
+        dr = np.zeros((TAIL_TICKS, 6))
         rates_seen = np.zeros((TAIL_TICKS, 6))
         verr0 = np.zeros(6)
         for tick in range(TAIL_TICKS):
             braking_rate = brake(braking_rate, slew)
             rates_seen[tick] = braking_rate
-            target = np.clip(target + UR_SERVO_DT * braking_rate, range_lo, range_hi)
+            next_target = np.clip(target + UR_SERVO_DT * braking_rate, range_lo, range_hi)
+            dr[tick] = next_target - target
+            target = next_target
             queue.append(target.copy())
             applied = queue.pop(0) if delay else target.copy()
             tail.ctrl[actuators] = applied
             mujoco.mj_step(model, tail)
-            errors[tick] = np.abs(applied - tail.qpos[qadr])
+            qs[tick] = tail.qpos[qadr]
+            errors[tick] = np.abs(applied - qs[tick])
             if tick == 0:
                 verr0 = np.abs(tail.qvel[dofs] - braking_rate)
         braking_rates_seen[level_index] = rates_seen
@@ -400,25 +531,35 @@ def _simulate_one(args):
             + velocity_decay[decay_index] * verr0[None, :]
         )
         excess = np.maximum(errors - decayed, 0.0)
-        # The first tick carries no excess by construction.
         excess[0] = 0.0
         tail_excess[level_index] = excess
-        # Rate-conditioned view: the error a braking tail carries through a
-        # state depends on the state's own braking rate far more than on the
-        # tail's entry speed. Binning by instantaneous rate lets slow rest
-        # admissions use slow evidence while fast braking keeps its honest
-        # saturation-era magnitudes. Row rates in the certificate are exactly
-        # instantaneous braking rates, so this is the indexing the runtime
-        # needs; the per-level table stays as offline evidence.
+
+        # Signed-lag prediction and unmodelled residual beyond corner Θ-radius.
+        # Because the final published decay radius is elementwise >= phi_*_rad0,
+        # any excess over rad0 is a sound upper bound on the excess over the
+        # final published radius.
+        q_pred = np.empty_like(qs)
+        rad0 = np.empty_like(qs)
+        abs_dr = np.abs(dr)
+        for joint in range(6):
+            conv_c = np.convolve(dr[:, joint], step_center[:, joint])[:TAIL_TICKS]
+            conv_r = np.convolve(abs_dr[:, joint], phi_p_rad0[:, joint])[:TAIL_TICKS]
+            q_pred[:, joint] = r0[joint] + phi_p_center[:, joint] * e0[joint] + phi_v_center[:, joint] * v0[joint] + conv_c
+            rad0[:, joint] = phi_p_rad0[:, joint] * abs(e0[joint]) + phi_v_rad0[:, joint] * abs(v0[joint]) + conv_r
+        tail_residual[level_index] = np.maximum(np.abs(qs - q_pred) - rad0, 0.0)
+
         for tick in range(TAIL_TICKS):
             for joint in range(6):
                 rate_mag = abs(braking_rates_seen[level_index][tick][joint])
                 bi = _bin_index(rate_mag, EXCESS_RATE_EDGES)
                 rate_excess[bi, joint] = max(rate_excess[bi, joint], excess[tick, joint])
-    return pos, vel, torque, counts, growth, position_decay, velocity_decay, tail_excess, rate_excess
+    return (
+        pos, vel, torque, counts, growth, position_decay, velocity_decay,
+        tail_excess, rate_excess, position_decay_radius, velocity_decay_radius, tail_residual,
+    )
 
 
-def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
+def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True, decay_args=()):
     rng = np.random.default_rng(seed)
     draws = []
     for index in range(uniform_count):
@@ -426,7 +567,7 @@ def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
         d = rng.uniform(uncertainty.damping_low, uncertainty.damping_high)
         delay = int(rng.integers(0, uncertainty.delay_ticks + 1))
         payload = float(rng.uniform())
-        draws.append((k, d, delay, payload, seed + 1009 * index))
+        draws.append((k, d, delay, payload, seed + 1009 * index, *decay_args))
     if include_vertices:
         # The continuous box vertices plus both delay/payload endpoints. This is
         # expensive offline evidence, but it is never a runtime cost.
@@ -435,7 +576,16 @@ def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
             d = np.where(bits[6:], uncertainty.damping_high, uncertainty.damping_low)
             for delay in (0, uncertainty.delay_ticks):
                 for payload in (0.0, 1.0):
-                    draws.append((k.copy(), d.copy(), int(delay), payload, seed + 500_000 + len(draws)))
+                    draws.append((k.copy(), d.copy(), int(delay), payload, seed + 500_000 + len(draws), *decay_args))
+    else:
+        # Always include the 16 uniform-box corners alongside iid draws.
+        for k_high in (False, True):
+            for d_high in (False, True):
+                k = uncertainty.stiffness_high if k_high else uncertainty.stiffness_low
+                d = uncertainty.damping_high if d_high else uncertainty.damping_low
+                for delay in (0, uncertainty.delay_ticks):
+                    for payload in (0.0, 1.0):
+                        draws.append((k.copy(), d.copy(), int(delay), payload, seed + 500_000 + len(draws), *decay_args))
     return draws
 
 
@@ -491,7 +641,11 @@ def calibrate_scenario_margins(
     if uniform_samples < 1:
         raise ValueError("scenario calibration requires at least one uniform sample")
     workers = max(1, min(4, int(workers), cpu_count()))
-    draws = _parameter_draws(uncertainty, uniform_samples, seed, include_vertices)
+    phi_p_center, phi_p_rad0, phi_v_center, phi_v_rad0 = _nominal_decay_envelope(uncertainty)
+    draws = _parameter_draws(
+        uncertainty, uniform_samples, seed, include_vertices,
+        decay_args=(phi_p_center, phi_p_rad0, phi_v_center, phi_v_rad0),
+    )
     ns, na = len(SPEED_EDGES), len(ACCEL_EDGES)
     pos = np.zeros((ns, na, 6))
     vel = np.zeros_like(pos)
@@ -499,18 +653,24 @@ def calibrate_scenario_margins(
     growth = np.zeros_like(pos)
     position_decay = np.zeros((DECAY_TICKS, 6))
     velocity_decay = np.zeros_like(position_decay)
+    position_decay_radius = phi_p_rad0.copy()
+    velocity_decay_radius = phi_v_rad0.copy()
     tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
+    tail_residual = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
     rate_excess = np.zeros((len(EXCESS_RATE_EDGES), 6))
     counts = np.zeros((ns, na), dtype=np.int64)
     with Pool(workers, initializer=_scenario_worker_init) as pool:
-        for p, v, t, c, g, dp, dv, tx, rx in pool.imap_unordered(_simulate_one, draws, chunksize=8):
+        for p, v, t, c, g, dp, dv, tx, rx, pr, vr, tr in pool.imap_unordered(_simulate_one, draws, chunksize=8):
             pos = np.maximum(pos, p)
             vel = np.maximum(vel, v)
             torque = np.maximum(torque, t)
             growth = np.maximum(growth, g)
             position_decay = np.maximum(position_decay, dp)
             velocity_decay = np.maximum(velocity_decay, dv)
+            position_decay_radius = np.maximum(position_decay_radius, pr)
+            velocity_decay_radius = np.maximum(velocity_decay_radius, vr)
             tail_excess = np.maximum(tail_excess, tx)
+            tail_residual = np.maximum(tail_residual, tr)
             rate_excess = np.maximum(rate_excess, rx)
             counts += c
     pb, ps, pa = _fit_envelope(pos, counts)
@@ -538,6 +698,9 @@ def calibrate_scenario_margins(
         delay_ticks=uncertainty.delay_ticks,
         stiffness_low=uncertainty.stiffness_low.copy(), stiffness_high=uncertainty.stiffness_high.copy(),
         damping_low=uncertainty.damping_low.copy(), damping_high=uncertainty.damping_high.copy(),
+        position_decay_center=phi_p_center, position_decay_radius=position_decay_radius,
+        velocity_decay_center=phi_v_center, velocity_decay_radius=velocity_decay_radius,
+        tail_residual=tail_residual,
     )
     margins.validate(minimum_samples=1)
     if output is not None:

@@ -2135,3 +2135,13 @@ The mass-input enumeration is evidence over dense endpoint inertia cases and
 interior simulations. It is not yet a complete affine proof for interior mass
 matrices because the inverse-inertia input map is nonlinear in mass. That
 remaining proof obligation is explicit rather than hidden.
+
+## Signed tracking lag and statistical residual margins
+
+At 500 Hz the measured, signed tracking lag `q - r` and velocity `qdot` are
+treated as known state and propagated forward through the servo model's signed
+decay envelope over the braking and settling horizon. The statistical scenario
+margin covers only the residual: the Θ-uncertainty in that decay plus
+unmodelled coupling, delay and saturation error. If a hard worst-case guarantee
+over Θ is ever needed later, integral quadratic constraints (IQC) are the route
+to replace the statistical scenario residual bound.
