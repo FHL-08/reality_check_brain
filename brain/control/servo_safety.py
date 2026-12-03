@@ -321,8 +321,14 @@ class ServoSafety:
             expand = None
             if len(q_eval) < len(q):
                 expand = (inverse[:, None] * count + np.arange(count)).ravel()
+            # id() alone is unsafe as a cache key: compiled tuples are rebuilt
+            # every step and a recycled id would alias tiles whose context
+            # count belongs to a different scene. Holding a strong reference
+            # to the compiled tuple inside the entry keeps its id unique for
+            # the lifetime of the cached tiles.
             key = (id(compiled), len(q_eval), kind)
-            expanded = cache.get(key)
+            entry = cache.get(key)
+            expanded = entry[1] if entry is not None and entry[0] is compiled else None
             if expanded is None:
                 # Tiles must match the deduplicated evaluation rows: the models
                 # are evaluated on repeats of q_eval, never of q, and expand
@@ -344,7 +350,7 @@ class ServoSafety:
                 expanded = tiled_context, tiled_radius, tiled_uncertainty, tiled_cut
                 if len(cache) > 32:
                     cache.clear()
-                cache[key] = expanded
+                cache[key] = (compiled, expanded)
             tiled_context, tiled_radius, tiled_uncertainty, tiled_cut = expanded
             repeated_q = np.repeat(q_eval, count, 0)
             repeated_width = np.repeat(width_eval, count, 0)
