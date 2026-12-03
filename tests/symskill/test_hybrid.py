@@ -1836,3 +1836,24 @@ def test_held_covariance_scales_empirical_spread_as_fused_standard_error():
     two = _grasp_covariance_executor(pair).update_grasp_covariance("nut")
     four = _grasp_covariance_executor(pair + pair).update_grasp_covariance("nut")
     assert float(four[5, 5]) < 0.65 * float(two[5, 5])
+
+
+def test_grasp_rotation_tolerance_uses_measurement_covariance():
+    def executor(rot_var):
+        ex = object.__new__(HybridExecutor)
+        rel = np.eye(4)
+        cov = np.diag([1e-6, 1e-6, 1e-6, rot_var, rot_var, rot_var])
+        sample = {"translation": np.zeros(3), "rotvec": np.array([0.0, 0.0, 0.7]),
+                  "terr": 0.001, "rerr": 0.7, "part_pose": np.eye(4), "tool_pose": np.eye(4),
+                  "measurement_covariance": cov, "exposure_time": 1.0}
+        ex.grasp_tracking = {"nut": {"rel": rel, "samples": [dict(sample), dict(sample)], "active": True}}
+        ex.grasp_evidence = {}
+        T = np.eye(4)
+        T[2, 3] = 0.2
+        ex.scene_parts = lambda: {"nut": ("nut_m36", T, np.zeros((6, 6)))}
+        ex.support_separation_m = lambda _part: 0.05
+        ex.sim = None
+        return ex
+
+    assert executor(1.0).verify_grasp_co_motion("nut")
+    assert not executor(0.0).verify_grasp_co_motion("nut")

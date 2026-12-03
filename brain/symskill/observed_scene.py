@@ -220,6 +220,8 @@ class ObservationSceneProvider:
                 candidate["class_distribution"] = dict(evidence)
                 candidate["map_class"] = max(evidence, key=lambda k: float(evidence[k]))
             track["class_evidence"] = dict(candidate["class_distribution"])
+            if any(m.get("support") == "table" for m in candidate["modes"]):
+                track["ever_table"] = True
             track.update({
                 "pose": candidate["pose"].copy(),
                 "class_distribution": dict(candidate["class_distribution"]),
@@ -294,6 +296,11 @@ class ObservationSceneProvider:
         for object_id, track in tracks.items():
             missed = int(track.get("missed", 0))
             if object_id in seen or missed == 0 or missed > 5 or "candidate" not in track:
+                continue
+            # Persistence exists to carry table-discovered instances through occlusion. A hand-only
+            # detection that never had table support is not enough evidence for a durable new object;
+            # otherwise an empty-hand wrist hallucination survives reopening as a false discovery.
+            if not bool(track.get("ever_table", False)):
                 continue
             retained = dict(track["candidate"])
             retained["pose"] = np.asarray(retained["pose"], dtype=np.float64).copy()

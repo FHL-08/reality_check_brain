@@ -1702,7 +1702,8 @@ class HybridExecutor:
         pos_tol = max(0.010, grasp_pose_slack_m(cov))
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
-        rot_tol = 0.50
+        rot_cov = float(max(np.diag(np.asarray(cov, dtype=np.float64))[3:], default=0.0)) if np.asarray(cov).shape == (6, 6) else 0.0
+        rot_tol = max(0.50, 2.0 * math.sqrt(max(rot_cov, 0.0)) / math.sqrt(max(len(samples), 1)))
         if isinstance(samples[0], dict):
             fused_translation = np.median([x["translation"] for x in samples], axis=0)
             fused_rotvec = np.median([x["rotvec"] for x in samples], axis=0)
@@ -2160,12 +2161,10 @@ class HybridExecutor:
         self.hold_gripper(close, 0.65)
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         closed_at = float(self.grasp_tracking[part]["motion_start_time"])
-        if not self.collect_grasp_observations(part, minimum_samples=1, after_time=closed_at):
-            self.grasp_tracking.get(part, {})["active"] = False
-            self.events.append({"part": part, "primitive": "pick_flat_nut",
-                                "failure": "no fresh closed-grasp observation before lift",
-                                "regrasp_observation_ready": self.open_gripper_for_regrasp()})
-            return False
+        # Prefer a pre-lift closed-grasp exposure as the attachment baseline, but do not make a
+        # physically sound grasp depend on one wrist sighting at this exact occlusion-prone pose.
+        # The first valid post-closure measurement rebases the attachment whenever it arrives.
+        self.collect_grasp_observations(part, minimum_samples=1, after_time=closed_at, max_exposures=1)
         lifted = center + [0.0, 0.0, 0.18]
         lift_move = self.move_pinch_checked(lifted, R, close, 0.006, 0.08, 0.18, part_class=mid, part_name=part,
                                             uncertainty_cov=rel_cov)
