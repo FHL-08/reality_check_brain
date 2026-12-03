@@ -35,12 +35,12 @@ class Rollouts(NamedTuple):
     opening: torch.Tensor | None
 
 
-def load_data(path, device, *, self_collision=False):
+def load_data(path, device, *, self_collision=False, canonical_symmetry=False):
     with np.load(path) as data:
         q = torch.as_tensor(data["q"], device=device, dtype=torch.float32)
         v = torch.as_tensor(data["qdot"], device=device, dtype=torch.float32)
         if "scene" in data and not self_collision:
-            values, hits = environment_arrays(data)
+            values, hits = environment_arrays(data, canonical_symmetry=canonical_symmetry)
             scene = torch.as_tensor(values, device=device)
         else:
             scene, hits = None, data["self_collision" if self_collision else "collision"]
@@ -204,6 +204,7 @@ def main():
     cli.add_argument("--batch", type=int, default=512)
     cli.add_argument("--seed", type=int, default=6302)
     cli.add_argument("--device", default="cuda")
+    cli.add_argument("--canonical-symmetry", action="store_true")
     args = cli.parse_args()
     torch.manual_seed(args.seed)
     inputs = [args.train, *args.augment, *args.evaluate]
@@ -219,17 +220,17 @@ def main():
     if len(protocols) != 1:
         cli.error("training, calibration and evaluation must share brake, aperture and orientation protocols")
     brake_policy, aperture_units, posterior_orientations, held_part, scene_geometry = protocols.pop()
-    train_data = load_data(args.train, args.device, self_collision=args.self_collision)
+    train_data = load_data(args.train, args.device, self_collision=args.self_collision, canonical_symmetry=args.canonical_symmetry)
     dynamic = train_data.plant_path is not None
     for path in args.augment:
-        active = load_data(path, args.device, self_collision=args.self_collision)
+        active = load_data(path, args.device, self_collision=args.self_collision, canonical_symmetry=args.canonical_symmetry)
         if dynamic != (active.plant_path is not None):
             cli.error("training and augmentation must use the same trajectory label source")
         train_data = Rollouts(*(
             None if old is None else torch.cat((old, add))
             for old, add in zip(train_data, active, strict=True)
         ))
-    val = [load_data(p, args.device, self_collision=args.self_collision) for p in args.evaluate]
+    val = [load_data(p, args.device, self_collision=args.self_collision, canonical_symmetry=args.canonical_symmetry) for p in args.evaluate]
     if any(dynamic != (population.plant_path is not None) for population in val):
         cli.error("training and evaluation must use the same trajectory label source")
     scene_dim = 0 if train_data.scene is None else contexts(train_data.scene[:1], train_data.contact.shape[-1]).shape[-1]
@@ -254,7 +255,7 @@ def main():
     scores, collision = evaluated[0]
     split = args.calibration
     if args.calibrate:
-        calibration = load_data(args.calibrate, args.device, self_collision=args.self_collision)
+        calibration = load_data(args.calibrate, args.device, self_collision=args.self_collision, canonical_symmetry=args.canonical_symmetry)
         if dynamic != (calibration.plant_path is not None):
             cli.error("training and calibration must use the same trajectory label source")
         a, b = measure(model, calibration, dt, substeps, args.batch)
@@ -311,6 +312,7 @@ def main():
             "posterior_orientations": posterior_orientations,
             "held_part": held_part,
             "scene_geometry": scene_geometry,
+            "canonical_symmetry": bool(args.canonical_symmetry),
         },
         args.output,
     )

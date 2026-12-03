@@ -15,6 +15,7 @@ from brain.control.engine_limits import engine_limits
 from brain.control.env_viability import (
     ARM_CONTACT_GROUPS,
     SCENE_TYPES,
+    SceneObject,
     SceneSupportError,
     _covariance_features,
     _pose_uncertainty,
@@ -22,6 +23,7 @@ from brain.control.env_viability import (
     pose_feature_covariance,
 )
 from brain.control.learned_envelope import MarginEnvelope, MarginJets, MarginNet
+from brain.control.part_symmetry import canonical_rotation
 from brain.control.ur_servo import SERVOJ_BRAKE_POLICY
 
 MODEL_DIR = Path(__file__).with_name("models")
@@ -64,7 +66,7 @@ def payload_hypothesis(scene):
     return catalogue_id(part), hypothesis
 
 
-def _object_rows(scene, held):
+def _object_rows(scene, held, canonical_symmetry=False):
     if scene.world_frame != "survey_world_z_up_nominal_table":
         raise SceneSupportError("servoJ requires the cell survey frame")
     table = scene.table
@@ -87,7 +89,10 @@ def _object_rows(scene, held):
         else:
             name = catalogue_id(obj)
             kind, dims = kinds[name], geometry[name]
-        pose = np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()]
+        rotation = obj.pose.rot_matrix()
+        if canonical_symmetry:
+            rotation = canonical_rotation(rotation, kind)
+        pose = np.r_[obj.pose.pos, rotation[:, :2].T.ravel()]
         region.append(np.r_[pose, _covariance_features(obj.pose_covariance, 6), dims])
         names.append(obj.id)
         types.append(SCENE_TYPES.index(kind))
@@ -114,6 +119,7 @@ class ServoSceneBound:
     aperture: tuple[float, float]
     aperture_center_radius: tuple[float, float]
     context: tuple
+    canonical_symmetry: bool = False
 
     def check(self, scene, state):
         if scene.world_frame != "survey_world_z_up_nominal_table":
@@ -160,7 +166,10 @@ class ServoSceneBound:
                     or not np.array_equal(obj.pose_covariance, self.covariances[index])):
                 raise SceneSupportError("catalogue identity or covariance changed outside the admitted support")
             poses[index, :3] = obj.pose.pos
-            poses[index, 3:] = obj.pose.rot_matrix()[:, :2].T.ravel()
+            rotation = obj.pose.rot_matrix()
+            if self.canonical_symmetry:
+                rotation = canonical_rotation(rotation, obj.type_id)
+            poses[index, 3:] = rotation[:, :2].T.ravel()
         displacement = np.abs((poses - self.features[:, :9]) @ self.pose_weights.T)
         if not np.isfinite(displacement).all():
             raise SceneSupportError("nonfinite scene pose")
@@ -190,26 +199,41 @@ class ServoSafety:
             model.load_state_dict(weights)
             self.models[kind] = MarginEnvelope(model, 0)
             self.support[kind] = artifact["training_support"]
+            if kind == "env":
+                self.canonical_symmetry = bool(artifact.get("canonical_symmetry", False))
 
     def bind(self, scene, pairs, held, measured_aperture=None, aperture_radius=0.):
         if bool(held) != self.held:
             raise SceneSupportError("the frozen model does not cover this payload configuration")
-        names, types, features, drifts, objects = _object_rows(scene, held)
+        names, types, features, drifts, objects = _object_rows(scene, held, self.canonical_symmetry)
         groups, kinds = len(self.groups), len(SCENE_TYPES)
         env_first = self.models["env"].net.first.weight.detach().numpy()
         pose_start = 12 + groups + kinds
         pose_weights = env_first[:, pose_start:pose_start + 9]
         from types import SimpleNamespace
 
+        propagation_objects = objects
+        if self.canonical_symmetry:
+            from brain.types import PoseSE3
+
+            propagation_objects = tuple(
+                SceneObject(
+                    obj.id, obj.type_id,
+                    PoseSE3.from_pos_rot(obj.pose.pos, canonical_rotation(obj.pose.rot_matrix(), obj.type_id)),
+                    obj.pose_covariance, obj.translation_drift_m, obj.catalogue_id,
+                )
+                for obj in objects
+            )
+
         # Support admission compares two noisy estimates, while the safety
         # deduction compares the frozen estimate with the one true scene.
         posterior_dimension = 12 if held else 6
         support_radii = _pose_uncertainty(
-            pose_weights, SimpleNamespace(objects=objects, table=scene.table),
+            pose_weights, SimpleNamespace(objects=propagation_objects, table=scene.table),
             posterior_dimension=posterior_dimension,
         )[0]
         radii, covariances, remainders = _pose_uncertainty(
-            pose_weights, SimpleNamespace(objects=objects, table=scene.table), draw_scale=1.0,
+            pose_weights, SimpleNamespace(objects=propagation_objects, table=scene.table), draw_scale=1.0,
             posterior_dimension=posterior_dimension,
         )
         fingerprint = None
@@ -218,9 +242,12 @@ class ServoSafety:
         payload_remainder = 0.
         if held:
             part, h = held
-            pose = np.asarray(h.T_hand_object)
+            raw_pose = np.asarray(h.T_hand_object)
+            pose = raw_pose.copy()
             covariance = np.asarray(h.pose_covariance)
             _covariance_features(covariance, 6)
+            if self.canonical_symmetry:
+                pose[:3, :3] = canonical_rotation(pose[:3, :3], catalogue()[0][part])
             supplied = np.r_[pose[:3, 3], pose[:3, :2].T.ravel(), catalogue()[1][part]]
             features = np.column_stack((features, np.broadcast_to(supplied, (len(names), len(supplied)))))
             start = pose_start + 39
@@ -229,7 +256,7 @@ class ServoSafety:
                 posterior_dimension=posterior_dimension, lever_vector=pose[:3, 3],
             )
             payload_radius = np.sqrt(np.maximum(0, np.diag(payload_covariance))) + payload_remainder
-            fingerprint = part, h.object_id, pose.copy(), covariance.copy()
+            fingerprint = part, h.object_id, raw_pose.copy(), covariance.copy()
 
         low, high = (part.numpy()[types] for part in self.support["env"]["scene"])
         encoded = features.astype(np.float32)
@@ -304,7 +331,7 @@ class ServoSafety:
             aperture_width = (aperture_high - aperture_low) / 2
         return ServoSceneBound(tuple(names), tuple(types), raw_features, drifts, pose_weights, support_radii, keys, covariances, fingerprint,
                                (max(lo for lo, _ in aperture), min(hi for _, hi in aperture)),
-                               (aperture_center, aperture_width), tuple(compiled))
+                               (aperture_center, aperture_width), tuple(compiled), self.canonical_symmetry)
 
     def jets(self, compiled, q, width):
         result = []

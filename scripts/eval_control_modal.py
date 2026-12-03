@@ -230,7 +230,7 @@ def score_shard(
         posterior_orientations = bool(records.get("posterior_orientations", False))
         q = torch.tensor(records["path"], dtype=torch.double)
         aperture = torch.tensor(records["aperture_m" if held else "opening"], dtype=torch.double)
-        scene_data, pair_hits = environment_arrays(records, geometry=weights["env"].get("scene_geometry", False))
+        scene_data, pair_hits = environment_arrays(records, geometry=weights["env"].get("scene_geometry", False), canonical_symmetry=weights["env"].get("canonical_symmetry", False))
         scene = torch.tensor(scene_data, dtype=torch.double)
         copies = int(records.get("copies_per_type", 1))
         env_hit = pair_hits.reshape(len(q), -1)

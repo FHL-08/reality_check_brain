@@ -94,7 +94,14 @@ def draw_grasp_training_posterior(rng, transform):
     return error @ np.asarray(transform), covariance
 
 
-def payload_features(transform, dimensions, *, normalized):
+def payload_features(transform, dimensions, *, normalized, types=None):
+    from brain.control.part_symmetry import canonical_rotation
+
+    transform = np.asarray(transform).copy()
+    if types is not None:
+        for i, part_id in enumerate(types):
+            shape = str(part_id).split("_", 1)[0]
+            transform[i, :3, :3] = canonical_rotation(transform[i, :3, :3], shape)
     pose = np.column_stack(
         (transform[:, :3, 3], transform[:, :3, :2].transpose(0, 2, 1).reshape(len(transform), 6))
     )
@@ -102,16 +109,19 @@ def payload_features(transform, dimensions, *, normalized):
     return np.column_stack((pose, dims)).astype(np.float32)
 
 
-def environment_arrays(records, *, geometry=False):
+def environment_arrays(records, *, geometry=False, canonical_symmetry=False):
     """Use the same input and contact-role order during fit and audit."""
-    scene, hits = records["scene"], records["collision"]
+    from brain.control.part_symmetry import canonicalize_encoded_scene
+
+    scene = canonicalize_encoded_scene(records["scene"]) if canonical_symmetry else np.asarray(records["scene"])
+    hits = records["collision"]
     dims = records.get("scene_geometry")
     if dims is None and geometry:
         dims = np.broadcast_to(catalogue_geometry(int(records["kit_rank"]), int(records["copies_per_type"])),
                                (*scene.shape[:2], 9))
     features = [scene] if dims is None else [scene, dims]
     if "payload_collision" in records:
-        carried = payload_features(records["payload_pose"], records["payload_geometry"], normalized=dims is not None)
+        carried = payload_features(records["payload_pose"], records["payload_geometry"], normalized=dims is not None, types=records.get("payload_type") if canonical_symmetry else None)
         features.append(np.broadcast_to(carried[:, None], (*scene.shape[:2], carried.shape[-1])))
         hits = np.concatenate((hits, records["payload_collision"][..., None]), axis=-1)
     return np.concatenate(features, axis=-1) if len(features) > 1 else scene, hits
@@ -144,9 +154,58 @@ def saved_scene(scene_features, object_types, drift=0.0):
     return ViabilityScene(tuple(estimates), plane)
 
 
+def _rotation_matrix(quat_wxyz) -> np.ndarray:
+    w, x, y, z = quat_wxyz
+    return Rotation.from_quat([x, y, z, w]).as_matrix()
+
+
+def _support_points(model, body_id):
+    """Local collision-geometry support samples used to place stable poses on the table."""
+    points = []
+    for geom in np.flatnonzero(model.geom_bodyid == body_id):
+        if model.geom_contype[geom] == 0 or model.geom_conaffinity[geom] == 0:
+            continue
+        pos = np.asarray(model.geom_pos[geom], float)
+        rot = _rotation_matrix(model.geom_quat[geom])
+        typ, size = int(model.geom_type[geom]), np.asarray(model.geom_size[geom], float)
+        if typ == int(mujoco.mjtGeom.mjGEOM_MESH):
+            mesh = int(model.geom_dataid[geom])
+            start, count = int(model.mesh_vertadr[mesh]), int(model.mesh_vertnum[mesh])
+            local = np.asarray(model.mesh_vert[start:start + count], float)
+        elif typ == int(mujoco.mjtGeom.mjGEOM_BOX):
+            sx, sy, sz = size
+            local = np.array([[x, y, z] for x in (-sx, sx) for y in (-sy, sy) for z in (-sz, sz)])
+        elif typ == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+            radius, half = size[:2]
+            angles = np.linspace(0.0, 2 * np.pi, 24, endpoint=False)
+            ring = np.c_[radius * np.cos(angles), radius * np.sin(angles)]
+            local = np.concatenate((np.column_stack((ring, np.full(len(ring), -half))), np.column_stack((ring, np.full(len(ring), half))), [[0, 0, -half], [0, 0, half]]))
+        else:
+            sx, sy, sz = size
+            local = np.array([[x, y, z] for x in (-sx, sx) for y in (-sy, sy) for z in (-sz, sz)])
+        points.append(pos + local @ rot.T)
+    if not points:
+        raise ValueError(f"collision support geometry missing for body {body_id}")
+    return np.concatenate(points)
+
+
+def _stable_base_rotation(shape, pose_class, yaw, rng):
+    base = Rotation.from_euler("z", float(yaw))
+    if shape == "nut" and pose_class == "on_edge":
+        return (Rotation.from_euler("z", float(yaw) - np.pi / 2)
+                * Rotation.from_euler("x", -np.pi / 2)
+                * Rotation.from_euler("z", np.pi / 6)).as_matrix()
+    if shape == "bolt" and pose_class == "standing":
+        return (base * Rotation.from_euler("y", np.pi / 2)).as_matrix()
+    if shape == "bolt" and pose_class == "leaning":
+        tilt = np.pi / 2 + np.deg2rad(rng.uniform(15.0, 25.0))
+        return (base * Rotation.from_euler("y", tilt)).as_matrix()
+    return base.as_matrix()
+
+
 def label_scene_block(
     block, *, hard_boundaries=False, servoj=False, posterior_orientations=False, boundary_role="", replay_trial=None,
-    visit=None, initial_q=None,
+    visit=None, initial_q=None, task_orientations=False,
 ):
     index, count, seed, active_model, dynamic, closure, kit_rank, hold_reference, copies, held = block
     if replay_trial is not None and (hard_boundaries or not 0 <= replay_trial < count):
@@ -168,8 +227,10 @@ def label_scene_block(
         PHYSICS_DT,
         robot_spec,
     )
-    from rc_engine.tasks.fixture import FIXTURE_BODY, NOMINAL_POSE, add_fixture
-    from rc_engine.tasks.tabletop import KIT, PART_DENSITY, Spawn, TaskPart, _add_part
+    from rc_engine.tasks.fixture import FIXTURE_BODY, FIXTURE_SPEC, FixturePose, NOMINAL_POSE, add_fixture, seats_for
+    from rc_engine.tasks.tabletop import (
+        KIT, LEAN_OVER_DEG, PART_DENSITY, Spawn, TaskPart, _add_part, lean_face, lean_pose, tip_over_angle,
+    )
 
     limits = engine_limits()
     spec = robot_spec()
@@ -223,6 +284,7 @@ def label_scene_block(
     for part in parts:
         _add_part(spec, part)
     model = spec.compile()
+    support_samples = [_support_points(model, model.body(part.body).id) for part in parts] if task_orientations else None
     data = mujoco.MjData(model)
     data.qpos[:6] = HOME_Q
     data.ctrl[:6] = HOME_Q
@@ -288,6 +350,80 @@ def label_scene_block(
     yaw[:, 0] = NOMINAL_POSE.yaw + rng.uniform(-np.pi / 5, np.pi / 5, count)
     angular_sigma = rng.uniform(np.deg2rad(1), np.deg2rad(3 if visit is not None else 12), (count, objects - 1))
     observed_rot = Rotation.from_euler("z", yaw.reshape(-1, 1)).as_matrix().reshape(count, objects - 1, 3, 3)
+    pose_classes = np.full((count, len(parts)), "lying", dtype=object)
+    if task_orientations:
+        pose_classes = np.empty((count, len(parts)), dtype=object)
+        for j, part in enumerate(parts):
+            if part.part.shape == "nut":
+                pose_classes[:, j] = rng.choice(("lying", "on_edge"), size=count, p=(0.5, 0.5))
+            elif part.part.shape == "bolt":
+                pose_classes[:, j] = rng.choice(("lying", "standing", "leaning"), size=count)
+            else:
+                pose_classes[:, j] = "lying"
+        rest_height = np.empty((count, len(parts)))
+        seated = np.zeros((count, len(parts)), dtype=bool)
+        for i in range(count):
+            fixture = FixturePose(float(nominal[i, 0, 0]), float(nominal[i, 0, 1]), float(yaw[i, 0]))
+            seats = seats_for(FIXTURE_SPEC, fixture)
+            used_seats = set()
+            for j, part in enumerate(parts):
+                pose_class = pose_classes[i, j]
+                seat = None
+                if pose_class != "leaning" and rng.random() < 0.35:
+                    key = ""
+                    if part.part.shape == "bolt" and pose_class == "standing":
+                        size = part.part.part_id.split("_m", 1)[1].split("x", 1)[0]
+                        key = f"bore_m{size}"
+                    elif part.part.shape == "nut" and pose_class == "lying":
+                        size = part.part.part_id.rsplit("_m", 1)[1]
+                        key = f"hex_m{size}"
+                    if key in seats and key not in used_seats:
+                        seat = seats[key]
+                    elif "tray" not in used_seats:
+                        seat = seats["tray"]
+                if seat is not None:
+                    seated[i, j] = True
+                    used_seats.add(seat.seat_id)
+                    if seat.kind == "tray":
+                        margin = 0.5 * part.part.footprint + 0.004
+                        local = np.array([
+                            rng.uniform(-seat.half[0] + margin, seat.half[0] - margin),
+                            rng.uniform(-seat.half[1] + margin, seat.half[1] - margin),
+                        ])
+                        xy = seat.world(local)
+                    else:
+                        xy = np.asarray(seat.xy) + rng.uniform(-0.0007, 0.0007, 2)
+                    if seat.kind == "hole_vertical":
+                        observed_rot[i, j + 1] = (Rotation.from_euler("z", yaw[i, j + 1])
+                                                  * Rotation.from_euler("y", -np.pi / 2)).as_matrix()
+                        rest_height[i, j] = seat.floor_z + 0.5 * (part.part.length + part.part.head_height)
+                    else:
+                        if seat.kind == "hex_pocket":
+                            seat_yaw = seat.flat_normal_yaw + rng.integers(0, 6) * np.pi / 3
+                        else:
+                            seat_yaw = yaw[i, j + 1]
+                        observed_rot[i, j + 1] = Rotation.from_euler("z", seat_yaw).as_matrix()
+                        low = (observed_rot[i, j + 1] @ support_samples[j].T)[2].min()
+                        rest_height[i, j] = seat.floor_z - float(low)
+                    nominal[i, j + 1, :2] = xy
+                    nominal[i, j + 1, 2] = table_height[i] + rest_height[i, j]
+                elif part.part.shape == "bolt" and pose_class == "leaning":
+                    x0, x1 = lean_face(FIXTURE_SPEC, fixture)[2]
+                    margin = part.part.across_flats / np.sqrt(3.0) + 0.01
+                    u = rng.uniform(x0 + margin, x1 - margin)
+                    over = rng.uniform(*LEAN_OVER_DEG)
+                    pos, quat = lean_pose(
+                        part.part, fixture, FIXTURE_SPEC, u,
+                        tip_over_angle(part.part) + np.deg2rad(over),
+                    )
+                    nominal[i, j + 1] = pos + np.array([0.0, 0.0, table_height[i]])
+                    observed_rot[i, j + 1] = _rotation_matrix(quat)
+                    rest_height[i, j] = float(pos[2])
+                else:
+                    observed_rot[i, j + 1] = _stable_base_rotation(part.part.shape, pose_class, yaw[i, j + 1], rng)
+                    low = (observed_rot[i, j + 1] @ support_samples[j].T)[2].min()
+                    rest_height[i, j] = -float(low)
+        nominal[:, 1:, 2][~seated] = table_height[:, None].repeat(len(parts), axis=1)[~seated] + rest_height[~seated]
     std = np.repeat(np.stack((jitter, angular_sigma), axis=-1), 3, axis=-1)
     if dynamic:
         # Sample a full SPD pose covariance with prescribed marginal scales.
@@ -630,6 +766,7 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=300_000)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--block-offset", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--active-model", type=Path)
     parser.add_argument("--dynamic", action="store_true", help="Label the actual filter and PD brake replay")
@@ -641,6 +778,7 @@ def main() -> None:
     parser.add_argument("--held-part", action="store_true", help="Rigidly attach a catalogue part at the hand")
     parser.add_argument("--hard-boundaries", action="store_true", help="Sample around real contact surfaces")
     parser.add_argument("--posterior-orientations", action="store_true", help="Sample tilted orientation estimates")
+    parser.add_argument("--task-orientations", action="store_true", help="Sample stable bolt/nut/washer pose classes")
     args = parser.parse_args()
     if args.servoj and not (args.hold_reference and args.dynamic):
         parser.error("--servoj requires --dynamic and --hold-reference")
@@ -659,7 +797,7 @@ def main() -> None:
     block_size = 256 if args.dynamic else 1024
     specs = [
         (
-            i, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic,
+            i + args.block_offset, min(block_size, args.samples - j), args.seed, args.active_model, args.dynamic,
             args.closure, args.kit_rank, args.hold_reference, args.copies_per_type, args.held_part,
         )
         for i, j in enumerate(range(0, args.samples, block_size))
@@ -671,6 +809,7 @@ def main() -> None:
         label = partial(
             label_scene_block, hard_boundaries=args.hard_boundaries, servoj=args.servoj,
             posterior_orientations=args.posterior_orientations,
+            task_orientations=args.task_orientations,
         )
         for block in pool.map(label, specs):
             records.append(block)
@@ -689,6 +828,7 @@ def main() -> None:
         copies_per_type=args.copies_per_type,
         sampling="contact-boundary" if args.hard_boundaries else "random",
         posterior_orientations=args.posterior_orientations,
+        task_orientations=args.task_orientations,
     )
     print(f"{len(combined['q'])} scenes, {combined['collision'].any(axis=(1, 2)).sum()} collision scenes")
 

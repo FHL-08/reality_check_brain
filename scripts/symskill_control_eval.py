@@ -47,6 +47,11 @@ def oracle_covariance():
     return np.diag(sigma**2)
 
 
+def oracle_table_covariance():
+    """Lower-edge table plane-height uncertainty; exact zero is outside support."""
+    return np.diag([0.0, 0.0, 0.0, 0.00051**2])
+
+
 def type_shape(env, obj):
     if obj.type_id == "fixture":
         return "fixture"
@@ -232,7 +237,7 @@ class ControlledOracleAdapter:
         table = TablePlane(
             np.asarray(c_scene.table.normal, dtype=np.float64),
             plane_offset,
-            np.zeros((4, 4)),
+            oracle_table_covariance(),
         )
         held = ()
         if self.held_id is not None:
@@ -253,8 +258,19 @@ class ControlledOracleAdapter:
         artifact = torch.load(ROOT / "brain/control/models/unladen/env.pt", weights_only=True, map_location="cpu")
         low, high = (part.numpy() for part in artifact["training_support"]["scene"])
         rows = [("table", "table", np.r_[scene.table.normal, -scene.table.offset, np.zeros(5)])]
-        rows += [(obj.id, obj.type_id, np.r_[obj.pose.pos, obj.pose.rot_matrix()[:, :2].T.ravel()])
-                 for obj in scene.objects]
+        canonical = bool(artifact.get("canonical_symmetry", False))
+        if canonical:
+            from brain.control.part_symmetry import canonical_rotation
+        rows += [
+            (
+                obj.id, obj.type_id,
+                np.r_[
+                    obj.pose.pos,
+                    (canonical_rotation(obj.pose.rot_matrix(), obj.type_id) if canonical else obj.pose.rot_matrix())[:, :2].T.ravel(),
+                ],
+            )
+            for obj in scene.objects
+        ]
         # Table covariance occupies columns 9: in the full encoding; pose comparison uses only 0:9.
         out = []
         for name, kind, pose in rows:
@@ -333,9 +349,9 @@ class ControlledOracleAdapter:
                 self.alpha.append(alpha)
                 self.modification.append(modification)
                 self.qp_ms.append(float(command.safety.qp_ms))
-                self.min_sca.append(float(command.min_sca_margin))
-                if command.min_env_margin is not None:
-                    self.min_env.append(float(command.min_env_margin))
+                self.min_sca.append(float(command.brake_sca_margin))
+                if command.brake_env_margin is not None:
+                    self.min_env.append(float(command.brake_env_margin))
                 self.intent_rate.append(float(np.max(np.abs(desired))))
                 self.command_rate.append(float(np.max(np.abs(command.q_dot_cmd))))
                 state = self.driver.servoj(command.q_cmd, gripper_closure=command.gripper_norm)
