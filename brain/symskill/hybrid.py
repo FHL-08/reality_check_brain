@@ -1703,7 +1703,7 @@ class HybridExecutor:
         # Orientation covariance in the current perception stand-in is large; translation co-motion
         # over a 150 mm lift is therefore the decisive measurement, with rotation as a loose check.
         rot_cov = float(max(np.diag(np.asarray(cov, dtype=np.float64))[3:], default=0.0)) if np.asarray(cov).shape == (6, 6) else 0.0
-        rot_tol = max(0.50, 2.0 * math.sqrt(max(rot_cov, 0.0)) / math.sqrt(max(len(samples), 1)))
+        rot_tol = max(0.50, 3.0 * math.sqrt(max(rot_cov, 0.0)) / math.sqrt(max(len(samples), 1)))
         if isinstance(samples[0], dict):
             fused_translation = np.median([x["translation"] for x in samples], axis=0)
             fused_rotvec = np.median([x["rotvec"] for x in samples], axis=0)
@@ -2318,7 +2318,7 @@ class HybridExecutor:
                                 "failure": "seat alignment failed", "reason": align.reason,
                                 "pos_err": align.pos_err, "ori_err": align.ori_err})
             return False
-        descent_target = self.seat_pinch_target(part, seat_p, 0.018, R)
+        descent_target = self.seat_pinch_target(part, seat_p, 0.010, R)
         predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
         centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
         r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
@@ -2416,7 +2416,7 @@ class HybridExecutor:
         if np.linalg.norm(axis) < 1e-6:
             return False
         axis /= np.linalg.norm(axis)
-        best = None
+        candidates = []
         for sign in (1.0, -1.0):
             d = sign * axis
             behind = center[:2] - 0.055 * d[:2]
@@ -2426,13 +2426,22 @@ class HybridExecutor:
                 continue
             yaw_c = math.atan2(d[1], d[0]) + math.pi / 2.0
             cost, rotation_time, tool_cl = self.yaw_total_cost(center, yaw_c, fx, fyaw)
-            cand = (cost, rotation_time, min(clearance, tool_cl), d, yaw_c)
-            if best is None or cand[:3] < best[:3]:
-                best = cand
+            candidates.append((cost, rotation_time, min(clearance, tool_cl), d, yaw_c, float(sign)))
+        candidates.sort(key=lambda c: c[:3])
+        prior_failures = sum(
+            event.get("primitive") == "topple_edge_nut" and event.get("part") == part
+            and (event.get("failure") is not None or event.get("posture_after") not in (None, "flat"))
+            for event in self.events)
+        if prior_failures % 2 and len(candidates) > 1:
+            # A measured unsuccessful push is continuous feedback. The wrist-camera bracket changes
+            # side when the push sign changes, so repeating the lowest-rotation-cost direction is not
+            # the same physical motion even when the part pose is unchanged.
+            candidates.reverse()
+        best = candidates[0] if candidates else None
         if best is None:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "no push direction clears fixture"})
             return False
-        _cost, _rotation_time, _clearance, d, yaw = best
+        _cost, _rotation_time, _clearance, d, yaw, push_sign = best
         # fingers span the push direction, closed pads push
         R = R_down_with_yaw(yaw)
         af = float(spec["across_flats"])
@@ -2474,6 +2483,7 @@ class HybridExecutor:
         T2 = self.scene_parts()[part][1]
         post = self.nut_posture(T2) if fresh else "unobserved"
         self.events.append({"part": part, "primitive": "topple_edge_nut", "posture_after": post,
+                            "push_sign": push_sign, "push_direction_xy": [float(d[0]), float(d[1])],
                             "settled_at": settled_at, "observation_time": obs_time,
                             "observation_delay": max(0.0, obs_time - settled_at),
                             "fresh_observation": bool(fresh)})

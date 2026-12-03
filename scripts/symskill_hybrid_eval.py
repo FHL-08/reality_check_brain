@@ -81,6 +81,15 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if perception_fed and initial_truth_scene is not None:
                 out["discovery"] = discovery_metrics
                 out["binding_score"] = score_binding_correctness(result.get("bindings", []), initial_truth_scene, task)
+            if perception_fed:
+                recent = [float(x) for x in getattr(sim.provider, "recent_update_wall_s", [])]
+                out["perception_timing"] = {
+                    "updates": int(sim.provider.update_count),
+                    "failures": int(sim.provider.failure_count),
+                    "last_update_wall_s": float(sim.provider.last_update_wall_s),
+                    "max_recent_update_wall_s": max(recent, default=0.0),
+                    "mean_recent_update_wall_s": (sum(recent) / len(recent)) if recent else 0.0,
+                }
             out.update(success=bool(sim.success), symbolic_success=bool(result["success"]),
                        seconds=round(sim.time() - ex.driver.t0, 2), protective_stop=sim.stop,
                        safety_peaks=sim.peaks, failure=result["failure"], actions=ex.actions,
