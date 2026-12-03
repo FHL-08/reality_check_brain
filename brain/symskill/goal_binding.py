@@ -55,8 +55,11 @@ def parse_instruction_specification(text: str) -> dict:
     lower = text.lower()
     shapes = tuple(shape for shape in ("bolt", "nut", "washer") if shape in lower)
     explicit = []
-    for match in re.finditer(r"\b(bolt|nut|washer)[^.\n,;]{0,24}?\bm(\d+)(?:x(\d+))?\b", lower):
-        shape, size, length = match.groups()
+    matches = [(m.start(), m.groups()) for m in re.finditer(
+        r"\b(bolt|nut|washer)[^.\n,;]{0,24}?\bm(\d+)(?:x(\d+))?\b", lower)]
+    matches += [(m.start(), (m.group(3), m.group(1), m.group(2))) for m in re.finditer(
+        r"\bm(\d+)(?:x(\d+))?\s+(bolt|nut|washer)\b", lower)]
+    for _start, (shape, size, length) in sorted(matches):
         prefix = {"bolt": "bolt_m", "nut": "nut_m", "washer": "washer_m"}[shape]
         cls = prefix + size + (("x" + length) if shape == "bolt" and length else "")
         if cls in PART_CLASSES:
@@ -64,7 +67,8 @@ def parse_instruction_specification(text: str) -> dict:
         elif shape != "bolt" and prefix + size in PART_CLASSES:
             explicit.append(prefix + size)
     selectors = tuple(word for word in (
-        "smallest", "smaller", "small", "largest", "larger", "bigger", "big", "mid-sized",
+        "smallest", "smaller", "small", "largest", "larger", "bigger", "big", "short", "shorter",
+        "long", "longer", "mid-sized",
         "medium", "middle", "nearest", "nearer", "closest", "farthest", "farther")
         if word in lower)
     return {"shapes": shapes, "explicit_classes": tuple(dict.fromkeys(explicit)), "selectors": selectors}
@@ -85,7 +89,8 @@ def parse_goal_specification(task) -> list[GoalSpecification]:
     instruction sentence is parsed and checked as independent shape evidence. Goal `.part` and
     other instance-name fields are deliberately never accessed.
     """
-    text = getattr(task, "instruction", "") or getattr(task, "description", "")
+    texts = [str(getattr(task, "instruction", "") or ""), str(getattr(task, "description", "") or "")]
+    text = "\n".join(x for x in dict.fromkeys(texts) if x)
     evidence = parse_instruction_specification(text)
     out = []
     for order, goal in enumerate(getattr(task, "goals", ())):
@@ -94,7 +99,15 @@ def parse_goal_specification(task) -> list[GoalSpecification]:
         target = _hex_nut_class(seat)
         if target is None and seat == "tray" and pose == "standing":
             bolts = [cls for cls in evidence["explicit_classes"] if part_kind(cls) == "bolt"]
-            target = bolts[0] if len(bolts) == 1 else None
+            if len(bolts) == 1:
+                target = bolts[0]
+            elif bolts and any(word in evidence["selectors"] for word in ("short", "shorter", "long", "longer")):
+                lengths = {cls: int(cls.rsplit("x", 1)[1]) for cls in bolts if "x" in cls}
+                if len(lengths) == len(bolts):
+                    short = any(word in evidence["selectors"] for word in ("short", "shorter"))
+                    edge = min(lengths.values()) if short else max(lengths.values())
+                    matches = [cls for cls in bolts if lengths[cls] == edge]
+                    target = matches[0] if len(matches) == 1 else None
         if target is None:
             raise ValueError(f"instruction binding does not yet support goal seat {seat!r}")
         required_kind = part_kind(target)

@@ -41,6 +41,39 @@ def test_goal_specification_uses_instruction_and_seat_not_part_names():
     assert [g.seat for g in goals] == ["hex_m30"]
 
 
+def test_goal_specification_accepts_size_before_shape_in_description():
+    class G:
+        seat = "tray"
+        pose = "standing"
+
+        @property
+        def part(self):
+            raise AssertionError("instruction parsing read a truth instance name")
+
+    task = SimpleNamespace(
+        instruction="Stand the bolt upright on its head in the tray.",
+        description="Hidden-like variant: stand the M30x100 bolt on its head (shank up) inside the tray.",
+        goals=[G()],
+    )
+    goals = parse_goal_specification(task)
+    assert [g.target_class for g in goals] == ["bolt_m30x100"]
+    assert [g.pose for g in goals] == ["standing"]
+
+
+def test_goal_specification_uses_short_selector_between_bolt_lengths():
+    class G:
+        seat = "tray"
+        pose = "standing"
+
+    task = SimpleNamespace(
+        instruction=None,
+        description=("Tier D: the M16x50 bolt standing on its head in the tray, with the "
+                     "M24x70 bolt as a decoy. The short bolt has a 24 mm head."),
+        goals=[G()],
+    )
+    assert [g.target_class for g in parse_goal_specification(task)] == ["bolt_m16x50"]
+
+
 def test_binding_prefers_maximum_posterior_and_keeps_uncertainty():
     scene = _scene([
         _object("perceived_a", 0.1, {"nut_m30": 0.90, "nut_m24": 0.10}, 0.9),
