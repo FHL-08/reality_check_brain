@@ -25,6 +25,7 @@ policy = [
     "mujoco>=3.2",
     "clarabel==0.11.1",
     "daqp==0.11.2",
+    "numba>=0.68",
 ]
 modal = [
     "modal>=1.0",

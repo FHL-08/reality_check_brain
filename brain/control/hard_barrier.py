@@ -56,6 +56,44 @@ def braking_chart(reference, anchor, lo, hi, slew, dt, substeps):
     )
 
 
+
+
+_CANONICAL_BODIES = ("shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
+                     "wrist_2_link", "wrist_3_link", "tool0")
+
+
+def _compiled_box_rows(kin, limits, chart, anchor, fixed, inverse_q, unique_q):
+    """Numba fast path for box_rows; None when the inputs leave its envelope."""
+    try:
+        from brain.control.fastpath import _DH_A, _DH_ALPHA, _DH_D, box_geometry, box_rows_kernel
+    except ImportError:
+        return None
+    if fixed.ndim != 2:
+        fixed = np.broadcast_to(fixed, (len(chart.q), 6)).copy()
+    body_index = getattr(limits, "_box_body_index", None)
+    if body_index is None:
+        body_index = np.array([_CANONICAL_BODIES.index(name) for name in limits.box_bodies])
+        try:
+            limits._box_body_index = body_index
+        except (AttributeError, TypeError):
+            pass
+    g_u, grad_u, joint_count = box_geometry(
+        np.ascontiguousarray(unique_q), np.asarray(kin.base_pos, dtype=np.float64),
+        body_index, np.asarray(limits.box_axes), np.asarray(limits.box_signs, dtype=np.float64),
+        np.asarray(limits.box_bounds), _DH_D, _DH_A, _DH_ALPHA,
+    )
+    g = g_u[inverse_q]
+    grad = grad_u[inverse_q]
+    length = float(np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum())
+    rows, bounds, keep, gmin = box_rows_kernel(
+        np.ascontiguousarray(g), np.ascontiguousarray(grad), np.asarray(joint_count),
+        np.ascontiguousarray(chart.q_slope), np.ascontiguousarray(chart.q_radius),
+        np.ascontiguousarray(chart.width), np.ascontiguousarray(anchor),
+        np.ascontiguousarray(fixed), length,
+    )
+    return rows, bounds, float(gmin)
+
+
 def box_rows(
     kin: UR12eDQKinematics,
     limits: EngineLimits,
@@ -65,9 +103,12 @@ def box_rows(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Hard kernel rows over [u, t] with t >= |u - anchor|, in <= form."""
     unique_q, inverse_q = np.unique(chart.q, axis=0, return_inverse=True)
+    fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
+    compiled = _compiled_box_rows(kin, limits, chart, anchor, fixed, inverse_q, unique_q)
+    if compiled is not None:
+        return compiled
     g_u, grad_u, joint_count = box_geometry_fast(kin, limits, unique_q)
     g, grad = g_u[inverse_q], grad_u[inverse_q]
-    fixed = np.zeros_like(anchor) if fixed_error is None else np.asarray(fixed_error, dtype=float)
     scale = chart.q_slope[:, None, None, :]
     radius = chart.q_radius[:, None, None, :]
     length = np.abs(UR12E_DH_A).sum() + np.abs(UR12E_DH_D).sum()

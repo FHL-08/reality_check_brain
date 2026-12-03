@@ -64,6 +64,57 @@ class MarginEnvelope:
         W = net.first.weight.detach().numpy()
         self.amplitude = np.hypot(W[:, :6], W[:, 6:12])
         self.out_abs = np.abs(net.last.weight.detach().numpy()[0])
+        self._W = np.ascontiguousarray(W)
+        self._bias = np.ascontiguousarray(net.first.bias.detach().numpy())
+        self._out_w = np.ascontiguousarray(net.last.weight.detach().numpy().ravel())
+        self._out_bias = float(net.last.bias.item())
+
+    def _compiled_jets(self, q, context, q_width, context_radius, context_uncertainty):
+        """Numba fast path mirroring jets exactly; None outside its envelope."""
+        try:
+            from brain.control.fastpath import jets_kernel
+        except ImportError:
+            return None
+        q = np.asarray(q, dtype=np.float64)
+        if q.ndim != 2 or q.shape[1] != 6:
+            return None
+        n = q.shape[0]
+        context = np.asarray(context, dtype=np.float64)
+        if context.ndim != 2 or context.shape[0] != n:
+            return None
+        q_width = np.asarray(q_width, dtype=np.float64)
+        if q_width.ndim != 2 or q_width.shape != (n, 6):
+            return None
+        H = self._W.shape[0]
+        covariance = np.zeros((n, 0, 0))
+        remainder = None
+        if context_uncertainty is not None:
+            covariance, remainder = context_uncertainty
+            covariance = np.asarray(covariance, dtype=np.float64)
+            if covariance.ndim == 2:
+                covariance = np.broadcast_to(covariance, (n,) + covariance.shape)
+            remainder = np.asarray(remainder, dtype=np.float64)
+        elif context_radius is not None:
+            remainder = np.asarray(context_radius, dtype=np.float64)
+        if remainder is None or covariance.shape[0] not in (0, n):
+            return None
+        if remainder.ndim == 1:
+            remainder = np.broadcast_to(remainder, (n, remainder.shape[0]))
+        if remainder.shape[0] != n or remainder.shape[-1] != H:
+            return None
+        first, last = self.net.first, self.net.last
+        W = np.ascontiguousarray(first.weight.detach().numpy())
+        bias = np.ascontiguousarray(first.bias.detach().numpy())
+        out_w = np.ascontiguousarray(last.weight.detach().numpy().ravel())
+        amplitude = np.ascontiguousarray(np.hypot(W[:, :6], W[:, 6:12]))
+        out_abs = np.ascontiguousarray(np.abs(last.weight.detach().numpy()[0]))
+        values, gradients, hessians = jets_kernel(
+            np.ascontiguousarray(q), np.ascontiguousarray(context),
+            np.ascontiguousarray(q_width), W, bias, out_w,
+            float(last.bias.item()), amplitude, out_abs,
+            np.ascontiguousarray(covariance), np.ascontiguousarray(remainder),
+        )
+        return MarginJets(values - self.threshold, gradients, hessians)
 
     def jets(
         self,
@@ -73,6 +124,9 @@ class MarginEnvelope:
         context_radius: np.ndarray | None = None,
         context_uncertainty: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> MarginJets:
+        compiled = self._compiled_jets(q, context, q_width, context_radius, context_uncertainty)
+        if compiled is not None:
+            return compiled
         first, last = self.net.first, self.net.last
         weights = first.weight.detach().numpy()
         sine, cosine = np.sin(q), np.cos(q)
