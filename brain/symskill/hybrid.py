@@ -3547,8 +3547,12 @@ class HybridSymbolicExecutor:
                     continue
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events, "failure": f"goal parts unobserved: {missing}"}
+            bound_classes = {b.object_id: b.target_class for b in self.bindings if b.object_id is not None}
             for p in self.goal_seats:
-                objects[p] = object_classes[p]
+                # Symbolic grounding must use the same instruction-bound identity across asynchronous
+                # camera exposures. A one-frame class flicker must not contradict atoms perceived from
+                # the prior valid posterior and make an otherwise executable plan ungroundable.
+                objects[p] = bound_classes.get(p, object_classes[p])
             for seat in set(self.goal_seats.values()):
                 objects[seat] = seat
             acts = ground(self.operators, objects)
