@@ -1470,3 +1470,27 @@ def test_held_covariance_quotients_c6_symmetry_aliases():
         _grasp_cov_sample(0.0, np.eye(3), local),
         _grasp_cov_sample(0.4, rz(math.pi / 6.0), local)]).update_grasp_covariance("nut")
     assert float(np.sqrt(real[5, 5])) > float(np.sqrt(exact[5, 5]))
+
+
+def test_failed_topple_reopens_gripper_for_replanning():
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    T = np.eye(4)
+    T[:3, :3] = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    # Edge posture: object z axis horizontal. Fixture is far away, so both push signs are geometrically open.
+    T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T[:3, 3] = [0.4, 0.2, 0.02]
+    ex.scene_parts = lambda: {"nut": ("nut_m24", T, np.zeros((6, 6))),
+                              "fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
+    ex.fixture_state = lambda poses: (np.array([3.0, 3.0]), 0.0)
+    ex.relative_fixture_covariance = lambda part, poses: np.zeros((6, 6))
+    ex._world_pos = lambda x: x[:3, 3]
+    ex.yaw_total_cost = lambda center, yaw, fx, fyaw: (0.0, 0.0, 1.0)
+    moves = iter([MoveResult(True, 0.0, 0.0), MoveResult(True, 0.0, 0.0),
+                  MoveResult(False, 0.01, 0.01, "progress stall")])
+    ex.move_pinch_checked = lambda *args, **kwargs: next(moves)
+    holds = []
+    ex.hold_gripper = lambda g, seconds, until=None: holds.append((g, seconds))
+    assert not ex.topple_edge_nut("nut")
+    assert holds == [(1.0, 0.45)]
+    assert ex.events[-1]["failure"] == "push stroke failed"

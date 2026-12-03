@@ -2056,6 +2056,10 @@ class HybridExecutor:
                             **{f"seat_{k}": v for k, v in nut_seat_geometry_diagnostics(mid2, Tlocal, seat).items()}})
         return bool(seated)
 
+    def open_after_failed_push(self) -> None:
+        """Failure cleanup for a closed-pad push: reopen the jaws before symbolic replanning."""
+        self.hold_gripper(1.0, 0.45)
+
     def topple_edge_nut(self, part: str) -> bool:
         poses = self.scene_parts()
         mid, T, cov = poses[part]
@@ -2096,24 +2100,28 @@ class HybridExecutor:
         if not r.ok:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push approach failed",
                                 "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
+            self.open_after_failed_push()
             return False
         r = self.move_pinch_checked(start, R, 0.0, 0.002, 0.06, 0.10,
                                     uncertainty_cov=rel_cov, fresh_observation=True)
         if not r.ok:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push descent failed",
                                 "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
+            self.open_after_failed_push()
             return False
         r = self.move_pinch_checked(end, R, 0.0, 0.004, 0.08, 0.09,
                                     uncertainty_cov=rel_cov)
         if not r.ok:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push stroke failed",
                                 "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
+            self.open_after_failed_push()
             return False
         r = self.move_pinch_checked(end + [0, 0, 0.14], R, 0.0, 0.008, 0.10, 0.20,
                                     uncertainty_cov=rel_cov)
         if not r.ok:
             self.events.append({"part": part, "primitive": "topple_edge_nut", "failure": "push retreat failed",
                                 "reason": r.reason, "pos_err": r.pos_err, "ori_err": r.ori_err})
+            self.open_after_failed_push()
             return False
         self.hold_gripper(1.0, 0.45)
         settled_at = self._sim_time()
