@@ -1494,6 +1494,7 @@ class HybridExecutor:
         aperture_consistent = True
         measured_gap = None
         aperture_width = None
+        aperture_slack = None
         sim = getattr(self, "sim", None)
         if sim is not None and hasattr(sim, "gripper") and isinstance(tr.get("rel"), np.ndarray):
             try:
@@ -1502,9 +1503,9 @@ class HybridExecutor:
                 proj = (part_hull_points(_mid) @ Rpart.T) @ axis
                 aperture_width = float(np.max(proj) - np.min(proj))
                 measured_gap = gap_for_g2f_cmd(float(sim.gripper()))
-                slack = aperture_slack_m(cov)
-                aperture_consistent = (aperture_width - GRASP_CONTACT_COMPRESSION_M - slack
-                                       <= measured_gap <= aperture_width + slack)
+                aperture_slack = aperture_slack_m(cov)
+                aperture_consistent = (aperture_width - GRASP_CONTACT_COMPRESSION_M - aperture_slack
+                                       <= measured_gap <= aperture_width + aperture_slack)
             except (AttributeError, TypeError, ValueError):
                 aperture_consistent = True
         ok = separated and final_good and aperture_consistent
@@ -1514,6 +1515,7 @@ class HybridExecutor:
                                      "aperture_consistent": aperture_consistent,
                                      "measured_aperture_gap": measured_gap,
                                      "aperture_part_width": aperture_width,
+                                     "aperture_slack": aperture_slack,
                                      "sample_count": len(samples),
                                      "max_translation_error": max(translation_errors, default=float("inf")),
                                      "max_rotation_error": max(rotation_errors, default=float("inf")),
@@ -2738,8 +2740,6 @@ class HybridExecutor:
             "standing_observation": standing_observation,
             "protective_stop": self.sim.stop,
             "co_motion_verified": bool(pick.get("co_motion_verified")),
-            "engine_goal_ok": bool(self.sim.success),
-            "engine_success": bool(self.sim.success),
             "settle_hold_s": float(standing_observation.get("observed_seconds", 0.0)),
         })
         out["ok"] = bool(standing_observation.get("ok") and self.sim.stop is None)
@@ -2946,13 +2946,18 @@ class HybridSymbolicExecutor:
         use_tracked = bool(evidence.get("verified")) and tracked is not None
         # Width along the actual finger-opening axis, from the oriented collision hull and CAD
         # manifest geometry. Hex width varies between across-flats and corner-corner diameter.
-        Rpart = tracked[:3, :3] if use_tracked else T[:3, :3]
-        axis = self.driver.current_tool_rotation()[:, 0]
-        proj = (part_hull_points(mid) @ Rpart.T) @ axis
-        width = float(np.max(proj) - np.min(proj))
+        if (use_tracked and evidence.get("aperture_part_width") is not None
+                and evidence.get("aperture_slack") is not None):
+            width = float(evidence["aperture_part_width"])
+            slack = float(evidence["aperture_slack"])
+        else:
+            Rpart = tracked[:3, :3] if use_tracked else T[:3, :3]
+            axis = self.driver.current_tool_rotation()[:, 0]
+            proj = (part_hull_points(mid) @ Rpart.T) @ axis
+            width = float(np.max(proj) - np.min(proj))
+            slack = aperture_slack_m(cov)
         measured_cmd = float(self.sim.gripper())
         gap = gap_for_g2f_cmd(measured_cmd)
-        slack = aperture_slack_m(cov)
         if not (width - GRASP_CONTACT_COMPRESSION_M - slack <= gap <= width + slack):
             return False
         centre = tracked[:3, 3] if use_tracked else self.driver._world_pos(T)

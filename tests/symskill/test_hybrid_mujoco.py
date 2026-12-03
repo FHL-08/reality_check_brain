@@ -109,8 +109,7 @@ def test_jm07_standing_bolt_slice_lifts_reorients_releases_and_stands():
         assert out["ok"] is True
         assert out["co_motion_verified"] is True
         assert out["reorientation"]["measured_vertical"] is True
-        assert out["engine_goal_ok"] is True
-        assert out["engine_success"] is True
+        assert sim.success is True
         assert out["settle_hold_s"] >= 2.0
         assert out["settled_tilt_deg"] <= 10.0
         assert sim.stop is None

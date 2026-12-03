@@ -683,6 +683,40 @@ def test_holding_accepts_aperture_obstruction_with_verified_attachment():
     assert ex._holding_state("nut")
 
 
+def test_holding_uses_verification_aperture_uncertainty_consistently():
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    width = 0.06666404942775142
+    gap = 0.047703999008439385
+    slack = 0.022
+    measured_cmd = g2f_cmd_for_gap(gap)
+    pinch = np.array([0.6, -0.4, 0.2])
+    offset = np.array([-0.0035, 0.0062, -0.0093])
+    rel = np.eye(4)
+    rel[:3, :3] = rz(math.pi / 6.0)
+    rel[:3, 3] = offset
+    tracked = np.eye(4)
+    tracked[:3, :3] = rel[:3, :3]
+    tracked[:3, 3] = pinch + offset
+    scene_T = tracked.copy()
+
+    def driver_with_evidence(evidence):
+        return SimpleNamespace(scene_parts=lambda: {"nut": ("nut_m36", scene_T, np.zeros((6, 6)))},
+                               _world_pos=lambda x: x[:3, 3],
+                               pinch_pos_world=lambda: pinch,
+                               current_tool_rotation=lambda: np.eye(3),
+                               tracked_part_pose_world=lambda _part: tracked,
+                               grasp_evidence={"nut": evidence})
+    ex.sim = SimpleNamespace(gripper=lambda: measured_cmd, g_cmd=measured_cmd)
+    evidence = {"verified": True, "rel": rel, "aperture_part_width": width,
+                "aperture_slack": slack}
+    ex.driver = driver_with_evidence(evidence)
+    assert ex._holding_state("nut")
+    ex.driver = driver_with_evidence({"verified": True, "rel": rel})
+    assert not ex._holding_state("nut")
+
+
 def test_engine_pad_envelope_catches_fixture_overlap_pose():
     p = np.array([0.1595, 0.0, 0.040])
     R = R_down_with_yaw(0.0)
