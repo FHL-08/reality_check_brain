@@ -991,3 +991,48 @@ control PC for the p99.9 < 2 ms guarantee.
 First unattended chain died with session end (nohup without setsid).
 Restarted under setsid 02:25 UTC: gen pid 1761187, chain_fit 1761188,
 chain_eval 1761189, resuming from 9 existing shards.
+
+## Sharpening round 1 — negative result, candidate rejected on evidence (2026-12-03)
+
+Pipeline executed end-to-end: v4 augmentation (12000 production-protocol
+samples, seed 620001) generated locally, uploaded, 18-epoch fine-tune of env+sca
+from production weights on v3-train+v4-sharpen, calibration re-frozen on
+servoj-2ms-v3-held-pilot-cal. GPU cost ~1.2 GPU-h (env ~40min + sca ~30min,
+single-GPU containers) of the 2 GPU-h budget. Calibration CPU-only.
+
+Candidate verdict — REJECTED, production weights retained:
+- candidate admission 0/30 nominal, 0/30 soft on baseline episodes
+  (/tmp/trackB_sharpen/probe/, analysis /tmp/trackB_sharpen/analyze_flips.py);
+  refusal residuals 9-14 on env rows even for episodes the production network
+  admitted and completed.
+- env holdout acceptance collapsed to 101/9984 (1.0%); smoke at 1 epoch was
+  319. More training monotonically decreased acceptance — over-training into
+  conservatism, not noise.
+- false-viable held-out stayed 0 in both env (0/101 accepted) and sca
+  (0/7620 accepted) — the candidate is SAFE but useless: certifies nothing.
+- production weights+cuts restored and verified byte-identical; runtime
+  load check passes.
+
+Root-cause analysis:
+1. The v4 data was production-protocol RANDOM sampling (sampling="random"),
+   not the owner-specified controller-visited near-boundary braking-tail
+   states. Random sampling almost never visits the states the controller
+   actually certifies, so the network received no evidence that braking
+   from those states is safe.
+2. 18 further epochs on the same-distribution data sharpened collision
+   confidence — the decision boundary moved outward, inflating negative
+   coverage exactly where the controller operates.
+3. Implication for round 2: the sharpening set must be (a) states sampled
+   from closed-loop admission/braking-tail visits — including the refused
+   episodes' certified tails — and (b) labelled with true dynamic braking
+   outcomes, which are mostly SAFE at the true 20.9mm clearance. Only
+   positive evidence at the decision boundary can flip false refusals;
+   more random data cannot. Fewer epochs (1-4) with early stopping on
+   holdout acceptance should guard the over-conservatism failure mode.
+
+Infra now proven reusable: local shard generation driver
+(/tmp/trackB_sharpen/gen_local_shards.py, shard format identical to modal),
+volume upload chain, fine-tune fit path, modal calibration freeze,
+probe harness with initial_q episode fingerprinting.
+Artifacts retained: /tmp/trackB_sharpen/fit_out/ (candidate weights+reports),
+cuts_candidate.json, probe jsons.
