@@ -401,11 +401,14 @@ class VPPController:
         # tick — measured braking-tail error never exceeds its initial value.
         # Levels are ceiling-binned on the fastest rate in the action box so
         # cross-joint coupling at any covered maneuver intensity is included.
-        # The certified fallback is braking-starting-now from the current
-        # braking rate; a non-braking action can change the entry speed by at
-        # most one slew tick before the next certified tick. Binning by the
-        # action-box maximum would charge every rest admission for saturation
-        # physics that only sustained high-speed tracking produces.
+        # Braking-tail error is history-dependent, not state-dependent: a slow
+        # state late in a fast tail carries the tail's accumulated error. The
+        # certificate is re-solved every tick, so the braking entry speed of
+        # any certified trajectory is bounded by the current braking witness
+        # plus one slew tick of action freedom; sustained acceleration is
+        # recharged at the higher witness on the next tick. Binning the direct
+        # along-tail envelope by that entry speed keeps slow rest admissions
+        # on slow evidence while hard braking keeps its honest magnitudes.
         initial_speed = float(np.max(np.abs(witness)) + np.max(self.slew))
         excess_table = self.margins.tail_excess_profile(initial_speed)
         tail_index = np.minimum(np.arange(len(chart.q)), excess_table.shape[0] - 1)
@@ -418,6 +421,10 @@ class VPPController:
             + self.margins.velocity_decay[decay_index] * initial_velocity_error
             + tail_profile
         )
+        # Offline sensitivity instrumentation only; must remain unset in production.
+        import os as _os
+        if "RC_WIDTH_SCALE" in _os.environ:
+            full_position_profile = full_position_profile * float(_os.environ["RC_WIDTH_SCALE"])
         stride = 8
         indices = np.arange(0, len(chart.q), stride)
         if indices[-1] != len(chart.q) - 1:

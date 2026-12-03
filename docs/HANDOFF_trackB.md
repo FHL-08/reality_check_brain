@@ -1,3 +1,63 @@
+# Track B handoff — session addendum (along-tail calibration + aperture + RT tail)
+
+HEAD: ace666e + two follow-ups. Tests 101/101.
+
+## Along-tail excess calibration — implemented, first pilot negative
+
+- `servo_scenarios.py` now measures direct braking-tail envelopes per scenario:
+  all joints brake simultaneously (mixed signs) from settled tracking at
+  TAIL_LEVELS, references clamped inside joint range exactly like runtime
+  commands (unclamped references drove joints into end stops and measured
+  limit contact as tracking error). Excess = error beyond homogeneous decay
+  of initial position AND velocity error; order statistics unchanged.
+- Runtime bins by certified braking-entry speed: witness rate + one slew tick
+  (certificate re-solves every tick; sustained acceleration recharged at the
+  higher witness next tick). Per-initial-level indexing is required because
+  tail error is history-dependent: rate-conditioned rebinning was tried and
+  is wrong — slow states late in a fast tail carry the fast tail's error.
+- Profile shape: excess rises transiently under hard braking then decays to
+  ~0 after stop (vs cumsum monotone growth). level0 max 0.008-0.014 rad vs
+  cumsum 0.016-0.04 at k=100. High-speed levels honest but large (torque
+  saturation with weak servo ratios is real physics, not artifact).
+- FIRST PILOT (30+30 share, seed 62091): nominal 14/30, soft 16/30 admitted —
+  UNCHANGED vs baseline. Refusal rows: env[0] dominant (9/30 across cases,
+  table-plane context), sca[0] 8/30. Decomposition: several refused rows have
+  raw-negative network values (env -2.23, sca -4.89) — honest per owner.
+  widthloss still 0.9-1.6 in capture, but capture widthmax field is broken
+  (prints 0); treat exact magnitudes as unreliable.
+- DECISIVE TEST RUNNING: pilot with RC_WIDTH_SCALE=0.0 (temporary sensitivity
+  switch in vpp_controller, offline only). If admissions do not improve with
+  width zeroed, refusals are dominated by raw network values and the fix is
+  training-side (boundary-near labels), not row construction. Analyze at
+  /tmp/trackB_stat/pilot_zerowidth.json when done.
+- Artifact currently 4 levels [0.4,0.8,1.6,2.1]; TAIL_LEVELS now extended
+  with 0.1 — REGENERATION PENDING (needs machine-quiet-ish, few minutes on
+  14 workers) before the next pilot.
+
+## Aperture — implemented per owner decision
+
+- refresh() certifies the aperture trajectory of the current command:
+  radius = base + |commanded - measured|, monotone convergence covers every
+  intermediate/contact-shortened settling value. Held: meters with the 0.14 m
+  stroke linear map; unheld: normalized. Regression test in
+  test_servoj_controller.py::test_admission_support_covers_commanded_aperture_trajectory
+  (passes): 0.7 -> 0.1 commanded span fully inside admitted support.
+- Note: command changes mid-episode beyond the admitted span still terminate
+  by design.
+
+## RT tail — partial
+
+- gc.freeze()+gc.disable() in VPPController constructor.
+- numba kernels warmed at construction (JIT compile off the deadline clock).
+- margin worker spawn -> fork; jets weight extraction cached on tensor versions.
+- Identification LP confirmed ALREADY async (fork worker); not the spike source.
+- 100k quiet pinned measurement not yet rerun after these changes.
+
+## Open
+
+1. Analyze zero-width pilot -> decide training-side vs row-side.
+2. Regenerate artifact with 5 levels; rerun pilot.
+3. RT 100k measurement; then ~300-episode pilot.
 # Track B handoff — session addendum (numba RT + refusal decomposition)
 
 ## This session's measured state

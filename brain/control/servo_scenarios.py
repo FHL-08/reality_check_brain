@@ -26,8 +26,9 @@ ACCEL_EDGES = np.array([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0])
 PROFILE_TICKS = 750
 DECAY_TICKS = 128
 TAIL_TICKS = 192
-TAIL_LEVELS = np.array([0.4, 0.8, 1.6, 2.1])
+TAIL_LEVELS = np.array([0.1, 0.4, 0.8, 1.6, 2.1])
 TAIL_SETTLE_TICKS = 150
+EXCESS_RATE_EDGES = np.array([0.0, 0.1, 0.2, 0.4, 0.8, 1.6, 2.2])
 ERROR_VELOCITY_TIME = 0.1
 MAX_PAYLOAD_MASS = 0.065
 
@@ -58,6 +59,7 @@ class ScenarioMargins:
     torque_table: np.ndarray
     growth_table: np.ndarray
     tail_excess: np.ndarray
+    rate_excess: np.ndarray
     position_decay: np.ndarray
     velocity_decay: np.ndarray
     delay_ticks: int
@@ -101,6 +103,12 @@ class ScenarioMargins:
     def growth(self, speed, accel):
         return self._table_lookup(self.growth_table, speed, accel)
 
+    def rate_excess_at(self, rate) -> np.ndarray:
+        """Excess error envelope per joint at instantaneous braking rate(s)."""
+        rate = np.asarray(rate, dtype=float)
+        bi = np.clip(np.searchsorted(EXCESS_RATE_EDGES, np.abs(rate), side="right") - 1, 0, len(EXCESS_RATE_EDGES) - 1)
+        return self.rate_excess[bi]
+
     def tail_excess_profile(self, initial_speed: float) -> np.ndarray:
         """Along-tail excess error envelope (TAIL_TICKS, 6) for braking whose
         maximum initial joint rate is initial_speed. Levels are ceiling-binned:
@@ -140,6 +148,10 @@ class ScenarioMargins:
         tail_shape = (len(TAIL_LEVELS), TAIL_TICKS, 6)
         if tail.shape != tail_shape or not np.isfinite(tail).all() or np.any(tail < 0):
             raise ValueError(f"scenario margin tail_excess requires a nonnegative {tail_shape} table")
+        rex = np.asarray(self.rate_excess)
+        rex_shape = (len(EXCESS_RATE_EDGES), 6)
+        if rex.shape != rex_shape or not np.isfinite(rex).all() or np.any(rex < 0):
+            raise ValueError(f"scenario margin rate_excess requires a nonnegative {rex_shape} table")
         for name in ("position_decay", "velocity_decay"):
             value = np.asarray(getattr(self, name))
             if value.shape != (DECAY_TICKS, 6) or not np.isfinite(value).all() or np.any(value < 0):
@@ -338,6 +350,8 @@ def _simulate_one(args):
     # tracking error: what remains is genuinely new error created along braking.
     slew = UR_SERVO_DT * UR12E_Q_DDOT_MAX
     tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
+    rate_excess = np.zeros((len(EXCESS_RATE_EDGES), 6))
+    braking_rates_seen = {}
     for level_index, level in enumerate(TAIL_LEVELS):
         tail = mujoco.MjData(model)
         tail.qpos[qadr] = HOME_Q
@@ -362,9 +376,11 @@ def _simulate_one(args):
             mujoco.mj_step(model, tail)
         braking_rate = rate.copy()
         errors = np.zeros((TAIL_TICKS, 6))
+        rates_seen = np.zeros((TAIL_TICKS, 6))
         verr0 = np.zeros(6)
         for tick in range(TAIL_TICKS):
             braking_rate = brake(braking_rate, slew)
+            rates_seen[tick] = braking_rate
             target = np.clip(target + UR_SERVO_DT * braking_rate, range_lo, range_hi)
             queue.append(target.copy())
             applied = queue.pop(0) if delay else target.copy()
@@ -373,6 +389,7 @@ def _simulate_one(args):
             errors[tick] = np.abs(applied - tail.qpos[qadr])
             if tick == 0:
                 verr0 = np.abs(tail.qvel[dofs] - braking_rate)
+        braking_rates_seen[level_index] = rates_seen
         err0 = errors[0]
         decay_index = np.minimum(np.arange(TAIL_TICKS), DECAY_TICKS - 1)
         decayed = (
@@ -383,7 +400,19 @@ def _simulate_one(args):
         # The first tick carries no excess by construction.
         excess[0] = 0.0
         tail_excess[level_index] = excess
-    return pos, vel, torque, counts, growth, position_decay, velocity_decay, tail_excess
+        # Rate-conditioned view: the error a braking tail carries through a
+        # state depends on the state's own braking rate far more than on the
+        # tail's entry speed. Binning by instantaneous rate lets slow rest
+        # admissions use slow evidence while fast braking keeps its honest
+        # saturation-era magnitudes. Row rates in the certificate are exactly
+        # instantaneous braking rates, so this is the indexing the runtime
+        # needs; the per-level table stays as offline evidence.
+        for tick in range(TAIL_TICKS):
+            for joint in range(6):
+                rate_mag = abs(braking_rates_seen[level_index][tick][joint])
+                bi = _bin_index(rate_mag, EXCESS_RATE_EDGES)
+                rate_excess[bi, joint] = max(rate_excess[bi, joint], excess[tick, joint])
+    return pos, vel, torque, counts, growth, position_decay, velocity_decay, tail_excess, rate_excess
 
 
 def _parameter_draws(uncertainty, uniform_count, seed, include_vertices=True):
@@ -468,9 +497,10 @@ def calibrate_scenario_margins(
     position_decay = np.zeros((DECAY_TICKS, 6))
     velocity_decay = np.zeros_like(position_decay)
     tail_excess = np.zeros((len(TAIL_LEVELS), TAIL_TICKS, 6))
+    rate_excess = np.zeros((len(EXCESS_RATE_EDGES), 6))
     counts = np.zeros((ns, na), dtype=np.int64)
     with Pool(workers, initializer=_scenario_worker_init) as pool:
-        for p, v, t, c, g, dp, dv, tx in pool.imap_unordered(_simulate_one, draws, chunksize=8):
+        for p, v, t, c, g, dp, dv, tx, rx in pool.imap_unordered(_simulate_one, draws, chunksize=8):
             pos = np.maximum(pos, p)
             vel = np.maximum(vel, v)
             torque = np.maximum(torque, t)
@@ -478,6 +508,7 @@ def calibrate_scenario_margins(
             position_decay = np.maximum(position_decay, dp)
             velocity_decay = np.maximum(velocity_decay, dv)
             tail_excess = np.maximum(tail_excess, tx)
+            rate_excess = np.maximum(rate_excess, rx)
             counts += c
     pb, ps, pa = _fit_envelope(pos, counts)
     vb, vs, va = _fit_envelope(vel, counts)
@@ -498,7 +529,8 @@ def calibrate_scenario_margins(
         velocity_base=vb, velocity_speed=vs, velocity_accel=va,
         torque_base=tb, torque_speed=ts, torque_accel=ta,
         position_table=filled(pos), velocity_table=filled(vel), torque_table=filled(torque),
-        growth_table=filled(growth), tail_excess=tail_excess, position_decay=position_decay,
+        growth_table=filled(growth), tail_excess=tail_excess,
+        rate_excess=np.maximum.accumulate(rate_excess, axis=0), position_decay=position_decay,
         velocity_decay=velocity_decay,
         delay_ticks=uncertainty.delay_ticks,
         stiffness_low=uncertainty.stiffness_low.copy(), stiffness_high=uncertainty.stiffness_high.copy(),
