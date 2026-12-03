@@ -18,6 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import daqp
+import os
+
 import numpy as np
 
 from brain.control.braking import brake, stoppable_rate
@@ -275,9 +277,42 @@ class VPPController:
         self._scene_twist = self._twist(twist_cmd) if twist_cmd is not None else np.zeros(6)
         self._active_scene = scene
         self.chart = SimpleNamespace(reference_width=np.zeros(6), reference_rate=self.rate_cap.copy())
+        capture_dir = os.environ.get("RC_CAPTURE_DIR")
+        if capture_dir:
+            self._capture(capture_dir, state, scene, held, aperture, aperture_radius)
         # Admission is feasibility of the same certified QP, not a separate mode.
         probe = self._solve_qp(state, self._scene_twist, commit=False)
         self.refresh_times.append(probe[0])
+
+    def _capture(self, capture_dir, state, scene, held, aperture, aperture_radius):
+        import json as _json
+        objects = []
+        for obj in getattr(scene, "objects", ()):
+            objects.append({
+                "name": getattr(obj, "name", ""), "pose_pos": obj.pose.pos.tolist(),
+                "pose_rot": obj.pose.rot_matrix().tolist(),
+                "covariance": np.asarray(obj.pose_covariance).tolist()
+                if getattr(obj, "pose_covariance", None) is not None else None,
+            })
+        table = getattr(scene, "table", None)
+        record = {
+            "q": np.asarray(state.q).tolist(), "q_dot": np.asarray(state.q_dot).tolist(),
+            "servo_reference": np.asarray(state.servo_reference).tolist(),
+            "previous_rate": self._previous_rate.tolist(),
+            "aperture": aperture, "aperture_radius": aperture_radius,
+            "gripper_norm": float(state.gripper_norm),
+            "held": held is not None, "tick": self._tick,
+            "objects": objects,
+            "table": None if table is None else {
+                "normal": np.asarray(table.normal).tolist(), "offset": float(table.offset),
+            },
+            "scene_twist": self._scene_twist.tolist(),
+        }
+        count = getattr(self, "_capture_count", 0)
+        self._capture_count = count + 1
+        path = os.path.join(capture_dir, f"{os.getpid()}_{count:05d}.json")
+        with open(path, "w") as stream:
+            stream.write(_json.dumps(record))
 
     def receive_receipt(self, state):
         self._receive(state)

@@ -1036,3 +1036,51 @@ volume upload chain, fine-tune fit path, modal calibration freeze,
 probe harness with initial_q episode fingerprinting.
 Artifacts retained: /tmp/trackB_sharpen/fit_out/ (candidate weights+reports),
 cuts_candidate.json, probe jsons.
+
+## Round 2 sharpening + Track C integration — state at context exhaustion (2026-12-03)
+
+### Round 2 sharpening — capture infrastructure built, volume problem identified
+- Capture hook in brain/control/vpp_controller.py (env-gated RC_CAPTURE_DIR,
+  before the admission probe so REFUSED admissions are captured too):
+  entry q, q_dot, servo_reference, previous_rate, aperture, scene object
+  poses+covariances, table, scene_twist per refresh. Verified live.
+- Capture pilot: 8x4 episodes x2 plants -> only 32 states. Volume blocker:
+  refused episodes capture once; controller-visited entries are too sparse
+  for training scale (need thousands). Tail states are analytically
+  reconstructable from entries (deterministic brake() decay), giving ~30x
+  expansion, but even that is ~1000 samples — marginal.
+- NEXT: either (a) instrument the tail evaluation site to capture every
+  evaluated tail state directly (30-100 per refresh -> training scale in
+  tens of episodes), or (b) run capture episodes at 10x scale. Then label
+  by true braking simulation in scenes reconstructed from captured object
+  poses (no seed reconstruction needed — full poses captured), fine-tune
+  1-4 epochs locally (GPU is free locally — no Modal cost), early-stop on
+  probe admission rate, recalibrate, probe as in round 1.
+- Round 1 negative-result constraint stands: only positive evidence at
+  controller-visited states can flip false refusals.
+
+### Track C integration — design fully explored, not yet built
+C's architecture (branch t3/sym-skill-co-invention, worktree
+t3-0bbe3549-0ee56ee9d0fd6063):
+- brain/symskill/sim_interface.py: ServoAdapter.advance() integrates the
+  skill field, produces joint deltas at 20 Hz (EngineAdapter._send ->
+  env.step(JointDelta)). Oracle scene() = exact truth poses, zero cov.
+- scripts/symskill_probe_mujoco.py runs cases end-to-end with per-tick
+  recording (q, clearances, contacts). Library at
+  out/symskill_library/library.pkl, scenarios out/symskill_stats/isaac_scenarios.json.
+- Track B scene conversion is direct: C SceneObject(name, mesh_id,
+  PoseSE3, cov) -> B SceneObject(id, type_id, pose, cov); type_id from
+  mesh family (nut/bolt/washer/fixture); C poses are base-relative
+  (minus BASE_Z) — CHECK Track B frame expectations before trusting.
+Two integration paths analyzed:
+1. CLOSED-LOOP (owner spec): subclass EngineAdapter, route _send through
+   VPPController in a shadow servoJ MuJoCo plant synchronized per 20Hz
+   tick; certified end-delta goes to the engine. α = QP modification
+   fraction. Cost: multi-hour, frame/dynamics coupling risk.
+2. SHADOW REPLAY (cheaper, same refusal evidence): run C's cases
+   unmodified, record (q, qdot, scene, target) per tick, replay each tick
+   through the controller offline as pure admission/alpha evaluation.
+   Answers "would the controller have admitted/modified real task motion"
+   without coupling risk — recommended first measurement.
+Cases: hv_05_nut_m36_pocket, w_07_n36_on_edge_pocket, b3_two_nuts_to_pockets.
+C oracle times reference: hv05 full success 40-42 sim s (HANDOFF_trackC).
