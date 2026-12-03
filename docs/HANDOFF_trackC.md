@@ -716,9 +716,71 @@ Camera column runs `--perception-fed --perturb-cameras` (`RC_SAFETY_STOP=enforce
   - **Safety / stability**: 0 crashes, 0 timeouts, 0 protective stops across all 102 episodes.
   - **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **182 passed, 0 failed**.
 
-### 4. Remaining open items at `c98113f`
+### 4. Remaining open items at `c98113f` (superseded by `83f895d` below)
 1. **Standing-bolt post-release perception inside recessed tray (`a4 1001/1002`, `jm_07 1001`)**: all 3 physically stood at `0.0°` tilt (`success=True`), but static multi-view pose estimation reported `45°–158°` tilt for a bolt standing head-down inside the recessed tray (tray rim occludes the hex head in side views), failing `observe_continuous_upright`.
 2. **Remaining 6/9 camera standing-bolt physical failures**: initial/post-stage pick clearance or co-motion (`a4 1000`, `jm_07 1002`, `hv_09 1000/1002`), M30 transport (`hv_09 1001`), and short-bolt head/tip sign ambiguity after staging (`jm_07 1000`).
 3. **Remaining 5/42 camera nut physical/symbolic gaps**: `w_26 1001` (phys=False, sym=True on GPU; phys=True, sym=True on CPU), `w_50 1000` (`no clearance-feasible grasp yaw`), `w_50 1002` (phys=True, post-release pocket occlusion `sym=False`), `w_46 1001` (`AtTable` missing after failed pick), `nc_f3 1001` (missing `FitsSeat`/`OrderReady` on second nut while holding first), `nc_f3 1002` (`topple_edge_nut: push approach failed`).
+
+---
+
+## Occluded bolt perception, active wrist observation, M30 bolt & nut edge-case fixes (`5b007c0` -> `83f895d`)
+
+### 1. Root causes and general fixes across Items 1–4
+1. **Item 1 — Upright bolts in recessed tray (`brain/perception/joint_multicam_fusion.py`, `joint_pose.py`, `pose_distribution.py`, `brain/symskill/hybrid.py`, `observed_scene.py`)**:
+   - **Stepped CAD Z-buffer occluder**: replaced the single convex-hull `raster_occluder` wall over the fixture tray with 5-box stepped CAD Z-buffer rasterization (`_fixture_cad_boxes`: pocket block, tray floor, 3 rim walls) so the open tray cavity stays unoccluded from oblique/overhead viewpoints while the rim walls still occlude the submerged hex head.
+   - **Occlusion-aware multimodal posterior & covariance**: added `upright_down`/`upright_up` tabletop seeds for single-view bolts (`held_centre is None and len(views) == 1`), occlusion-fraction (`occ_frac > 0.15`) Birge-ratio covariance inflation in `_fit_mode` (measuring occlusion without zeroing residuals, avoiding zero-cost bias toward hidden poses), Law-of-Total-Variance covariance widening in `pose_distribution.calibrate_object()` when competing modes carry `>= 5%` weight, and `JointPose.estimate_prior_multiview(...)` scored by pure multi-view gradient data likelihood (`-fit.cost`) + CAD table non-penetration.
+   - **Active wrist-camera observation in `observe_continuous_upright`**: added `_wrist_cam_to_tcp_cad()` (exact CAD `T_tcp_wristcam` extrinsic), `_bolt_posterior_needs_axis_observation()`, and `observe_bolt_axis_with_wrist()` choosing oblique viewpoints by expected Fisher information gain about the bolt axis, gated by IK + `robot_limits_ok` + `mujoco_fixture_robot_penetration == 0` + `_joint_path_chance_clearance`. Certified upright via mode posterior (`upright_mode_weight >= 0.80`, `tilt <= UPRIGHT_TILT_RAD`, local std `<= 35°` accounting for `measurement.json`'s `6.52×` `bolt/3` tail multiplier) and refused to declare fallen while `sigma_post > 15°`.
+2. **Item 2 — M30 bolt pick/transport (`brain/symskill/hybrid.py`, `observed_scene.py`)**:
+   - Added fixture-only `chance_swept_fixture_clearance(..., table_plane=None)` precheck for pitched picks (`pitch_deg > 0`) in `bolt_grasp_candidates` and stage selection (`ch_pick30`).
+   - Computed stage `place_z` from the lowest held CAD vertex + `ch_pl` check, restricted bolt `pad_contact_part_width` to gripped hex-head vertices (fixing leaning M30 `81.5 mm -> 44.5 mm`), added gripped-head pendulum co-motion in `verify_grasp_co_motion`, sorted `_merge_support_duplicates` by `(-round(weight, 6), rot_cov_trace)` so higher-precision `held_net` beats ambiguous side-view `held_modes` on ties, propagated re-resolved `part` IDs after staging, and marked lifted tracks `ever_table = False` in `_instance_tracks` so lifted parts do not resurrect as stale table ghosts.
+3. **Item 3 — Short-bolt head/tip ambiguity after staging (`brain/symskill/hybrid.py`)**:
+   - Added explicit antipodal head/tip ambiguity detection in `pick_flat_bolt_head` (`competing_weight >= 0.15` and `dot(a0, a1) < -0.5`) that invokes `observe_bolt_axis_with_wrist` with `("direct", T0)` / `("flip", T_flip)` seeds and re-resolves the bolt track ID.
+4. **Item 4 — Remaining nut edge cases (`brain/symskill/hybrid.py`, `observed_scene.py`)**:
+   - `w_50 1000`: cleared `_excluded_pick_yaws` after successful `observe_table_part` or `topple_edge_nut` and invalidated table cache in `observe_table_part`.
+   - `w_50 1002`: added active post-release pocket inspection in `seat_nut_pocket` when the nut is occluded/stale after release while keeping strict `release_diag["tilt"] <= tilt_limit`.
+   - `w_46 1001`: extended `open_gripper_for_regrasp` settling/mid-air wait.
+   - `nc_f3 1001`: added held-part subgoal seating in `_run_control` when `plan()` fails while holding a goal part whose arm temporarily occludes another table part, plus 2-frame settle wait on `not p`.
+   - `nc_f3 1002`: added chance-filtered 2-segment `(sign, 180°-flip, standoff)` push search in `topple_edge_nut` with clearance-positive fallback, and fixed numpy tuple membership crash (`c not in opp` -> sign-predicate partition in `83f895d`).
+
+### 2. Full 17-case × 3-seed evaluation at `83f895d` (180 s cap, `/tmp/full17_83f895d`)
+Camera column runs `--perception-fed --perturb-cameras` (`RC_SAFETY_STOP=enforce`, max 3 concurrent workers, online Track E localisation only, zero simulator truth at runtime).
+
+| Case | Oracle (3 seeds) | Oracle mean sim / wall (s) | Perturbed Camera (3 seeds) | Cam mean sim / wall (s) | Left err 0→F (mm) | Right err 0→F (mm) | Plane err 0→F (mm) | Discovery (FP) | Binding |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | 3/3 (100%) | 25.1 / 18.1 | 3/3 phys, 3/3 sym | 34.2 / 137.5 | 1.74→1.10 | 2.05→1.14 | 0.32→0.13 | 7/7 (0) | 3/3 |
+| `on_02_far_nut_to_pocket` | 3/3 (100%) | 24.8 / 17.1 | 3/3 phys, 3/3 sym | 36.1 / 151.0 | 1.80→1.49 | 2.38→1.51 | 0.37→0.31 | 10/10 (0) | 3/3 |
+| `gp_04_mid_nut_pocket_2decoys` | 3/3 (100%) | 24.7 / 18.7 | 3/3 phys, 3/3 sym | 28.3 / 121.8 | 2.13→1.38 | 2.92→1.29 | 0.52→0.28 | 13/13 (0) | 3/3 |
+| `a4_bolt_standing_in_tray` | 3/3 (100%) | 33.7 / 28.1 | 1/3 phys, 1/3 sym | 45.3 / 177.9 | 1.72→0.81 | 1.49→0.75 | 0.22→0.12 | 7/7 (0) | 3/3 |
+| `w_26_ord_two_nuts_pockets` | 3/3 (100%) | 51.0 / 34.0 | 2/3 phys, 3/3 sym | 71.6 / 226.0 | 1.51→1.32 | 1.97→0.93 | 0.23→0.17 | 12/13 (1) | 6/6 |
+| `nc_f3_two_nuts_on_edge_pockets` | 3/3 (100%) | 56.1 / 32.5 | 3/3 phys, 3/3 sym | 72.8 / 254.4 | 2.36→1.32 | 3.06→0.61 | 0.55→0.28 | 9/10 (2) | 5/6 |
+| `nc_a2_large_nut_then_small_nut` | 3/3 (100%) | 42.8 / 30.9 | 3/3 phys, 3/3 sym | 77.9 / 305.6 | 1.72→1.29 | 2.20→1.12 | 0.29→0.31 | 9/10 (1) | 6/6 |
+| `jm_07_short_bolt_stand_tray` | 3/3 (100%) | 30.2 / 27.3 | 1/3 phys, 0/3 sym | 27.7 / 132.2 | 1.86→1.48 | 1.93→1.40 | 0.39→0.32 | 10/10 (0) | 3/3 |
+| `nc_f1_nut_m24_on_edge_pocket` | 3/3 (100%) | 30.2 / 20.8 | 2/3 phys, 2/3 sym | 89.8 / 410.8 | 1.80→1.18 | 1.95→0.99 | 0.34→0.19 | 7/7 (0) | 3/3 |
+| `w_46_near_tray_nut_pocket` | 3/3 (100%) | 31.4 / 23.7 | 3/3 phys, 2/3 sym | 72.9 / 279.8 | 1.50→1.04 | 2.08→1.30 | 0.23→0.14 | 10/10 (0) | 3/3 |
+| `hv_09_bolt_m30_stand_tray` | 3/3 (100%) | 31.8 / 30.5 | 0/3 phys, 0/3 sym | 8.3 / 92.7 | 1.76→1.70 | 1.57→1.13 | 0.20→0.19 | 6/7 (1) | 3/3 |
+| `w_50_near_robot_nut_pocket` | 3/3 (100%) | 30.4 / 23.5 | 3/3 phys, 3/3 sym | 34.8 / 159.6 | 1.27→0.86 | 1.93→0.86 | 0.15→0.21 | 8/10 (1) | 3/3 |
+| `hv_17_nut_m30_pocket_decoy` | 3/3 (100%) | 24.7 / 19.5 | 3/3 phys, 3/3 sym | 36.5 / 172.3 | 2.32→1.45 | 2.92→0.94 | 0.64→0.24 | 10/10 (0) | 3/3 |
+| `hv_18_nut_m24_pocket_2decoys` | 3/3 (100%) | 25.3 / 20.9 | 3/3 phys, 3/3 sym | 31.4 / 131.4 | 2.37→1.63 | 2.66→1.71 | 0.56→0.19 | 13/13 (0) | 3/3 |
+| `w_07_n36_on_edge_pocket` | 3/3 (100%) | 31.4 / 21.7 | 3/3 phys, 3/3 sym | 41.4 / 180.4 | 1.53→1.13 | 1.66→0.90 | 0.22→0.17 | 7/7 (1) | 3/3 |
+| `b3_two_nuts_to_pockets` | 3/3 (100%) | 42.8 / 32.3 | 2/3 phys, 2/3 sym | 67.7 / 273.3 | 1.28→0.92 | 1.82→0.70 | 0.34→0.20 | 10/10 (0) | 6/6 |
+| `nc_f2_nut_m30_on_edge_pocket` | 3/3 (100%) | 32.9 / 20.6 | 3/3 phys, 3/3 sym | 35.6 / 162.4 | 1.41→1.21 | 2.15→0.85 | 0.32→0.19 | 7/7 (0) | 3/3 |
+| **Total** | **51/51 (100.0%), 17/17** | — | **41/51 phys (80.4%), 40/51 sym (78.4%), 16/17 ≥ 1/3** | — | **1.68→1.22 med (3.19→2.49 max)** | **2.11→0.97 med (4.38→2.11 max)** | **0.28→0.17 med (1.02→0.76 max)** | **155/161 (96.3%), 7 FP (95.7% prec)** | **62/63 (98.4%)** |
+
+- **Sub-breakdowns (`c98113f` → `83f895d`)**:
+  - **Nuts only (14 cases × 3 seeds = 42)**: Oracle **42/42 (100%)**; Perturbed Camera **39/42 physical (92.9%) / 39/42 symbolic (92.9%)** (up from 37/42 = 88.1% phys/sym; 12/14 nut cases at 3/3 phys, 10/14 at 3/3 phys & sym).
+  - **All 5 targeted nut edge cases improved**: `w_50` `2/3 phys, 1/3 sym → 3/3 phys & sym`; `nc_f3` `1/3 → 3/3 phys & sym`; `w_46` `2/3 → 3/3 phys` (`w_46 1001` seated physically, failed symbolic re-pick loop after pocket occlusion).
+  - **Standing bolts (3 cases × 3 seeds = 9)**: Oracle **9/9 (100%)**; Perturbed Camera broke through `0/9 → 1/9` full `(phys=True, sym=True)` (`a4 1002` certified upright via active wrist observation + stepped CAD occluder), `2/9` physical (`a4 1002`, `jm_07 1001`).
+  - **Continuous localisation (51 perturbed-camera episodes, `51.0 → 66.5` mean frames)**: Left median `1.68 → 1.22 mm` (`0.131° → 0.100°`), Right median `2.11 → 0.97 mm` (`0.112° → 0.075°`), Table plane median `0.28 → 0.17 mm` (`0.098° → 0.078°`).
+  - **Safety / stability**: 0 protective stops, 0 timeouts, 1 crash (`hv_09 1001`: `KeyError: 'length'` in `flat_bolt_head_target` after post-staging track class flickered to non-bolt).
+  - **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **188 passed, 0 failed** (including the full `brain/` AST truth-leak guard and 6 new regression tests).
+
+### 3. Remaining open items at `83f895d`
+1. **`hv_09 1001` post-staging class-flicker crash**: `flat_bolt_head_target` reads `PARTS[mid]["length"]` without falling back to `self._bound_classes.get(part)` / checking bolt class when a freshly staged track flickers to a non-bolt class.
+2. **Remaining standing-bolt physical/symbolic gaps (8/9 camera)**:
+   - `a4 1000`, `jm_07 1000`: `no reachable chance-feasible tray release pose` (initial pitch/staging clearance with perturbed side cameras).
+   - `jm_07 1002`, `hv_09 1000/1002`: `pick failed` (initial M30/short-bolt pick clearance or co-motion).
+   - `a4 1001`, `jm_07 1001`: `continuous upright observation failed` (`a4 1001` released at 44 mm offset and settled outside upright tolerance; `jm_07 1001` physically upright `ok=True`, wrist observation still had wide multimodal axis variance).
+3. **Remaining 3/42 camera nut misses (phys) / 3/42 (sym)**: `w_26 1001` (`ok=False, sym=True` on GPU; `ok=True, sym=True` on CPU), `w_46 1001` (`ok=True, sym=False`, post-seat re-pick loop), `nc_f1 1002` (180 s budget exhausted after retries), `b3 1000` (`same motion geometry already failed`).
+
 
 
