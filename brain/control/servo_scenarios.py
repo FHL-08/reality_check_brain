@@ -125,7 +125,10 @@ class ScenarioMargins:
     @classmethod
     def load(cls, path=MARGIN_PATH) -> "ScenarioMargins":
         data = np.load(path)
-        return cls(**{name: data[name] for name in data.files})
+        fields = {name: data[name] for name in data.files}
+        if "rate_excess" not in fields:
+            fields["rate_excess"] = np.zeros((len(EXCESS_RATE_EDGES), 6))
+        return cls(**fields)
 
     def validate(self, minimum_samples=None) -> None:
         need = required_order_statistic_samples(self.epsilon, self.beta) if minimum_samples is None else int(minimum_samples)

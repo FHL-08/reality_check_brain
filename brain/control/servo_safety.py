@@ -324,20 +324,23 @@ class ServoSafety:
             key = (id(compiled), len(q_eval), kind)
             expanded = cache.get(key)
             if expanded is None:
-                tiled_context = np.tile(context, (len(q), 1))
+                # Tiles must match the deduplicated evaluation rows: the models
+                # are evaluated on repeats of q_eval, never of q, and expand
+                # maps the results back onto the full chart afterwards.
+                tiled_context = np.tile(context, (len(q_eval), 1))
                 if np.ndim(radius) >= 2 and np.shape(radius)[0] == count:
-                    tiled_radius = np.tile(radius, (len(q),) + (1,) * (np.ndim(radius) - 1))
+                    tiled_radius = np.tile(radius, (len(q_eval),) + (1,) * (np.ndim(radius) - 1))
                 else:
                     tiled_radius = radius
                 tiled_uncertainty = None
                 if uncertainty is not None:
                     covariance, remainder = uncertainty
                     if np.ndim(covariance) == 3 and np.shape(covariance)[0] == count:
-                        covariance = np.tile(covariance, (len(q), 1, 1))
+                        covariance = np.tile(covariance, (len(q_eval), 1, 1))
                     if np.ndim(remainder) >= 2 and np.shape(remainder)[0] == count:
-                        remainder = np.tile(remainder, (len(q),) + (1,) * (np.ndim(remainder) - 1))
+                        remainder = np.tile(remainder, (len(q_eval),) + (1,) * (np.ndim(remainder) - 1))
                     tiled_uncertainty = (covariance, remainder)
-                tiled_cut = np.tile(cut, len(q)) if np.ndim(cut) and len(cut) == count else cut
+                tiled_cut = np.tile(cut, len(q_eval)) if np.ndim(cut) and len(cut) == count else cut
                 expanded = tiled_context, tiled_radius, tiled_uncertainty, tiled_cut
                 if len(cache) > 32:
                     cache.clear()
