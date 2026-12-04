@@ -1732,19 +1732,7 @@ class HybridExecutor:
             self.grasp_tracking[part] = {"samples": [], "active": False, "stamp": stamp,
                                          "start_time": start_time}
             return False
-        pre_cov_tool = None
-        if reference is not None and reference.get("covariance") is not None:
-            pre_c = np.asarray(reference["covariance"], dtype=np.float64)
-            if pre_c.shape == (6, 6):
-                pre_cov_tool = self._covariance_world_to_tool(pre_c, Ttool)
-        elif part in scene_parts and scene_parts[part][2] is not None:
-            pre_c = np.asarray(scene_parts[part][2], dtype=np.float64)
-            if pre_c.shape == (6, 6):
-                pre_cov_tool = self._covariance_world_to_tool(pre_c, Ttool)
-        rel0 = np.linalg.inv(Ttool) @ Tpart
-        self.grasp_tracking[part] = {"rel": rel0,
-                                     "pre_closure_rel": rel0.copy(),
-                                     "pre_closure_cov_tool": pre_cov_tool,
+        self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
                                      "stamp": stamp,
                                      "start_time": start_time,
@@ -1752,78 +1740,7 @@ class HybridExecutor:
                                      "reference": reference}
         return True
 
-    @staticmethod
-    def _condition_tool_covariance_on_jaw_manifold(cov_tool: np.ndarray, part_class: str | None = None,
-                                                   *, tail_scaled: bool = True) -> np.ndarray:
-        """Condition a 6x6 tool-frame pose covariance on the closed parallel-jaw contact manifold.
-
-        Closed parallel pads clamp opposite parallel faces normal to tool +X, constraining the two
-        out-of-plane jaw-tilt rotations (wy, wz) to 0 up to physical pad contact compliance
-        sigma_jaw = atan2(0.5 * TABLE_CONTACT_SLOP_M, 2 * PAD_HALF_WIDTH_Y), while leaving the
-        in-plane between-pad rotation (wx) unconstrained by jaw parallelism.
-        """
-        C = np.asarray(cov_tool, dtype=np.float64)
-        if C.shape != (6, 6) or not np.any(C):
-            return C
-        C = 0.5 * (C + C.T)
-        sigma_jaw_1s = math.atan2(0.5 * TABLE_CONTACT_SLOP_M, 2.0 * PAD_HALF_WIDTH_Y)
-        k_rot = 1.0
-        if tail_scaled:
-            kind = PARTS.get(part_class or "", {}).get("kind", "all")
-            try:
-                from brain.perception import pose_distribution  # noqa: PLC0415
-                model = pose_distribution.calibration()
-                tail_tbl = model.get("held_tail", model["tail"])
-                keys = pose_distribution.hierarchy(kind, 2, "")
-                k_rot = max(1.0, float(tail_tbl[pose_distribution.cell(tail_tbl, keys)][1]))
-            except Exception:
-                k_rot = 1.0
-        var_jaw = k_rot * (sigma_jaw_1s ** 2)
-        H = np.zeros((2, 6), dtype=np.float64)
-        H[0, 4] = 1.0  # wy: out-of-jaw-plane tilt clamped by parallel pads
-        H[1, 5] = 1.0  # wz: out-of-jaw-plane tilt clamped by parallel pads
-        R_jaw = var_jaw * np.eye(2, dtype=np.float64)
-        S = H @ C @ H.T + R_jaw
-        K = C @ H.T @ np.linalg.solve(0.5 * (S + S.T), np.eye(2, dtype=np.float64))
-        I_KH = np.eye(6, dtype=np.float64) - K @ H
-        C_cond = I_KH @ C @ I_KH.T + K @ R_jaw @ K.T
-        C_cond = 0.5 * (C_cond + C_cond.T)
-        vals, vecs = np.linalg.eigh(C_cond)
-        return (vecs * np.maximum(vals, 0.0)) @ vecs.T
-
-    @staticmethod
-    def _bayesian_inlier_weight(delta: np.ndarray, cov_a: np.ndarray, cov_b: np.ndarray,
-                                uniform_density: float, outlier_prior: float = 0.05) -> float:
-        """Exact Bayes posterior inlier probability under a Gaussian + uniform-outlier mixture.
-
-        p(r) = (1 - pi) * N(r; 0, cov_a + cov_b) + pi * uniform_density
-        Returns P(inlier | r) smoothly in [0, 1] with zero hard thresholds or mode switches.
-        """
-        d = np.asarray(delta, dtype=np.float64).reshape(-1)
-        dim = len(d)
-        S = 0.5 * ((np.asarray(cov_a, dtype=np.float64) + np.asarray(cov_b, dtype=np.float64))
-                   + (np.asarray(cov_a, dtype=np.float64) + np.asarray(cov_b, dtype=np.float64)).T)
-        S = S + 1e-9 * np.eye(dim, dtype=np.float64)
-        try:
-            sign, logdet = np.linalg.slogdet(S)
-            if sign <= 0.0:
-                return 0.0
-            maha2 = max(0.0, float(d @ np.linalg.solve(S, d)))
-        except np.linalg.LinAlgError:
-            return 0.0
-        log_gauss = -0.5 * (dim * math.log(2.0 * math.pi) + float(logdet) + maha2)
-        log_in = math.log(max(1.0 - outlier_prior, 1e-12)) + log_gauss
-        log_out = math.log(max(outlier_prior, 1e-12)) + math.log(max(uniform_density, 1e-12))
-        diff = log_out - log_in
-        if diff > 60.0:
-            return 0.0
-        if diff < -60.0:
-            return 1.0
-        return float(1.0 / (1.0 + math.exp(diff)))
-
     def update_grasp_tracking(self, part: str) -> None:
-        from scipy.spatial.transform import Rotation  # noqa: PLC0415
-
         tr = self.grasp_tracking.get(part)
         if tr is None or not tr.get("active"):
             return
@@ -1847,8 +1764,8 @@ class HybridExecutor:
         if measured is None:
             tr["stamp"] = stamp
             return
-        Tpart_raw, measurement_cov, mode = measured
-        Tpart_raw = np.asarray(Tpart_raw, dtype=np.float64).copy()
+        Tpart, measurement_cov, mode = measured
+        Tpart = np.asarray(Tpart, dtype=np.float64).copy()
         if "pre_closure_rel" not in tr and isinstance(tr.get("rel"), np.ndarray):
             tr["pre_closure_rel"] = tr["rel"].copy()
         if (PARTS.get(mid, {}).get("kind") == "bolt"
@@ -1859,75 +1776,57 @@ class HybridExecutor:
             # sign by 180 deg. A bolt held inside closed parallel jaws cannot invert end-for-end,
             # so enforce physical continuity of +X against the multi-view pre-closure reference.
             pre_axis = (Ttool @ tr["pre_closure_rel"])[:3, 0]
-            if float(np.dot(Tpart_raw[:3, 0], pre_axis)) < -0.5:
-                Tpart_raw[:3, :3] = Tpart_raw[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
-
-        # Unified 6-DoF Bayesian mixture fusion (Gaussian inlier + uniform outlier on SE(3)/G)
-        # with pre-closure prior & parallel-jaw manifold conditioning (zero OOD mode switches).
-        # A 6-DoF held_net prediction that is high-variance or inconsistent in SE(3)/G is smoothly
-        # down-weighted jointly across translation and rotation by its exact Bayes inlier posterior.
-        Tpart = Tpart_raw.copy()
-        fusion_w = 1.0
-        rel_meas = np.linalg.inv(Ttool) @ Tpart_raw
-        meas_cov_arr = np.asarray(measurement_cov, dtype=np.float64)
-        pre_rel = tr.get("pre_closure_rel")
-        pre_cov_tool = tr.get("pre_closure_cov_tool")
+            if float(np.dot(Tpart[:3, 0], pre_axis)) < -0.5:
+                Tpart[:3, :3] = Tpart[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
+        ood_held_nut_ori = False
         if (PARTS.get(mid, {}).get("kind") == "nut"
-                and isinstance(pre_rel, np.ndarray) and pre_rel.shape == (4, 4)
-                and meas_cov_arr.shape == (6, 6) and np.any(meas_cov_arr)
-                and pre_cov_tool is not None and np.asarray(pre_cov_tool).shape == (6, 6)
-                and np.any(pre_cov_tool)):
-            C_meas_t = self._covariance_world_to_tool(meas_cov_arr, Ttool)
-            C_pre_t = np.asarray(pre_cov_tool, dtype=np.float64).copy()
-            # De-tail both covariances to 1-sigma Gaussian scale for exact 6-DoF innovation likelihood.
-            C_meas_1s = self._detail_part_covariance_1sigma(C_meas_t, mid)
-            C_pre_1s = self._detail_part_covariance_1sigma(C_pre_t, mid).copy()
-            # Physical jaw-closure transition covariance: centering slip (10 mm) + alignment (3 deg).
-            C_pre_1s[:3, :3] = C_pre_1s[:3, :3] + (0.010 ** 2) * np.eye(3)
-            C_pre_1s[3:6, 3:6] = C_pre_1s[3:6, 3:6] + (math.radians(3.0) ** 2) * np.eye(3)
-            ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
-            if ori_res > 0.0:
-                C_pre_1s[3:6, 3:6] = C_pre_1s[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
-            _dt_norm, r_innov, _r_norm = quotient_part_error(rel_meas, pre_rel, mid)
-            dt_innov = rel_meas[:3, 3] - pre_rel[:3, 3]
-            r6 = np.r_[dt_innov, r_innov]
-            S0 = 0.5 * (C_pre_1s + C_pre_1s.T) + 1e-9 * np.eye(6)
-            Sk = 0.5 * (C_meas_1s + C_meas_1s.T) + 1e-9 * np.eye(6)
-            # Uniform density on (85 mm gripper stroke)^3 x SO(3)/D_6 (|D_6| = 12).
-            u_se3_d6 = (1.0 / (0.085 ** 3)) * (12.0 / (8.0 * (math.pi ** 2)))
-            fusion_w = self._bayesian_inlier_weight(r6, S0, Sk, uniform_density=u_se3_d6)
-            K6 = fusion_w * (S0 @ np.linalg.solve(0.5 * ((S0 + Sk) + (S0 + Sk).T), np.eye(6)))
-            dx6 = K6 @ r6
-            rel_fused = np.eye(4)
-            rel_fused[:3, :3] = Rotation.from_rotvec(dx6[3:]).as_matrix() @ pre_rel[:3, :3]
-            rel_fused[:3, 3] = pre_rel[:3, 3] + dx6[:3]
-            Tpart = Ttool @ rel_fused
-
+                and isinstance(tr.get("pre_closure_rel"), np.ndarray)):
+            # For an on-edge hex-flat or end-face grasp (|pre_closure_rel[2,2]| < 0.85), closed
+            # parallel pads physically constrain the nut's grasped face normal and hole axis:
+            # neither the wrist held-nut network (trained on flat grasps) nor noisy occluded
+            # side-view contours can flip the nut axis >25 deg or inflate its gripped flat width
+            # into a corner-to-corner width while held between closed pads. Keep the multi-view
+            # pre-closure attachment frame while still verifying rigid 3D lift co-motion.
+            pre_rel = tr["pre_closure_rel"]
+            rel_meas = np.linalg.inv(Ttool) @ Tpart
+            if abs(float(pre_rel[2, 2])) < 0.85:
+                axis_disagree = abs(float(np.dot(rel_meas[:3, 2], pre_rel[:3, 2]))) < 0.90
+                width_disagree = abs(
+                    pad_contact_part_width(mid, rel_meas) - pad_contact_part_width(mid, pre_rel)
+                ) > 0.006
+                if mode.get("label") == "held_net" or axis_disagree or width_disagree:
+                    ood_held_nut_ori = True
+                    Tpart_pre = Ttool @ pre_rel
+                    Tpart[:3, :3] = Tpart_pre[:3, :3]
+                    if float(np.linalg.norm(rel_meas[:3, 3])) <= 0.030:
+                        if "ood_t_bias" not in tr:
+                            tr["ood_t_bias"] = (rel_meas[:3, 3] - pre_rel[:3, 3]).copy()
+                        Tpart[:3, 3] = (Ttool @ np.append(rel_meas[:3, 3] - tr["ood_t_bias"], 1.0))[:3]
         lifted_above_table = (
             hasattr(self, "table_z_at")
-            and float(Tpart_raw[2, 3]) > self.table_z_at(Tpart_raw[:2, 3]) + 0.04
+            and float(Tpart[2, 3]) > self.table_z_at(Tpart[:2, 3]) + 0.04
         )
         if (float(tr.get("motion_start_time", 0.0)) > 0.0
                 and not bool(tr.get("attachment_rebased", False))
+                and not ood_held_nut_ori
                 and (mode.get("support") in {"hand", "mean"} or lifted_above_table)):
-            # Closure can rotate or seat the part within the pads. Rebase the attachment to the
-            # first fused post-lift exposure and record the raw lift baseline for rigid co-motion.
+            # Closure can rotate or seat the part within the pads. The pre-closure table pose is a
+            # useful acquisition reference, but it is not the post-contact rigid attachment. The
+            # first closed-grasp exposure once lift motion begins therefore rebases that attachment;
+            # subsequent exposures remain independent co-motion evidence.
             tr["rel"] = np.linalg.inv(Ttool) @ Tpart
-            tr["co_motion_raw_rel_t"] = rel_meas[:3, 3].copy()
             tr["attachment_rebased"] = True
             tr["attachment_baseline_exposure_time"] = float(self.sim.observation_time())
             pred = Ttool @ tr["rel"]
-        _terr_f, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
-        # Co-motion translation error always tests the RAW observed position against the rebased
-        # rigid-lift trajectory so a dropped part on the table can never be masked by fusion.
-        raw_ref_t = tr.get("co_motion_raw_rel_t")
-        pred_raw_pos = ((Ttool @ np.append(raw_ref_t, 1.0))[:3]
-                        if raw_ref_t is not None else pred[:3, 3])
-        center_err = Tpart_raw[:3, 3] - pred_raw_pos
-        terr = float(np.linalg.norm(center_err))
+        terr, rotvec, rerr = quotient_part_error(Tpart, pred, mid)
+        center_err = Tpart[:3, 3] - pred[:3, 3]
         if PARTS.get(mid, {}).get("kind") == "bolt":
+            # A bolt is gripped at its hex head (+0.5*length along body +X). Use the smaller of
+            # head-point and body-origin displacement so neither pendulum pivot about a stationary
+            # gripped head nor orientation jitter about the body origin masks rigid co-motion,
+            # while a drop or slip still moves both points out of the pinch zone.
             head_local = np.array([0.5 * float(PARTS[mid]["length"]), 0.0, 0.0], dtype=np.float64)
-            head_err = (Tpart_raw[:3, :3] @ head_local + Tpart_raw[:3, 3]) - (pred[:3, :3] @ head_local + pred[:3, 3])
+            head_err = (Tpart[:3, :3] @ head_local + Tpart[:3, 3]) - (pred[:3, :3] @ head_local + pred[:3, 3])
             translation_vec = (head_err if float(np.linalg.norm(head_err)) < float(np.linalg.norm(center_err))
                                else center_err)
             terr = float(np.linalg.norm(translation_vec))
@@ -1937,11 +1836,10 @@ class HybridExecutor:
                               "rotvec": rotvec, "terr": terr, "rerr": rerr,
                               "attachment_baseline": bool(len(tr["samples"]) == 0 and tr.get("attachment_rebased", False)),
                               "part_pose": Tpart.copy(), "tool_pose": Ttool.copy(),
-                              "measurement_covariance": meas_cov_arr.copy(),
+                              "measurement_covariance": np.asarray(measurement_cov).copy(),
                               "mode_support": mode.get("support"), "mode_label": mode.get("label"),
                               "mode_source": mode.get("source_id"),
-                              "fusion_w_rot": float(fusion_w),
-                              "fusion_w_trans": float(fusion_w),
+                              "ood_held_nut_ori": bool(ood_held_nut_ori),
                               "exposure_time": float(self.sim.observation_time())})
         tr["stamp"] = stamp
 
@@ -2061,7 +1959,6 @@ class HybridExecutor:
             return None
         measurement_covs = []
         rel_samples = []
-        sample_weights = []
         for x in samples:
             cov = np.asarray(x["measurement_covariance"], dtype=np.float64)
             tool = np.asarray(x["tool_pose"], dtype=np.float64)
@@ -2069,50 +1966,25 @@ class HybridExecutor:
                 continue
             measurement_covs.append(self._covariance_world_to_tool(cov, tool))
             rel_samples.append(np.linalg.inv(tool) @ np.asarray(x["part_pose"], dtype=np.float64))
-            sample_weights.append((float(x.get("fusion_w_trans", 1.0)), float(x.get("fusion_w_rot", 1.0))))
         if not measurement_covs:
             return None
-        parts = getattr(self, "scene_parts", lambda: {})()
-        mid = parts.get(part, ("nut", None, None))[0] if isinstance(parts, dict) else "nut"
-        # Precision-weighted Bayesian fusion of pre-closure prior + Student-t weighted held
-        # observations in the attachment frame, followed by parallel-jaw contact conditioning.
-        pre_c = tr.get("pre_closure_cov_tool")
-        has_nonzero_meas = any(bool(np.any(c)) for c in measurement_covs)
-        if has_nonzero_meas:
-            Lambda = np.zeros((6, 6), dtype=np.float64)
-            if pre_c is not None and np.asarray(pre_c).shape == (6, 6) and np.any(pre_c):
-                C0 = np.asarray(pre_c, dtype=np.float64).copy()
-                # Account for physical jaw-closure centering/alignment transition from pre-closure
-                # table pose to post-closure in-hand pose.
-                C0[:3, :3] = C0[:3, :3] + (0.010 ** 2) * np.eye(3)
-                C0[3:6, 3:6] = C0[3:6, 3:6] + (math.radians(3.0) ** 2) * np.eye(3)
-                ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
-                if ori_res > 0.0:
-                    C0[3:6, 3:6] = C0[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
-                C0 = 0.5 * (C0 + C0.T) + 1e-12 * np.eye(6)
-                try:
-                    Lambda = Lambda + np.linalg.inv(C0)
-                except np.linalg.LinAlgError:
-                    pass
-            for c_t, (wt, wr) in zip(measurement_covs, sample_weights, strict=True):
-                if not np.any(c_t):
-                    continue
-                Ck = 0.5 * (c_t + c_t.T) + 1e-12 * np.eye(6)
-                w_vec = np.array([wt, wt, wt, wr, wr, wr], dtype=np.float64)
-                w_sqrt = np.sqrt(np.maximum(w_vec, 1e-9))
-                try:
-                    Lk = np.linalg.inv(Ck)
-                    Lambda = Lambda + (Lk * np.outer(w_sqrt, w_sqrt))
-                except np.linalg.LinAlgError:
-                    pass
-            if np.any(Lambda):
-                Lambda = 0.5 * (Lambda + Lambda.T) + 1e-12 * np.eye(6)
-                fused_cov = np.linalg.inv(Lambda)
-            else:
-                fused_cov = (sum(measurement_covs) / len(measurement_covs)) / max(1, len(measurement_covs))
-        else:
-            fused_cov = np.zeros((6, 6), dtype=np.float64)
+        cov = sum(measurement_covs) / len(measurement_covs)
+        n = max(1, len(measurement_covs))
+        fused_cov = cov / n
+        all_ood_ori = all(bool(x.get("ood_held_nut_ori")) for x in samples)
+        if all_ood_ori:
+            # Orientation was held at the single pre-closure tabletop-manifold estimate rather
+            # than independently refined across exposures: do not shrink its variance by 1/n,
+            # and propagate the resting-manifold projection residual as angular uncertainty.
+            fused_cov[3:6, 3:6] = cov[3:6, 3:6]
+            fused_cov[:3, 3:6] = cov[:3, 3:6] / math.sqrt(float(n))
+            fused_cov[3:6, :3] = cov[3:6, :3] / math.sqrt(float(n))
+            ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
+            if ori_res > 0.0:
+                fused_cov[3:6, 3:6] = fused_cov[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
         if len(rel_samples) > 1:
+            parts = getattr(self, "scene_parts", lambda: {})()
+            mid = parts.get(part, ("nut", None, None))[0] if isinstance(parts, dict) else "nut"
             reference = np.eye(4)
             reference[:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
             medoid = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], mid)
@@ -2122,11 +1994,10 @@ class HybridExecutor:
                 np.array([x[:3, 3] - reference[:3, 3] for x in rel_samples], dtype=np.float64),
                 np.array([e[1] for e in errors], dtype=np.float64)])
             empirical = np.cov(deviations.T)
+            # Dispersion across repeated measurements estimates noise in each measurement. The
+            # fused attachment uses their robust centre, so its standard error scales down with
+            # the number of independent exposures rather than retaining one sample's full spread.
             fused_cov = fused_cov + 0.5 * (empirical + empirical.T) / len(rel_samples)
-        if np.any(fused_cov):
-            # Condition on the closed parallel-jaw contact manifold (projects out unphysical
-            # jaw-tilting variance while preserving in-plane rotation between the parallel pads).
-            fused_cov = self._condition_tool_covariance_on_jaw_manifold(fused_cov, mid, tail_scaled=True)
         fused_cov = fused_cov + 1e-12 * np.eye(6)
         vals, vecs = np.linalg.eigh(0.5 * (fused_cov + fused_cov.T))
         fused_cov = (vecs * np.maximum(vals, 0.0)) @ vecs.T
@@ -2171,7 +2042,7 @@ class HybridExecutor:
             # compares those exposures with the pre-closure attachment: a constant transform offset
             # can be a false held hypothesis, so transform self-consistency alone is not evidence.
             rel_samples = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in samples
-                           if "tool_pose" in x and "part_pose" in x]
+                           if "tool_pose" in x and "part_pose" in x and not x.get("ood_held_nut_ori")]
             if rel_samples and "rel" in tr:
                 tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
                 rel_rotations = [x[:3, :3] for x in rel_samples]
@@ -3440,6 +3311,7 @@ class HybridExecutor:
         if tr is not None and isinstance(tr.get("rel"), np.ndarray):
             transport_samples = [x for x in tr.get("samples", [])
                                  if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x
+                                 and not x.get("ood_held_nut_ori")
                                  and float(x.get("exposure_time", float("-inf"))) >= transport_end - 1e-9]
             rel_samples = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in transport_samples]
             if rel_samples:
@@ -4502,7 +4374,17 @@ class HybridExecutor:
                 self.open_gripper_for_regrasp()
             elif tr is not None:
                 self.collect_grasp_observations(part, minimum_samples=1, after_time=reor_end, max_exposures=1)
-                self.update_grasp_covariance(part)
+                reor_samples = [x for x in tr.get("samples", [])
+                                if isinstance(x, dict) and "part_pose" in x and "tool_pose" in x
+                                and not x.get("ood_held_nut_ori")
+                                and float(x.get("exposure_time", float("-inf"))) >= reor_end - 1e-9]
+                if reor_samples and isinstance(tr.get("rel"), np.ndarray):
+                    rels_r = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in reor_samples]
+                    tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rels_r], axis=0)
+                    fused_r = symmetry_medoid_rotation([x[:3, :3] for x in rels_r], mid)
+                    if fused_r is not None:
+                        tr["rel"][:3, :3] = fused_r
+                    self.update_grasp_covariance(part)
             self.grasp_yaw = float(math.atan2(float(R_reor[1, 0]), float(R_reor[0, 0])))
             self.events.append({
                 "part": part, "primitive": "grasp_reorient_edge_nut", "mode": mode,

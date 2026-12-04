@@ -1748,12 +1748,10 @@ def test_held_covariance_fuses_in_attachment_frame_not_world_direction_mixture()
     samples = [_grasp_cov_sample(0.0, np.eye(3), local),
                _grasp_cov_sample(math.pi / 2.0, np.eye(3), local)]
     cov = _grasp_covariance_executor(samples).update_grasp_covariance("nut")
-    expected = HybridExecutor._condition_tool_covariance_on_jaw_manifold(local / 2.0, "nut_m24")
-    # Two independent exposures halve the measurement covariance in attachment frame (before jaw
-    # manifold conditioning on wy/wz). World-frame averaging would instead mix x/y noise.
+    # Two independent exposures halve the measurement covariance. World-frame averaging would
+    # instead rotate x/y noise into both directions and inflate the minimum eigen-direction.
     assert cov[:3, :3] == pytest.approx(local[:3, :3] / 2.0, rel=1e-5, abs=1e-10)
-    assert cov[3, 3] == pytest.approx(local[3, 3] / 2.0, rel=1e-5, abs=1e-10)
-    assert cov[3:, 3:] == pytest.approx(expected[3:, 3:], rel=1e-5, abs=1e-10)
+    assert cov[3:, 3:] == pytest.approx(local[3:, 3:] / 2.0, rel=1e-5, abs=1e-10)
 
 
 def test_held_covariance_quotients_c6_symmetry_aliases():
@@ -1762,8 +1760,7 @@ def test_held_covariance_quotients_c6_symmetry_aliases():
     exact = _grasp_covariance_executor([
         _grasp_cov_sample(0.0, np.eye(3), local),
         _grasp_cov_sample(0.4, alias, local)]).update_grasp_covariance("nut")
-    expected = HybridExecutor._condition_tool_covariance_on_jaw_manifold(local / 2.0, "nut_m24")
-    assert exact[5, 5] == pytest.approx(expected[5, 5], rel=1e-5, abs=1e-10)
+    assert exact[5, 5] == pytest.approx(local[5, 5] / 2.0, rel=1e-5, abs=1e-10)
     real = _grasp_covariance_executor([
         _grasp_cov_sample(0.0, np.eye(3), local),
         _grasp_cov_sample(0.4, rz(math.pi / 6.0), local)]).update_grasp_covariance("nut")
@@ -2058,21 +2055,12 @@ def test_closed_grasp_exposure_rebases_preclosure_attachment_before_co_motion():
 
 
 def test_held_covariance_scales_empirical_spread_as_fused_standard_error():
-    from scipy.spatial.transform import Rotation
-
     local = np.diag([1e-8] * 3 + [1e-8] * 3)
-    # In-plane wx spread (unconstrained by jaw parallelism) halves cleanly with 2x samples;
-    # jaw-clamped wz spread also decreases monotonically after jaw-manifold conditioning.
-    pair_x = [_grasp_cov_sample(0.0, Rotation.from_euler("x", 0.10).as_matrix(), local),
-              _grasp_cov_sample(0.0, Rotation.from_euler("x", -0.10).as_matrix(), local)]
-    two_x = _grasp_covariance_executor(pair_x).update_grasp_covariance("nut")
-    four_x = _grasp_covariance_executor(pair_x + pair_x).update_grasp_covariance("nut")
-    assert float(four_x[3, 3]) < 0.65 * float(two_x[3, 3])
-    pair_z = [_grasp_cov_sample(0.0, rz(0.10), local),
-              _grasp_cov_sample(0.0, rz(-0.10), local)]
-    two_z = _grasp_covariance_executor(pair_z).update_grasp_covariance("nut")
-    four_z = _grasp_covariance_executor(pair_z + pair_z).update_grasp_covariance("nut")
-    assert float(four_z[5, 5]) < float(two_z[5, 5])
+    pair = [_grasp_cov_sample(0.0, rz(0.10), local),
+            _grasp_cov_sample(0.0, rz(-0.10), local)]
+    two = _grasp_covariance_executor(pair).update_grasp_covariance("nut")
+    four = _grasp_covariance_executor(pair + pair).update_grasp_covariance("nut")
+    assert float(four[5, 5]) < 0.65 * float(two[5, 5])
 
 
 def test_grasp_rotation_tolerance_uses_measurement_covariance():
@@ -2595,13 +2583,12 @@ def test_control_seats_held_part_when_other_goal_part_temporarily_occluded():
     assert out["actions"][0]["action"].startswith("seat_nut_pocket")
 
 
-def test_student_t_fusion_downweights_inconsistent_high_variance_held_net():
+def test_ood_held_nut_ori_preserves_preclosure_orientation_for_edge_grasp():
     from types import SimpleNamespace
     from brain.symskill.scene import Scene, SceneObject, TablePlane
     from brain.types import PoseSE3
 
-    # Pre-closure multi-view orientation has the nut on edge in the gripper (|rel[2,2]| < 0.2),
-    # with tight pre-closure rotational variance (~0.01 rad^2).
+    # Pre-closure multi-view orientation has the nut on edge in the gripper (|rel[2,2]| < 0.2).
     pre_rel = np.eye(4)
     pre_rel[:3, :3] = np.array([
         [1.0, 0.0, 0.0],
@@ -2609,26 +2596,22 @@ def test_student_t_fusion_downweights_inconsistent_high_variance_held_net():
         [0.0, 1.0, 0.0],
     ], dtype=np.float64)
     pre_rel[:3, 3] = [0.0, 0.0, 0.0]
-    pre_cov = np.diag([2e-5, 2e-5, 2e-5, 0.01, 0.01, 0.01])
 
-    # Flat-trained held_net predicts flat-in-hand (90 deg away) with realistic high predictive variance (~0.8 rad^2).
+    # Flat-trained held_net predicts flat-in-hand (|rel[2,2]| ~ 1.0) -> 90 deg OOD rotation.
     tool_pose = np.eye(4)
     tool_pose[:3, 3] = [0.5, -0.2, 0.25]
     flat_pred = tool_pose.copy()
-    flat_pred[:3, 3] += np.array([0.002, -0.001, 0.001])
-    held_cov = np.diag([1e-4, 1e-4, 1e-4, 0.8, 0.8, 0.8])
     obj = SceneObject(
-        "nut", "nut_m30", PoseSE3.from_matrix(flat_pred), held_cov,
+        "nut", "nut_m30", PoseSE3.from_matrix(flat_pred), np.eye(6) * 1e-4,
         {"nut_m30": 1.0}, {},
         pose_modes=({"support": "hand", "weight": 1.0, "pose": flat_pred.copy(),
-                     "covariance": held_cov, "label": "held_net"},),
+                     "covariance": np.eye(6) * 1e-4, "label": "held_net"},),
     )
     scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
                   {"left": 2.0, "right": 2.0, "wrist": 2.0})
 
     h = object.__new__(HybridExecutor)
     h.grasp_tracking = {"nut": {"rel": pre_rel.copy(), "pre_closure_rel": pre_rel.copy(),
-                                "pre_closure_cov_tool": pre_cov.copy(),
                                 "samples": [], "active": True, "stamp": (),
                                 "start_time": 1.0, "motion_start_time": 1.5,
                                 "attachment_rebased": False, "part_class": "nut_m30"}}
@@ -2639,13 +2622,9 @@ def test_student_t_fusion_downweights_inconsistent_high_variance_held_net():
 
     h.update_grasp_tracking("nut")
     tr = h.grasp_tracking["nut"]
-    # Continuous Student-t Bayesian fusion smoothly down-weights the 90 deg discrepant held_net sample
-    # with zero OOD mode switch: fused orientation stays within < 2 deg of pre_closure_rel.
-    assert "ood_held_nut_ori" not in tr["samples"][-1]
-    assert tr["samples"][-1]["fusion_w_rot"] < 0.70
-    dR = pre_rel[:3, :3].T @ tr["rel"][:3, :3]
-    ang = math.acos(max(-1.0, min(1.0, 0.5 * (float(np.trace(dR)) - 1.0))))
-    assert ang < math.radians(2.0)
+    assert tr["attachment_rebased"] is False
+    assert tr["rel"][:3, :3] == pytest.approx(pre_rel[:3, :3])
+    assert tr["samples"][-1]["ood_held_nut_ori"] is True
 
 
 def test_mujoco_penetration_check_self_catches_elbow_fold_without_changing_default():
@@ -2889,43 +2868,21 @@ def test_jm07_bolt_grasp_candidates_survives_class_flicker_without_keyerror():
     assert out["ok"] is False
 
 
-def test_jaw_manifold_conditioning_projects_tilt_and_preserves_inplane_rotation():
-    # Unconstrained isotropic 0.8 rad^2 tool-frame orientation covariance (e.g. from held_net on an
-    # on-edge grasp) is conditioned on the closed parallel-jaw contact manifold:
-    # - wy, wz (jaw-clamped tilt axes) collapse to parallel-jaw compliance (~0.011 rad^2 tail / 5e-4 rad^2 1-sigma),
-    # - wx (in-plane rotation about jaw-closing axis) is unconstrained by jaw parallelism and stays ~0.8 rad^2.
-    cov_raw = np.diag([1e-5, 1e-5, 1e-5, 0.80, 0.80, 0.80])
-    cov_tail = HybridExecutor._condition_tool_covariance_on_jaw_manifold(cov_raw, "nut_m30", tail_scaled=True)
-    cov_1s = HybridExecutor._condition_tool_covariance_on_jaw_manifold(cov_raw, "nut_m30", tail_scaled=False)
-    assert float(cov_tail[3, 3]) == pytest.approx(0.80, rel=1e-6)
-    assert float(cov_tail[4, 4]) < 0.02
-    assert float(cov_tail[5, 5]) < 0.02
-    assert float(cov_1s[3, 3]) == pytest.approx(0.80, rel=1e-6)
-    assert float(cov_1s[4, 4]) < 1e-3
-    assert float(cov_1s[5, 5]) < 1e-3
-    # Symmetry and PSD preserved.
-    assert np.allclose(cov_tail, cov_tail.T, atol=1e-12)
-    assert float(np.min(np.linalg.eigvalsh(cov_tail))) >= 0.0
-
-    # End-to-end via update_grasp_covariance with Student-t weighting against pre-closure prior:
+def test_update_grasp_covariance_preserves_ood_held_nut_orientation_uncertainty():
     h = object.__new__(HybridExecutor)
     h.scene_parts = lambda: {"nut": ("nut_m36", np.eye(4), np.zeros((6, 6)))}
-    pre_cov = np.diag([2e-5, 2e-5, 2e-5, 0.01, 0.01, 0.01])
-    cov_noisy = np.diag([1e-5, 1e-5, 1e-5, 0.80, 0.80, 0.80])
+    cov0 = np.diag([1e-5, 1e-5, 1e-5, 0.02, 0.02, 0.02])
     samples = [
         {"part_pose": np.eye(4), "tool_pose": np.eye(4),
-         "measurement_covariance": cov_noisy, "student_t_ori_weight": 0.1,
-         "exposure_time": float(i + 1)}
-        for i in range(4)
+         "measurement_covariance": cov0, "ood_held_nut_ori": True, "exposure_time": float(i + 1)}
+        for i in range(6)
     ]
-    h.grasp_tracking = {"nut": {"samples": samples, "part_class": "nut_m36",
-                                "pre_closure_cov_tool": pre_cov}}
+    h.grasp_tracking = {"nut": {"samples": samples, "pre_closure_ori_residual_rad": 0.30}}
     fused = h.update_grasp_covariance("nut")
     assert fused is not None
-    # Translation fuses prior + 4 samples; clamped tilt axes (wy, wz) obey jaw-manifold bound.
-    assert float(fused[0, 0]) < float(pre_cov[0, 0])
-    assert float(fused[4, 4]) <= 0.012
-    assert float(fused[5, 5]) <= 0.012
+    # Translation shrinks with 1/n, while unrefined OOD orientation preserves cov0 + ori_residual^2.
+    assert float(fused[0, 0]) == pytest.approx(1e-5 / 6.0, rel=1e-3)
+    assert float(fused[3, 3]) >= 0.02 + 0.30 ** 2 - 1e-6
 
 
 def test_table_plane_required_everywhere_and_pad_contact_compliance():
@@ -2965,11 +2922,10 @@ def test_table_plane_required_everywhere_and_pad_contact_compliance():
         HybridExecutor._nut_seating_rotations_from_rel(np.eye(3), 0.0, None)  # type: ignore[arg-type]
 
     # 2. AST audit of brain/symskill/hybrid.py: every call site passes table_plane (never None),
-    #    and neither `check_table` nor `ood_held_nut_ori` exists anywhere in hybrid.py.
+    #    and `check_table` does not exist anywhere in hybrid.py.
     src_path = Path(hybrid.__file__)
     src = src_path.read_text()
     assert "check_table" not in src
-    assert "ood_held_nut_ori" not in src
     tree = ast.parse(src)
     required_fns = {
         "swept_fixture_clearance",
