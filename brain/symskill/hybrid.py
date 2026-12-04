@@ -4862,11 +4862,29 @@ class HybridExecutor:
             has_sim = getattr(self, "sim", None) is not None and hasattr(self.sim, "q")
             q_ref = self.sim.q() if has_sim else None
             pitches = (fixed_pitch,) if fixed_pitch is not None else (0.0, 20.0, 30.0, 35.0)
+            from scipy.stats import norm  # noqa: PLC0415
+
+            sigma_z_var = 0.0
+            try:
+                sc_tbl = getattr(self.sim.scene(), "table", None)
+                tcov = getattr(sc_tbl, "covariance", None) if sc_tbl is not None else None
+                if tcov is not None and np.asarray(tcov).shape == (4, 4):
+                    hp = np.array(
+                        [float(head_xy[0]), float(head_xy[1]), float(head_xy[2]) - BASE_Z, 1.0],
+                        dtype=np.float64,
+                    )
+                    sigma_z_var += max(0.0, float(hp @ np.asarray(tcov, dtype=np.float64) @ hp))
+            except Exception:
+                pass
+            if fixture_cov is not None and np.asarray(fixture_cov).shape == (6, 6):
+                sigma_z_var += max(0.0, float(np.asarray(fixture_cov, dtype=np.float64)[2, 2]))
+            sigma_z = max(math.sqrt(sigma_z_var), 1e-3)
+
             out = []
             cand_log = getattr(self, "grasp_candidate_log", None)
             logged_bolt_cands: list[dict] | None = [] if cand_log is not None else None
             for pitch_deg in pitches:
-                for camera_down_penalty, cand0 in ((0, base_yaw + math.pi), (1, base_yaw)):
+                for cand0 in (base_yaw + math.pi, base_yaw):
                     cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
                     chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
                     if not chance["feasible"]:
@@ -4874,7 +4892,7 @@ class HybridExecutor:
                             R_dbg = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
                             logged_bolt_cands.append({
                                 "yaw_rad": float(cand), "yaw_deg": float(math.degrees(cand)),
-                                "pitch_deg": float(pitch_deg), "camera_down_penalty": int(camera_down_penalty),
+                                "pitch_deg": float(pitch_deg),
                                 **self._candidate_geom_record(head_xy, R_dbg),
                                 "rejected_by": "chance_tool_clearance",
                                 "margin_m": float(chance["clearance"]),
@@ -4883,6 +4901,7 @@ class HybridExecutor:
                             })
                         continue
                     R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
+                    ch_desc_p = None
                     swept_margin = None
                     if has_sim:
                         if fpose_p is not None:
@@ -4899,7 +4918,7 @@ class HybridExecutor:
                                 if logged_bolt_cands is not None:
                                     logged_bolt_cands.append({
                                         "yaw_rad": float(cand), "yaw_deg": float(math.degrees(cand)),
-                                        "pitch_deg": float(pitch_deg), "camera_down_penalty": int(camera_down_penalty),
+                                        "pitch_deg": float(pitch_deg),
                                         **self._candidate_geom_record(head_xy, R_cand),
                                         "rejected_by": "swept_clearance",
                                         "margin_m": float(ch_desc_p["clearance"]),
@@ -4930,7 +4949,7 @@ class HybridExecutor:
                             if logged_bolt_cands is not None:
                                 logged_bolt_cands.append({
                                     "yaw_rad": float(cand), "yaw_deg": float(math.degrees(cand)),
-                                    "pitch_deg": float(pitch_deg), "camera_down_penalty": int(camera_down_penalty),
+                                    "pitch_deg": float(pitch_deg),
                                     **self._candidate_geom_record(head_xy, R_cand),
                                     "rejected_by": ("mujoco_penetration" if (had_lim_b and fpose_p is not None) else "ik_limits"),
                                     "margin_m": (float(best_pen_b) if (had_lim_b and fpose_p is not None) else None),
@@ -4940,27 +4959,44 @@ class HybridExecutor:
                             continue
                     tray_ok = (True if fixed_pitch is not None else
                                predict_upright_tray_feasible(head_xy, R_cand, T_w, mid_b, close_c))
-                    cost, rotation_time, clearance = self.yaw_total_cost(head_xy, cand, fx, fyaw,
-                                                                         clearance_value=chance["clearance"])
-                    rank_t = (0 if tray_ok else 1, abs(float(pitch_deg) - 30.0), float(pitch_deg),
-                              camera_down_penalty, cost, rotation_time, clearance)
-                    out.append((*rank_t, cand, R_cand))
+                    p_swept = (float(ch_desc_p["probability"]) if ch_desc_p is not None
+                               else float(chance["probability"]))
+                    g_margin = (float(swept_margin) if swept_margin is not None
+                                else float(chance["clearance"]))
+                    log_p_vert = float(norm.logsf(g_margin / sigma_z))
+                    p_vert = float(norm.sf(g_margin / sigma_z))
+                    p_col = float(1.0 - (1.0 - p_swept) * (1.0 - p_vert))
+                    log_p_col = math.log(max(p_col, 1e-300)) if p_swept > 1e-12 else log_p_vert
+                    out.append({
+                        "tray_ok": bool(tray_ok),
+                        "log_collision_probability": float(log_p_col),
+                        "collision_probability": float(p_col),
+                        "margin_m": float(g_margin),
+                        "pitch_deg": float(pitch_deg),
+                        "yaw_rad": float(cand),
+                        "R": R_cand,
+                    })
                     if logged_bolt_cands is not None:
                         logged_bolt_cands.append({
                             "yaw_rad": float(cand), "yaw_deg": float(math.degrees(cand)),
-                            "pitch_deg": float(pitch_deg), "camera_down_penalty": int(camera_down_penalty),
+                            "pitch_deg": float(pitch_deg),
                             **self._candidate_geom_record(head_xy, R_cand),
                             "rejected_by": None,
-                            "margin_m": (float(swept_margin) if swept_margin is not None else float(chance["clearance"])),
-                            "collision_probability": float(chance["probability"]),
+                            "margin_m": float(g_margin),
+                            "collision_probability": float(p_col),
+                            "log_collision_probability": float(log_p_col),
                             "tray_ok": bool(tray_ok),
-                            "rank_tuple": [float(v) for v in rank_t],
+                            "rank_tuple": [float(log_p_col)],
                             "chosen": False,
                         })
+            # Tray feasibility as a constraint; choose among feasible candidates by ONE quantity:
+            # the chance-constrained collision probability (lowest log collision probability).
+            tray_feasible = [c for c in out if c["tray_ok"]]
+            feasible_pool = tray_feasible if tray_feasible else out
             if cand_log is not None and logged_bolt_cands is not None:
-                if out:
-                    winner = min(out, key=lambda x: x[:7])
-                    win_pitch, win_yaw = float(winner[2]), float(winner[7])
+                if feasible_pool:
+                    winner = min(feasible_pool, key=lambda c: c["log_collision_probability"])
+                    win_pitch, win_yaw = float(winner["pitch_deg"]), float(winner["yaw_rad"])
                     for item in logged_bolt_cands:
                         if (item["rejected_by"] is None
                                 and abs(item["pitch_deg"] - win_pitch) < 1e-6
@@ -4973,14 +5009,14 @@ class HybridExecutor:
                     "fixed_pitch": (None if fixed_pitch is None else float(fixed_pitch)),
                     "candidates": logged_bolt_cands,
                 })
-            return out
+            return feasible_pool
 
         candidates = bolt_grasp_candidates(head, preferred_yaw, width)
         if not candidates:
             return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                     "failure": "no clearance-feasible grasp yaw"}
-        _tray_pen, _pitch_pref, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
-            candidates, key=lambda x: x[:7])
+        best_cand = min(candidates, key=lambda c: c["log_collision_probability"])
+        chosen_pitch, yaw, R = float(best_cand["pitch_deg"]), float(best_cand["yaw_rad"]), best_cand["R"]
         preopen = g2f_cmd_for_gap(width + 0.024)
         close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         zmin = [10.0]
@@ -5014,8 +5050,8 @@ class HybridExecutor:
                     self.motion_observer = old_observer
                     return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                             "failure": "no clearance-feasible grasp yaw after re-measurement"}
-                _tray_pen, _pitch_pref, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
-                    candidates, key=lambda x: x[:7])
+                best_cand = min(candidates, key=lambda c: c["log_collision_probability"])
+                chosen_pitch, yaw, R = float(best_cand["pitch_deg"]), float(best_cand["yaw_rad"]), best_cand["R"]
                 preopen = g2f_cmd_for_gap(width + 0.024)
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
             high = self.move_pinch_checked(head + [0.0, 0.0, 0.05], R, preopen, 0.0025, 0.05, 0.18)
@@ -5026,8 +5062,8 @@ class HybridExecutor:
                     self.motion_observer = old_observer
                     return {"part": part, "primitive": "pick_flat_bolt_head", "ok": False,
                             "failure": "no clearance-feasible grasp yaw at final descent"}
-                _tray_pen, _pitch_pref, chosen_pitch, _pen, _cost, _rotation_time, _clearance, yaw, R = min(
-                    candidates, key=lambda x: x[:7])
+                best_cand = min(candidates, key=lambda c: c["log_collision_probability"])
+                chosen_pitch, yaw, R = float(best_cand["pitch_deg"]), float(best_cand["yaw_rad"]), best_cand["R"]
                 preopen = g2f_cmd_for_gap(width + 0.024)
                 close = g2f_cmd_for_gap(max(0.004, width - 0.006))
         r = (self.move_pinch_checked(head, R, preopen, 0.0025, 0.05, 0.11,

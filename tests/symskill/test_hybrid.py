@@ -1558,47 +1558,66 @@ def test_posterior_measurement_prefers_hand_mode_only_after_lift_start():
     assert hand[2]["support"] == "hand"
 
 
-def test_observed_scene_conversion_keeps_table_mean_and_carries_hand_posterior():
+def test_observed_scene_conversion_tracks_lifted_part_without_table_pinning():
     from types import SimpleNamespace
 
     from brain.symskill.cell import base_z
     from brain.symskill.observed_scene import ObservationSceneProvider
     from brain.types import PoseSE3
 
-    def obj(object_id, z, modes, existence):
-        T = np.eye(4)
-        T[:3, 3] = [0.6, -0.4, z]
-        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=np.eye(6),
-                               existence_probability=existence, pose_modes=modes)
+    bz = base_z()
+    cad_verts = np.array(
+        [[sx * 0.023, sy * 0.023, sz * 0.0128] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)],
+        dtype=np.float64,
+    )
+    cad_by_class = {"nut_m30": (cad_verts, {"kind": "nut"})}
 
-    table_mode = {"support": "table", "weight": 1.0, "pose": np.eye(4), "covariance": np.eye(6)}
-    table_mode["pose"][:3, 3] = [0.6, -0.4, base_z() + 0.01]
-    hand_mode = {"support": "hand", "weight": 1.0, "pose": np.eye(4), "covariance": np.eye(6)}
-    hand_mode["pose"][:3, 3] = [0.6, -0.4, base_z() + 0.17]
+    def obj(object_id, pos_w, existence):
+        T = np.eye(4)
+        T[:3, 3] = pos_w
+        cov = np.diag([1e-5, 1e-5, 1e-5, 1e-4, 1e-4, 1e-4])
+        mode = {"support": "table", "weight": 1.0, "pose": T.copy(), "covariance": cov,
+                "local_covariance": cov, "shared_covariance": np.zeros((6, 6)), "n_views": 2}
+        return SimpleNamespace(id=object_id, pose=PoseSE3.from_matrix(T), pose_covariance=cov,
+                               existence_probability=existence, class_distribution={"nut_m30": 1.0},
+                               pose_modes=(mode,))
+
     fixture_T = np.eye(4)
-    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture_T[:3, 3] = [0.6, 0.0, bz]
     fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
                               pose_covariance=np.eye(6), existence_probability=1.0, pose_modes=())
     vtable = SimpleNamespace(normal=np.array([0.0, 0.0, 1.0]), offset=0.0, covariance=np.eye(4) * 1e-6)
-    viability = SimpleNamespace(
-        objects=(obj("nut_m30:1", base_z() + 0.01, (table_mode,), 1.0),
-                 obj("nut_m30:2", base_z() + 0.17, (hand_mode,), 0.998), fixture),
-        table=vtable,
-        held_parts=(SimpleNamespace(object_id="nut_m30:2", probability=1.0),),
-        cross_covariance={}, timestamps={})
     provider = object.__new__(ObservationSceneProvider)
-    scene = provider._convert(viability)
-    nuts = [o for o in scene.objects if o.id != "fixture"]
+
+    # Tick 0: nut on table, gripper open above it.
+    H0 = np.eye(4)
+    H0[:3, 3] = [0.6, -0.4, bz + 0.01 - 0.10]
+    hand0 = {"H": H0, "pad_centre": np.array([0.6, -0.4, bz + 0.01]),
+             "pad_size": np.array([0.0135, 0.0325, 0.00375]), "aperture": 0.12}
+    s0 = provider._convert(
+        SimpleNamespace(objects=(obj("nut_m30:1", [0.6, -0.4, bz + 0.01], 0.99), fixture),
+                        table=vtable, held_parts=(), cross_covariance={}, timestamps={}),
+        hand_state=hand0, cad_by_class=cad_by_class,
+    )
+    nut0 = next(o for o in s0.objects if o.id != "fixture")
+    assert nut0.pose.to_matrix()[2, 3] == pytest.approx(0.01, abs=1e-3)
+
+    # Tick 1: jaws close to CAD width (46 mm) and lift +16 cm; camera sees lifted nut, no table ghost!
+    H1 = np.eye(4)
+    H1[:3, 3] = [0.6, -0.4, bz + 0.17 - 0.10]
+    hand1 = {"H": H1, "pad_centre": np.array([0.6, -0.4, bz + 0.17]),
+             "pad_size": np.array([0.0135, 0.0325, 0.00375]), "aperture": 0.044}
+    s1 = provider._convert(
+        SimpleNamespace(objects=(obj("nut_m30:1", [0.6, -0.4, bz + 0.17], 0.99), fixture),
+                        table=vtable, held_parts=(), cross_covariance={}, timestamps={}),
+        hand_state=hand1, cad_by_class=cad_by_class,
+    )
+    nuts = [o for o in s1.objects if o.id != "fixture"]
     assert len(nuts) == 1
     nut = nuts[0]
-    assert nut.id.startswith("perceived_")
-    assert nut.type_id == "nut_m30"
-    assert nut.existence_probability == pytest.approx(1.0)
-    assert nut.pose.to_matrix()[2, 3] == pytest.approx(0.01)
-    assert {m["support"] for m in nut.pose_modes} == {"table", "hand"}
-    hand = next(m for m in nut.pose_modes if m["support"] == "hand")
-    assert hand["pose"][2, 3] == pytest.approx(0.17)
-    assert hand["source_held_probability"] == pytest.approx(1.0)
+    assert nut.id == nut0.id
+    assert nut.pose.to_matrix()[2, 3] == pytest.approx(0.17, abs=1e-2)
+    assert any(m["support"] == "hand" and m["weight"] > 0.5 for m in nut.pose_modes)
 
 
 def test_grasp_co_motion_fuses_small_rotation_correction_under_strict_verification():
