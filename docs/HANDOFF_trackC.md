@@ -831,6 +831,53 @@ All runs use `RC_SAFETY_STOP=enforce`, 180 s cap, max 3 workers, online Track E 
   - 4 direct-seat pocket-rim lip catches (`gp_04 1000`, `nc_f3 1002`, `nc_a2 1002`, `w_50 1000`; all `phys=False, sym=True`) where `post_observe_occluded_pocket` accepted an unobserved pocket after tilted direct release caught the chamfer;
   - 1 `w_26 1000` (`phys=False, sym=False`, 180 s): `seat alignment failed: joint path robot/self penetration` (self-collision waypoint check prevented a protective stop without an alternate IK branch before budget).
 
+---
+
+## Elegance Cleanup (`701d80f` -> `505403b`)
+
+### 1. Audit C10 Items Status (1–9)
+1. **Fixed (`joint_multicam_fusion.py:330`, `joint_pose.py:822`, `observed_scene.py:103`)**: Deleted `estimate_prior_multiview`, `set_active_observation_prior` / `clear_active_observation_prior`, forced `class_prob = 1.0`, zero `shared_jacobian`, `4/636/356` bounds, `0.05 rad` pruning, `4*score` clipping, and `0.16 m` replacement. Active wrist views now feed into the ONE unified `JointPose.estimate` posterior alongside side cameras using image-dimension bounds `(radius + 1)`, continuous calibration-derived occluder visibility (`expit((d_occ - z_s) / sigma_depth)`), exact shared camera/plane Jacobians, and CAD ray-depth rasterization.
+2. **Fixed (`hybrid.py:3094` / `seat_nut_pocket`)**: Replaced absence inference, `+2.5 mm / +0.04 rad` slack, `0.08 m` stale gate, `gripper >= 0.8`, and `+0.24 m` inspection standoff with 64-point Halton QMC Gaussian integration over exact CAD seat tolerances (`_halton_normal_samples`), chi-square kinematic association (`chi2_0.999`), CAD-derived pocket visibility Bayes update, optics-derived inspection standoff, and expected-cost `{accept, inspect, recover}` decision.
+3. **Fixed (`hybrid.py:3367`, `3896`)**: Replaced hand-set `8° / 0.10 / 0.15 / -0.5` ambiguity gates, `80`-point hand-picked view grid, `150/120 mm` proximity rebinds, and separate `0.80 / 35° / 45° / 15° / 1.5 s / 6 s` upright/fallen branches with full-mixture 64-point QMC posterior event probabilities (`_bolt_axis_event_probabilities`, never defaulting to certainty when covariance is missing under a camera provider), Mahalanobis track association (`_associate_bolt_track`), calibrated-optics/CAD-ray expected-cost view selection (`observe_bolt_axis_with_wrist`), and chi-square velocity settling (`observe_continuous_upright`).
+4. **Fixed (`hybrid.py:3167`)**: `topple_edge_nut` and all push geometry / retry ladders / sign alternation / clearance-only fallbacks are deleted (`31e8c9c`).
+5. **Fixed (`joint_pose.py:806`, `pose_distribution.py:262`)**: Removed the `occ_frac > 0.15` hard switch (replaced with continuous `1 + occ_frac * max(0, chi2_red - 1)`), removed `len(views) == 1` gating on upright bolt seeds, and removed the `second_weight >= 0.05` / `wm <= 1e-9` switches in `pose_distribution.calibrate_object` (always marginalises the full mixture).
+6. **Fixed (remaining literals in `audit_C10/literals.txt`)**: Replaced bolt-only `pad_contact_part_width` margins and pendulum `25/12/15 mm` fallback with compiled pad CAD (`pad_centre_local` + `pad_box_collision_data`), replaced `open_gripper_for_regrasp` `range(2) / 0.055 / 0.35` settle loop with gravity free-fall kinematics, removed unused `wrist_moved >= 0.12`, unified `bolt_grasp_candidates` pitch checks with `table_plane=tplane_p`, replaced `0.8/0.96` basis cutoffs with least-aligned Cartesian basis, unified `observed_scene.py` contact reach from CAD jaw span, and folded `observe_table_part` double wait into one.
+   - **Literals count before/after (`audit_C10/literals.txt`, 434 lines)**: **434 → 179** surviving verbatim (**-255 lines, -58.8%**): `joint_multicam_fusion.py` `75 → 54` (100% CAD `fixture_v3.json` boxes/topology), `joint_pose.py` `80 → 13` (structural indexing/math), `pose_distribution.py` `11 → 8` (structural), `observed_scene.py` `15 → 4` (structural), `hybrid.py` `253 → 100`. Zero hand-set thresholds survive in all 4 perception/scene modules.
+7. **Partially fixed (`hybrid.py:3343`, `hv_09` `KeyError: 'length'`)**: Added `_resolve_bolt_class_posterior` carrying the bound class posterior through staging and `flat_bolt_head_target` -> **`hv_09` now has 0 crashes** (verified across all 3 seeds). However, `bolt_grasp_candidates` (`hybrid.py:4540`, `predict_upright_tray_feasible`) still reads `mid_b = poses_now[part][0]` directly, which hit `KeyError: 'length'` once on `jm_07 1001` — flagged as remaining.
+8. **Fixed (`goal_binding.py:96`, `scripts/symskill_hybrid_eval.py`)**: Enforced stripped `InstructionSpec` / `InstructionGoalRelation` boundary (text + `(seat, pose)` semantics + `ordered` only); `goal_binding.py` no longer reads `getattr(task, "goals", ())` or raw task objects, and `scripts/symskill_hybrid_eval.py` no longer passes `env.task.ordered` or raw `task`. All seat poses come strictly from the perceived fixture pose + static CAD.
+9. **Fixed (AST truth-leak guard, `tests/symskill/test_hybrid.py`)**: Extended `violations()` to reject dynamic `getattr`, `operator.attrgetter`, and `__dict__[...]` for forbidden attributes, extended `sim_interface.py` scanning to ALL inherited `EngineAdapter` methods (excluding oracle-only `truth`/`scene`), and added explicit injection-proof unit tests for both dynamic `getattr` and inherited `EngineAdapter.target`.
+- **Tests**: `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **193 passed, 0 failed**.
+
+### 2. Full 17-case × 3-seed evaluation at `505403b` vs `ebceb7f` (180 s cap, `/tmp/full17_505403b`)
+All runs use `RC_SAFETY_STOP=enforce`, 180 s cap, max 3 workers, online Track E localisation only, zero simulator ground truth at runtime.
+
+| Case | `ebceb7f` Oracle (sim s) | `505403b` Oracle (sim s) | `ebceb7f` Cam (phys / sym, sim s) | `505403b` Cam (phys / sym, sim s) |
+|---|---:|---:|---:|---:|
+| `hv_05_nut_m36_pocket` | 3/3 (25.1) | **3/3** (23.4) | 3/3 / 3/3 (34.2) | **3/3 / 3/3** (32.5) |
+| `on_02_far_nut_to_pocket` | 3/3 (24.8) | **3/3** (23.2) | 3/3 / 3/3 (36.1) | **3/3 / 3/3** (35.8) |
+| `gp_04_mid_nut_pocket_2decoys` | 3/3 (24.7) | **3/3** (25.2) | 3/3 / 3/3 (28.3) | 2/3 / 2/3 (39.0) |
+| `a4_bolt_standing_in_tray` | 3/3 (33.7) | **3/3** (33.7) | 1/3 / 1/3 (45.3) | 0/3 / 0/3 (43.0) |
+| `w_26_ord_two_nuts_pockets` | 3/3 (51.0) | **3/3** (52.4) | 2/3 / 3/3 (71.6) | **3/3** / 2/3 (96.9) |
+| `nc_f3_two_nuts_on_edge_pockets` | 3/3 (56.1) | **3/3** (49.9) | 3/3 / 3/3 (72.8) | 2/3 / 2/3 (125.7) |
+| `nc_a2_large_nut_then_small_nut` | 3/3 (42.8) | **3/3** (41.8) | 3/3 / 3/3 (77.9) | 2/3 / 3/3 (91.0) |
+| `jm_07_short_bolt_stand_tray` | 3/3 (30.2) | **3/3** (30.2) | 1/3 / 0/3 (27.7) | 0/3 / 0/3 (33.5) |
+| `nc_f1_nut_m24_on_edge_pocket` | 3/3 (30.2) | **3/3** (24.9) | 2/3 / 2/3 (89.8) | **3/3 / 3/3** (31.5) |
+| `w_46_near_tray_nut_pocket` | 3/3 (31.4) | **3/3** (25.5) | 3/3 / 2/3 (72.9) | **3/3 / 3/3** (45.2) |
+| `hv_09_bolt_m30_stand_tray` | 3/3 (31.8) | **3/3** (31.8) | 0/3 / 0/3 (8.3) | 0/3 / 0/3 (11.0) |
+| `w_50_near_robot_nut_pocket` | 3/3 (30.4) | **3/3** (26.6) | 3/3 / 3/3 (34.8) | 2/3 / 3/3 (41.8) |
+| `hv_17_nut_m30_pocket_decoy` | 3/3 (24.7) | **3/3** (25.2) | 3/3 / 3/3 (36.5) | 2/3 / 2/3 (58.8) |
+| `hv_18_nut_m24_pocket_2decoys` | 3/3 (25.3) | **3/3** (23.7) | 3/3 / 3/3 (31.4) | **3/3 / 3/3** (25.5) |
+| `w_07_n36_on_edge_pocket` | 3/3 (31.4) | **3/3** (28.3) | 3/3 / 3/3 (41.4) | 2/3 / 3/3 (37.3) |
+| `b3_two_nuts_to_pockets` | 3/3 (42.8) | **3/3** (41.1) | 2/3 / 2/3 (67.7) | 2/3 / 2/3 (90.7) |
+| `nc_f2_nut_m30_on_edge_pocket` | 3/3 (32.9) | **3/3** (32.4) | 3/3 / 3/3 (35.6) | **3/3** / 2/3 (46.8) |
+| **Total (17 × 3 = 51)** | **51/51 (100%)** | **51/51 (100%) (31.7 s)** | **41/51 (80.4%) phys, 40/51 (78.4%) sym** | **35/51 (68.6%) phys, 36/51 (70.6%) sym** |
+
+- **Sub-breakdowns at `505403b`**:
+  - **Nuts (42)**: Oracle **42/42 (100%)**; Perturbed Camera **35/42 (83.3%) phys, 36/42 (85.7%) sym** (32/42 both; **0 protective stops**, **0 crashes**; `w_26` 3/3 phys, `nc_f1` 3/3, `w_46` 3/3, `hv_05` 3/3, `on_02` 3/3, `hv_18` 3/3, `nc_f2` 3/3 phys).
+  - **Standing bolts (9)**: Oracle **9/9 (100%)**; Perturbed Camera **0/9 phys, 0/9 sym** (1 crash on `jm_07 1001` in `bolt_grasp_candidates:4540`, 0 crashes on `hv_09`). Removing `estimate_prior_multiview` + unifying `bolt_grasp_candidates` with `table_plane=tplane_p` + full mixture covariance widening made bolt pick/staging/upright certification genuinely stricter under perturbed cameras.
+  - **Localisation & discovery (51 camera episodes)**: Left median `1.68 → 1.21 mm`, Right median `2.11 → 1.12 mm`, Table plane median `0.28 → 0.16 mm`; Discovery `155/161 (96.3%)`, `7 FP`; Binding `62/63 (98.4%)`; **0 protective stops** across all 102 episodes.
+
+
 
 
 
