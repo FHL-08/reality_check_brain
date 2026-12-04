@@ -74,8 +74,11 @@ def cell(table, keys):
     raise KeyError(f"no calibrated cell among {keys}")
 
 
-def reliability_features(p, n):
-    return np.array([1., logit(np.clip(p, 1e-9, 1-1e-9)), np.log(n)])
+def reliability_features(p, n, object_type=None, z=0.):
+    base=[1., logit(np.clip(p, 1e-9, 1-1e-9)), np.log(n)]
+    if object_type is None:
+        return np.array(base)
+    return np.array(base+[np.tanh(z/.02), float(object_type=="bolt"), float(object_type=="washer")])
 
 
 def symmetry(kind):
@@ -98,7 +101,14 @@ def mode_logpdf(mode, kind, poses):
     coordinates, summed over symmetry aliases, on SO(3)/C6 or S2 for the washer."""
     P = np.asarray(mode["pose"]); poses = np.asarray(poses)
     B = tangent_basis(P, kind)
-    C = B.T @ np.asarray(mode["covariance"]) @ B
+    raw = positive_local_covariance(np.asarray(mode["covariance"]), np.zeros_like(mode["covariance"]))
+    C = B.T @ raw @ B
+    C = (C + C.T)/2
+    w, V = np.linalg.eigh(C)
+    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    if w[0] < -tol:
+        raise ValueError(f"quotient covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
+    C = (V*np.maximum(w, tol))@V.T
     L = np.linalg.cholesky(C)
     dt = poses[:, :3, 3] - P[:3, 3]
     if kind == "washer":
@@ -132,10 +142,36 @@ def block_scale(scale):
     return np.repeat(np.sqrt(k), 3)
 
 
-def scaled_covariance(C, S, scale):
-    """Shared part S untouched; local part C - S scaled per block (translation, rotation)."""
+def positive_local_covariance(C, S):
+    """Local covariance C - S as a valid covariance matrix.
+
+    The difference is positive semidefinite in exact arithmetic. Detector noise is now small enough
+    that subtraction roundoff can produce negative eigenvalues around 1e-15; project those back into
+    the valid covariance cone. A materially negative difference is a modelling error and raises.
+    """
+    local = np.asarray(C) - np.asarray(S)
+    local = (local + local.T)/2
+    w, V = np.linalg.eigh(local)
+    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    if w[0] < -tol:
+        raise ValueError(f"local covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
+    return (V*np.maximum(w, tol))@V.T
+
+
+def scaled_covariance(C, S, scale, local=None):
+    """Shared part S untouched; local part scaled per block (translation, rotation). The sum is
+    projected only through roundoff-scale negative eigenvalues: exact conditional covariances are
+    often singular, while a materially negative sum remains a modelling error."""
+    if local is None:
+        local = positive_local_covariance(C, S)
     d = block_scale(scale)
-    return S + (C - S)*np.outer(d, d)
+    out = np.asarray(S) + np.asarray(local)*np.outer(d, d)
+    out = (out + out.T)/2
+    w, V = np.linalg.eigh(out)
+    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    if w[0] < -tol:
+        raise ValueError(f"scaled covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
+    return (V*np.maximum(w, tol))@V.T
 
 
 def mixture_sample(modes, kind, normals, uniforms, scale=1.):
@@ -148,7 +184,7 @@ def mixture_sample(modes, kind, normals, uniforms, scale=1.):
         idx = choice == i
         P = np.asarray(m["pose"]); B = tangent_basis(P, kind)
         C = np.asarray(m["covariance"]); S = np.asarray(m["shared_covariance"])
-        L = np.linalg.cholesky(B.T @ scaled_covariance(C, S, scale) @ B)
+        L = np.linalg.cholesky(B.T @ scaled_covariance(C, S, scale, m.get("local_covariance")) @ B)
         delta = normals[idx, :B.shape[1]] @ L.T @ B.T
         k = np.linalg.norm(delta[:, 3:], axis=1)
         out[idx] = P
@@ -161,7 +197,7 @@ def mixture_sample(modes, kind, normals, uniforms, scale=1.):
 def scaled(modes, scale):
     """Modes with every local (non-shared) covariance block multiplied by `scale`."""
     return [dict(m, covariance=scaled_covariance(np.asarray(m["covariance"]), np.asarray(m["shared_covariance"]),
-                                                 scale).tolist()) for m in modes]
+                                                 scale, m.get("local_covariance")).tolist()) for m in modes]
 
 
 def axis_components(o):
@@ -187,26 +223,97 @@ def axis_score(components, axis, directed):
     return -logsumexp(terms, axis=0)
 
 
-def calibrate_object(o, model=None):
+def gaussian_covariance(covariance, kind, n_views=2, label="", held=False, model=None, shared=None):
+    """Convert a tail-calibrated covariance to its 1-sigma Gaussian calibrated covariance.
+
+    `calibrate_object` scales local covariance by `scales * tail` where `tail` is the 99.9%
+    conformal collision-tail multiplier in `measurement.json`. Collision chance constraints
+    require the tail-calibrated covariance; posterior event integrals (P(InSeat), P(Upright),
+    kinematic association) require the 1-sigma Gaussian covariance with `tail` removed.
+    """
+    C = np.asarray(covariance, dtype=np.float64)
+    if C.shape != (6, 6) or not np.any(C):
+        return C
+    model = calibration() if model is None else model
+    tail_tbl = model.get("held_tail", model["tail"]) if held else model["tail"]
+    keys = hierarchy(kind, int(max(1, n_views)), str(label or ""))
+    k = np.asarray(tail_tbl[cell(tail_tbl, keys)], dtype=np.float64)
+    inv_scale = 1.0 / np.maximum(k, 1.0)
+    if shared is not None and np.asarray(shared).shape == (6, 6):
+        S = np.asarray(shared, dtype=np.float64)
+        try:
+            return scaled_covariance(C, S, inv_scale)
+        except ValueError:
+            pass
+    d = block_scale(inv_scale)
+    out = C * np.outer(d, d)
+    out = 0.5 * (out + out.T)
+    w, V = np.linalg.eigh(out)
+    return (V * np.maximum(w, 0.0)) @ V.T
+
+
+def calibrate_object(o, model=None, held=False):
     """Publish one raw object: tail-calibrated local covariance, axis sets and existence.
-    The collision-tail multipliers are separate for translation and rotation (two numbers per cell)."""
+    The collision-tail multipliers are separate for translation and rotation (two numbers per cell).
+    Held visual evidence can use separately fitted cells; absent held cells fall back to the generic ones."""
     model = calibration() if model is None else model
     scales, tail, existence, sets = require(model, "scales", "tail", "existence", "axis_sets")
+    if held:
+        scales = model.get("held_scales", scales)
+        tail = model.get("held_tail", tail)
     n = len(o["views"])
     kind = o["object_type"]
     for m in o["pose_modes"]:
         keys = hierarchy(kind, n, m["label"])
-        k = np.asarray(tail[cell(tail, keys[:3])], float)
+        k = np.asarray(tail[cell(tail, keys)], float)
         if k.shape != (2,) or not np.all(np.isfinite(k) & (k > 0)):
             raise ValueError(f"tail cell needs finite positive (translation, rotation) multipliers, got {k}")
-        d = np.repeat(np.sqrt(scales[cell(scales, keys)]), 3)*block_scale(k)
+        d_gauss = np.repeat(np.sqrt(scales[cell(scales, keys)]), 3)
+        d = d_gauss * block_scale(k)
         base = np.asarray(m["covariance"])
         # Calibrate local error only. Do not inflate the shared side-camera contribution twice.
+        # Keep the calibrated local covariance explicit: repeated subtraction of the shared part
+        # loses precision once detections are sub-pixel precise.
         shared = np.asarray(m["shared_covariance"])
-        C = (base-shared)*np.outer(d, d) + shared
+        local_raw = (np.asarray(m["local_covariance"]) if "local_covariance" in m
+                     else positive_local_covariance(base, shared))
+        local_gauss = local_raw * np.outer(d_gauss, d_gauss)
+        C_gauss = local_gauss + shared
+        local = local_raw * np.outer(d, d)
+        C = local + shared
+        m["local_covariance"] = ((local+local.T)*.5).tolist()
         m["covariance"] = ((C+C.T)*.5).tolist()
-    o["pose_covariance"] = np.asarray(o["pose_modes"][0]["covariance"])
-    o["existence_probability"] = float(expit(reliability_features(o["raw_existence"], n) @ existence))
+        m["gaussian_covariance"] = ((C_gauss+C_gauss.T)*.5).tolist()
+    # Law of Total Variance across all pose modes: always marginalise the full mixture so both
+    # unimodal fits (reduces algebraically to C_0) and multimodal fits share one equation.
+    modes_list = o["pose_modes"]
+    T0 = np.asarray(modes_list[0]["pose"], dtype=np.float64)
+    weights = [max(float(m.get("weight", 0.0)), 0.0) for m in modes_list]
+    w_sum = sum(weights)
+    if w_sum > 0.0:
+        C_mix = np.zeros((6, 6), dtype=np.float64)
+        C_gauss_mix = np.zeros((6, 6), dtype=np.float64)
+        for m, wm_raw in zip(modes_list, weights, strict=True):
+            wm = wm_raw / w_sum
+            Cm = np.asarray(m["covariance"], dtype=np.float64)
+            Cgm = np.asarray(m.get("gaussian_covariance", m["covariance"]), dtype=np.float64)
+            Tm = np.asarray(m["pose"], dtype=np.float64)
+            delta_m = quotient_error(Tm, T0, kind)
+            outer_dm = np.outer(delta_m, delta_m)
+            C_mix += wm * (Cm + outer_dm)
+            C_gauss_mix += wm * (Cgm + outer_dm)
+        o["pose_covariance"] = 0.5 * (C_mix + C_mix.T)
+        o["gaussian_covariance"] = 0.5 * (C_gauss_mix + C_gauss_mix.T)
+    else:
+        o["pose_covariance"] = np.asarray(modes_list[0]["covariance"], dtype=np.float64)
+        o["gaussian_covariance"] = np.asarray(modes_list[0].get("gaussian_covariance", modes_list[0]["covariance"]), dtype=np.float64)
+    z=float(np.asarray(o["pose_modes"][0]["pose"])[2, 3])
+    x=reliability_features(o["raw_existence"], n, kind, z)
+    if len(existence)==3:
+        x=x[:3]
+    if len(existence)!=len(x):
+        raise ValueError(f"existence model has {len(existence)} coefficients for {len(x)} features")
+    o["existence_probability"] = float(expit(x @ existence))
     keys = hierarchy(kind, n, "")[:3]
     o["axis_sets"] = {task: dict(threshold=sets[task][cell(sets[task], keys)], directed=task == "insertion" and directed(kind),
                                  components=[dict(axis=a.tolist(), sigma=s, weight=w) for a, s, w in axis_components(o)])

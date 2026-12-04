@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reality Check · Episode Debug Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark"></div>
+          <div class="brand-text">
+            <div class="brand-title">Episode Debug</div>
+            <div class="brand-sub" id="sidebarSubtitle">Loading…</div>
+          </div>
+        </div>
+        <div class="sidebar-controls">
+          <input id="epSearch" class="search-input" type="search" placeholder="Filter task or seed…" />
+          <label class="toggle-row">
+            <input id="failedOnlyToggle" type="checkbox" />
+            <span>Failed / false-accept only</span>
+          </label>
+        </div>
+      </div>
+      <div class="episode-list" id="episodeList"></div>
+    </aside>
+
+    <!-- MAIN SINGLE-VIEWPORT SHELL: TOP BAR / CONTENT (1fr) / TIMELINE -->
+    <main class="main-shell">
+      <!-- ROW 1: COMPACT TOP STATUS BAR (~56px) -->
+      <header class="card top-bar">
+        <div class="top-task">
+          <div class="top-title-line">
+            <h1 id="taskTitle" title="">Select an episode</h1>
+            <span class="chip chip-accent" id="seedChip">seed —</span>
+            <span class="chip chip-muted mono" id="stageChip">—</span>
+            <span class="chip chip-muted mono" id="gripperChip">grip —</span>
+          </div>
+          <div class="top-sub-line">
+            <span class="instruction-inline" id="taskInstruction">—</span>
+            <span class="cal-inline" id="calInline"></span>
+          </div>
+        </div>
+        <div class="top-outcome">
+          <div class="outcome-chips" id="outcomeChips">
+            <span class="chip chip-muted">—</span>
+          </div>
+          <div class="failure-inline" id="failureReasonBox" title="">—</div>
+        </div>
+      </header>
+
+      <!-- ROW 2: CONTENT 2-COLUMN GRID (LEFT 60%: 3D + TABLE TABS | RIGHT 40%: 3 CAMERAS) -->
+      <section class="content-grid">
+        <!-- LEFT COLUMN -->
+        <div class="left-col">
+          <!-- MAIN 3D VIEWPORT CARD -->
+          <section class="card scene-card">
+            <div class="card-bar">
+              <div class="bar-left">
+                <h2>3D Scene Replay</h2>
+                <span class="subtle-badge" id="commitBadge">—</span>
+              </div>
+              <div class="layer-toggles" id="layerToggles">
+                <button class="layer-btn active" data-layer="truth">Truth</button>
+                <button class="layer-btn active" data-layer="belief">Belief + 1σ</button>
+                <button class="layer-btn active" data-layer="points">3D Pts</button>
+                <button class="layer-btn active" data-layer="cameras">Cameras</button>
+                <button class="layer-btn active" data-layer="table">Table</button>
+                <button class="layer-btn active" data-layer="candidates">Grasp Cands</button>
+              </div>
+            </div>
+            <div class="viewport-wrap">
+              <div id="viewport3d" class="viewport-3d"></div>
+              <div class="view-presets">
+                <button class="preset-btn" data-preset="orbit">Orbit</button>
+                <button class="preset-btn" data-preset="top">Top</button>
+                <button class="preset-btn" data-preset="side">Side</button>
+                <button class="preset-btn" data-preset="close">Workcell</button>
+              </div>
+              <div class="viewport-legend">
+                <span class="leg-group">
+                  <span class="leg-title">Belief:</span>
+                  <span class="leg-item"><i class="dot" style="background:#cbd5e1"></i>Truth</span>
+                  <span class="leg-item"><i class="dot" style="background:#22c55e"></i>≥0.7</span>
+                  <span class="leg-item"><i class="dot" style="background:#f59e0b"></i>0.3–0.7</span>
+                  <span class="leg-item"><i class="dot" style="background:#f43f5e"></i>&lt;0.3</span>
+                </span>
+                <span class="leg-sep">|</span>
+                <span class="leg-group">
+                  <span class="leg-title">Grasp:</span>
+                  <span class="leg-item"><i class="dot" style="background:#06b6d4"></i>Chosen</span>
+                  <span class="leg-item"><i class="dot" style="background:#38bdf8"></i>Alt</span>
+                  <span class="leg-item"><i class="dot" style="background:#8b5cf6"></i>Clearance Rej</span>
+                  <span class="leg-item"><i class="dot" style="background:#e879f9"></i>Penetration Rej</span>
+                  <span class="leg-item"><i class="dot" style="background:#facc15"></i>Cam-Down</span>
+                </span>
+                <span class="leg-sep">|</span>
+                <span class="leg-group">
+                  <span class="leg-item"><i class="dot" style="background:#818cf8"></i>Est Cam</span>
+                  <span class="leg-item"><i class="dot" style="background:#34d399"></i>True Cam</span>
+                </span>
+              </div>
+              <div id="pickTooltip" class="pick-tooltip hidden"></div>
+            </div>
+          </section>
+
+          <!-- COMPACT TABBED INSPECTOR (BELIEF ERROR TABLE / GRASP CANDIDATES / EVENTS) -->
+          <section class="card inspector-card">
+            <div class="card-bar inspector-bar">
+              <div class="tab-group" id="inspectorTabs">
+                <button class="tab-btn active" data-tab="errors">Belief vs Truth Error</button>
+                <button class="tab-btn" data-tab="candidates" id="tabCandidatesBtn">Grasp Candidates</button>
+                <button class="tab-btn" data-tab="events">Events &amp; Calibration</button>
+              </div>
+              <div class="inspector-controls">
+                <label class="toggle-row compact-toggle" id="noiseToggleWrap">
+                  <input id="showNoiseToggle" type="checkbox" />
+                  <span>e &lt; 0.05</span>
+                </label>
+                <select id="candBatchSelect" class="select-compact hidden" aria-label="Grasp evaluation batch"></select>
+              </div>
+            </div>
+
+            <!-- TAB 1: ERROR TABLE (INTERNALLY SCROLLABLE) -->
+            <div class="tab-pane active" id="pane-errors">
+              <div class="table-scroll">
+                <table class="data-table" id="errorTable">
+                  <thead>
+                    <tr>
+                      <th>Belief ID</th>
+                      <th>Truth</th>
+                      <th>Class</th>
+                      <th>Sup</th>
+                      <th>Exist</th>
+                      <th>Pos Err</th>
+                      <th>1σ Pos</th>
+                      <th>Ori Err</th>
+                      <th>1σ Ori</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="errorTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- TAB 2: GRASP CANDIDATES (INTERNALLY SCROLLABLE) -->
+            <div class="tab-pane" id="pane-candidates">
+              <div class="table-scroll">
+                <table class="data-table" id="candidatesTable">
+                  <thead>
+                    <tr>
+                      <th>Yaw / Pitch</th>
+                      <th>Cam−TCP Z</th>
+                      <th>Cam Side</th>
+                      <th>Check / Rejection</th>
+                      <th>Margin</th>
+                      <th>Tray</th>
+                      <th>Rank Tuple</th>
+                    </tr>
+                  </thead>
+                  <tbody id="candidatesTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- TAB 3: EVENTS & CALIBRATION SUMMARY (INTERNALLY SCROLLABLE) -->
+            <div class="tab-pane" id="pane-events">
+              <div class="table-scroll events-pane-body" id="eventsPaneBody"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- RIGHT COLUMN: SYNC BAR + 3 STACKED 16:9 CAMERA CARDS -->
+        <div class="right-col">
+          <div class="sync-bar">
+            <span class="sync-title">Cameras</span>
+            <div class="sync-btns">
+              <button class="sync-btn active-sync" data-mode="rgb">RGB</button>
+              <button class="sync-btn" data-mode="pca">PCA</button>
+              <button class="sync-btn" data-mode="det">Det</button>
+              <button class="sync-btn" data-mode="heat">Heat</button>
+              <button class="sync-btn" data-mode="reproj">Reproj</button>
+            </div>
+          </div>
+
+          <div class="card camera-card" data-view="wrist">
+            <div class="camera-header">
+              <div class="cam-title"><span class="cam-dot cam-wrist"></span>Wrist</div>
+              <select class="cam-mode-select" data-view="wrist" aria-label="Wrist camera layer">
+                <option value="rgb">RGB</option>
+                <option value="pca">DINOv3 PCA</option>
+                <option value="det">Detections &amp; Masks</option>
+                <option value="heat">Heatmap</option>
+                <option value="reproj">Belief Reprojection</option>
+              </select>
+            </div>
+            <div class="camera-frame-wrap">
+              <img id="img-wrist" alt="Wrist camera view" />
+            </div>
+          </div>
+
+          <div class="card camera-card" data-view="left">
+            <div class="camera-header">
+              <div class="cam-title"><span class="cam-dot cam-left"></span>Left</div>
+              <select class="cam-mode-select" data-view="left" aria-label="Left camera layer">
+                <option value="rgb">RGB</option>
+                <option value="pca">DINOv3 PCA</option>
+                <option value="det">Detections &amp; Masks</option>
+                <option value="heat">Heatmap</option>
+                <option value="reproj">Belief Reprojection</option>
+              </select>
+            </div>
+            <div class="camera-frame-wrap">
+              <img id="img-left" alt="Left camera view" />
+            </div>
+          </div>
+
+          <div class="card camera-card" data-view="right">
+            <div class="camera-header">
+              <div class="cam-title"><span class="cam-dot cam-right"></span>Right</div>
+              <select class="cam-mode-select" data-view="right" aria-label="Right camera layer">
+                <option value="rgb">RGB</option>
+                <option value="pca">DINOv3 PCA</option>
+                <option value="det">Detections &amp; Masks</option>
+                <option value="heat">Heatmap</option>
+                <option value="reproj">Belief Reprojection</option>
+              </select>
+            </div>
+            <div class="camera-frame-wrap">
+              <img id="img-right" alt="Right camera view" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ROW 3: COMPACT TIMELINE BAR (~72px) -->
+      <footer class="card timeline-card">
+        <div class="timeline-controls">
+          <div class="transport-group">
+            <button id="btnPrev" class="icon-btn" title="Previous frame (←)">⟨</button>
+            <button id="btnPlay" class="play-btn" title="Play / Pause (Space)">▶ Play</button>
+            <button id="btnNext" class="icon-btn" title="Next frame (→)">⟩</button>
+            <select id="speedSelect" class="select-compact" aria-label="Playback speed">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+            </select>
+          </div>
+          <div class="scrubber-wrap">
+            <div class="marker-track" id="markerTrack"></div>
+            <input id="frameSlider" class="frame-slider" type="range" min="0" max="0" value="0" step="1" />
+          </div>
+          <div class="frame-counter" id="frameCounter">0 / 0 · 0.00s</div>
+        </div>
+        <div class="event-strip" id="eventStrip"></div>
+      </footer>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

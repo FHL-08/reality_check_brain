@@ -1,30 +1,31 @@
-"""Authoritative rotational-symmetry metadata for certified tabletop parts."""
+"""Canonical fastener catalogue order for the perception detector heads.
 
-from __future__ import annotations
+The ConvNeXt checkpoint channel order is fixed data. Every detector consumer uses this one
+catalogue so instance discovery spans every trained class, never a task inventory subset.
+"""
 
-from dataclasses import dataclass
-from typing import Literal
+PART_CLASSES = (
+    "bolt_m16x50",
+    "bolt_m24x70",
+    "bolt_m30x100",
+    "nut_m12",
+    "nut_m16",
+    "nut_m20",
+    "nut_m24",
+    "nut_m30",
+    "nut_m36",
+    "washer_m12",
+    "washer_m16",
+    "washer_m20",
+    "washer_m33",
+)
 
-SymmetryType = Literal["C1", "C2", "C6", "SO2"]
 
-
-@dataclass(frozen=True)
-class PartSymmetry:
-    """Collision-geometry rotational symmetry about the part-local Z axis."""
-
-    kind: SymmetryType
-    axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
-
-
-def part_symmetry(catalogue_id: str) -> PartSymmetry:
-    """Return the exact symmetry used by the safety certificate.
-
-    Washer collision geometry is axisymmetric. Hex nuts keep the discrete
-    local-yaw component. Bolts are conservatively C1 here: their threaded and
-    head geometry is not represented as a continuous collision symmetry.
-    """
-    if catalogue_id == "washer" or catalogue_id.startswith("washer_"):
-        return PartSymmetry("SO2")
-    if catalogue_id == "nut" or catalogue_id.startswith("nut_"):
-        return PartSymmetry("C6")
-    return PartSymmetry("C1")
+def part_kind(part_class: str) -> str:
+    if part_class.startswith("bolt"):
+        return "bolt"
+    if part_class.startswith("washer"):
+        return "washer"
+    if part_class.startswith("nut"):
+        return "nut"
+    raise ValueError(f"unknown catalogue part class {part_class!r}")

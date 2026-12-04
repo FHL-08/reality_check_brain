@@ -16,21 +16,10 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
-PARTS = (
-    "bolt_m16x50",
-    "bolt_m24x70",
-    "bolt_m30x100",
-    "nut_m12",
-    "nut_m16",
-    "nut_m20",
-    "nut_m24",
-    "nut_m30",
-    "nut_m36",
-    "washer_m12",
-    "washer_m16",
-    "washer_m20",
-    "washer_m33",
-)
+from brain.perception.part_catalog import PART_CLASSES
+
+# Checkpoint channel order. Keep the historical public name while the catalogue owns the data.
+PARTS = PART_CLASSES
 
 
 def fixture_points(spec):
@@ -91,13 +80,16 @@ class Keypoints(nn.Module):
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.load_state_dict(load_file(str(root / "astro_keypoint_detector.safetensors")), strict=True)
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.to(self.device)
         self.eval()
 
     @torch.inference_mode()
-    def maps(self, rgb):
-        if rgb.shape != (360, 640, 3) or rgb.dtype != np.uint8:
+    def maps_batch(self, rgbs):
+        rgbs = list(rgbs)
+        if not rgbs or any(rgb.shape != (360, 640, 3) or rgb.dtype != np.uint8 for rgb in rgbs):
             raise ValueError("checkpoint expects 640x360 RGB")
-        x = torch.as_tensor(rgb.copy(), device=self.mean.device).permute(2, 0, 1)[None].float() / 255
+        x = torch.as_tensor(np.stack(rgbs), device=self.mean.device).permute(0, 3, 1, 2).float() / 255
         feats = self.enc((F.pad(x, (0, 0, 0, 24)) - self.mean) / self.std)
         lat = [layer(f) for layer, f in zip(self.lat, feats, strict=True)]
         for i in range(2, -1, -1):
@@ -112,10 +104,16 @@ class Keypoints(nn.Module):
             F.interpolate(layer(t), size=(H, W), mode="bilinear", align_corners=False)
             for layer, t in zip(self.smooth, lat, strict=True)
         ]
-        fused = self.fuse(torch.cat(p + [xs[None, None], ys[None, None]], dim=1))
-        scores = self.hm(fused)[0, :, :90].sigmoid().cpu().numpy()
-        offsets = self.reg(fused)[0, :, :90].cpu().numpy()
-        return scores, offsets
+        batch = x.shape[0]
+        xy = torch.cat((xs[None, None], ys[None, None]), dim=1).expand(batch, -1, -1, -1)
+        fused = self.fuse(torch.cat(p + [xy], dim=1))
+        scores = self.hm(fused)[:, :, :90].sigmoid().cpu().numpy()
+        offsets = self.reg(fused)[:, :, :90].cpu().numpy()
+        return [(scores[i], offsets[i]) for i in range(batch)]
+
+    @torch.inference_mode()
+    def maps(self, rgb):
+        return self.maps_batch([rgb])[0]
 
     @staticmethod
     def decode(scores, offsets):
