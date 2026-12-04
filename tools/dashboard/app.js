@@ -24,8 +24,27 @@ const state = {
     candidates: true,
   },
   showNoise: false,
-  selectedCandBatch: -1, // -1 = auto (nearest to current frame)
+  activeTab: 'errors',
+  selectedCandBatch: -1,
 };
+
+// Exact MuJoCo Robotiq 2F-140 + wrist mount + wrist camera transforms relative to candidate pinch frame
+const GRIPPER_CAND_PARTS = [
+  { mesh: 'mj__wrist_mount', isCam: true, pos: [-0.00002, 0.03894, -0.25190], quat: [0.52525, -0.52488, 0.47364, 0.47358] },
+  { mesh: null, isCam: true, box: [0.0896, 0.0250, 0.0308], pos: [0.00027, 0.11622, -0.21330], quat: [0.19509, 0.0, 0.0, 0.98079] },
+  { mesh: 'mj__gripper__base_mount', isCam: false, pos: [-0.00036, 0.00008, -0.23267], quat: [0.70609, 0.00048, 0.70812, -0.00046] },
+  { mesh: 'mj__gripper__base', isCam: false, pos: [-0.00002, 0.0, -0.19599], quat: [0.00148, -0.00147, 0.70713, -0.70708] },
+  { mesh: 'mj__gripper__driver', isCam: false, pos: [0.04226, -0.00020, -0.17273], quat: [0.52012, 0.52022, -0.47894, -0.47902] },
+  { mesh: 'mj__gripper__coupler', isCam: false, pos: [0.07810, -0.00025, -0.13408], quat: [0.97886, 0.00143, -0.20451, 0.00075] },
+  { mesh: 'mj__gripper__spring_link', isCam: false, pos: [0.04434, 0.00089, -0.13020], quat: [0.93834, 0.00874, -0.34517, 0.01715] },
+  { mesh: 'mj__gripper__follower', isCam: false, pos: [0.08183, -0.00020, -0.08071], quat: [0.69569, 0.69570, 0.12654, 0.12654] },
+  { mesh: 'mj__gripper__pad', isCam: false, pos: [0.06755, 0.0, -0.05206], quat: [0.00203, 0.0, 1.0, 0.0] },
+  { mesh: 'mj__gripper__driver', isCam: false, pos: [-0.04225, 0.00020, -0.17274], quat: [0.52023, -0.52012, 0.47902, -0.47894] },
+  { mesh: 'mj__gripper__coupler', isCam: false, pos: [-0.07810, 0.00025, -0.13408], quat: [-0.00143, 0.97887, 0.00074, 0.20450] },
+  { mesh: 'mj__gripper__spring_link', isCam: false, pos: [-0.04404, -0.00088, -0.12995], quat: [-0.00868, 0.93973, 0.01718, 0.34138] },
+  { mesh: 'mj__gripper__follower', isCam: false, pos: [-0.08112, 0.00020, -0.08015], quat: [0.69518, -0.69517, -0.12933, 0.12934] },
+  { mesh: 'mj__gripper__pad', isCam: false, pos: [-0.06662, 0.0, -0.05162], quat: [0.0, 0.00199, 0.0, 1.0] },
+];
 
 // ---- Three.js Scene Manager ----
 class SceneViewer {
@@ -34,20 +53,24 @@ class SceneViewer {
     this.meshCache = new Map();
     this.geomMeshes = new Map();
     this.geomMeta = new Map();
+    this.raycaster = new THREE.Raycaster();
+    this.pointerDownPos = null;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b1120);
 
-    // Coordinate note: MuJoCo is Z-up. Set camera.up = (0,0,1) so orbit feels natural!
-    const w = container.clientWidth || 900;
-    const h = container.clientHeight || 490;
+    const w = Math.max(100, container.clientWidth || 800);
+    const h = Math.max(100, container.clientHeight || 420);
     this.camera = new THREE.PerspectiveCamera(44, w / h, 0.02, 15.0);
     this.camera.up.set(0, 0, 1);
-    this.camera.position.set(1.48, -0.78, 0.78);
+    this.camera.position.set(1.46, -0.76, 0.74);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(w, h);
+    this.renderer.setSize(w, h, false);
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.display = 'block';
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
     container.appendChild(this.renderer.domElement);
@@ -58,7 +81,6 @@ class SceneViewer {
     this.controls.target.set(0.56, 0.0, 0.08);
     this.controls.update();
 
-    // Studio-style dark lighting
     this.scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.85));
     const key = new THREE.DirectionalLight(0xffffff, 1.35);
     key.position.set(1.6, -1.2, 2.2);
@@ -70,13 +92,11 @@ class SceneViewer {
     rim.position.set(0.2, 1.6, 0.6);
     this.scene.add(rim);
 
-    // Subtle world floor grid below table
     const grid = new THREE.GridHelper(3.0, 30, 0x334155, 0x1e293b);
     grid.rotation.x = Math.PI / 2;
     grid.position.set(0.55, 0.0, -0.76);
     this.scene.add(grid);
 
-    // Layer groups
     this.robotGroup = new THREE.Group();
     this.truthPartsGroup = new THREE.Group();
     this.beliefGroup = new THREE.Group();
@@ -95,10 +115,22 @@ class SceneViewer {
       this.candidatesGroup
     );
 
-    // Reusable unit sphere geometry for 1-sigma ellipsoids
-    this.unitSphereGeo = new THREE.SphereGeometry(1, 20, 14);
+    this.unitSphereGeo = new THREE.SphereGeometry(1, 18, 12);
 
-    // Resize observer
+    // Click-to-inspect raycasting (ignore drags > 5px)
+    this.renderer.domElement.addEventListener('pointerdown', (e) => {
+      this.pointerDownPos = { x: e.clientX, y: e.clientY };
+    });
+    this.renderer.domElement.addEventListener('pointerup', (e) => {
+      if (!this.pointerDownPos) return;
+      const dx = e.clientX - this.pointerDownPos.x;
+      const dy = e.clientY - this.pointerDownPos.y;
+      this.pointerDownPos = null;
+      if (Math.hypot(dx, dy) <= 5) {
+        this.handleClick(e);
+      }
+    });
+
     const ro = new ResizeObserver(() => this.resize());
     ro.observe(container);
 
@@ -110,19 +142,46 @@ class SceneViewer {
     animate();
   }
 
+  handleClick(event) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const targets = [];
+    if (this.beliefGroup.visible) targets.push(...this.beliefGroup.children);
+    if (this.truthPartsGroup.visible) targets.push(...this.truthPartsGroup.children);
+    if (this.candidatesGroup.visible) targets.push(...this.candidatesGroup.children);
+    const hits = this.raycaster.intersectObjects(targets, true);
+    let pickInfo = null;
+    for (const hit of hits) {
+      let cur = hit.object;
+      while (cur) {
+        if (cur.userData && cur.userData.pickInfo) {
+          pickInfo = cur.userData.pickInfo;
+          break;
+        }
+        cur = cur.parent;
+      }
+      if (pickInfo) break;
+    }
+    showPickTooltip(pickInfo, event.clientX - rect.left, event.clientY - rect.top);
+  }
+
   resize() {
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
     if (w > 10 && h > 10) {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(w, h);
+      this.renderer.setSize(w, h, false);
     }
   }
 
   setPreset(name) {
     if (name === 'orbit') {
-      this.camera.position.set(1.48, -0.78, 0.78);
+      this.camera.position.set(1.46, -0.76, 0.74);
       this.controls.target.set(0.56, 0.0, 0.08);
     } else if (name === 'top') {
       this.camera.position.set(0.58, -0.02, 1.25);
@@ -184,7 +243,6 @@ class SceneViewer {
         if (g.type === 6) {
           geo = new THREE.BoxGeometry(g.size[0] * 2, g.size[1] * 2, g.size[2] * 2);
         } else if (g.type === 5) {
-          // MuJoCo cylinder is Z-aligned, Three.js CylinderGeometry is Y-aligned
           geo = new THREE.CylinderGeometry(g.size[0], g.size[0], g.size[1] * 2, 24);
           geo.rotateX(Math.PI / 2);
         } else if (g.type === 2) {
@@ -219,17 +277,28 @@ class SceneViewer {
   async updateFrame(frame, truthFrame, layers, candBatch) {
     if (!frame) return;
 
-    // 1. Update MuJoCo geoms (robot, gripper, fixture, table, truth parts)
     this.truthPartsGroup.visible = !!layers.truth;
     const geoms = frame.geoms || {};
+    const truthObjs = (truthFrame && truthFrame.objects) || [];
     for (const [gid, pose] of Object.entries(geoms)) {
       const mesh = this.geomMeshes.get(gid);
       if (!mesh) continue;
       mesh.position.set(pose[0], pose[1], pose[2]);
       mesh.quaternion.set(pose[3], pose[4], pose[5], pose[6]);
+      const gmeta = this.geomMeta.get(gid);
+      if (gmeta && gmeta.category === 'truth_part') {
+        const partName = gmeta.body.replace(/^part_/, '');
+        const trObj = truthObjs.find((o) => o.id === partName);
+        mesh.userData.pickInfo = {
+          kind: 'truth',
+          id: partName,
+          type_id: trObj ? trObj.type_id : gmeta.body,
+          pos_world: pose.slice(0, 3),
+          quat_xyzw: pose.slice(3, 7),
+        };
+      }
     }
 
-    // 2. Belief CAD + 1-sigma ellipsoids
     this.clearGroup(this.beliefGroup);
     this.beliefGroup.visible = !!layers.belief;
     if (layers.belief && frame.belief) {
@@ -252,12 +321,18 @@ class SceneViewer {
           depthWrite: false,
           roughness: 0.3,
         });
+        const nearestTruth = findNearestTruth(obj, truthObjs);
+        const pickInfo = {
+          kind: 'belief',
+          obj,
+          nearestTruth,
+        };
         const mesh = new THREE.Mesh(geo, mat);
         mesh.position.set(obj.pos_world[0], obj.pos_world[1], obj.pos_world[2]);
         mesh.quaternion.set(obj.quat_xyzw[0], obj.quat_xyzw[1], obj.quat_xyzw[2], obj.quat_xyzw[3]);
+        mesh.userData.pickInfo = pickInfo;
         this.beliefGroup.add(mesh);
 
-        // 1-sigma position ellipsoid from cov_6x6[:3, :3]
         if (!isFixture && obj.cov_6x6 && obj.cov_6x6.length >= 3) {
           const cov3 = [
             [obj.cov_6x6[0][0], obj.cov_6x6[0][1], obj.cov_6x6[0][2]],
@@ -265,12 +340,13 @@ class SceneViewer {
             [obj.cov_6x6[2][0], obj.cov_6x6[2][1], obj.cov_6x6[2][2]],
           ];
           const { vals, vecs } = jacobiEigen3x3(cov3);
-          const radii = vals.map((v) => Math.max(0.0025, Math.min(0.22, Math.sqrt(Math.max(0, v)))));
+          // Unclamped true 1-sigma radii so massive uncertainty is genuinely visible!
+          const radii = vals.map((v) => Math.max(0.002, Math.sqrt(Math.max(0, v))));
           const ellMat = new THREE.MeshBasicMaterial({
             color: col,
             wireframe: true,
             transparent: true,
-            opacity: 0.34,
+            opacity: 0.32,
           });
           const ell = new THREE.Mesh(this.unitSphereGeo, ellMat);
           ell.position.set(obj.pos_world[0], obj.pos_world[1], obj.pos_world[2]);
@@ -282,12 +358,12 @@ class SceneViewer {
           );
           ell.quaternion.setFromRotationMatrix(R);
           ell.scale.set(radii[0], radii[1], radii[2]);
+          ell.userData.pickInfo = pickInfo;
           this.beliefGroup.add(ell);
         }
       }
     }
 
-    // 3. Reconstructed 3D points
     this.clearGroup(this.pointsGroup);
     this.pointsGroup.visible = !!layers.points;
     if (layers.points && frame.points_3d && frame.points_3d.length > 0) {
@@ -310,7 +386,6 @@ class SceneViewer {
       this.pointsGroup.add(new THREE.Points(pGeo, pMat));
     }
 
-    // 4. Camera frustums: Estimated (indigo) vs True (emerald)
     this.clearGroup(this.camerasGroup);
     this.camerasGroup.visible = !!layers.cameras;
     if (layers.cameras) {
@@ -333,7 +408,6 @@ class SceneViewer {
       }
     }
 
-    // 5. Estimated table plane
     this.clearGroup(this.tablePlaneGroup);
     this.tablePlaneGroup.visible = !!layers.table;
     if (layers.table && frame.table_est && frame.table_est.normal) {
@@ -346,7 +420,7 @@ class SceneViewer {
         color: 0x818cf8,
         wireframe: true,
         transparent: true,
-        opacity: 0.32,
+        opacity: 0.30,
       });
       const planeMesh = new THREE.Mesh(planeGeo, planeMat);
       planeMesh.position.set(cx, cy, cz + 0.001);
@@ -355,85 +429,74 @@ class SceneViewer {
       this.tablePlaneGroup.add(planeMesh);
     }
 
-    // 6. Grasp candidates ghost grippers (shown when selected explicitly, or within ±3.5s of selection time)
     this.clearGroup(this.candidatesGroup);
     const showCandsNow = !!layers.candidates && candBatch && candBatch.candidates
-      && (state.selectedCandBatch >= 0 || Math.abs(frame.t - candBatch.t) <= 3.5);
+      && (state.selectedCandBatch >= 0 || state.activeTab === 'candidates' || Math.abs(frame.t - candBatch.t) <= 3.5);
     this.candidatesGroup.visible = showCandsNow;
     if (showCandsNow) {
       for (const c of candBatch.candidates) {
         const col = candidateColor(c);
-        this.candidatesGroup.add(buildGhostGripper(c, col, !!c.chosen));
+        const ghost = await this.buildRealGhostGripper(c, col, !!c.chosen, candBatch.primitive);
+        this.candidatesGroup.add(ghost);
       }
     }
+  }
+
+  async buildRealGhostGripper(c, hexColor, isChosen, primitive) {
+    const grp = new THREE.Group();
+    grp.position.set(c.pinch_pos[0], c.pinch_pos[1], c.pinch_pos[2]);
+    grp.quaternion.set(c.quat_xyzw[0], c.quat_xyzw[1], c.quat_xyzw[2], c.quat_xyzw[3]);
+    grp.userData.pickInfo = { kind: 'candidate', candidate: c, primitive };
+
+    const bodyOpacity = isChosen ? 0.62 : 0.24;
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: hexColor,
+      emissive: hexColor,
+      emissiveIntensity: isChosen ? 0.32 : 0.14,
+      transparent: true,
+      opacity: bodyOpacity,
+      depthWrite: false,
+      roughness: 0.4,
+    });
+    // Distinct wrist-camera highlight: gold when camera faces table, ice-blue when camera is up
+    const camColor = c.camera_table_side ? 0xfacc15 : 0xbae6fd;
+    const camMat = new THREE.MeshStandardMaterial({
+      color: camColor,
+      emissive: camColor,
+      emissiveIntensity: isChosen ? 0.45 : 0.20,
+      transparent: true,
+      opacity: isChosen ? 0.78 : 0.34,
+      depthWrite: false,
+      roughness: 0.35,
+    });
+
+    for (const part of GRIPPER_CAND_PARTS) {
+      let geo = null;
+      if (part.mesh) {
+        geo = await this.loadMeshGeometry(part.mesh);
+      } else if (part.box) {
+        geo = new THREE.BoxGeometry(part.box[0], part.box[1], part.box[2]);
+      }
+      if (!geo) continue;
+      const m = new THREE.Mesh(geo, part.isCam ? camMat : bodyMat);
+      m.position.set(part.pos[0], part.pos[1], part.pos[2]);
+      m.quaternion.set(part.quat[0], part.quat[1], part.quat[2], part.quat[3]);
+      m.userData.pickInfo = grp.userData.pickInfo;
+      grp.add(m);
+    }
+    return grp;
   }
 }
 
 function candidateColor(c) {
-  if (c.chosen) return 0x22c55e; // bright emerald
-  if (c.rejected_by === 'mujoco_penetration') return 0xef4444; // red
-  if (c.rejected_by === 'swept_clearance') return 0xf97316; // orange
-  if (c.rejected_by === 'chance_tool_clearance') return 0xeab308; // yellow
-  if (c.rejected_by === 'ik_limits') return 0xa855f7; // purple
-  if (c.rejected_by === 'excluded_yaw') return 0x64748b; // slate
-  if (c.tray_ok === false) return 0x06b6d4; // cyan (feasible pick, tray_ok=False)
-  return 0x60a5fa; // blue (feasible runner-up)
-}
-
-function buildGhostGripper(c, hexColor, isChosen) {
-  const grp = new THREE.Group();
-  grp.position.set(c.pinch_pos[0], c.pinch_pos[1], c.pinch_pos[2]);
-  grp.quaternion.set(c.quat_xyzw[0], c.quat_xyzw[1], c.quat_xyzw[2], c.quat_xyzw[3]);
-
-  const opacity = isChosen ? 0.85 : 0.42;
-  const mat = new THREE.MeshStandardMaterial({
-    color: hexColor,
-    emissive: hexColor,
-    emissiveIntensity: isChosen ? 0.35 : 0.15,
-    transparent: true,
-    opacity,
-    depthWrite: false,
-  });
-
-  // Two parallel finger pads at +-X around pinch
-  const padGeo = new THREE.BoxGeometry(0.008, 0.027, 0.044);
-  const padL = new THREE.Mesh(padGeo, mat);
-  padL.position.set(-0.028, 0, -0.014);
-  const padR = new THREE.Mesh(padGeo, mat);
-  padR.position.set(0.028, 0, -0.014);
-  // Crossbar + gripper palm stem along -Z
-  const bar = new THREE.Mesh(new THREE.BoxGeometry(0.064, 0.018, 0.016), mat);
-  bar.position.set(0, 0, -0.045);
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.026, 0.11, 12), mat);
-  stem.rotation.x = Math.PI / 2;
-  stem.position.set(0, 0, -0.108);
-
-  // Highlighted wrist-camera sphere at CAMERA_CENTER_LOCAL = [0.014, +0.110, -0.214]
-  const camColor = c.camera_table_side ? 0xf43f5e : 0x38bdf8;
-  const camMat = new THREE.MeshStandardMaterial({
-    color: camColor,
-    emissive: camColor,
-    emissiveIntensity: isChosen ? 0.5 : 0.2,
-    transparent: true,
-    opacity: isChosen ? 0.88 : 0.45,
-    depthWrite: false,
-  });
-  const camSphere = new THREE.Mesh(new THREE.SphereGeometry(0.026, 14, 10), camMat);
-  camSphere.position.set(0.014, 0.110, -0.214);
-
-  // Arm from stem to camera sphere
-  const linkGeo = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(0, 0, -0.15),
-    new THREE.Vector3(0.014, 0.110, -0.214),
-  ]);
-  const linkLine = new THREE.Line(linkGeo, new THREE.LineBasicMaterial({ color: camColor, transparent: true, opacity }));
-
-  grp.add(padL, padR, bar, stem, camSphere, linkLine);
-  return grp;
+  if (c.chosen) return 0x06b6d4; // electric cyan (distinct from belief emerald)
+  if (c.rejected_by === 'mujoco_penetration') return 0xe879f9; // magenta (distinct from belief red)
+  if (c.rejected_by === 'swept_clearance' || c.rejected_by === 'chance_tool_clearance') return 0x8b5cf6; // violet
+  if (c.rejected_by === 'ik_limits' || c.rejected_by === 'excluded_yaw') return 0x64748b; // slate
+  return 0x38bdf8; // sky blue feasible alternative
 }
 
 function buildFrustum(camObj, hexColor, depth = 0.12) {
-  // OpenCV camera frame: +Z forward, +X right, +Y down
   const w = depth * 0.56;
   const h = depth * 0.34;
   const pts = [
@@ -459,11 +522,7 @@ function jacobiEigen3x3(A) {
     [A[1][0], A[1][1], A[1][2]],
     [A[2][0], A[2][1], A[2][2]],
   ];
-  const V = [
-    [1, 0, 0],
-    [0, 1, 0],
-    [0, 0, 1],
-  ];
+  const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   for (let iter = 0; iter < 15; iter++) {
     let p = 0, q = 1, maxv = Math.abs(M[0][1]);
     if (Math.abs(M[0][2]) > maxv) { p = 0; q = 2; maxv = Math.abs(M[0][2]); }
@@ -502,8 +561,7 @@ function symmetryOriErrDeg(qBelief, qTruth, typeId) {
   const q2 = new THREE.Quaternion(qTruth[0], qTruth[1], qTruth[2], qTruth[3]);
   const rel = q1.clone().invert().multiply(q2);
   const R = new THREE.Matrix4().makeRotationFromQuaternion(rel);
-  const e = R.elements; // column-major
-  // Extract axis alignment for bolts (+X axis, C6) / nuts (+Z axis, D6) / washers (+Z axis, O(2))
+  const e = R.elements;
   if (typeId && typeId.startsWith('nut')) {
     let best = 180;
     for (const flip of [0, Math.PI]) {
@@ -528,7 +586,6 @@ function symmetryOriErrDeg(qBelief, qTruth, typeId) {
     return best;
   }
   if (typeId && typeId.startsWith('washer')) {
-    // O(2) symmetry about Z axis with flip: error is angle between Z axes modulo sign
     const zDot = Math.min(1.0, Math.abs(e[10]));
     return (Math.acos(zDot) * 180) / Math.PI;
   }
@@ -538,6 +595,94 @@ function symmetryOriErrDeg(qBelief, qTruth, typeId) {
 function dist3(a, b) {
   const dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+function findNearestTruth(beliefObj, truthObjs) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const tr of truthObjs || []) {
+    if ((beliefObj.id === 'fixture') !== (tr.id === 'fixture')) continue;
+    const d = dist3(beliefObj.pos_world, tr.pos_world);
+    if (d < bestDist) {
+      bestDist = d;
+      best = tr;
+    }
+  }
+  if (!best) return null;
+  return {
+    id: best.id,
+    type_id: best.type_id,
+    posErrMm: bestDist * 1000.0,
+    oriErrDeg: symmetryOriErrDeg(beliefObj.quat_xyzw, best.quat_xyzw, beliefObj.type_id),
+  };
+}
+
+function showPickTooltip(pickInfo, x, y) {
+  const el = document.getElementById('pickTooltip');
+  if (!pickInfo) {
+    el.classList.add('hidden');
+    return;
+  }
+  let html = '';
+  if (pickInfo.kind === 'belief') {
+    const b = pickInfo.obj;
+    const nt = pickInfo.nearestTruth;
+    const sdP = b.sd_mm ? `[${b.sd_mm.map((v) => v.toFixed(1)).join(', ')}] mm` : '—';
+    const sdO = b.sd_deg ? `[${b.sd_deg.map((v) => v.toFixed(1)).join(', ')}]°` : '—';
+    const clsTop = Object.entries(b.class_distribution || {})
+      .sort((a, c) => c[1] - a[1])
+      .slice(0, 4)
+      .map(([k, v]) => `${k}: ${(v * 100).toFixed(1)}%`)
+      .join(' · ');
+    html = `
+      <div class="pick-tooltip-head">
+        <span class="pick-tooltip-title">Belief · ${b.id} (${b.type_id})</span>
+        <button class="pick-tooltip-close" onclick="document.getElementById('pickTooltip').classList.add('hidden')">×</button>
+      </div>
+      <div class="pick-kv">
+        <span class="k">Existence</span><span class="v">${Number(b.existence).toFixed(3)}</span>
+        <span class="k">Held prob</span><span class="v">${Number(b.held_probability || 0).toFixed(3)} (${b.support || '—'})</span>
+        <span class="k">1σ Pos</span><span class="v">${sdP}</span>
+        <span class="k">1σ Ori</span><span class="v">${sdO}</span>
+        <span class="k">Nearest truth</span><span class="v">${nt ? `${nt.id} (${nt.posErrMm.toFixed(1)}mm / ${nt.oriErrDeg.toFixed(1)}°)` : 'none'}</span>
+      </div>
+      <div class="pick-cls-list">${clsTop || '—'}</div>
+    `;
+  } else if (pickInfo.kind === 'truth') {
+    html = `
+      <div class="pick-tooltip-head">
+        <span class="pick-tooltip-title">Truth · ${pickInfo.id} (${pickInfo.type_id})</span>
+        <button class="pick-tooltip-close" onclick="document.getElementById('pickTooltip').classList.add('hidden')">×</button>
+      </div>
+      <div class="pick-kv">
+        <span class="k">World pos</span><span class="v">[${pickInfo.pos_world.map((v) => (v * 1000).toFixed(1)).join(', ')}] mm</span>
+      </div>
+    `;
+  } else if (pickInfo.kind === 'candidate') {
+    const c = pickInfo.candidate;
+    html = `
+      <div class="pick-tooltip-head">
+        <span class="pick-tooltip-title">Grasp Cand · ${c.chosen ? 'CHOSEN' : (c.rejected_by || 'feasible')}</span>
+        <button class="pick-tooltip-close" onclick="document.getElementById('pickTooltip').classList.add('hidden')">×</button>
+      </div>
+      <div class="pick-kv">
+        <span class="k">Primitive</span><span class="v">${pickInfo.primitive || '—'}</span>
+        <span class="k">Yaw / Pitch</span><span class="v">${c.yaw_deg.toFixed(1)}° / ${c.pitch_deg.toFixed(0)}°</span>
+        <span class="k">Cam − TCP Z</span><span class="v">${(c.cam_minus_tcp_z_m * 1000).toFixed(1)} mm (${c.camera_table_side ? 'TABLE SIDE' : 'UP'})</span>
+        <span class="k">Margin</span><span class="v">${c.margin_m != null ? `${(c.margin_m * 1000).toFixed(1)} mm` : '—'}</span>
+        <span class="k">Tray OK</span><span class="v">${c.tray_ok == null ? '—' : (c.tray_ok ? 'OK' : 'FAIL')}</span>
+        <span class="k">Rank</span><span class="v">${c.rank_tuple ? `[${c.rank_tuple.slice(0, 4).map((v) => Number(v).toFixed(1)).join(', ')}]` : '—'}</span>
+      </div>
+    `;
+  }
+  el.innerHTML = html;
+  el.classList.remove('hidden');
+  // Position cleanly inside viewport bounds
+  const wrap = el.parentElement.getBoundingClientRect();
+  const left = Math.min(Math.max(10, x + 12), Math.max(10, wrap.width - 325));
+  const top = Math.min(Math.max(10, y + 12), Math.max(10, wrap.height - 175));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
 }
 
 // ---- UI Rendering ----
@@ -585,13 +730,13 @@ function renderSidebar() {
         <span class="ep-seed">#${ep.seed}</span>
       </div>
       <div class="ep-chips">${physChip}${faChip}${frChip}</div>
-      <div class="ep-fail">${ep.failure ? ep.failure : (ep.seconds != null ? `${ep.seconds}s · ${ep.n_frames} frames` : '')}</div>
+      <div class="ep-fail">${ep.failure ? ep.failure : (ep.seconds != null ? `${ep.seconds}s · ${ep.n_frames}f` : '')}</div>
     `;
     btn.addEventListener('click', () => selectEpisode(ep.dir));
     container.appendChild(btn);
   }
   if (!filtered.length) {
-    container.innerHTML = '<div style="padding:16px;color:var(--text-dim);font-size:12px;">No matching episodes.</div>';
+    container.innerHTML = '<div style="padding:12px;color:var(--text-dim);font-size:11.5px;">No matching episodes.</div>';
   }
 }
 
@@ -617,21 +762,22 @@ async function selectEpisode(epDir) {
   state.frameIdx = 0;
   state.selectedCandBatch = -1;
 
-  // Populate static status cards
-  document.getElementById('taskTitle').textContent = meta.task_id || epDir;
+  const titleEl = document.getElementById('taskTitle');
+  titleEl.textContent = meta.task_id || epDir;
+  titleEl.title = meta.task_id || epDir;
   document.getElementById('seedChip').textContent = `seed ${meta.seed}`;
-  document.getElementById('taskInstruction').textContent = meta.instruction || meta.description || '—';
-  document.getElementById('durationValue').textContent = meta.seconds != null ? `${meta.seconds} s` : '—';
-  document.getElementById('framesValue').textContent = `${state.frames.length}`;
-  document.getElementById('commitValue').textContent = meta.commit_sha || '—';
+  const instrEl = document.getElementById('taskInstruction');
+  instrEl.textContent = meta.instruction || meta.description || '—';
+  instrEl.title = instrEl.textContent;
+  document.getElementById('commitBadge').textContent = `${meta.commit_sha || '—'} · ${meta.seconds ?? '—'}s`;
 
   const chips = [];
   chips.push(meta.success
-    ? '<span class="chip chip-green">Physics: SUCCESS</span>'
-    : '<span class="chip chip-red">Physics: FAIL</span>');
+    ? '<span class="chip chip-green">Phys PASS</span>'
+    : '<span class="chip chip-red">Phys FAIL</span>');
   chips.push(meta.symbolic_success
-    ? '<span class="chip chip-green">Believed: SUCCESS</span>'
-    : '<span class="chip chip-muted">Believed: FAIL</span>');
+    ? '<span class="chip chip-green">Believed PASS</span>'
+    : '<span class="chip chip-muted">Believed FAIL</span>');
   if (meta.false_accept) {
     chips.push('<span class="chip chip-amber">⚠ FALSE ACCEPT</span>');
   }
@@ -639,34 +785,37 @@ async function selectEpisode(epDir) {
 
   const failBox = document.getElementById('failureReasonBox');
   failBox.textContent = meta.failure || 'Completed cleanly';
-  failBox.className = 'failure-box' + (meta.failure ? ' is-fail' : '');
+  failBox.title = failBox.textContent;
+  failBox.className = 'failure-inline' + (meta.failure ? ' is-fail' : '');
 
-  // Calibration metrics
   const cal = meta.camera_localization || {};
   const lc = cal.cameras && cal.cameras.left;
   const rc = cal.cameras && cal.cameras.right;
   const pl = cal.plane;
-  document.getElementById('leftCamErr').textContent = lc ? `${lc.translation_error_mm.toFixed(1)} mm · ${lc.rotation_error_deg.toFixed(2)}°` : '—';
-  document.getElementById('rightCamErr').textContent = rc ? `${rc.translation_error_mm.toFixed(1)} mm · ${rc.rotation_error_deg.toFixed(2)}°` : '—';
-  document.getElementById('tableErr').textContent = pl ? `${pl.height_error_mm.toFixed(1)} mm · ${pl.tilt_error_deg.toFixed(2)}°` : '—';
+  const calParts = [];
+  if (lc) calParts.push(`L:${lc.translation_error_mm.toFixed(1)}mm/${lc.rotation_error_deg.toFixed(2)}°`);
+  if (rc) calParts.push(`R:${rc.translation_error_mm.toFixed(1)}mm/${rc.rotation_error_deg.toFixed(2)}°`);
+  if (pl) calParts.push(`Tbl:${pl.height_error_mm.toFixed(1)}mm/${pl.tilt_error_deg.toFixed(2)}°`);
+  document.getElementById('calInline').textContent = calParts.join(' · ');
 
-  // Candidate batch dropdown
   const batchSel = document.getElementById('candBatchSelect');
-  batchSel.innerHTML = '<option value="-1">Auto (nearest to t)</option>';
+  batchSel.innerHTML = '<option value="-1">Auto (nearest t)</option>';
   state.candidates.forEach((b, idx) => {
     const opt = document.createElement('option');
     opt.value = String(idx);
     opt.textContent = `#${idx + 1} t=${b.t.toFixed(1)}s ${b.primitive} (${b.candidates.length})`;
     batchSel.appendChild(opt);
   });
+  document.getElementById('tabCandidatesBtn').textContent = `Grasp Candidates (${state.candidates.length})`;
 
-  // Timeline slider & markers
   const slider = document.getElementById('frameSlider');
   slider.max = String(Math.max(0, state.frames.length - 1));
   slider.value = '0';
   renderTimelineMarkers();
+  renderEventsPane();
 
   await viewer.initEpisodeGeoms(meta.geoms_static);
+  viewer.resize();
   await renderCurrentFrame();
 }
 
@@ -693,11 +842,10 @@ function renderTimelineMarkers() {
   const tMin = state.frames[0].t;
   const tMax = Math.max(tMin + 0.01, state.frames[state.frames.length - 1].t);
 
-  // Deduplicate dense identical-timestamp stage markers slightly while keeping all grasp/release/failure
   const notable = state.events.filter((e) => e.kind !== 'stage' || e.summary.startsWith('enter ') || e.primitive === 'localize_cameras');
   const shown = notable.length ? notable : state.events;
 
-  shown.forEach((ev, idx) => {
+  shown.forEach((ev) => {
     const frac = Math.min(1, Math.max(0, (ev.t - tMin) / (tMax - tMin)));
     const dot = document.createElement('div');
     dot.className = `tl-marker kind-${ev.kind}`;
@@ -712,7 +860,6 @@ function renderTimelineMarkers() {
 
     const pill = document.createElement('button');
     pill.className = 'event-pill';
-    pill.dataset.evIdx = String(idx);
     const dotColor = ev.kind === 'failure' ? '#ef4444' : ev.kind === 'grasp' ? '#22c55e' : ev.kind === 'release' ? '#06b6d4' : '#818cf8';
     pill.innerHTML = `<i class="dot" style="background:${dotColor}"></i><span class="ev-t">${ev.t.toFixed(1)}s</span><span>${ev.summary}</span>`;
     pill.addEventListener('click', () => {
@@ -724,12 +871,35 @@ function renderTimelineMarkers() {
   });
 }
 
+function renderEventsPane() {
+  const body = document.getElementById('eventsPaneBody');
+  body.innerHTML = '';
+  for (const ev of state.events) {
+    const row = document.createElement('div');
+    row.className = 'ev-detail-row';
+    const dotColor = ev.kind === 'failure' ? '#ef4444' : ev.kind === 'grasp' ? '#22c55e' : ev.kind === 'release' ? '#06b6d4' : '#818cf8';
+    row.innerHTML = `
+      <span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+        <i class="dot" style="background:${dotColor}"></i>
+        <strong class="mono">${ev.t.toFixed(2)}s</strong>
+        <span>${ev.summary}</span>
+      </span>
+      <span class="chip chip-muted">${ev.kind}</span>
+    `;
+    row.addEventListener('click', () => {
+      state.frameIdx = findFrameIndexForTime(ev.t);
+      document.getElementById('frameSlider').value = String(state.frameIdx);
+      renderCurrentFrame();
+    });
+    body.appendChild(row);
+  }
+}
+
 function getActiveCandidateBatch(tNow) {
   if (!state.candidates.length) return null;
   if (state.selectedCandBatch >= 0 && state.selectedCandBatch < state.candidates.length) {
     return state.candidates[state.selectedCandBatch];
   }
-  // Pick the latest candidate batch at or before tNow + 1.5s, else the first batch
   let chosen = state.candidates[0];
   for (const b of state.candidates) {
     if (b.t <= tNow + 1.5) chosen = b;
@@ -743,26 +913,19 @@ async function renderCurrentFrame() {
   if (!frame) return;
 
   const kPad = String(frame.k).padStart(4, '0');
-  document.getElementById('stageValue').textContent = frame.stage || '—';
-  document.getElementById('gripperValue').textContent = `meas ${frame.gripper_meas.toFixed(2)} / cmd ${frame.gripper_cmd.toFixed(2)}`;
-  document.getElementById('timeValue').textContent = `${frame.t.toFixed(2)} s`;
-  document.getElementById('frameCounter').textContent = `${state.frameIdx + 1} / ${state.frames.length} · ${frame.t.toFixed(2)}s`;
+  document.getElementById('stageChip').textContent = frame.stage || '—';
+  document.getElementById('gripperChip').textContent = `grip ${frame.gripper_meas.toFixed(2)}/${frame.gripper_cmd.toFixed(2)}`;
+  document.getElementById('frameCounter').textContent = `${state.frameIdx + 1}/${state.frames.length} · ${frame.t.toFixed(2)}s`;
 
-  // Update three camera images
   for (const v of ['wrist', 'left', 'right']) {
     const mode = state.camModes[v];
     const img = document.getElementById(`img-${v}`);
     img.src = `/episodes/${state.currentEp}/frames/f${kPad}_${v}_${mode}.jpg`;
   }
 
-  // Update error table
   renderErrorTable(frame, truthFrame);
-
-  // Update grasp candidates table + 3D ghost grippers
   const batch = getActiveCandidateBatch(frame.t);
   renderCandidatesTable(batch);
-
-  // Update 3D viewport
   await viewer.updateFrame(frame, truthFrame, state.layers, batch);
 }
 
@@ -820,15 +983,14 @@ function renderErrorTable(frame, truthFrame) {
       cls: b.type_id,
       support: b.support || (b.id === 'fixture' ? 'static' : '—'),
       exist: b.existence.toFixed(2),
-      posErr: posErrMm != null ? `${posErrMm.toFixed(1)} mm` : '—',
-      sdPos: `${sdPosMm.toFixed(1)} mm`,
+      posErr: posErrMm != null ? `${posErrMm.toFixed(1)}mm` : '—',
+      sdPos: `${sdPosMm.toFixed(1)}mm`,
       oriErr: oriErrDeg != null ? `${oriErrDeg.toFixed(1)}°` : '—',
       sdOri: `${sdOriDeg.toFixed(1)}°`,
       status,
     });
   }
 
-  // Also list truth objects completely missing from belief!
   for (const tr of truth) {
     if (matchedTruth.has(tr.id)) continue;
     rows.push({
@@ -842,7 +1004,7 @@ function renderErrorTable(frame, truthFrame) {
       sdPos: '—',
       oriErr: '—',
       sdOri: '—',
-      status: 'MISSING FROM BELIEF',
+      status: 'MISSING',
     });
   }
 
@@ -868,14 +1030,11 @@ function renderErrorTable(frame, truthFrame) {
 
 function renderCandidatesTable(batch) {
   const tbody = document.getElementById('candidatesTableBody');
-  const title = document.getElementById('candidatesTitle');
   tbody.innerHTML = '';
   if (!batch) {
-    title.textContent = 'Grasp Candidates';
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-dim);padding:14px;">No grasp candidate evaluations logged for this episode.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-dim);padding:10px;">No grasp candidates logged.</td></tr>';
     return;
   }
-  title.textContent = `Grasp Candidates · ${batch.primitive} (t=${batch.t.toFixed(1)}s)`;
   for (const c of batch.candidates) {
     const tr = document.createElement('tr');
     if (c.chosen) tr.className = 'row-chosen';
@@ -890,13 +1049,13 @@ function renderCandidatesTable(batch) {
     const camSide = c.camera_table_side
       ? '<span class="chip chip-amber">TABLE SIDE</span>'
       : '<span class="chip chip-accent">UP / CLEAR</span>';
-    const marginStr = c.margin_m != null ? `${(c.margin_m * 1000).toFixed(1)} mm` : '—';
+    const marginStr = c.margin_m != null ? `${(c.margin_m * 1000).toFixed(1)}mm` : '—';
     const trayStr = c.tray_ok === null || c.tray_ok === undefined ? '—' : (c.tray_ok ? 'OK' : 'FAIL');
-    const rankStr = c.rank_tuple ? `[${c.rank_tuple.slice(0, 5).map((v) => Number(v).toFixed(1)).join(', ')}]` : '—';
+    const rankStr = c.rank_tuple ? `[${c.rank_tuple.slice(0, 4).map((v) => Number(v).toFixed(1)).join(', ')}]` : '—';
 
     tr.innerHTML = `
       <td class="mono">${c.yaw_deg.toFixed(1)}° / ${c.pitch_deg.toFixed(0)}°</td>
-      <td class="mono">${(c.cam_minus_tcp_z_m * 1000).toFixed(1)} mm</td>
+      <td class="mono">${(c.cam_minus_tcp_z_m * 1000).toFixed(1)}mm</td>
       <td>${camSide}</td>
       <td>${rejLabel}</td>
       <td class="mono">${marginStr}</td>
@@ -907,13 +1066,22 @@ function renderCandidatesTable(batch) {
   }
 }
 
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${tabName}`));
+  document.getElementById('noiseToggleWrap').classList.toggle('hidden', tabName !== 'errors');
+  document.getElementById('candBatchSelect').classList.toggle('hidden', tabName !== 'candidates');
+  renderCurrentFrame();
+}
+
 function updatePlayButton() {
   document.getElementById('btnPlay').textContent = state.playing ? '❚❚ Pause' : '▶ Play';
 }
 
 function playbackLoop(ts) {
   if (state.playing && state.frames.length > 1) {
-    const intervalMs = 500 / state.speed; // 2 Hz perception cadence scaled by speed
+    const intervalMs = 500 / state.speed;
     if (ts - state.lastPlayTs >= intervalMs) {
       state.lastPlayTs = ts;
       state.frameIdx = (state.frameIdx + 1) % state.frames.length;
@@ -931,6 +1099,10 @@ document.getElementById('failedOnlyToggle').addEventListener('change', renderSid
 document.getElementById('showNoiseToggle').addEventListener('change', (e) => {
   state.showNoise = e.target.checked;
   renderCurrentFrame();
+});
+
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
 document.getElementById('frameSlider').addEventListener('input', (e) => {
@@ -971,6 +1143,7 @@ document.querySelectorAll('.cam-mode-select').forEach((sel) => {
   sel.addEventListener('change', (e) => {
     const v = e.target.dataset.view;
     state.camModes[v] = e.target.value;
+    document.querySelectorAll('.sync-btn').forEach((b) => b.classList.remove('active-sync'));
     renderCurrentFrame();
   });
 });
@@ -978,6 +1151,7 @@ document.querySelectorAll('.cam-mode-select').forEach((sel) => {
 document.querySelectorAll('.sync-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     const mode = btn.dataset.mode;
+    document.querySelectorAll('.sync-btn').forEach((b) => b.classList.toggle('active-sync', b === btn));
     for (const v of ['wrist', 'left', 'right']) {
       state.camModes[v] = mode;
       const sel = document.querySelector(`.cam-mode-select[data-view="${v}"]`);
@@ -1014,7 +1188,6 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Expose debug handle for automated Playwright verification
-window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame };
+window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame, switchTab };
 
 loadEpisodeList();
