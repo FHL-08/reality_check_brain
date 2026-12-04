@@ -3468,15 +3468,6 @@ class HybridExecutor:
         jaw_clear = gap_for_g2f_cmd(float(self.sim.gripper())) > af_m
         if Trelease_local is not None and jaw_clear:
             eff_rel_cov = None if rel_cov_1s is None else np.asarray(rel_cov_1s, dtype=np.float64).copy()
-            # When an on-edge nut's orientation was not visually refined after closure (ood_held_nut_ori),
-            # retain the physical release-manifold uncertainty even if the pre-closure visual residual
-            # was small, scaled from CAD chamfer/drop height so tilted high-release drops are calibrated.
-            if (eff_rel_cov is not None and eff_rel_cov.shape == (6, 6)
-                    and release_motion.get("tilted") and np.any(eff_rel_cov)):
-                tr_cur = getattr(self, "grasp_tracking", {}).get(part, {})
-                ori_res = float(tr_cur.get("pre_closure_ori_residual_rad", 0.0))
-                if ori_res > 0.0:
-                    eff_rel_cov[3:6, 3:6] = eff_rel_cov[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
             p_rel = _pose_prob_in_cad_region(Trelease_local, eff_rel_cov, exact_seated=False)
         else:
             p_rel = 0.0
@@ -3861,7 +3852,7 @@ class HybridExecutor:
                 return False
             ch_desc = chance_swept_fixture_clearance(
                 p_pre, R_p, p_p, R_p, fx, fyaw, cand["pre_gap"],
-                covariance=rel_cov, fixture_pose=fpose, table_plane=None)
+                covariance=rel_cov, fixture_pose=fpose, table_plane=tplane)
             if not ch_desc["feasible"]:
                 return False
             cand["pick_prob"] = float(max(ch_hi["probability"], ch_desc["probability"]))
@@ -4074,7 +4065,7 @@ class HybridExecutor:
                         continue
                     ch_pl = chance_swept_fixture_clearance(
                         p_pl_hi, R_pl, p_pl, R_pl, fx, fyaw, cand["close_gap"], mid,
-                        part_rel=part_rel, covariance=rel_cov, fixture_pose=fpose, table_plane=None)
+                        part_rel=part_rel, covariance=rel_cov, fixture_pose=fpose, table_plane=tplane)
                     if not ch_pl["feasible"]:
                         continue
                     rot_reor = rotation_angle_between(cand["R_pick"], R_pl)
