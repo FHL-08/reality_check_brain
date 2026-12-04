@@ -223,6 +223,35 @@ def axis_score(components, axis, directed):
     return -logsumexp(terms, axis=0)
 
 
+def gaussian_covariance(covariance, kind, n_views=2, label="", held=False, model=None, shared=None):
+    """Convert a tail-calibrated covariance to its 1-sigma Gaussian calibrated covariance.
+
+    `calibrate_object` scales local covariance by `scales * tail` where `tail` is the 99.9%
+    conformal collision-tail multiplier in `measurement.json`. Collision chance constraints
+    require the tail-calibrated covariance; posterior event integrals (P(InSeat), P(Upright),
+    kinematic association) require the 1-sigma Gaussian covariance with `tail` removed.
+    """
+    C = np.asarray(covariance, dtype=np.float64)
+    if C.shape != (6, 6) or not np.any(C):
+        return C
+    model = calibration() if model is None else model
+    tail_tbl = model.get("held_tail", model["tail"]) if held else model["tail"]
+    keys = hierarchy(kind, int(max(1, n_views)), str(label or ""))
+    k = np.asarray(tail_tbl[cell(tail_tbl, keys)], dtype=np.float64)
+    inv_scale = 1.0 / np.maximum(k, 1.0)
+    if shared is not None and np.asarray(shared).shape == (6, 6):
+        S = np.asarray(shared, dtype=np.float64)
+        try:
+            return scaled_covariance(C, S, inv_scale)
+        except ValueError:
+            pass
+    d = block_scale(inv_scale)
+    out = C * np.outer(d, d)
+    out = 0.5 * (out + out.T)
+    w, V = np.linalg.eigh(out)
+    return (V * np.maximum(w, 0.0)) @ V.T
+
+
 def calibrate_object(o, model=None, held=False):
     """Publish one raw object: tail-calibrated local covariance, axis sets and existence.
     The collision-tail multipliers are separate for translation and rotation (two numbers per cell).
@@ -239,18 +268,22 @@ def calibrate_object(o, model=None, held=False):
         k = np.asarray(tail[cell(tail, keys)], float)
         if k.shape != (2,) or not np.all(np.isfinite(k) & (k > 0)):
             raise ValueError(f"tail cell needs finite positive (translation, rotation) multipliers, got {k}")
-        d = np.repeat(np.sqrt(scales[cell(scales, keys)]), 3)*block_scale(k)
+        d_gauss = np.repeat(np.sqrt(scales[cell(scales, keys)]), 3)
+        d = d_gauss * block_scale(k)
         base = np.asarray(m["covariance"])
         # Calibrate local error only. Do not inflate the shared side-camera contribution twice.
         # Keep the calibrated local covariance explicit: repeated subtraction of the shared part
         # loses precision once detections are sub-pixel precise.
         shared = np.asarray(m["shared_covariance"])
-        local = (np.asarray(m["local_covariance"]) if "local_covariance" in m
-                 else positive_local_covariance(base, shared))
-        local = local*np.outer(d, d)
+        local_raw = (np.asarray(m["local_covariance"]) if "local_covariance" in m
+                     else positive_local_covariance(base, shared))
+        local_gauss = local_raw * np.outer(d_gauss, d_gauss)
+        C_gauss = local_gauss + shared
+        local = local_raw * np.outer(d, d)
         C = local + shared
         m["local_covariance"] = ((local+local.T)*.5).tolist()
         m["covariance"] = ((C+C.T)*.5).tolist()
+        m["gaussian_covariance"] = ((C_gauss+C_gauss.T)*.5).tolist()
     # Law of Total Variance across all pose modes: always marginalise the full mixture so both
     # unimodal fits (reduces algebraically to C_0) and multimodal fits share one equation.
     modes_list = o["pose_modes"]
@@ -259,15 +292,21 @@ def calibrate_object(o, model=None, held=False):
     w_sum = sum(weights)
     if w_sum > 0.0:
         C_mix = np.zeros((6, 6), dtype=np.float64)
+        C_gauss_mix = np.zeros((6, 6), dtype=np.float64)
         for m, wm_raw in zip(modes_list, weights, strict=True):
             wm = wm_raw / w_sum
             Cm = np.asarray(m["covariance"], dtype=np.float64)
+            Cgm = np.asarray(m.get("gaussian_covariance", m["covariance"]), dtype=np.float64)
             Tm = np.asarray(m["pose"], dtype=np.float64)
             delta_m = quotient_error(Tm, T0, kind)
-            C_mix += wm * (Cm + np.outer(delta_m, delta_m))
+            outer_dm = np.outer(delta_m, delta_m)
+            C_mix += wm * (Cm + outer_dm)
+            C_gauss_mix += wm * (Cgm + outer_dm)
         o["pose_covariance"] = 0.5 * (C_mix + C_mix.T)
+        o["gaussian_covariance"] = 0.5 * (C_gauss_mix + C_gauss_mix.T)
     else:
         o["pose_covariance"] = np.asarray(modes_list[0]["covariance"], dtype=np.float64)
+        o["gaussian_covariance"] = np.asarray(modes_list[0].get("gaussian_covariance", modes_list[0]["covariance"]), dtype=np.float64)
     z=float(np.asarray(o["pose_modes"][0]["pose"])[2, 3])
     x=reliability_features(o["raw_existence"], n, kind, z)
     if len(existence)==3:

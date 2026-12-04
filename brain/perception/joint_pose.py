@@ -532,6 +532,44 @@ class JointPose:
                     R=Rotation.from_rotvec(sign*tilt*np.cross(T[:3,0],ray)).as_matrix()
                     P=T.copy(); P[:3,:3]=R@T[:3,:3]; seeds.append((label,P))
                     Q=P.copy(); Q[:3,:3]=P[:3,:3]@flip; seeds.append((label+"_flip",Q))
+            # Select extra calibrated contour views ONCE per object (shared identically across all
+            # orientation seeds so log_mass values remain strictly comparable). Only include an
+            # unassigned view when the object's full CAD bounding sphere projects inside the image,
+            # the centre is unoccluded, and (for wrist) the camera is actively aimed closer than
+            # the side cameras (avoiding parked/off-axis home wrist frames injecting clutter).
+            contour_views = list(views)
+            if held_centre is None:
+                r_obj = float(np.max(np.linalg.norm(vertices, axis=1))) if len(vertices) else 0.0
+                pad_px = float(self.sensor["radius"] + 1)
+                side_dists = [float(np.linalg.norm(X - modes[vs].T[:3, 3]))
+                              for vs in ("left", "right") if vs in modes]
+                min_side_dist = min(side_dists) if side_dists else float("inf")
+                for v_extra, m_ex in modes.items():
+                    if v_extra in contour_views:
+                        continue
+                    rel_c = m_ex.T[:3, :3].T @ (X - m_ex.T[:3, 3])
+                    z_c = float(rel_c[2])
+                    if z_c <= max(r_obj + 0.02, 0.05):
+                        continue
+                    dist_c = float(np.linalg.norm(rel_c))
+                    if v_extra == "wrist":
+                        # Include unassigned wrist contours only for close, centered active views.
+                        if dist_c >= min_side_dist or (z_c / max(dist_c, 1e-9)) < 0.92:
+                            continue
+                    H_ex, W_ex = m_ex.grad.shape[1:]
+                    u_c = float(m_ex.K[0, 0] * rel_c[0] / z_c + m_ex.K[0, 2])
+                    v_c = float(m_ex.K[1, 1] * rel_c[1] / z_c + m_ex.K[1, 2])
+                    r_px = float(max(m_ex.K[0, 0], m_ex.K[1, 1]) * r_obj / z_c)
+                    if not (u_c - r_px >= pad_px and u_c + r_px < float(W_ex) - pad_px
+                            and v_c - r_px >= pad_px and v_c + r_px < float(H_ex) - pad_px):
+                        continue
+                    if m_ex.occluder is not None:
+                        ix_c = int(np.clip(round(u_c), 0, m_ex.occluder.shape[1] - 1))
+                        iy_c = int(np.clip(round(v_c), 0, m_ex.occluder.shape[0] - 1))
+                        d_occ_c = float(m_ex.occluder[iy_c, ix_c])
+                        if d_occ_c > 0.0 and z_c > d_occ_c + r_obj:
+                            continue
+                    contour_views.append(v_extra)
             workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
             fitted_pairs=None
             if workers > 1 and len(seeds) > 1 and hasattr(os, "fork"):
@@ -545,7 +583,7 @@ class JointPose:
                                                   initargs=(self,))
                         self._fit_pool_workers = worker_count
                     shm, layout = _pack_modes_shared(modes)
-                    tasks = [(label, start.copy(), views, assignment, shm.name, layout, plane,
+                    tasks = [(label, start.copy(), contour_views, assignment, shm.name, layout, plane,
                               calibration_covariance, vertices, part, held_centre)
                              for label, start in seeds]
                     fitted_pairs = self._fit_pool.map(_fit_mode_shared_worker, tasks, chunksize=1)
@@ -556,7 +594,7 @@ class JointPose:
                         shm.close()
                         shm.unlink()
             if fitted_pairs is None:
-                fitted_pairs=[(label,self._fit_mode(start,views,assignment,modes,plane,
+                fitted_pairs=[(label,self._fit_mode(start,contour_views,assignment,modes,plane,
                                                     calibration_covariance,vertices,part,held_centre))
                               for label,start in seeds]
             fitted_by_label={label:fit for label,fit in fitted_pairs}
@@ -603,13 +641,8 @@ class JointPose:
                 if cal_c.shape == (15, 15) else 0.0
             )
             sigma_depth = max(math.sqrt(max(cam_pos_var, 0.0)), float(np.finfo(np.float32).eps))
-            # Include all assigned views plus any additional calibrated view (e.g. wrist camera
-            # positioned for active observation) whose image frame contains the part silhouette.
+            # `views` already holds the equal-support contour view set selected once per object.
             contour_views = list(views)
-            if held_centre is None:
-                for v_extra in modes:
-                    if v_extra not in contour_views:
-                        contour_views.append(v_extra)
             # Reassociate contours until their pixel locations stop moving at sensor precision.
             # A bounded evaluation budget returns an explicitly unconverged estimate on cycles.
             for _ in range(12):
@@ -625,20 +658,21 @@ class JointPose:
                         pad_px = float(radius + 1)
                         in_frame = ((uv[:, 0] >= pad_px) & (uv[:, 0] < float(W_m) - pad_px)
                                     & (uv[:, 1] >= pad_px) & (uv[:, 1] < float(H_m) - pad_px))
-                        if v not in views:
-                            if not np.all(in_frame):
-                                continue
-                        w_vis = np.ones(len(uv), dtype=np.float64)
+                        w_vis = np.where(in_frame, 1.0, 0.0) if v not in assignment else np.ones(len(uv), dtype=np.float64)
                         if held_centre is None and m.occluder is not None and len(uv):
                             world_s = local @ T[:3, :3].T + T[:3, 3]
                             z_s = ((world_s - m.T[:3, 3]) @ m.T[:3, :3])[:, 2]
                             ix = np.clip(np.rint(uv[:, 0]).astype(int), 0, m.occluder.shape[1] - 1)
                             iy = np.clip(np.rint(uv[:, 1]).astype(int), 0, m.occluder.shape[0] - 1)
                             d_occ = m.occluder[iy, ix]
-                            occluded_mask = d_occ > 0.0
-                            if np.any(occluded_mask):
-                                w_vis[occluded_mask] = expit(
-                                    (d_occ[occluded_mask] - z_s[occluded_mask]) / sigma_depth
+                            # Continuous one-sided visibility: unoccluded points in front of or
+                            # resting on a supporting surface (z_s <= d_occ) retain unit weight 1.0,
+                            # while points genuinely behind a closer occluder (z_s > d_occ) decay
+                            # continuously via 2 * expit((d_occ - z_s) / sigma_depth) from 1.0 to 0.
+                            behind_mask = (d_occ > 0.0) & (z_s > d_occ)
+                            if np.any(behind_mask):
+                                w_vis[behind_mask] *= 2.0 * expit(
+                                    (d_occ[behind_mask] - z_s[behind_mask]) / sigma_depth
                                 )
                             vis_sum += float(np.sum(w_vis))
                             vis_count += len(uv)

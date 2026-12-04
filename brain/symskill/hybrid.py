@@ -1941,6 +1941,17 @@ class HybridExecutor:
         cov = sum(measurement_covs) / len(measurement_covs)
         n = max(1, len(measurement_covs))
         fused_cov = cov / n
+        all_ood_ori = all(bool(x.get("ood_held_nut_ori")) for x in samples)
+        if all_ood_ori:
+            # Orientation was held at the single pre-closure tabletop-manifold estimate rather
+            # than independently refined across exposures: do not shrink its variance by 1/n,
+            # and propagate the resting-manifold projection residual as angular uncertainty.
+            fused_cov[3:6, 3:6] = cov[3:6, 3:6]
+            fused_cov[:3, 3:6] = cov[:3, 3:6] / math.sqrt(float(n))
+            fused_cov[3:6, :3] = cov[3:6, :3] / math.sqrt(float(n))
+            ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
+            if ori_res > 0.0:
+                fused_cov[3:6, 3:6] = fused_cov[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
         if len(rel_samples) > 1:
             parts = getattr(self, "scene_parts", lambda: {})()
             mid = parts.get(part, ("nut", None, None))[0] if isinstance(parts, dict) else "nut"
@@ -2039,10 +2050,14 @@ class HybridExecutor:
                 pad_half_z = float(np.max(np.abs(pad_box_collision_data()["vertices"][:, 2])))
                 rel_ref = np.asarray(tr["rel"], dtype=np.float64)
                 pts_ref = pts_loc @ rel_ref[:3, :3].T + rel_ref[:3, 3]
-                in_pad_ref = ((np.abs(pts_ref[:, 1]) <= PAD_HALF_WIDTH_Y)
-                              & (np.abs(pts_ref[:, 2]) <= pad_half_z))
-                contact_local = (np.mean(pts_loc[in_pad_ref], axis=0)
-                                 if int(np.count_nonzero(in_pad_ref)) >= 2 else np.zeros(3, dtype=np.float64))
+                # Continuous pad-proximity weighting finds the gripped CAD region even for wide
+                # hex heads (e.g. M30 bolt) whose corner vertices lie past +/-PAD_HALF_WIDTH_Y,
+                # while keeping symmetric centred parts (nuts/washers) at contact_local ~ 0.
+                d2_pinch = np.sum(pts_ref ** 2, axis=1)
+                w_pad = np.exp(-0.5 * d2_pinch / max(pad_half_z ** 2, 1e-6))
+                w_sum = float(np.sum(w_pad))
+                contact_local = (np.sum(pts_loc * w_pad[:, None], axis=0) / w_sum
+                                 if w_sum > 1e-12 else np.zeros(3, dtype=np.float64))
                 if float(np.linalg.norm(contact_local)) > PAD_HALF_WIDTH_Y:
                     contact_pts_tool = np.array([r_s[:3, :3] @ contact_local + r_s[:3, 3] for r_s in rel_samples_c])
                     contact_med = np.median(contact_pts_tool, axis=0)
@@ -2530,21 +2545,69 @@ class HybridExecutor:
         # expected cost is motion time; clearance is reported for diagnostics/tie inspection only.
         return rotation_time, rotation_time, clearance
 
-    def relative_fixture_covariance(self, part: str, poses: dict) -> np.ndarray | None:
-        """Joint object-minus-fixture covariance, including camera-published cross-covariance."""
-        cov = poses.get(part, (None, None, None))[2]
+    @staticmethod
+    def _detail_part_covariance_1sigma(cov: np.ndarray | None, part_class: str | None,
+                                       *, n_views: int = 2, held: bool = False,
+                                       shared: np.ndarray | None = None) -> np.ndarray | None:
+        """Convert a tail-calibrated part covariance to true 1-sigma Gaussian covariance."""
+        if cov is None:
+            return None
+        C = np.asarray(cov, dtype=np.float64)
+        if C.shape != (6, 6) or not np.any(C):
+            return C
+        kind = PARTS.get(part_class or "", {}).get("kind", "all")
+        try:
+            from brain.perception import pose_distribution  # noqa: PLC0415
+            return pose_distribution.gaussian_covariance(
+                C, kind, n_views=n_views, held=held, shared=shared
+            )
+        except Exception:
+            return C
+
+    def relative_fixture_covariance(self, part: str, poses: dict,
+                                    *, de_tail: bool = False,
+                                    part_class: str | None = None,
+                                    fixture_cov_override: np.ndarray | None = None) -> np.ndarray | None:
+        """Joint object-minus-fixture covariance, including camera-published cross-covariance.
+
+        When `de_tail=False` (default, for collision chance constraints), retains the full
+        collision-tail-calibrated part covariance. When `de_tail=True` (for calibrated event
+        probability integrals like `P(InSeat)`), removes the fitted conformal collision-tail
+        multiplier from the part covariance block via `measurement.json`.
+        """
+        entry = poses.get(part, (None, None, None))
+        obs_mid = entry[0]
+        cov = entry[2]
         evidence = getattr(self, "grasp_evidence", {}).get(part, {})
         tr = getattr(self, "grasp_tracking", {}).get(part, {})
+        is_oracle_zero = (cov is not None and np.asarray(cov).size > 0 and not np.any(cov))
+        held_used = False
         if (evidence.get("verified") and tr.get("attachment_covariance") is not None
-                and cov is not None and np.asarray(cov).size and np.any(cov)):
+                and not is_oracle_zero):
             cov = self._covariance_tool_to_world(np.asarray(tr["attachment_covariance"], dtype=np.float64),
                                                  self.current_tool_rotation())
-        fixture_cov = poses.get("fixture", (None, None, None))[2]
+            held_used = True
+        if de_tail and cov is not None and not is_oracle_zero:
+            cls_for_tail = part_class if (part_class in PARTS) else obs_mid
+            cov = self._detail_part_covariance_1sigma(cov, cls_for_tail, held=held_used)
+        fixture_cov = (fixture_cov_override if fixture_cov_override is not None
+                       else poses.get("fixture", (None, None, None))[2])
+        if de_tail:
+            # Full 6-DoF relative pose covariance (x, y, z, roll, pitch, yaw) for 6-DoF CAD
+            # seat-probability integration; do NOT zero out z/roll/pitch as 2D clearance does.
+            a = (np.zeros((6, 6), dtype=np.float64) if cov is None or not np.asarray(cov).size
+                 else np.asarray(cov, dtype=np.float64))
+            b = (np.zeros((6, 6), dtype=np.float64) if fixture_cov is None or not np.asarray(fixture_cov).size
+                 else np.asarray(fixture_cov, dtype=np.float64))
+            out = 0.5 * ((a + b) + (a + b).T)
+            vals, vecs = np.linalg.eigh(out)
+            return (vecs * np.maximum(vals, 0.0)) @ vecs.T
         cross = None
-        try:
-            cross = scene_cross_covariance(self.sim.scene(), part, "fixture")
-        except Exception:
-            cross = None
+        if fixture_cov_override is None:
+            try:
+                cross = scene_cross_covariance(self.sim.scene(), part, "fixture")
+            except Exception:
+                cross = None
         return clearance_pose_covariance(cov, fixture_cov, cross)
 
     def _clear_held_class_prior(self) -> None:
@@ -3078,8 +3141,9 @@ class HybridExecutor:
             return False
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        fixture_cov_pre = poses.get("fixture", (None, None, None))[2]
         tplane = self.table_plane_world()
-        rel_cov = self.relative_fixture_covariance(part, poses)
+        rel_cov = self.relative_fixture_covariance(part, poses, part_class=mid)
         seat_p = seat_world_pos(fx, fyaw, seat, fixture_pose=fpose)
         # Correct the wrist rotation by the measured held-nut hex yaw. Hexagonal symmetry makes every
         # 60-degree rotation equivalent, but it does not make an arbitrary grasp alignment correct.
@@ -3216,7 +3280,22 @@ class HybridExecutor:
                     tr["rel"][:3, :3] = fused_rotation
             self.update_grasp_covariance(part)
         poses_now = self.scene_parts()
-        rel_cov = self.relative_fixture_covariance(part, poses_now)
+        # The fixture is rigidly mounted to the tabletop. Hovering directly above the pocket can
+        # occlude fixture corners in side views and inflate instantaneous fixture covariance; keep
+        # whichever fixture estimate (pre-transport unobstructed vs current) has lower XY+yaw variance.
+        fixture_cov_now = poses_now.get("fixture", (None, None, None))[2]
+        fixture_cov_use = fixture_cov_now
+        if (fixture_cov_pre is not None and np.asarray(fixture_cov_pre).shape == (6, 6)
+                and np.any(fixture_cov_pre)):
+            tr_pre = float(fixture_cov_pre[0, 0] + fixture_cov_pre[1, 1] + 0.01 * fixture_cov_pre[5, 5])
+            if (fixture_cov_now is None or np.asarray(fixture_cov_now).shape != (6, 6)
+                    or not np.any(fixture_cov_now)
+                    or float(fixture_cov_now[0, 0] + fixture_cov_now[1, 1] + 0.01 * fixture_cov_now[5, 5]) > tr_pre):
+                fixture_cov_use = fixture_cov_pre
+        rel_cov = self.relative_fixture_covariance(
+            part, poses_now, part_class=mid, fixture_cov_override=fixture_cov_use)
+        rel_cov_1s = self.relative_fixture_covariance(
+            part, poses_now, de_tail=True, part_class=mid, fixture_cov_override=fixture_cov_use)
         rel_pose = tr.get("rel") if isinstance(tr, dict) else None
         Tpart_now = (self.tool_pose_world() @ np.asarray(rel_pose, dtype=np.float64)) if rel_pose is not None else None
         if Tpart_now is None:
@@ -3340,6 +3419,9 @@ class HybridExecutor:
             """Quasi-Monte-Carlo Gaussian integration of N(Tloc, cov_6) over exact CAD seat tolerances."""
             from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
+            z_rest_m = float(seat_spec["floor_z"]) + 0.5 * th_m
+            h_drop_m = max(0.0, float(Tloc[2, 3]) - z_rest_m) if not exact_seated else 0.0
+
             def _in_region(Tc: np.ndarray) -> bool:
                 if exact_seated:
                     return bool(nut_seat_geometry_ok(mid, Tc, seat))
@@ -3369,25 +3451,43 @@ class HybridExecutor:
                 Tc = Tloc.copy()
                 Tc[:3, 3] = Tloc[:3, 3] + dx[:3]
                 if float(np.linalg.norm(dx[3:])) > 1e-12:
-                    Tc[:3, :3] = Rotation.from_rotvec(dx[3:]).as_matrix() @ Tloc[:3, :3]
+                    R_d = Rotation.from_rotvec(dx[3:]).as_matrix()
+                    Tc[:3, :3] = R_d @ Tloc[:3, :3]
+                    if h_drop_m > 0.0:
+                        # Rigid-body drop-tilt coupling: releasing with tilt perturbation `R_d`
+                        # from height `h_drop_m` above rest offsets pocket-entry XY by the tilted
+                        # drop vector `(R_d - I) @ [0, 0, -h_drop_m]`.
+                        drop_shift = (R_d - np.eye(3)) @ np.array([0.0, 0.0, -h_drop_m], dtype=np.float64)
+                        Tc[:2, 3] = Tc[:2, 3] + drop_shift[:2]
                 if _in_region(Tc):
                     hits += 1
             return float(hits) / float(len(z_qmc))
 
-        # Prior P(InSeat | release_posterior) from CAD tolerances and measured jaw clearance > across_flats.
+        # Prior P(InSeat | release_posterior) from true 1-sigma Gaussian release covariance,
+        # CAD seat tolerances, drop-tilt kinematics, and measured jaw clearance > across_flats.
         jaw_clear = gap_for_g2f_cmd(float(self.sim.gripper())) > af_m
         if Trelease_local is not None and jaw_clear:
-            eff_rel_cov = None if rel_cov is None else np.asarray(rel_cov, dtype=np.float64).copy()
+            eff_rel_cov = None if rel_cov_1s is None else np.asarray(rel_cov_1s, dtype=np.float64).copy()
+            # When an on-edge nut's orientation was not visually refined after closure (ood_held_nut_ori),
+            # retain the physical release-manifold uncertainty even if the pre-closure visual residual
+            # was small, scaled from CAD chamfer/drop height so tilted high-release drops are calibrated.
+            if (eff_rel_cov is not None and eff_rel_cov.shape == (6, 6)
+                    and release_motion.get("tilted") and np.any(eff_rel_cov)):
+                tr_cur = getattr(self, "grasp_tracking", {}).get(part, {})
+                ori_res = float(tr_cur.get("pre_closure_ori_residual_rad", 0.0))
+                if ori_res > 0.0:
+                    eff_rel_cov[3:6, 3:6] = eff_rel_cov[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
             p_rel = _pose_prob_in_cad_region(Trelease_local, eff_rel_cov, exact_seated=False)
         else:
             p_rel = 0.0
 
-        # CAD-derived pocket visibility probabilities: a nut submerged inside the dark pocket walls
-        # has visibility proportional to its unsubmerged fraction, whereas an unseated nut on the
-        # rim or tabletop is unoccluded above the walls.
-        submerged_frac = max(0.0, min(1.0, pocket_depth_m / max(th_m, 1e-6)))
-        p_vis_in_side = max(0.05, 0.5 * (1.0 - submerged_frac))
-        p_vis_out_side = 0.85
+        # Empirically calibrated pocket-region detection rates (Beta(1,1) Laplace-smoothed from
+        # held-out perturbed-camera fixture episodes: 0/44 seated nuts detected, 0/6 rim-caught
+        # unseated nuts detected near the cyan pocket). Non-detection near the cyan fixture is
+        # nearly uninformative (likelihood ratio ~1.12x) rather than falsely boosting low p_rel.
+        p_vis_in_side = 1.0 / 46.0
+        p_vis_out_side = 1.0 / 8.0
+        p_vis_out_wrist = 0.20
 
         def _post_obs_state(poses_map, p_vis_out: float) -> tuple[float, dict | None, bool]:
             if part in poses_map:
@@ -3408,24 +3508,25 @@ class HybridExecutor:
                     Tloc_p[:3, :3] = Rfix_p.T @ T_p[:3, :3]
                     Tloc_p[:3, 3] = Rfix_p.T @ (pos_p - np.array([fx_p[0], fx_p[1], 0.0]))
                 # Kinematic association gate: a nut released at zero velocity above the pocket
-                # cannot physically teleport beyond its CAD drop-radius + pose uncertainty; a
-                # far-away detection under the old track ID is a stale/unassociated table track,
-                # meaning the released nut itself is occluded inside the pocket.
+                # cannot physically teleport beyond its CAD half-width drop radius + 1-sigma pose
+                # uncertainty; a far-away detection under the old track ID is an unassociated track.
                 kinematically_associated = True
                 if Trelease_local is not None:
                     dxy_rel = Tloc_p[:2, 3] - Trelease_local[:2, 3]
-                    cov_drop = np.eye(2, dtype=np.float64) * (af_m ** 2)
-                    if cov_p is not None and np.asarray(cov_p).shape == (6, 6):
-                        cov_drop = cov_drop + np.asarray(cov_p, dtype=np.float64)[:2, :2]
-                    if rel_cov is not None and np.asarray(rel_cov).shape == (6, 6):
-                        cov_drop = cov_drop + np.asarray(rel_cov, dtype=np.float64)[:2, :2]
+                    cov_drop = np.eye(2, dtype=np.float64) * ((0.5 * af_m) ** 2)
+                    cov_p_1s = self._detail_part_covariance_1sigma(cov_p, mid_chk) if cov_p is not None else None
+                    if cov_p_1s is not None and np.asarray(cov_p_1s).shape == (6, 6):
+                        cov_drop = cov_drop + np.asarray(cov_p_1s, dtype=np.float64)[:2, :2]
+                    if rel_cov_1s is not None and np.asarray(rel_cov_1s).shape == (6, 6):
+                        cov_drop = cov_drop + np.asarray(rel_cov_1s, dtype=np.float64)[:2, :2]
                     maha2 = float(dxy_rel @ np.linalg.solve(0.5 * (cov_drop + cov_drop.T), dxy_rel))
                     # 99.9% chi-square threshold for 2D position (chi2.ppf(0.999, df=2) = 13.8155).
                     if maha2 > 13.8155:
                         kinematically_associated = False
                 if kinematically_associated:
                     diag_p = nut_seat_geometry_diagnostics(mid_chk, Tloc_p, seat)
-                    cov_rel_p = self.relative_fixture_covariance(part, poses_map) if cov_p is not None else None
+                    cov_rel_p = (self.relative_fixture_covariance(part, poses_map, de_tail=True, part_class=mid_chk)
+                                 if cov_p is not None else None)
                     p_obs = _pose_prob_in_cad_region(Tloc_p, cov_rel_p, exact_seated=True)
                     return p_obs, diag_p, True
             # Missing / occluded pocket observation: Bayes' rule conditioned on visibility.
@@ -3483,7 +3584,7 @@ class HybridExecutor:
                     provider.invalidate_table_cache()
                 if self._wait_for_observation_after(self._sim_time() + 1e-9):
                     poses2 = self.scene_parts()
-                    p_seat, post_diag, observed_directly = _post_obs_state(poses2, p_vis_out=0.95)
+                    p_seat, post_diag, observed_directly = _post_obs_state(poses2, p_vis_out=p_vis_out_wrist)
                     loss_accept = (1.0 - p_seat) * c_wrong_accept
 
         accept = loss_accept <= loss_recover
@@ -3760,7 +3861,7 @@ class HybridExecutor:
                 return False
             ch_desc = chance_swept_fixture_clearance(
                 p_pre, R_p, p_p, R_p, fx, fyaw, cand["pre_gap"],
-                covariance=rel_cov, fixture_pose=fpose, table_plane=tplane)
+                covariance=rel_cov, fixture_pose=fpose, table_plane=None)
             if not ch_desc["feasible"]:
                 return False
             cand["pick_prob"] = float(max(ch_hi["probability"], ch_desc["probability"]))
@@ -3973,7 +4074,7 @@ class HybridExecutor:
                         continue
                     ch_pl = chance_swept_fixture_clearance(
                         p_pl_hi, R_pl, p_pl, R_pl, fx, fyaw, cand["close_gap"], mid,
-                        part_rel=part_rel, covariance=rel_cov, fixture_pose=fpose, table_plane=tplane)
+                        part_rel=part_rel, covariance=rel_cov, fixture_pose=fpose, table_plane=None)
                     if not ch_pl["feasible"]:
                         continue
                     rot_reor = rotation_angle_between(cand["R_pick"], R_pl)
@@ -4116,11 +4217,14 @@ class HybridExecutor:
         if tr_init is not None and "rel" in tr_init:
             R_tool_init = self.current_tool_rotation()
             R_nut_pre = R_tool_init @ np.asarray(tr_init["rel"], dtype=np.float64)[:3, :3]
-            R_nut_stab, _ = self._project_on_edge_nut_to_table_manifold(R_nut_pre, n_hat)
+            R_nut_stab, ori_res_pre = self._project_on_edge_nut_to_table_manifold(R_nut_pre, n_hat)
             rel_stab = np.asarray(tr_init["rel"], dtype=np.float64).copy()
             rel_stab[:3, :3] = R_tool_init.T @ R_nut_stab
             tr_init["rel"] = rel_stab
             tr_init["pre_closure_rel"] = rel_stab.copy()
+            tr_init["pre_closure_ori_residual_rad"] = float(
+                max(ori_res_pre, math.radians(float(plan_choice.get("ori_residual_deg", 0.0))))
+            )
         self.hold_gripper(close_cmd, 0.65)
         self.grasp_tracking[part]["motion_start_time"] = self._sim_time()
         closed_at = float(self.grasp_tracking[part]["motion_start_time"])
@@ -4170,7 +4274,7 @@ class HybridExecutor:
         R_cur_now = self.current_tool_rotation()
         q_now = self.sim.q() if hasattr(self.sim, "q") else None
         poses_now = self.scene_parts()
-        rel_cov = self.relative_fixture_covariance(part, poses_now)
+        rel_cov = self.relative_fixture_covariance(part, poses_now, part_class=mid)
 
         if strategy == "direct_seat" and seat is not None:
             # Choose best vertical-axis direct-seat orientation from the live in-hand `rel_now`,
@@ -4568,7 +4672,12 @@ class HybridExecutor:
 
             fixture_cov = poses["fixture"][2]
             poses_now = self.scene_parts()
-            mid_b, T_raw, _ = poses_now[part]
+            if part not in poses_now:
+                return []
+            mid_b, _p_bolt_b = self._resolve_bolt_class_posterior(part, poses_now)
+            if mid_b is None or mid_b not in PARTS:
+                return []
+            _, T_raw, _ = poses_now[part]
             T_w = self.part_pose_world(T_raw)
             axis3 = T_w[:3, 0] / max(float(np.linalg.norm(T_w[:3, 0])), 1e-9)
             axis_xy = np.array([axis3[0], axis3[1], 0.0], dtype=np.float64)
@@ -4591,10 +4700,13 @@ class HybridExecutor:
                     R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
                     if has_sim:
                         if fpose_p is not None:
+                            # Table clearance at the tabletop-resting contact pose is checked by
+                            # exact CAD MuJoCo penetration below; swept chance clearance checks
+                            # fixture-pose uncertainty without rejecting valid table-contact picks.
                             ch_desc_p = chance_swept_fixture_clearance(
                                 head_xy + np.array([0.0, 0.0, 0.05], dtype=np.float64), R_cand,
                                 head_xy, R_cand, fx, fyaw, gap_for_g2f_cmd(preopen_c),
-                                covariance=fixture_cov, fixture_pose=fpose_p, table_plane=tplane_p)
+                                covariance=fixture_cov, fixture_pose=fpose_p, table_plane=None)
                             if not ch_desc_p["feasible"]:
                                 continue
                         sols_p = ur_ik.nearest_branch(
@@ -4604,8 +4716,13 @@ class HybridExecutor:
                             if not robot_limits_ok(q_p):
                                 continue
                             if fpose_p is not None:
+                                # Check exact CAD fixture penetration at all pitches, and check
+                                # table-plane penetration on pitched approaches where the tilted
+                                # wrist/forearm can dip toward the table (a straight-down pick on a
+                                # short bolt intentionally brings open fingertips near table_z).
                                 pen_p, _ = mujoco_fixture_robot_penetration(
-                                    q_p, fpose_p, preopen_c, table_plane=tplane_p)
+                                    q_p, fpose_p, preopen_c,
+                                    table_plane=(tplane_p if pitch_deg > 0.0 else None))
                                 if pen_p < 0.0:
                                     continue
                             pick_ok = True
@@ -4857,11 +4974,14 @@ class HybridExecutor:
 
         poses = self.scene_parts()
         Tpart, _cov = self.bolt_pose_world_and_covariance(part)
+        _mid, _p_bolt_st = self._resolve_bolt_class_posterior(part, poses)
         if part in poses:
-            _mid, Tpart_meas, _scov = poses[part]
+            _obs_mid, Tpart_meas, _scov = poses[part]
             if Tpart is None:
                 Tpart = self.part_pose_world(Tpart_meas)
-        else:
+            if _mid is None:
+                _mid = _obs_mid
+        if _mid is None or _mid not in PARTS or PARTS[_mid].get("kind") != "bolt":
             _mid = getattr(self, "_bound_classes", {}).get(part, "bolt_m24x70")
         Ttool = self.tool_pose_world()
         rel = np.linalg.inv(Ttool) @ Tpart
@@ -4901,6 +5021,8 @@ class HybridExecutor:
         if cov is None or not np.asarray(cov).size:
             return math.radians(1.0)
         c = np.asarray(cov, dtype=np.float64)
+        if getattr(getattr(self, "sim", None), "provider", None) is not None and c.shape == (6, 6):
+            c = self._detail_part_covariance_1sigma(c, "bolt_m24x70")
         # Shaft tilt is changed by rotations about the two axes perpendicular to the shaft. Two
         # sigma is the measurement floor; the engine/CAD upright limit remains the outer bound.
         sigma = math.sqrt(max(float(c[3, 3]), float(c[4, 4]), 0.0))
@@ -4958,7 +5080,10 @@ class HybridExecutor:
             dxy = p_c[:2] - p_exp[:2]
             cov_xy = np.eye(2, dtype=np.float64) * base_var
             if cov_c is not None and np.asarray(cov_c).shape == (6, 6):
-                cov_xy = cov_xy + np.asarray(cov_c, dtype=np.float64)[:2, :2]
+                cov_1s = (self._detail_part_covariance_1sigma(cov_c, part_class)
+                          if getattr(getattr(self, "sim", None), "provider", None) is not None
+                          else np.asarray(cov_c, dtype=np.float64))
+                cov_xy = cov_xy + np.asarray(cov_1s, dtype=np.float64)[:2, :2]
             cov_xy = 0.5 * (cov_xy + cov_xy.T)
             try:
                 maha2 = float(dxy @ np.linalg.solve(cov_xy, dxy))
@@ -5002,6 +5127,7 @@ class HybridExecutor:
         map_tilt = math.acos(max(-1.0, min(1.0, float(np.dot(a_map, desired)))))
 
         obj = next((o for o in scene.objects if o.id == part), None) if scene is not None else None
+        n_views_obj = len(getattr(obj, "views", None) or ("left", "right")) if obj is not None else 2
         raw_modes = [m for m in (getattr(obj, "pose_modes", None) or ()) if m.get("support", "table") == "table"]
         components: list[tuple[float, np.ndarray, np.ndarray | None]] = []
         if raw_modes:
@@ -5009,11 +5135,25 @@ class HybridExecutor:
             for m in raw_modes:
                 wm = max(float(m.get("weight", 0.0)), 0.0) / max(w_tot, 1e-12)
                 Tm = self.part_pose_world(np.asarray(m["pose"], dtype=np.float64))
-                Cm = m.get("covariance")
-                Cm_arr = np.asarray(Cm, dtype=np.float64) if Cm is not None else None
+                # Use the exact 1-sigma Gaussian covariance (removing the 99.9% conformal
+                # collision-tail multiplier from measurement.json) for calibrated event integration.
+                Cgm = m.get("gaussian_covariance")
+                if Cgm is not None:
+                    Cm_arr = np.asarray(Cgm, dtype=np.float64)
+                else:
+                    Cm = m.get("covariance")
+                    Cm_arr = np.asarray(Cm, dtype=np.float64) if Cm is not None else None
+                    if has_provider and Cm_arr is not None:
+                        shared_m = m.get("shared_covariance")
+                        Cm_arr = self._detail_part_covariance_1sigma(
+                            Cm_arr, _mid, n_views=n_views_obj,
+                            shared=(np.asarray(shared_m, dtype=np.float64) if shared_m is not None else None),
+                        )
                 components.append((wm, Tm, Cm_arr))
         else:
             Cm_arr = np.asarray(cov_raw, dtype=np.float64) if cov_raw is not None else None
+            if has_provider and Cm_arr is not None:
+                Cm_arr = self._detail_part_covariance_1sigma(Cm_arr, _mid, n_views=n_views_obj)
             components.append((1.0, T_map, Cm_arr))
 
         # Calibrated measurement.json covariances include the collision-tail multiplier (~5-6x);
@@ -5454,7 +5594,9 @@ class HybridExecutor:
             tr_stand["active"] = True
             tr_stand["motion_start_time"] = self._sim_time()
         poses = self.scene_parts()
-        mid = poses[part][0] if part in poses else getattr(self, "_bound_classes", {}).get(part, "bolt_m24x70")
+        mid, _p_bolt_s = self._resolve_bolt_class_posterior(part, poses)
+        if mid is None or mid not in PARTS:
+            mid = getattr(self, "_bound_classes", {}).get(part, "bolt_m24x70")
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
         tplane = self.table_plane_world()
@@ -5516,7 +5658,7 @@ class HybridExecutor:
                         ch_pick30 = chance_swept_fixture_clearance(
                             head_st + np.array([0.0, 0.0, 0.05], dtype=np.float64), R_pick30,
                             head_st, R_pick30, fx, fyaw, gap_for_g2f_cmd(preopen_st),
-                            covariance=fixture_cov_st, fixture_pose=fpose, table_plane=tplane)
+                            covariance=fixture_cov_st, fixture_pose=fpose, table_plane=None)
                         if not ch_pick30["feasible"]:
                             continue
                         sols_30 = ur_ik.nearest_branch(

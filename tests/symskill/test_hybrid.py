@@ -2757,6 +2757,108 @@ def test_bolt_axis_event_probabilities_never_defaults_to_certainty_when_covarian
     assert ev["p_head_forward"] == pytest.approx(0.5)
 
 
+def test_pose_distribution_gaussian_covariance_removes_tail_keeps_shared():
+    from brain.perception.pose_distribution import calibrate_object, gaussian_covariance
+
+    T0 = np.eye(4)
+    T0[:3, 3] = [0.6, 0.0, 0.02]
+    local_raw = np.diag([1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4])
+    shared = np.diag([2e-7, 2e-7, 2e-7, 1e-5, 1e-5, 1e-5])
+    obj = {
+        "object_type": "nut",
+        "views": ["left", "right"],
+        "raw_existence": 0.95,
+        "pose_modes": [
+            {"label": "direct", "weight": 1.0, "pose": T0.tolist(),
+             "covariance": (local_raw + shared).tolist(), "shared_covariance": shared.tolist()},
+        ],
+    }
+    cal = calibrate_object(obj)
+    m = cal["pose_modes"][0]
+    C_tail = np.asarray(m["covariance"], dtype=np.float64)
+    C_gauss = np.asarray(m["gaussian_covariance"], dtype=np.float64)
+    # Tail-calibrated covariance must be strictly larger than 1-sigma Gaussian covariance.
+    assert float(C_tail[0, 0]) > 10.0 * float(C_gauss[0, 0])
+    # Exact de-tailing with `shared` recovers `C_gauss` identically.
+    C_recovered = gaussian_covariance(C_tail, "nut", n_views=2, label="direct", shared=shared)
+    assert np.allclose(C_recovered, C_gauss, rtol=1e-6, atol=1e-12)
+
+
+def test_relative_fixture_covariance_keeps_held_attachment_when_occluded_and_details():
+    h = object.__new__(HybridExecutor)
+    h.current_tool_rotation = lambda: np.eye(3)
+    attach_cov = np.diag([1.0e-4, 1.0e-4, 1.0e-4, 2.0e-2, 2.0e-2, 2.0e-2])
+    fix_cov = np.diag([1.0e-6, 1.0e-6, 0.0, 0.0, 0.0, 1.0e-4])
+    h.grasp_evidence = {"perceived_003": {"verified": True}}
+    h.grasp_tracking = {"perceived_003": {"attachment_covariance": attach_cov.tolist()}}
+    # Part occluded above fixture -> absent from poses dict.
+    poses_occluded = {"fixture": ("fixture", np.eye(4), fix_cov)}
+    rel_tail = h.relative_fixture_covariance("perceived_003", poses_occluded, part_class="nut_m30")
+    rel_1s = h.relative_fixture_covariance("perceived_003", poses_occluded, de_tail=True, part_class="nut_m30")
+    assert rel_tail is not None and rel_1s is not None
+    # XY/yaw uncertainty from verified held attachment must NOT vanish when occluded.
+    assert float(rel_tail[0, 0]) >= 1.0e-4 - 1e-12
+    # Full 6-DoF de-tailed covariance retains Z/roll/pitch uncertainty and removes nut's tail (~18.5x).
+    assert float(rel_1s[2, 2]) > 0.0
+    assert float(rel_1s[3, 3]) > 0.0
+    assert float(rel_1s[0, 0]) < 0.15 * float(rel_tail[0, 0])
+    assert float(rel_1s[5, 5]) < 0.15 * float(rel_tail[5, 5])
+
+
+def test_jm07_bolt_grasp_candidates_survives_class_flicker_without_keyerror():
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    T = np.eye(4)
+    T[:3, 3] = [0.55, -0.25, 0.015]
+    Tf = np.eye(4)
+    Tf[:3, 3] = [0.60, 0.25, 0.0]
+    # Live frame flickers MAP class to nut_m24 (which has no 'length' field) while carrying bolt posterior.
+    obj_flicker = SceneObject(
+        "perceived_002", "nut_m24", PoseSE3.from_matrix(T), np.eye(6) * 1e-5,
+        {"nut_m24": 0.80, "bolt_m16x50": 0.20}, {},
+    )
+    scene = Scene((obj_flicker,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h.motion_observer = None
+    h._bound_classes = {"perceived_002": "bolt_m16x50"}
+    h.sim = SimpleNamespace(scene=lambda: scene)
+    h.scene_parts = lambda: {
+        "perceived_002": ("nut_m24", T, np.eye(6) * 1e-5),
+        "fixture": ("fixture", Tf, np.eye(6) * 1e-6),
+    }
+    h._world_pos = lambda X: X[:3, 3]
+    h.part_pose_world = lambda X: np.asarray(X, dtype=np.float64)
+    h.table_z_at = lambda _xy: 0.0
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.fixture_state = lambda _poses: (np.array([0.60, 0.25]), 0.0)
+    h.yaw_total_cost = lambda center, yaw, fx, fyaw, clearance_value=None: (0.0, 0.0, 1.0)
+    h.move_pinch_checked = lambda *_a, **_kw: MoveResult(False, 0.1, 0.0, "stop")
+    # Must not raise KeyError: 'length' inside predict_upright_tray_feasible.
+    out = h.pick_flat_bolt_head("perceived_002")
+    assert out["ok"] is False
+
+
+def test_update_grasp_covariance_preserves_ood_held_nut_orientation_uncertainty():
+    h = object.__new__(HybridExecutor)
+    h.scene_parts = lambda: {"nut": ("nut_m36", np.eye(4), np.zeros((6, 6)))}
+    cov0 = np.diag([1e-5, 1e-5, 1e-5, 0.02, 0.02, 0.02])
+    samples = [
+        {"part_pose": np.eye(4), "tool_pose": np.eye(4),
+         "measurement_covariance": cov0, "ood_held_nut_ori": True, "exposure_time": float(i + 1)}
+        for i in range(6)
+    ]
+    h.grasp_tracking = {"nut": {"samples": samples, "pre_closure_ori_residual_rad": 0.30}}
+    fused = h.update_grasp_covariance("nut")
+    assert fused is not None
+    # Translation shrinks with 1/n, while unrefined OOD orientation preserves cov0 + ori_residual^2.
+    assert float(fused[0, 0]) == pytest.approx(1e-5 / 6.0, rel=1e-3)
+    assert float(fused[3, 3]) >= 0.02 + 0.30 ** 2 - 1e-6
+
+
+
 
 
 
