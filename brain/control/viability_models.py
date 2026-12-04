@@ -236,7 +236,7 @@ class SelfCollisionViabilityModel:
         if self.device.type == "cpu" and torch.get_num_threads() > 1:
             # Prevent 16-thread OpenMP spinlock contention on batch=1 6-token Transformer (>600x speedup!)
             torch.set_num_threads(1)
-        ckpt = torch.load(self.model_path, map_location=self.device, weights_only=False)
+        ckpt = torch.load(self.model_path, map_location=self.device, weights_only=True)
         cfg = ckpt["model_config"]
         self.net = SelfCollisionViabilityNet(
             n_joints=cfg["n_joints"],
@@ -251,7 +251,7 @@ class SelfCollisionViabilityModel:
         for param in self.net.parameters():
             param.requires_grad_(False)
 
-        self.gamma_thr = float(ckpt.get("gamma_thr", 2.0) if gamma_thr is None else gamma_thr)
+        self.gamma_thr = float(ckpt["gamma_thr"] if gamma_thr is None else gamma_thr)
         self.metrics: dict = dict(ckpt.get("metrics", {}))
 
     def score(self, q: np.ndarray, q_dot: np.ndarray) -> float:
@@ -261,6 +261,7 @@ class SelfCollisionViabilityModel:
             qdt = torch.as_tensor(np.asarray(q_dot, dtype=np.float32).reshape(1, 6), device=self.device)
             return float(self.net(qt, qdt).item())
 
+    @torch.enable_grad()
     def score_and_grad(self, q: np.ndarray, q_dot: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         """Compute `(Gamma, grad_q Gamma, grad_qdot Gamma)` via exact PyTorch autograd."""
         qt = torch.tensor(np.asarray(q, dtype=np.float32).reshape(1, 6), device=self.device, requires_grad=True)

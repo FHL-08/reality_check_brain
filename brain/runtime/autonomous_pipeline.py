@@ -1,15 +1,14 @@
 """Three-loop non-blocking autonomous manipulation runtime (Text-to-SymSkill + Multi-Cam + VPP-TC).
 
 Decoupled real-time architecture so the UR12e + Robotiq 2F-140 NEVER jitters or "stops to think":
-1. Fast Control Loop (200-240 Hz):
+1. Control Loop (20 Hz):
    - Reads live `RobotState` (`q, q_dot, ee_pose, gripper_norm`).
    - Evaluates the active SymSkill SE(3) LPV-DS skill at full control rate using live `ee_pose`
      and the latest tracked object poses in `SceneBelief`.
    - Applies smooth C1 raised-cosine velocity & gripper blending across skill transitions plus
      low-pass twist filtering so skill handoffs and replans produce zero velocity/jerk spikes.
-   - Filters twist through `VPPController` (VPP-VC / VPP-TC) enforcing `V_jnt`, learned `V_sca`
-     Transformer, and whole-body Bernstein-SDF `V_eca` constraints via OSQP/Clarabel QP.
-   - Sends smooth commands to `PyBulletSimAdapter` at 240 Hz.
+   - Filters the twist through the joint-rate QP with scene estimates and planned contact pairs.
+   - Sends velocity commands using the engine's command period.
 2. Mid-Rate Perception + Monitoring Loop (20-30 Hz):
    - Seamless toggle between real multi-camera RGB-D perception (`"multicam"`, Overhead + Wrist
      cameras, `apriltags_allowed=False` default) and simulator ground-truth debug (`"sim_debug"`).
@@ -30,6 +29,7 @@ import math
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -37,9 +37,13 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image
 
-from brain.control.dq_kinematics import UR12eDQKinematics
-from brain.control.viability_models import DEFAULT_SCA_MODEL_PATH, DEFAULT_SDF_MODEL_PATH
-from brain.control.vpp_controller import VPPCommand, VPPConfig, VPPController
+from brain.control.env_viability import ContactPair, ViabilityScene
+from brain.control.vpp_controller import (
+    DEFAULT_ENV_ENVELOPE_PATH,
+    DEFAULT_SCA_ENVELOPE_PATH,
+    VPPCommand,
+    VPPController,
+)
 from brain.perception import MultiCameraRig, MultiCamPerception, PyBulletCameraSim
 from brain.runtime.domain_randomizer import (
     CompetitionTaskSpec,
@@ -59,9 +63,7 @@ from brain.symskill import (
 )
 from brain.types import (
     FIXTURE_SLOTS,
-    TCP_OFFSET_IN_TOOL0,
     DetectedObject,
-    Obstacle3D,
     PlanStatus,
     PoseSE3,
     RobotState,
@@ -89,7 +91,7 @@ DEFAULT_SYMSKILL_LIB_PATH = REPO_ROOT / "assets" / "models" / "symskill_library.
 class PipelineConfig:
     """Configuration for `AutonomousPipeline`."""
 
-    control_hz: float = 240.0
+    control_hz: float = 20.0
     perception_hz: float = 25.0
     control_mode: Literal["velocity", "torque"] = "velocity"
     perception_mode: Literal["multicam", "sim_debug"] = "multicam"
@@ -105,8 +107,8 @@ class PipelineConfig:
 
     # Model paths & backends
     symskill_library_path: Path = DEFAULT_SYMSKILL_LIB_PATH
-    sca_model_path: Path = DEFAULT_SCA_MODEL_PATH
-    sdf_model_path: Path = DEFAULT_SDF_MODEL_PATH
+    sca_model_path: Path = DEFAULT_SCA_ENVELOPE_PATH
+    env_model_path: Path = DEFAULT_ENV_ENVELOPE_PATH
     vlm_backend: str | None = None  # None -> auto-select via env/availability; or "local_parser", "hf_local", etc.
     vlm_model_id: str | None = None
 
@@ -130,6 +132,8 @@ class AutonomousPipeline:
         *,
         adapter: PyBulletSimAdapter | None = None,
         vpp_controller: VPPController | None = None,
+        viability_scene: Callable[[SceneBelief, GroundedAction | None],
+                                  tuple[ViabilityScene, frozenset[ContactPair]]] | None = None,
         symskill_library: SymSkillLibrary | None = None,
         goal_grounder: AsyncGoalGrounder | None = None,
         vlm_backend: VLMBackend | None = None,
@@ -137,6 +141,8 @@ class AutonomousPipeline:
         perception: MultiCamPerception | None = None,
     ) -> None:
         self.cfg = config if config is not None else PipelineConfig()
+        if self.cfg.control_mode != "velocity":
+            raise ValueError("the autonomous controller requires velocity mode")
         self.twin = twin
         self._is_isaac_sim: bool = str(getattr(twin, "physics_engine", "")).startswith("isaac_sim")
         if adapter is not None:
@@ -178,41 +184,11 @@ class AutonomousPipeline:
             max_replans=self.cfg.max_replans,
         )
 
-        # 2. Initialize VPP-VC / VPP-TC Viability Safety Controller
-        if vpp_controller is not None:
-            self.vpp = vpp_controller
-        else:
-            sca_exists = Path(self.cfg.sca_model_path).exists()
-            sdf_exists = Path(self.cfg.sdf_model_path).exists()
-            vpp_cfg = VPPConfig(
-                mode=self.cfg.control_mode,
-                dt=1.0 / max(self.cfg.control_hz, 50.0),
-                tcp_offset=TCP_OFFSET_IN_TOOL0,
-                enable_sca=bool(self.cfg.enable_sca and sca_exists),
-                enable_eca=bool(self.cfg.enable_eca and sdf_exists),
-                eca_safety_margin_m=self.cfg.eca_safety_margin_m,
-                eca_activation_buffer_m=self.cfg.eca_activation_buffer_m,
-            )
-            if self.cfg.enable_sca and not sca_exists:
-                logger.warning("SCA model not found at %s; V_sca temporarily disabled", self.cfg.sca_model_path)
-            if self.cfg.enable_eca and not sdf_exists:
-                logger.warning("Link SDF model not found at %s; V_eca temporarily disabled", self.cfg.sdf_model_path)
-            self.vpp = VPPController(
-                config=vpp_cfg,
-                kinematics=UR12eDQKinematics(tcp_offset=TCP_OFFSET_IN_TOOL0),
-                sca_model_path=self.cfg.sca_model_path,
-                sdf_model_path=self.cfg.sdf_model_path,
-                sca_device=self.cfg.sca_device,
-            )
-        # Keep seating yaw tracking well below XY weight so wrist_3 never saturates and
-        # borrows shoulder_pan to kick the EE outward across the 45 mm seating capture boundary.
-        if hasattr(self.vpp, "seating_ctrl") and hasattr(self.vpp.seating_ctrl, "cfg"):
-            self.vpp.seating_ctrl.cfg.rot_track_weight = min(
-                float(self.vpp.seating_ctrl.cfg.rot_track_weight), 22.0
-            )
-            self.vpp.seating_ctrl.cfg.max_rot_vel_rps = min(
-                float(self.vpp.seating_ctrl.cfg.max_rot_vel_rps), 1.40
-            )
+        self.vpp = vpp_controller if vpp_controller is not None else VPPController(
+            sca_model_path=self.cfg.sca_model_path,
+            env_model_path=self.cfg.env_model_path,
+        )
+        self._viability_scene = viability_scene
 
         # 3. Initialize Real Multi-Camera Perception (lazy-safe or immediate)
         self.rig = MultiCameraRig.default_ur12e_rig(
@@ -748,38 +724,6 @@ class AutonomousPipeline:
     # Loop 1: Fast Control Loop (200-240 Hz)
     # ------------------------------------------------------------------
 
-    def _compute_excluded_obstacles(self, act: GroundedAction | None) -> set[str]:
-        excluded: set[str] = set()
-        if act is not None:
-            if act.target_object_name:
-                excluded.add(act.target_object_name)
-            if act.ref_object_name and act.ref_object_name != "mat":
-                excluded.add(act.ref_object_name)
-                # If placing/seating onto the fixture or any of its 7 slots (tray/holes/hex pockets),
-                # exclude the fixture body, duplicate fixture track IDs, and any non-avoided small
-                # fasteners already seated on/inside the fixture plate so V_eca allows adjacent
-                # pocket/hole seating (e.g. hex_m6 is only 2.9 cm from an already-seated hex_m8)!
-                if "fixture" in act.ref_object_name or act.ref_object_name in FIXTURE_SLOTS:
-                    excluded.add("fixture_plate")
-                    if self._canonical_fixture_track_id is not None:
-                        excluded.add(self._canonical_fixture_track_id)
-                    fix_pose = self._canonical_fixture_pose
-                    for obj in self._scene_belief.objects:
-                        if obj.obj_type == "fixture":
-                            excluded.add(obj.id)
-                        elif fix_pose is not None and obj.obj_type in ("bolt", "nut", "washer"):
-                            rel_f = fix_pose.rot_matrix().T @ (obj.pose.pos - fix_pose.pos)
-                            if abs(float(rel_f[0])) <= 0.105 and abs(float(rel_f[1])) <= 0.070:
-                                excluded.add(obj.id)
-        grasped = self.adapter.grasped_object_name
-        if grasped:
-            excluded.add(grasped)
-        if self._held_track_obj is not None:
-            excluded.add(self._held_track_obj.id)
-        # Never exclude objects the user explicitly instructed us to avoid!
-        excluded -= self._active_goal_avoid
-        return excluded
-
     def _evaluate_blended_twist(
         self,
         robot_state: RobotState,
@@ -1076,10 +1020,10 @@ class AutonomousPipeline:
         )
 
     def control_step(self, dt: float | None = None, step_sim: bool = True) -> VPPCommand | None:
-        """Execute one 200-240 Hz control tick: LPV-DS -> Smooth Blend -> VPP QP -> Simulator."""
+        """Filter one skill twist and advance the actuator by one engine control tick."""
         t_wall = time.perf_counter()
         t_now = self._now()
-        dt_s = float(1.0 / max(self.cfg.control_hz, 50.0) if dt is None else dt)
+        dt_s = self.vpp.limits.dt if dt is None else dt
 
         if self._last_ctrl_wall_t is not None:
             self._ctrl_dt_hist.append(max(1e-5, t_wall - self._last_ctrl_wall_t))
@@ -1089,7 +1033,6 @@ class AutonomousPipeline:
             manual = self.manual_override
             act = self._active_action
             belief = self._scene_belief
-            excluded = self._compute_excluded_obstacles(act)
 
         if manual:
             if step_sim:
@@ -1113,72 +1056,13 @@ class AutonomousPipeline:
 
         twist_cmd = self._evaluate_blended_twist(robot_state, act, belief, dt_s, t_now)
 
-        # Skip unnecessary per-tick dict rebuild by checking cached obstacle types directly
-        ee_pos = robot_state.ee_pose.pos
-        ee_z_axis = robot_state.ee_pose.rot_matrix()[:, 2]
-        wrist_center = ee_pos - ee_z_axis * 0.14  # 2F-140 knuckles / wrist cam body
-        att_pos = twist_cmd.ds_attractor.pos if twist_cmd.ds_attractor is not None else None
-        is_mc = belief.source_mode == "multicam"
-        active_obstacles: list[Obstacle3D] = []
-        for obs in belief.obstacles:
-            if obs.excluded or (obs.name in excluded):
-                continue
-            is_avoid = obs.name in self._active_goal_avoid
-            oc = obs.center
-            if not is_avoid:
-                # Paper-thin flat cards & merged card-clutter piles on the mat (1-3 mm thick)
-                # must not inflate into 14 cm tall V_eca domes blocking vertical pick/place!
-                if oc[2] < 0.030 and float(obs.radii[2]) < 0.010 and (
-                    obs.name.startswith("card") or obs.name.startswith("clutter")
-                ):
-                    continue
-                # Spatial broad-phase culling first (skips >75% of distant tabletop items in O(1)!)
-                dx_ee = float(oc[0] - ee_pos[0])
-                dy_ee = float(oc[1] - ee_pos[1])
-                dz_ee = float(oc[2] - ee_pos[2])
-                d_ee_sq = dx_ee * dx_ee + dy_ee * dy_ee + dz_ee * dz_ee
-                if oc[2] < 0.035 and d_ee_sq > 0.040:
-                    dx_w = float(oc[0] - wrist_center[0])
-                    dy_w = float(oc[1] - wrist_center[1])
-                    dz_w = float(oc[2] - wrist_center[2])
-                    if (dx_w * dx_w + dy_w * dy_w + dz_w * dz_w) > 0.040:
-                        continue
-                # Guard against unmasked robot arm / 2F-140 knuckle self-detections in multicam mode
-                if is_mc:
-                    d_ee = math.sqrt(d_ee_sq)
-                    d_wrist = float(np.linalg.norm(oc - wrist_center))
-                    if oc[2] > 0.060 and (min(d_ee, d_wrist) < 0.22 or float(np.linalg.norm(obs.velocity)) < 0.03):
-                        continue
-                    if min(d_ee, d_wrist) < 0.095 and oc[2] > 0.025:
-                        continue
-                # Exclude non-avoided low tabletop clutter & already-seated fasteners around the
-                # active grasp/place attractor (never excludes _active_goal_avoid!)
-                if att_pos is not None and oc[2] < 0.055:
-                    d_xy_att = math.hypot(float(oc[0] - att_pos[0]), float(oc[1] - att_pos[1]))
-                    obs_r_xy = max(float(obs.radii[0]), float(obs.radii[1]))
-                    d_xy_ee_att = math.hypot(float(ee_pos[0] - att_pos[0]), float(ee_pos[1] - att_pos[1]))
-                    exempt_r = 0.115 if d_xy_ee_att < 0.055 else 0.065
-                    if (d_xy_att - obs_r_xy) < exempt_r:
-                        continue
-                active_obstacles.append(obs)
-            else:
-                active_obstacles.append(
-                    Obstacle3D(
-                        name=obs.name,
-                        center=oc,
-                        radii=obs.radii + 0.015,
-                        quat_xyzw=obs.quat_xyzw,
-                        velocity=obs.velocity,
-                        excluded=False,
-                    )
-                )
-
+        if self._viability_scene is None:
+            raise RuntimeError("autonomous control requires the perception scene and planner contact pairs")
+        if dt_s != self.vpp.limits.dt:
+            raise ValueError("control tick must match the servoJ actuator period")
+        estimated_scene, allowed_pairs = self._viability_scene(belief, act)
         vpp_cmd = self.vpp.step(
-            state=robot_state,
-            twist_cmd=twist_cmd,
-            obstacles=active_obstacles,
-            dt=dt_s,
-            mode=self.cfg.control_mode,
+            state=robot_state, twist_cmd=twist_cmd, scene=estimated_scene, allowed_contact_pairs=allowed_pairs,
         )
 
         # Legacy PyBullet-only mid-air bolt flip (DISABLED on zero-cheat Isaac Sim PhysX!)
@@ -1191,15 +1075,15 @@ class AutonomousPipeline:
         ):
             self.adapter.align_grasped_bolt_for_hole()
 
-        # Apply smooth safe command to simulator (disable grasp welding while closed fingers tamp flush!)
+        sim_options = {}
+        if self._tamp_state is not None and (self._is_isaac_sim or isinstance(self.adapter, PyBulletSimAdapter)):
+            sim_options["allow_grasp"] = False
         self.adapter.apply_joint_command(
             q_target=vpp_cmd.q_cmd,
-            q_dot_target=vpp_cmd.q_dot_cmd,
             gripper_norm=vpp_cmd.gripper_norm,
-            tau_target=vpp_cmd.tau_cmd,
-            mode=self.cfg.control_mode,
+            mode="position",
             step_sim=step_sim,
-            allow_grasp=(self._tamp_state is None),
+            **sim_options,
         )
 
         # Smoothness & latency telemetry
@@ -1219,13 +1103,15 @@ class AutonomousPipeline:
         return vpp_cmd
 
     def _control_loop(self) -> None:
-        dt_target = 1.0 / max(self.cfg.control_hz, 50.0)
+        dt_target = self.vpp.limits.dt
         next_t = time.perf_counter()
         while not self._stop_event.is_set():
             try:
                 self.control_step(dt=dt_target, step_sim=True)
             except Exception:
-                logger.exception("Error in fast control loop")
+                logger.exception("Autonomous control stopped without issuing another command")
+                self._stop_event.set()
+                return
             next_t += dt_target
             sleep_s = next_t - time.perf_counter()
             if sleep_s > 0.0005:
@@ -1587,7 +1473,6 @@ class AutonomousPipeline:
         with self._state_lock:
             pmode = self.perception_mode
             act = self._active_action
-            excluded = self._compute_excluded_obstacles(act)
             ee_lin_vel = self._last_ee_lin_vel.copy()
             pending_req = self._pending_grounding_id
 
@@ -1959,12 +1844,12 @@ class AutonomousPipeline:
             self.monitor.goal_start_time = t_sim
         if self._blend_start_t > t_sim + 1.0 or self._blend_start_t < 0.0:
             self._blend_start_t = t_sim
-        dt = 1.0 / max(self.cfg.control_hz, 50.0)
+        dt = self.vpp.limits.dt
         n_steps = max(1, int(round(sim_duration_s / dt)))
         perc_period = (
             perception_every_n
             if perception_every_n is not None
-            else max(1, int(round(self.cfg.control_hz / max(self.cfg.perception_hz, 1.0))))
+            else max(1, int(round(1 / (self.vpp.limits.dt * max(self.cfg.perception_hz, 1.0)))))
         )
         qp_times: list[float] = []
         min_sca = float("inf")
@@ -1980,7 +1865,7 @@ class AutonomousPipeline:
                     qp_times.append(cmd.safety.qp_ms)
                     min_sca = min(min_sca, cmd.safety.min_sca_score)
                     min_eca = min(min_eca, cmd.safety.min_eca_dist_m)
-                    if not self.vpp.jnt_model.is_viable(cmd.q_cmd, cmd.q_dot_cmd):
+                    if np.any(cmd.q_cmd < self.vpp.q_min) or np.any(cmd.q_cmd > self.vpp.q_max):
                         jnt_violations += 1
                 if stop_on_terminal:
                     st = self.get_plan_status().state
