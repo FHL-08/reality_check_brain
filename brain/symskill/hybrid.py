@@ -607,6 +607,35 @@ def part_hull_collision_data(part_class: str) -> dict:
     return _PART_CONVEX_CACHE[part_class]
 
 
+_HALTON_NORMAL_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _halton_normal_samples(dim: int, n: int = 64) -> np.ndarray:
+    """Deterministic quasi-Monte-Carlo standard normal samples `(n, dim)` via Halton + norm.ppf."""
+    key = (int(dim), int(n))
+    cached = _HALTON_NORMAL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from scipy.stats import norm  # noqa: PLC0415
+
+    primes = (2, 3, 5, 7, 11, 13, 17, 19)
+    u = np.empty((n, dim), dtype=np.float64)
+    for d in range(dim):
+        base = primes[d]
+        for i in range(n):
+            f = 1.0
+            r = 0.0
+            idx = i + 1
+            while idx > 0:
+                f /= base
+                r += f * (idx % base)
+                idx //= base
+            u[i, d] = r
+    z = norm.ppf(np.clip(u, 1e-6, 1.0 - 1e-6))
+    _HALTON_NORMAL_CACHE[key] = z
+    return z
+
+
 def pad_contact_part_width(part_class: str, rel_pose: np.ndarray) -> float:
     """Part width along the gripper jaw-opening axis (tool X) within the compiled CAD pad slab."""
     rel = np.asarray(rel_pose, dtype=np.float64)
@@ -3308,7 +3337,7 @@ class HybridExecutor:
 
         def _pose_prob_in_cad_region(Tloc: np.ndarray, cov_6: np.ndarray | None,
                                      exact_seated: bool) -> float:
-            """Unscented sigma-point integration of N(Tloc, cov_6) over exact CAD seat tolerances."""
+            """Quasi-Monte-Carlo Gaussian integration of N(Tloc, cov_6) over exact CAD seat tolerances."""
             from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
             def _in_region(Tc: np.ndarray) -> bool:
@@ -3333,28 +3362,21 @@ class HybridExecutor:
             eigvals, eigvecs = np.linalg.eigh(C)
             eigvals = np.maximum(eigvals, 0.0)
             L = eigvecs * np.sqrt(eigvals)[None, :]
-            # Unscented sigma points (13 points, kappa = 0 -> exact up to 2nd order).
-            n_dim = 6
-            scale = math.sqrt(float(n_dim))
-            w0 = 1.0 / float(2 * n_dim + 1)
-            wi = (1.0 - w0) / float(2 * n_dim)
-            prob = w0 * (1.0 if base_ok else 0.0)
-            for j in range(n_dim):
-                col = scale * L[:, j]
-                for sgn in (1.0, -1.0):
-                    dx = sgn * col
-                    Tc = Tloc.copy()
-                    Tc[:3, 3] = Tloc[:3, 3] + dx[:3]
-                    if float(np.linalg.norm(dx[3:])) > 1e-12:
-                        Tc[:3, :3] = Rotation.from_rotvec(dx[3:]).as_matrix() @ Tloc[:3, :3]
-                    if _in_region(Tc):
-                        prob += wi
-            return float(max(0.0, min(1.0, prob)))
+            z_qmc = _halton_normal_samples(6, 64)
+            hits = 0
+            for z_row in z_qmc:
+                dx = L @ z_row
+                Tc = Tloc.copy()
+                Tc[:3, 3] = Tloc[:3, 3] + dx[:3]
+                if float(np.linalg.norm(dx[3:])) > 1e-12:
+                    Tc[:3, :3] = Rotation.from_rotvec(dx[3:]).as_matrix() @ Tloc[:3, :3]
+                if _in_region(Tc):
+                    hits += 1
+            return float(hits) / float(len(z_qmc))
 
         # Prior P(InSeat | release_posterior) from CAD tolerances and measured jaw clearance > across_flats.
         jaw_clear = gap_for_g2f_cmd(float(self.sim.gripper())) > af_m
         if Trelease_local is not None and jaw_clear:
-            # Propagate tilted-grasp pre-closure residual uncertainty cleanly into release covariance.
             eff_rel_cov = None if rel_cov is None else np.asarray(rel_cov, dtype=np.float64).copy()
             p_rel = _pose_prob_in_cad_region(Trelease_local, eff_rel_cov, exact_seated=False)
         else:
@@ -3385,11 +3407,28 @@ class HybridExecutor:
                     Tloc_p = np.eye(4)
                     Tloc_p[:3, :3] = Rfix_p.T @ T_p[:3, :3]
                     Tloc_p[:3, 3] = Rfix_p.T @ (pos_p - np.array([fx_p[0], fx_p[1], 0.0]))
-                diag_p = nut_seat_geometry_diagnostics(mid_chk, Tloc_p, seat)
-                cov_rel_p = self.relative_fixture_covariance(part, poses_map) if cov_p is not None else None
-                p_obs = _pose_prob_in_cad_region(Tloc_p, cov_rel_p, exact_seated=True)
-                return p_obs, diag_p, True
-            # Missing observation: Bayes' rule conditioned on pocket vs outside visibility.
+                # Kinematic association gate: a nut released at zero velocity above the pocket
+                # cannot physically teleport beyond its CAD drop-radius + pose uncertainty; a
+                # far-away detection under the old track ID is a stale/unassociated table track,
+                # meaning the released nut itself is occluded inside the pocket.
+                kinematically_associated = True
+                if Trelease_local is not None:
+                    dxy_rel = Tloc_p[:2, 3] - Trelease_local[:2, 3]
+                    cov_drop = np.eye(2, dtype=np.float64) * (af_m ** 2)
+                    if cov_p is not None and np.asarray(cov_p).shape == (6, 6):
+                        cov_drop = cov_drop + np.asarray(cov_p, dtype=np.float64)[:2, :2]
+                    if rel_cov is not None and np.asarray(rel_cov).shape == (6, 6):
+                        cov_drop = cov_drop + np.asarray(rel_cov, dtype=np.float64)[:2, :2]
+                    maha2 = float(dxy_rel @ np.linalg.solve(0.5 * (cov_drop + cov_drop.T), dxy_rel))
+                    # 99.9% chi-square threshold for 2D position (chi2.ppf(0.999, df=2) = 13.8155).
+                    if maha2 > 13.8155:
+                        kinematically_associated = False
+                if kinematically_associated:
+                    diag_p = nut_seat_geometry_diagnostics(mid_chk, Tloc_p, seat)
+                    cov_rel_p = self.relative_fixture_covariance(part, poses_map) if cov_p is not None else None
+                    p_obs = _pose_prob_in_cad_region(Tloc_p, cov_rel_p, exact_seated=True)
+                    return p_obs, diag_p, True
+            # Missing / occluded pocket observation: Bayes' rule conditioned on visibility.
             num = p_rel * (1.0 - p_vis_in_side)
             den = num + (1.0 - p_rel) * (1.0 - p_vis_out)
             p_bayes = (num / den) if den > 1e-12 else 0.0
@@ -3402,8 +3441,10 @@ class HybridExecutor:
         c_inspect = 4.5
         has_provider = getattr(getattr(self, "sim", None), "provider", None) is not None
 
-        # Always obtain a post-retreat observation before evaluating the posterior (unless no
-        # provider exists in unit-test stubs, where scene_parts is already synchronous).
+        # Force fresh post-retreat multi-view estimation rather than reusing pre-pick static cache.
+        provider_post = getattr(getattr(self, "sim", None), "provider", None)
+        if provider_post is not None and hasattr(provider_post, "invalidate_table_cache"):
+            provider_post.invalidate_table_cache()
         if not self._wait_for_observation_after(retreat_end):
             self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                                 "failure": "no fresh post-retreat observation", "released_at": released_at})
@@ -5011,26 +5052,22 @@ class HybridExecutor:
                 p_upright += wm * (1.0 if t_m <= UPRIGHT_TILT_RAD else 0.0)
                 p_head_fwd += wm * (1.0 if float(np.dot(ax_m, a_map)) > 0.0 else 0.0)
                 continue
-            # Unscented 2D tangent-plane quadrature (9 points: center + 4 axes at 1 sigma & 2 sigma).
+            # Quasi-Monte-Carlo 2D tangent-plane Gaussian integration (64 Halton normal samples).
             L2 = eigvecs * np.sqrt(eigvals)[None, :]
-            # Gauss-Hermite weights in 2D for 3-point tensor rule (9 points, exact to degree 5).
-            gh_x = (-math.sqrt(3.0), 0.0, math.sqrt(3.0))
-            gh_w = (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0)
-            up_m = 0.0
-            hf_m = 0.0
-            for xi, wi in zip(gh_x, gh_w, strict=True):
-                for xj, wj in zip(gh_x, gh_w, strict=True):
-                    w_pt = wi * wj
-                    d2 = L2 @ np.array([xi, xj], dtype=np.float64)
-                    rotvec = B @ d2
-                    ax_s = Rotation.from_rotvec(rotvec).as_matrix() @ ax_m
-                    t_s = math.acos(max(-1.0, min(1.0, float(np.dot(ax_s, desired)))))
-                    if t_s <= UPRIGHT_TILT_RAD:
-                        up_m += w_pt
-                    if float(np.dot(ax_s, a_map)) > 0.0:
-                        hf_m += w_pt
-            p_upright += wm * up_m
-            p_head_fwd += wm * hf_m
+            z2_qmc = _halton_normal_samples(2, 64)
+            up_hits = 0
+            hf_hits = 0
+            for z_row in z2_qmc:
+                d2 = L2 @ z_row
+                rotvec = B @ d2
+                ax_s = Rotation.from_rotvec(rotvec).as_matrix() @ ax_m
+                t_s = math.acos(max(-1.0, min(1.0, float(np.dot(ax_s, desired)))))
+                if t_s <= UPRIGHT_TILT_RAD:
+                    up_hits += 1
+                if float(np.dot(ax_s, a_map)) > 0.0:
+                    hf_hits += 1
+            p_upright += wm * (float(up_hits) / float(len(z2_qmc)))
+            p_head_fwd += wm * (float(hf_hits) / float(len(z2_qmc)))
 
         return {
             "observed": True,
@@ -5256,7 +5293,8 @@ class HybridExecutor:
             provider.invalidate_table_cache()
         obs_t = self._sim_time()
         fresh = self._wait_for_observation_after(obs_t + 1e-9)
-        after_ev = self._bolt_axis_event_probabilities(part, ax_ref)
+        reassoc_after = self._associate_bolt_track(part, p_target, part_class) or part
+        after_ev = self._bolt_axis_event_probabilities(reassoc_after, ax_ref)
         ev = {
             "part": part,
             "primitive": "observe_bolt_axis_with_wrist",
