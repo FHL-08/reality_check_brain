@@ -187,52 +187,67 @@ class MultiCamPerception:
             self._held_tracker_class = None
 
     def network_held_candidate(self, frame, maps, hand, occluder=None):
-        """Amortised held-object candidate in the world-frame form publication already owns."""
+        """Legacy helper: held-net is a measurement of an existing carried track, never spawning alone."""
         if (frame is None or maps is None or self._held_net is None or self._held_kp is None
                 or self.held_class_prior is None):
             return None
-        heat = maps.heat[:len(PARTS)]
-        allowed = np.arange(len(PARTS)) if self.held_classes is None else np.array(
-            [i for i, n in enumerate(PARTS) if n in self.held_classes], dtype=int)
-        if len(allowed) == 0:
+        return None
+
+    def measure_held_pose(self, part_class: str, kind: str, T_hand_prior=None):
+        """Run the held-pose network + local CAD contour LM refinement as a measurement for one track.
+
+        Never spawns a track by itself and never clamps confidence. Presence is scored separately
+        from calibrated jaw-width and wrist render-and-compare likelihoods.
+        """
+        frame = getattr(self, "_last_wrist_frame", None)
+        maps = getattr(self, "_last_held_maps", None)
+        if frame is None or maps is None or self._held_net is None or self._held_kp is None:
             return None
-        idx = held_class_index(heat, allowed, self.held_class_prior)
-        name = PARTS[idx]
-        vertices, part = self.objects.cad[name]
-        kind = part["kind"]
-        if kind not in ("bolt", "nut"):
+        if kind not in ("bolt", "nut") or part_class not in self.objects.cad:
             return None
-        if float(frame.opening) > 0.8:
-            self._held_tracker = None
-            self._held_tracker_class = None
-            return None
-        if self._held_tracker is None or self._held_tracker_class != name:
-            self._held_tracker = self._held_tracker_type(
-                self._held_net, self._held_kp, self.ref, vertices, name, kind,
-                bolt_endpoint_offsets(part) if kind == "bolt" else None)
-            self._held_tracker_class = name
-        state = self._held_tracker.update(frame.rgb, frame.q, frame.opening, occluder, keypoint_maps=maps)
-        H = np.asarray(hand["H"])
-        T_world = H @ state["T_hand_object"]
-        # Network sigma is (rotation, translation); pose_distribution covariance is
-        # (translation, rotation). Rotate hand-frame tangent covariance into world axes.
-        sigma = np.asarray(state["sigma"], dtype=float)
-        variance = np.r_[sigma[3:] ** 2, sigma[:3] ** 2]
-        axes = np.kron(np.eye(2), H[:3, :3])
-        covariance = axes @ np.diag(variance) @ axes.T
-        zeros = np.zeros((6, 6))
-        mode = dict(pose=T_world.tolist(), covariance=covariance.tolist(), local_covariance=covariance.tolist(),
-                    shared_covariance=zeros.tolist(), shared_jacobian=np.zeros((6, 15)).tolist(),
-                    weight=1.0, label="held_net")
-        confidence = float(np.clip(max(state["direction_prob"], state["flip_prob"]), 0.55, 0.98))
-        probs = np.zeros(len(PARTS)); probs[idx] = 1.0
-        return {"object_type": kind, "class": name, "T_world_object": T_world,
-                "covariance": covariance, "shared_jacobian": np.zeros((6, 15)),
-                "pose_modes": [mode], "area_px": float(np.max(heat)), "converged": True,
-                "raw_existence": confidence, "existence_probability": confidence,
-                "assignment": {"wrist": -1}, "class_distribution": dict(zip(PARTS, probs.tolist(), strict=True)),
-                "views": ["wrist"], "symmetry_modes": {"axis": [1, 0, 0] if kind == "bolt" else [0, 0, 1],
-                "group": {"washer": "O(2)", "nut": "D6"}.get(kind, "C6")}}
+        vertices, part = self.objects.cad[part_class]
+        occluders = getattr(self, "_last_occluders", None)
+        robot_depth = None if occluders is None else occluders.get("wrist")
+        network = self._held_net.infer(frame.rgb, float(frame.opening), kind)
+        from brain.perception.grasp_manifold import hand_state as gm_hand_state, make_evidence, refine_held_pose
+        from brain.perception.held_keypoint_observations import ENDPOINTS, PARTS as H_PARTS, STRIDE
+
+        self.ref.set_joints(np.asarray(frame.q, dtype=float), float(frame.opening))
+        K, T_cam = self.ref.camera("wrist")
+        if robot_depth is None:
+            robot_depth, _ = self.ref.render("wrist", {})
+        evidence = make_evidence(frame.rgb, K, T_cam, frame.q, float(frame.opening), "wrist", maps, robot_depth)
+        H_hand, _, _ = gm_hand_state(self.ref)
+        endpoints = None
+        endpoint_offsets = bolt_endpoint_offsets(part) if kind == "bolt" else None
+        if kind == "bolt" and endpoint_offsets is not None:
+            heat = maps.heat[H_PARTS.index(part_class)]
+            y, x = np.unravel_index(int(np.argmax(heat)), heat.shape)
+            if float(heat[y, x]) > 0.08:
+                cell = np.array([x, y], dtype=float)
+                endpoints = STRIDE * (cell + maps.reg[ENDPOINTS, y, x].reshape(2, 2) * 16) + (STRIDE - 1) / 2
+        fit = refine_held_pose(
+            vertices[::4],
+            network["T_hand_object"],
+            [evidence],
+            [H_hand],
+            network["sigma"],
+            [endpoints],
+            endpoint_offsets,
+            max_nfev=8,
+        )
+        return dict(
+            T_hand_object=fit["T_hand_object"],
+            rotation=fit["T_hand_object"][:3, :3],
+            translation=fit["T_hand_object"][:3, 3].copy(),
+            sigma=np.asarray(network["sigma"], dtype=float).copy(),
+            direction=network["direction"],
+            direction_prob=network["direction_prob"],
+            flip=network["flip"],
+            flip_prob=network["flip_prob"],
+            network_T=network["T_hand_object"],
+            network_sigma=network["sigma"],
+        )
 
     def measurement_factors(self,frame,maps,calibration,occluder=None):
         self.ref.set_joints(frame.q, frame.opening)
@@ -273,60 +288,17 @@ class MultiCamPerception:
         for m in modes.values():
             raster_occluder(m,self.local,F,boxes=self.fixture_boxes)
         reference=max(bundle,key=lambda f:f.timestamp).view if bundle else None
-        wrist_closed = wrist_frame is not None and float(wrist_frame.opening) <= 0.8
-        # Static table objects cannot move during free-space motion. Closed jaws are the contact
-        # interval: refit them every exposure, and keep remeasuring briefly after reopening until
-        # released objects settle. Only open-jaw frames after that interval use the cached fit.
-        cached_table = getattr(self, "_table_object_cache", None)
-        cached_q = getattr(self, "_table_object_cache_q", None)
-        contact_pending = bool(getattr(self, "_table_contact_pending", False))
-        contact_seen = bool(getattr(self, "_table_contact_seen", False))
-        settle_until = float(getattr(self, "_table_settle_until", -1.0))
-        exposure_time = max((float(f.timestamp) for f in bundle), default=0.0)
-        if wrist_closed:
-            self._table_contact_pending = True
-            self._table_contact_seen = True
-            contact_seen = True
-        post_contact = contact_pending and not wrist_closed
-        settling = exposure_time < settle_until
-        grasp_context = self.held_class_prior is not None
-        if ((contact_seen and cached_table is not None and not wrist_closed
-                and not post_contact and not settling)
-                or (grasp_context and wrist_closed and cached_table is not None)):
-            # During an intentional closed grasp the table pixels are occluded and the manipulated
-            # instance is represented by the held estimator. Refitting every catalogue-wide static
-            # object there is both unreliable and the dominant camera-pipeline latency. Keep the
-            # last open-jaw static fit; reopening or calling invalidate_table_cache() triggers one
-            # unified multi-view posterior update across all cameras (including wrist).
-            objects = deepcopy(cached_table)
-        else:
-            objects = self.objects.estimate(modes,calibration.plane,calibration.covariance)
-            self._table_object_cache = deepcopy(objects)
-            self._table_object_cache_q = (
-                np.asarray(wrist_frame.q, dtype=float).copy() if wrist_frame is not None else None
-            )
-            if post_contact:
-                self._table_contact_pending = False
-                self._table_settle_until = exposure_time + 1.0
-        held=[]
-        if reference is not None and "wrist" in modes:
-            # Held hypothesis: each exposure is propagated into the reference hand frame by encoder
-            # FK, H_ref inv(H_i). A static hand gives the identity; there is one flow.
-            Href=hands[reference]["H"]
-            held_modes={}
-            for v,m in modes.items():
-                D=Href@np.linalg.inv(hands[v]["H"])
-                held_modes[v]=replace(m,T=D@m.T,ray=m.ray@D[:3,:3].T,shared_rotation=D[:3,:3])
-            # A nearly open gripper cannot be holding any fastener in this cell. Keep the same
-            # geometric gate as the amortised held-pose network and skip the expensive multi-mode fit.
-            held=(self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
-                                        held_centre=hands[reference]["pad_centre"],
-                                        allowed_classes=self.held_classes)
-                  if (wrist_frame is not None and float(wrist_frame.opening) <= 0.8
-                      and self.held_class_prior is not None) else [])
-            injected=self.network_held_candidate(wrist_frame,held_maps,hands[reference],None if occluders is None else occluders.get("wrist"))
-            if injected is not None:
-                held.append(injected)
+        # Unified multi-view estimation on every exposure: no mode switches, no cached-table replay,
+        # and no standalone held-net track spawning. The unified tracker associates all detections
+        # against its static+carried predictions and queries `measure_held_pose` for carried tracks.
+        objects = self.objects.estimate(modes, calibration.plane, calibration.covariance)
+        held = []
+        self._last_modes = modes
+        self._last_held_maps = held_maps
+        self._last_wrist_frame = wrist_frame
+        self._last_hands = hands
+        self._last_reference = reference
+        self._last_occluders = occluders
         grid=table_grid(self.objects,calibration.plane)
         evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
         record=dict(timestamps={f.view:f.timestamp for f in bundle},reference=reference,
@@ -393,8 +365,10 @@ def published_objects(estimator, record, model):
     record=deepcopy(record)
     objs=[calibrate_object(o,model) for o in record["objects"]]
     for o in objs:
+        nv = len(o.get("views", ()))
         for m in o["pose_modes"]:
             m["support"]="table"
+            m["n_views"]=nv
     serial={}
     for o in objs:
         serial[o["class"]]=serial.get(o["class"],0)+1
