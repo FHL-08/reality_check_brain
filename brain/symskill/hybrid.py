@@ -1701,12 +1701,22 @@ class HybridExecutor:
             self.grasp_tracking[part] = {"samples": [], "active": False, "stamp": stamp,
                                          "start_time": start_time}
             return False
+        pre_cov_tool = None
+        if reference is not None and reference.get("covariance") is not None:
+            pre_c = np.asarray(reference["covariance"], dtype=np.float64)
+            if pre_c.shape == (6, 6):
+                pre_cov_tool = self._covariance_world_to_tool(pre_c, Ttool)
+        elif part in scene_parts and scene_parts[part][2] is not None:
+            pre_c = np.asarray(scene_parts[part][2], dtype=np.float64)
+            if pre_c.shape == (6, 6):
+                pre_cov_tool = self._covariance_world_to_tool(pre_c, Ttool)
         self.grasp_tracking[part] = {"rel": np.linalg.inv(Ttool) @ Tpart,
                                      "samples": [], "active": True,
                                      "stamp": stamp,
                                      "start_time": start_time,
                                      "attachment_rebased": False,
-                                     "reference": reference}
+                                     "reference": reference,
+                                     "pre_closure_cov_tool": pre_cov_tool}
         return True
 
     def update_grasp_tracking(self, part: str) -> None:
@@ -1944,11 +1954,16 @@ class HybridExecutor:
         all_ood_ori = all(bool(x.get("ood_held_nut_ori")) for x in samples)
         if all_ood_ori:
             # Orientation was held at the single pre-closure tabletop-manifold estimate rather
-            # than independently refined across exposures: do not shrink its variance by 1/n,
-            # and propagate the resting-manifold projection residual as angular uncertainty.
-            fused_cov[3:6, 3:6] = cov[3:6, 3:6]
-            fused_cov[:3, 3:6] = cov[:3, 3:6] / math.sqrt(float(n))
-            fused_cov[3:6, :3] = cov[3:6, :3] / math.sqrt(float(n))
+            # than refined by the OOD held-nut network: take rotation covariance from the clean
+            # pre-closure multi-view table observation (not the OOD held-net covariance) plus the
+            # resting-manifold projection residual.
+            pre_c = tr.get("pre_closure_cov_tool")
+            rot_src = (np.asarray(pre_c, dtype=np.float64)[3:6, 3:6]
+                       if pre_c is not None and np.asarray(pre_c).shape == (6, 6)
+                       else cov[3:6, 3:6])
+            fused_cov[3:6, 3:6] = rot_src
+            fused_cov[:3, 3:6] = 0.0
+            fused_cov[3:6, :3] = 0.0
             ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
             if ori_res > 0.0:
                 fused_cov[3:6, 3:6] = fused_cov[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
@@ -4691,13 +4706,10 @@ class HybridExecutor:
                     R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
                     if has_sim:
                         if fpose_p is not None:
-                            # Table clearance at the tabletop-resting contact pose is checked by
-                            # exact CAD MuJoCo penetration below; swept chance clearance checks
-                            # fixture-pose uncertainty without rejecting valid table-contact picks.
                             ch_desc_p = chance_swept_fixture_clearance(
                                 head_xy + np.array([0.0, 0.0, 0.05], dtype=np.float64), R_cand,
                                 head_xy, R_cand, fx, fyaw, gap_for_g2f_cmd(preopen_c),
-                                covariance=fixture_cov, fixture_pose=fpose_p, table_plane=None)
+                                covariance=fixture_cov, fixture_pose=fpose_p, table_plane=tplane_p)
                             if not ch_desc_p["feasible"]:
                                 continue
                         sols_p = ur_ik.nearest_branch(
@@ -4707,13 +4719,8 @@ class HybridExecutor:
                             if not robot_limits_ok(q_p):
                                 continue
                             if fpose_p is not None:
-                                # Check exact CAD fixture penetration at all pitches, and check
-                                # table-plane penetration on pitched approaches where the tilted
-                                # wrist/forearm can dip toward the table (a straight-down pick on a
-                                # short bolt intentionally brings open fingertips near table_z).
                                 pen_p, _ = mujoco_fixture_robot_penetration(
-                                    q_p, fpose_p, preopen_c,
-                                    table_plane=(tplane_p if pitch_deg > 0.0 else None))
+                                    q_p, fpose_p, preopen_c, table_plane=tplane_p)
                                 if pen_p < 0.0:
                                     continue
                             pick_ok = True
@@ -5649,7 +5656,7 @@ class HybridExecutor:
                         ch_pick30 = chance_swept_fixture_clearance(
                             head_st + np.array([0.0, 0.0, 0.05], dtype=np.float64), R_pick30,
                             head_st, R_pick30, fx, fyaw, gap_for_g2f_cmd(preopen_st),
-                            covariance=fixture_cov_st, fixture_pose=fpose, table_plane=None)
+                            covariance=fixture_cov_st, fixture_pose=fpose, table_plane=tplane)
                         if not ch_pick30["feasible"]:
                             continue
                         sols_30 = ur_ik.nearest_branch(
