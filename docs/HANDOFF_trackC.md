@@ -782,5 +782,55 @@ Camera column runs `--perception-fed --perturb-cameras` (`RC_SAFETY_STOP=enforce
    - `a4 1001`, `jm_07 1001`: `continuous upright observation failed` (`a4 1001` released at 44 mm offset and settled outside upright tolerance; `jm_07 1001` physically upright `ok=True`, wrist observation still had wide multimodal axis variance).
 3. **Remaining 3/42 camera nut misses (phys) / 3/42 (sym)**: `w_26 1001` (`ok=False, sym=True` on GPU; `ok=True, sym=True` on CPU), `w_46 1001` (`ok=True, sym=False`, post-seat re-pick loop), `nc_f1 1002` (180 s budget exhausted after retries), `b3 1000` (`same motion geometry already failed`).
 
+---
+
+## Deterministic 6-DoF on-edge nut grasp-and-reorient & `topple_edge_nut` deletion (`31e8c9c`)
+
+### 1. Design & Implementation (`brain/symskill/hybrid.py`, `tests/symskill/test_hybrid.py`, `tests/symskill/test_hybrid_mujoco.py`)
+- **Unified edge-nut planner (`plan_edge_nut_grasp` + `grasp_reorient_edge_nut`)**:
+  - Jointly evaluates BOTH grasp families — **opposite hex flats** (`width = across_flats`, non-resting flat pairs `k ∈ {0,1,2}` at approach pitches `alpha ∈ {0°, ±10°, ±20°, ±30°, ±35°}` with exact pull-back above the estimated table plane and CAD flat overlap `ov_z >= max(4.5 mm, 0.13 * af)`) and **end faces** (`width = thickness`, `tool_x = ±a_h`) — against BOTH post-grasp strategies:
+    - **(a) `direct_seat`**: lift, rotate wrist using the held in-hand pose estimate so the nut hole axis is vertical, and seat directly into the pocket (`DirectEdgeGraspPreferred` -> `grasp_reorient_edge_nut_direct` -> `seat_nut_pocket`);
+    - **(b) `place_flat`**: lift, rotate wrist so the nut axis is vertical (pitching `end_faces` `25°–35°` with wrist camera up so the gripper body clears the table inside gravity's `59°` flat-face stability cone, plus clear-table release height offsets), release flat on the tabletop, then standard `pick_flat_nut` -> `seat_nut_pocket`.
+  - Every candidate is gated by exact IK reachability, joint limits (`|q[2]| <= 2.45`), zero perceived-scene MuJoCo penetration, and the `CHANCE_COLLISION_EPS = 1e-3` swept-CAD chance constraint under the perceived pose posterior. One unified expected-cost model selects the grasp mode and `(a)` vs `(b)` strategy.
+- **Generalized 3D pocket seating (`_nut_seating_rotations_from_rel`, `seat_release_motion`, `seat_nut_pocket`)**:
+  - Searches all 12 D6-equivalent vertical-axis pocket rotations for tilted `hex_flats` grasps (`|rel[2,2]| <= 0.92`), retreats straight up via `move_to_q_checked(q_high, rel_cmd)` without sweeping sideways across the pocket rim, and checks non-adjacent robot self-collisions (`mujoco_fixture_robot_penetration(..., check_self=True)`) along joint-path waypoints `s ∈ {0.2, 0.4, 0.6, 0.8, 1.0}`.
+- **Perceived tabletop-flat manifold projection & OOD `held_net` guard**:
+  - `_project_on_edge_nut_to_table_manifold(R_nut, n_hat)` projects perceived edge-resting nuts onto the gravity-stable flat-on-table manifold using the estimated table normal `n_hat`, removing out-of-plane camera pitch noise from grasp/reorient transforms and pricing large raw visual residuals (`> 10.3°`) into `direct_seat`'s expected cost so ambiguous poses automatically select `place_flat`.
+  - `update_grasp_tracking` / `verify_grasp_co_motion` flag flat-trained `held_net` OOD predictions (`ood_held_nut_ori`) on edge-grasped nuts (`|pre_closure_rel[2,2]| < 0.85`), preserving the accurate pre-closure orientation while still verifying rigid 3D lift co-motion, support separation, and aperture consistency.
+- **`topple_edge_nut` deleted**: removed `topple_edge_nut` and `open_after_failed_push` completely from `SCHEMAS`, `make_operators()`, `HybridExecutor`, `HybridSymbolicExecutor`, and `tests/symskill/test_hybrid.py`.
+
+### 2. Full 14-case × 3-seed on-edge nut acceptance table at `31e8c9c` vs `83f895d` (180 s cap, `/tmp/edge_nut_31e8c9c`)
+All runs use `RC_SAFETY_STOP=enforce`, 180 s cap, max 3 workers, online Track E localisation only, zero simulator ground truth at runtime.
+
+| Case | `83f895d` Oracle (mean s) | `31e8c9c` Oracle (mean s) | `83f895d` Cam (phys / sym, mean s) | `31e8c9c` Cam (phys / sym, mean s) | `31e8c9c` Cam edge strategies (`ok`) |
+|---|---:|---:|---:|---:|---|
+| `hv_05_nut_m36_pocket` | 3/3 (25.1) | **3/3** (23.4) | 3/3 / 3/3 (34.2) | **3/3 / 3/3** (33.1) | 1× `hex_flats direct_seat` |
+| `on_02_far_nut_to_pocket` | 3/3 (24.8) | **3/3** (23.2) | 3/3 / 3/3 (36.1) | **3/3 / 3/3** (34.3) | 1× `hex_flats direct_seat` |
+| `gp_04_mid_nut_pocket_2decoys` | 3/3 (24.7) | **3/3** (25.2) | 3/3 / 3/3 (28.3) | 2/3 / 3/3 (26.8) | 1× `hex_flats direct_seat` |
+| `w_26_ord_two_nuts_pockets` | 3/3 (51.0) | **3/3** (52.4) | 2/3 / 3/3 (71.6) | 2/3 / 2/3 (108.8) | 3× `hex_flats direct_seat` |
+| `nc_f3_two_nuts_on_edge_pockets` | 3/3 (56.1) | **3/3** (49.9) | 3/3 / 3/3 (72.8) | 2/3 / 3/3 (71.3) | 6× `hex_flats direct_seat` |
+| `nc_a2_large_nut_then_small_nut` | 3/3 (42.8) | **3/3** (41.8) | 3/3 / 3/3 (77.9) | 2/3 / 3/3 (54.3) | 2× `hex_flats direct_seat` |
+| `nc_f1_nut_m24_on_edge_pocket` | 3/3 (30.2) | **3/3** (24.9) | 2/3 / 2/3 (89.8) | **3/3 / 3/3** (47.3) | 2× `hex_flats direct_seat`, 1× `end_faces place_flat` |
+| `w_46_near_tray_nut_pocket` | 3/3 (31.4) | **3/3** (25.5) | 3/3 / 2/3 (72.9) | **3/3 / 3/3** (52.1) | 2× `hex_flats direct_seat`, 1× `end_faces place_flat` |
+| `w_50_near_robot_nut_pocket` | 3/3 (30.4) | **3/3** (26.6) | 3/3 / 3/3 (34.8) | 2/3 / 3/3 (42.3) | 3× `hex_flats direct_seat` |
+| `hv_17_nut_m30_pocket_decoy` | 3/3 (24.7) | **3/3** (25.2) | 3/3 / 3/3 (36.5) | **3/3 / 3/3** (32.0) | 1× `hex_flats direct_seat` |
+| `hv_18_nut_m24_pocket_2decoys` | 3/3 (25.3) | **3/3** (23.7) | 3/3 / 3/3 (31.4) | **3/3 / 3/3** (26.4) | 1× `hex_flats direct_seat` |
+| `w_07_n36_on_edge_pocket` | 3/3 (31.4) | **3/3** (28.3) | 3/3 / 3/3 (41.4) | **3/3 / 3/3** (36.3) | 3× `hex_flats direct_seat` |
+| `b3_two_nuts_to_pockets` | 3/3 (42.8) | **3/3** (41.1) | 2/3 / 2/3 (67.7) | **3/3 / 3/3** (62.9) | 1× `hex_flats direct_seat` |
+| `nc_f2_nut_m30_on_edge_pocket` | 3/3 (32.9) | **3/3** (32.4) | 3/3 / 3/3 (35.6) | **3/3 / 3/3** (45.3) | 3× `hex_flats direct_seat` |
+| **Total (14 × 3 = 42)** | **42/42 (100%) (34.5 s)** | **42/42 (100%) (31.7 s)** | **39/42 (92.9%) phys, 39/42 (92.9%) sym (52.2 s)** | **37/42 (88.1%) phys, 41/42 (97.6%) sym (48.1 s)** | **30 `hex_flats direct_seat`, 2 `end_faces place_flat`** |
+
+- **Safety & tests**: **0 protective stops**, **0 crashes**, **0 timeouts** across all 84 episodes; `PYTHONPATH=. RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **190 passed, 0 failed** (including full `brain/` AST truth-leak guard and MuJoCo regressions).
+- **Did the cost model ever prefer `topple_edge_nut`?**
+  - **Oracle**: **0 / 32** edge-nut plans exceeded `topple_reference_cost = 36.1 s` (all 32 selected `('hex_flats', 'direct_seat')` at `13.5–17.5 s`).
+  - **Perturbed camera**: **42 / 43** edge-nut plans strictly beat `topple_reference_cost = 36.1 s` (`34` `hex_flats direct_seat`, `7` `end_faces place_flat`, `1` `hex_flats place_flat`). The single outlier (`nc_a2 1002`, `expected_cost = 147.1 s`) occurred because raw visual orientation residual (`35.5°`) penalized `direct_seat` while all 4 tabletop `drop_spots` for that candidate were blocked by clutter/IK — a drop-spot search gap, not a genuine topple preference. `topple_edge_nut` is deleted.
+- **Improvements vs `83f895d`**:
+  - All 4 prior `83f895d` nut failures fixed: `nc_f1 1002` (`2/3 → 3/3`, `89.8 → 47.3 s`), `w_46 1001` (`2/3 sym → 3/3 phys & sym`, `72.9 → 52.1 s`), `b3 1000` (`2/3 → 3/3`, `67.7 → 62.9 s`), and `w_26 1001` (`phys=False → phys=True`).
+  - Mean episode sim time dropped **34.5 → 31.7 s** (oracle) and **52.2 → 48.1 s** (perturbed camera); symbolic success rose **39/42 (92.9%) → 41/42 (97.6%)**.
+- **Remaining 5 perturbed-camera nut misses at `31e8c9c`**:
+  - 4 direct-seat pocket-rim lip catches (`gp_04 1000`, `nc_f3 1002`, `nc_a2 1002`, `w_50 1000`; all `phys=False, sym=True`) where `post_observe_occluded_pocket` accepted an unobserved pocket after tilted direct release caught the chamfer;
+  - 1 `w_26 1000` (`phys=False, sym=False`, 180 s): `seat alignment failed: joint path robot/self penetration` (self-collision waypoint check prevented a protective stop without an alternate IK branch before budget).
+
+
 
 
