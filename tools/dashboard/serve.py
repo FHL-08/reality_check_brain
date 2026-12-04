@@ -33,6 +33,21 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
             meta = json.loads(meta_path.read_text())
         except Exception:
             continue
+        health = None
+        health_path = sub / "health.json"
+        if health_path.exists():
+            try:
+                h = json.loads(health_path.read_text())
+                health = {
+                    "held_tracked": h.get("held_part_tracked_frames", 0),
+                    "held_total": h.get("held_part_total_frames", 0),
+                    "ghost_frames": h.get("ghost_frames", 0),
+                    "air_dup_frames": h.get("airborne_duplicate_frames", 0),
+                    "conf_wrong": h.get("confidently_wrong_object_frames", 0),
+                    "first_divergence": h.get("first_divergence"),
+                }
+            except Exception:
+                health = None
         items.append({
             "episode_id": meta.get("episode_id", sub.name),
             "dir": sub.name,
@@ -48,6 +63,7 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
             "n_frames": meta.get("n_frames", 0),
             "perturb_cameras": bool(meta.get("perturb_cameras")),
             "commit_sha": meta.get("commit_sha", ""),
+            "health": health,
         })
     return items
 

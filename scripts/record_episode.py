@@ -1019,6 +1019,15 @@ def record_single_episode(
     (ep_dir / "candidates.json").write_text(json.dumps(state["candidates"], indent=2, default=str))
     (ep_dir / "result.json").write_text(json.dumps(result, indent=2, default=str))
 
+    # Auto health report (health.json) strictly offline from recorded frames/truth
+    try:
+        import episode_health
+
+        health = episode_health.compute_episode_health(ep_dir)
+        print(f"[health] {health['summary_line']}", flush=True)
+    except Exception as exc:
+        print(f"[health] warning: {exc}", flush=True)
+
     # Update shared mesh manifest atomically (merge existing)
     manifest_path = meshes_dir / "manifest.json"
     existing = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
@@ -1123,12 +1132,14 @@ def main() -> None:
     ap.add_argument("--from-run", type=str, default=None, help="Re-record failed/false-accept episodes from a run dir")
     ap.add_argument("--include-false-rejects", action="store_true", help="Also include phys=True, sym=False episodes")
     ap.add_argument("--extra", action="append", default=[], help="Extra spec:seed pairs to record alongside --from-run")
-    ap.add_argument("--workers", type=int, default=2, help="Parallel subprocess workers for --from-run")
+    ap.add_argument("--workers", type=int, default=1, help="Parallel subprocess workers for --from-run")
     ap.add_argument("--overwrite", action="store_true", help="Re-record even if meta.json exists")
+    ap.add_argument("--keyframes", action="store_true", help="Render Playwright dashboard key-frame PNGs and index.md")
     ap.add_argument("--out", type=str, required=True, help="Output episodes directory")
     args = ap.parse_args()
 
     out_root = Path(args.out).resolve()
+    recorded_ids: list[str] = []
     if args.from_run:
         jobs = _collect_from_run(Path(args.from_run), include_false_rejects=args.include_false_rejects)
         seen_ids = {j["episode_id"] for j in jobs}
@@ -1148,10 +1159,11 @@ def main() -> None:
                 })
                 seen_ids.add(ep_id)
         _run_batch(jobs, out_root, workers=args.workers, overwrite=args.overwrite)
+        recorded_ids = [j["episode_id"] for j in jobs]
     else:
         if not args.spec:
             ap.error("--spec is required unless --from-run is given")
-        record_single_episode(
+        meta = record_single_episode(
             args.spec,
             args.seed,
             out_root,
@@ -1159,6 +1171,16 @@ def main() -> None:
             episode_seconds=args.episode_seconds,
             episode_id=args.episode_id,
         )
+        recorded_ids = [meta["episode_id"]]
+
+    import episode_health
+
+    if args.keyframes and recorded_ids:
+        try:
+            episode_health.render_keyframes_playwright(out_root, recorded_ids)
+        except Exception as exc:
+            print(f"[keyframes] warning (run with `uv run --with playwright scripts/episode_health.py {out_root} --keyframes`): {exc}", flush=True)
+    episode_health.write_run_index(out_root)
 
 
 if __name__ == "__main__":

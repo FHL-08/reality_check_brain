@@ -724,12 +724,29 @@ function renderSidebar() {
       : '<span class="chip chip-red">FAIL</span>';
     const faChip = ep.false_accept ? '<span class="chip chip-amber">FALSE ACCEPT</span>' : '';
     const frChip = ep.false_reject ? '<span class="chip chip-muted">sym fail</span>' : '';
+    const h = ep.health;
+    let healthChips = '';
+    if (h) {
+      if (h.held_total > 0) {
+        const cls = h.held_tracked < h.held_total ? 'chip-amber' : 'chip-green';
+        healthChips += `<span class="chip ${cls}" title="Held part tracked frames">held ${h.held_tracked}/${h.held_total}</span>`;
+      }
+      if (h.ghost_frames > 0) {
+        healthChips += `<span class="chip chip-red" title="Ghost copies left at pick spot">ghost ${h.ghost_frames}</span>`;
+      }
+      if (h.air_dup_frames > 0) {
+        healthChips += `<span class="chip chip-amber" title="Airborne duplicate belief frames">dup ${h.air_dup_frames}</span>`;
+      }
+      if (h.conf_wrong > 0) {
+        healthChips += `<span class="chip chip-red" title="Confidently wrong object-frames">cw ${h.conf_wrong}</span>`;
+      }
+    }
     btn.innerHTML = `
       <div class="ep-top">
         <span class="ep-name" title="${ep.task_id}">${ep.task_id}</span>
         <span class="ep-seed">#${ep.seed}</span>
       </div>
-      <div class="ep-chips">${physChip}${faChip}${frChip}</div>
+      <div class="ep-chips">${physChip}${faChip}${frChip}${healthChips}</div>
       <div class="ep-fail">${ep.failure ? ep.failure : (ep.seconds != null ? `${ep.seconds}s · ${ep.n_frames}f` : '')}</div>
     `;
     btn.addEventListener('click', () => selectEpisode(ep.dir));
