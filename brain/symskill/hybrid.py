@@ -1792,18 +1792,34 @@ class HybridExecutor:
         return (vecs * np.maximum(vals, 0.0)) @ vecs.T
 
     @staticmethod
-    def _student_t_weight(delta: np.ndarray, cov_a: np.ndarray, cov_b: np.ndarray,
-                          df: float = 3.0) -> float:
-        """Continuous Student-t (df) observation weight df / (df + maha^2) in (0, 1]."""
+    def _bayesian_inlier_weight(delta: np.ndarray, cov_a: np.ndarray, cov_b: np.ndarray,
+                                uniform_density: float, outlier_prior: float = 0.05) -> float:
+        """Exact Bayes posterior inlier probability under a Gaussian + uniform-outlier mixture.
+
+        p(r) = (1 - pi) * N(r; 0, cov_a + cov_b) + pi * uniform_density
+        Returns P(inlier | r) smoothly in [0, 1] with zero hard thresholds or mode switches.
+        """
         d = np.asarray(delta, dtype=np.float64).reshape(-1)
+        dim = len(d)
         S = 0.5 * ((np.asarray(cov_a, dtype=np.float64) + np.asarray(cov_b, dtype=np.float64))
                    + (np.asarray(cov_a, dtype=np.float64) + np.asarray(cov_b, dtype=np.float64)).T)
-        S = S + 1e-9 * np.eye(len(d), dtype=np.float64)
+        S = S + 1e-9 * np.eye(dim, dtype=np.float64)
         try:
+            sign, logdet = np.linalg.slogdet(S)
+            if sign <= 0.0:
+                return 0.0
             maha2 = max(0.0, float(d @ np.linalg.solve(S, d)))
         except np.linalg.LinAlgError:
+            return 0.0
+        log_gauss = -0.5 * (dim * math.log(2.0 * math.pi) + float(logdet) + maha2)
+        log_in = math.log(max(1.0 - outlier_prior, 1e-12)) + log_gauss
+        log_out = math.log(max(outlier_prior, 1e-12)) + math.log(max(uniform_density, 1e-12))
+        diff = log_out - log_in
+        if diff > 60.0:
+            return 0.0
+        if diff < -60.0:
             return 1.0
-        return float(df / (df + maha2))
+        return float(1.0 / (1.0 + math.exp(diff)))
 
     def update_grasp_tracking(self, part: str) -> None:
         from scipy.spatial.transform import Rotation  # noqa: PLC0415
@@ -1846,13 +1862,12 @@ class HybridExecutor:
             if float(np.dot(Tpart_raw[:3, 0], pre_axis)) < -0.5:
                 Tpart_raw[:3, :3] = Tpart_raw[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
 
-        # Unified inverse-variance Student-t Bayesian fusion with pre-closure prior & parallel-jaw
-        # manifold conditioning (replaces any OOD detector switch). High-variance or inconsistent
-        # held_net predictions are smoothly down-weighted by their own calibrated predictive variance
-        # and Student-t innovation weight.
+        # Unified 6-DoF Bayesian mixture fusion (Gaussian inlier + uniform outlier on SE(3)/G)
+        # with pre-closure prior & parallel-jaw manifold conditioning (zero OOD mode switches).
+        # A 6-DoF held_net prediction that is high-variance or inconsistent in SE(3)/G is smoothly
+        # down-weighted jointly across translation and rotation by its exact Bayes inlier posterior.
         Tpart = Tpart_raw.copy()
-        fusion_w_rot = 1.0
-        fusion_w_trans = 1.0
+        fusion_w = 1.0
         rel_meas = np.linalg.inv(Ttool) @ Tpart_raw
         meas_cov_arr = np.asarray(measurement_cov, dtype=np.float64)
         pre_rel = tr.get("pre_closure_rel")
@@ -1864,29 +1879,28 @@ class HybridExecutor:
                 and np.any(pre_cov_tool)):
             C_meas_t = self._covariance_world_to_tool(meas_cov_arr, Ttool)
             C_pre_t = np.asarray(pre_cov_tool, dtype=np.float64).copy()
+            # De-tail both covariances to 1-sigma Gaussian scale for exact 6-DoF innovation likelihood.
+            C_meas_1s = self._detail_part_covariance_1sigma(C_meas_t, mid)
+            C_pre_1s = self._detail_part_covariance_1sigma(C_pre_t, mid).copy()
+            # Physical jaw-closure transition covariance: centering slip (10 mm) + alignment (3 deg).
+            C_pre_1s[:3, :3] = C_pre_1s[:3, :3] + (0.010 ** 2) * np.eye(3)
+            C_pre_1s[3:6, 3:6] = C_pre_1s[3:6, 3:6] + (math.radians(3.0) ** 2) * np.eye(3)
             ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
             if ori_res > 0.0:
-                C_pre_t[3:6, 3:6] = C_pre_t[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
-            C_pre_t = self._condition_tool_covariance_on_jaw_manifold(C_pre_t, mid, tail_scaled=True)
-            # Rotation fusion in tool frame using symmetry-quotient tangent residual.
+                C_pre_1s[3:6, 3:6] = C_pre_1s[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
             _dt_norm, r_innov, _r_norm = quotient_part_error(rel_meas, pre_rel, mid)
-            P0 = C_pre_t[3:6, 3:6] + 1e-9 * np.eye(3)
-            Pk = C_meas_t[3:6, 3:6] + 1e-9 * np.eye(3)
-            fusion_w_rot = self._student_t_weight(r_innov, P0, Pk, df=3.0)
-            Pk_eff = Pk / max(fusion_w_rot, 1e-6)
-            K_r = P0 @ np.linalg.solve(0.5 * ((P0 + Pk_eff) + (P0 + Pk_eff).T), np.eye(3))
-            R_fused = Rotation.from_rotvec(K_r @ r_innov).as_matrix() @ pre_rel[:3, :3]
-            # Translation fusion in tool frame (kept raw for co-motion check below).
             dt_innov = rel_meas[:3, 3] - pre_rel[:3, 3]
-            T0_c = C_pre_t[:3, :3] + 1e-9 * np.eye(3)
-            Tk_c = C_meas_t[:3, :3] + 1e-9 * np.eye(3)
-            fusion_w_trans = self._student_t_weight(dt_innov, T0_c, Tk_c, df=3.0)
-            Tk_eff = Tk_c / max(fusion_w_trans, 1e-6)
-            K_t = T0_c @ np.linalg.solve(0.5 * ((T0_c + Tk_eff) + (T0_c + Tk_eff).T), np.eye(3))
-            t_fused = pre_rel[:3, 3] + K_t @ dt_innov
+            r6 = np.r_[dt_innov, r_innov]
+            S0 = 0.5 * (C_pre_1s + C_pre_1s.T) + 1e-9 * np.eye(6)
+            Sk = 0.5 * (C_meas_1s + C_meas_1s.T) + 1e-9 * np.eye(6)
+            # Uniform density on (85 mm gripper stroke)^3 x SO(3)/D_6 (|D_6| = 12).
+            u_se3_d6 = (1.0 / (0.085 ** 3)) * (12.0 / (8.0 * (math.pi ** 2)))
+            fusion_w = self._bayesian_inlier_weight(r6, S0, Sk, uniform_density=u_se3_d6)
+            K6 = fusion_w * (S0 @ np.linalg.solve(0.5 * ((S0 + Sk) + (S0 + Sk).T), np.eye(6)))
+            dx6 = K6 @ r6
             rel_fused = np.eye(4)
-            rel_fused[:3, :3] = R_fused
-            rel_fused[:3, 3] = t_fused
+            rel_fused[:3, :3] = Rotation.from_rotvec(dx6[3:]).as_matrix() @ pre_rel[:3, :3]
+            rel_fused[:3, 3] = pre_rel[:3, 3] + dx6[:3]
             Tpart = Ttool @ rel_fused
 
         lifted_above_table = (
@@ -1926,8 +1940,8 @@ class HybridExecutor:
                               "measurement_covariance": meas_cov_arr.copy(),
                               "mode_support": mode.get("support"), "mode_label": mode.get("label"),
                               "mode_source": mode.get("source_id"),
-                              "fusion_w_rot": float(fusion_w_rot),
-                              "fusion_w_trans": float(fusion_w_trans),
+                              "fusion_w_rot": float(fusion_w),
+                              "fusion_w_trans": float(fusion_w),
                               "exposure_time": float(self.sim.observation_time())})
         tr["stamp"] = stamp
 
@@ -2068,6 +2082,10 @@ class HybridExecutor:
             Lambda = np.zeros((6, 6), dtype=np.float64)
             if pre_c is not None and np.asarray(pre_c).shape == (6, 6) and np.any(pre_c):
                 C0 = np.asarray(pre_c, dtype=np.float64).copy()
+                # Account for physical jaw-closure centering/alignment transition from pre-closure
+                # table pose to post-closure in-hand pose.
+                C0[:3, :3] = C0[:3, :3] + (0.010 ** 2) * np.eye(3)
+                C0[3:6, 3:6] = C0[3:6, 3:6] + (math.radians(3.0) ** 2) * np.eye(3)
                 ori_res = float(tr.get("pre_closure_ori_residual_rad", 0.0))
                 if ori_res > 0.0:
                     C0[3:6, 3:6] = C0[3:6, 3:6] + (ori_res ** 2) * np.eye(3)
