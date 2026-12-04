@@ -918,6 +918,45 @@ Single-nut exact truth (`N = 29` final seat decisions on `58a5f97` vs `505403b`)
 1. **Separate `check_table: bool = True` in `swept_fixture_clearance` / `mujoco_fixture_robot_penetration`**: today `table_plane=None` silently falls back to nominal `z = 0` (blocking `jm_07` on a `-16.4 mm` table), while `table_plane=tplane_p` adds fixture-cov Z-margin to tabletop contact descents (forcing `a4 1002` to stage). Adding an explicit `check_table=False` fixture-only mode unlocks BOTH `a4` and `jm_07` pitched picks simultaneously.
 2. **Parallel-jaw flat-contact conditioning in `update_grasp_covariance` (`ood_held_nut_ori`)**: OOD `held_net` rotation variance (`0.46–2.02 rad²`) currently drives all 5 remaining nut false-negatives (`b3 1000`, `w_46 1001`, `nc_f1 1000`, `nc_f2 1000`, `w_50 1002`) and `w_50 1000`/`w_46 1002` chance-release rejections; conditioning the 3-DoF rotation covariance on the closed parallel jaw-normal constraint (projecting out the 2 jaw-clamped tilt axes while retaining in-plane yaw variance) eliminates those 5 FN and recovers `w_50`/`w_46` without reintroducing FP.
 
+---
+
+## Final Pre-Merge Freeze (`65761e8`, Branch Frozen for Merge)
+
+### 1. Experimental Outcomes (`23f4f24` and `b306ea6` vs `58a5f97`)
+All runs: 17 × 3 = 51 oracle + 51 perturbed camera (102 episodes), 180 s episode cap, `RC_SAFETY_STOP=enforce`, `CHANCE_COLLISION_EPS=1e-3`, 3 concurrent workers.
+
+| Commit | Oracle (51) | Camera Phys (51) | Camera Sym (51) | Belief=Phys Match | False Accepts (FP) | False Negatives (FN) | Stops / Crashes | Single-nut Brier / ECE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `58a5f97` (baseline) | 51/51 (100%, 31.7 s) | **36/51 (70.6%)** | **30/51** | **45/51 (88.2%)** | **0** | **6** | **0 / 0** | **0.0777 / 0.0973** |
+| `23f4f24` (Student-t + jaw manifold) | 51/51 (100%, 31.7 s) | 20/51 (39.2%) | 30/51 | 39/51 (76.5%) | 11 | 1 | 0 / 0 | — |
+| `b306ea6` (6-DoF $SE(3)/D_6$ mixture + jaw manifold) | 51/51 (100%, 31.7 s) | 33/51 (64.7%) | 26/51 | 38/51 (74.5%) | 3 | 10 | 1 (`nc_a2 1000` J3 `-160.001°`) / 0 | 0.1284 / 0.2047 |
+
+- **`b306ea6` per-case camera breakdown (phys/3 [sym/3])**:
+  - `a4` 0/3 [0/3], `b3` 3/3 [2/3] (FN: 1000), `gp_04` 3/3 [3/3], `hv_05` 3/3 [3/3], `hv_09` 0/3 [0/3], `hv_17` 3/3 [3/3], `hv_18` 3/3 [2/3] (FN: 1000), `jm_07` 0/3 [0/3], `nc_a2` 1/3 [1/3], `nc_f1` 2/3 [1/3] (FN: 1001), `nc_f2` 3/3 [0/3] (FN: 1000/1001/1002), `nc_f3` 1/3 [0/3] (FN: 1000), `on_02` 3/3 [2/3] (FN: 1000), `w_07` 2/3 [3/3] (FP: 1001), `w_26` 2/3 [2/3], `w_46` 2/3 [2/3] (FP: 1002, FN: 1000), `w_50` 2/3 [2/3] (FP: 1000, FN: 1001).
+- **`b306ea6` `P(seated)` single-nut calibration (`n = 29`)**:
+  - `[0.50, 0.80)`: `n = 8`, mean `P = 0.579`, emp `1.000`
+  - `[0.80, 0.95)`: `n = 6`, mean `P = 0.881`, emp `0.500`
+  - `[0.95, 1.00]`: `n = 15`, mean `P = 0.981`, emp `1.000`
+  - Brier `0.1284`, ECE `0.2047`.
+
+### 2. Freeze Decision (`65761e8`)
+Per the orchestrator stopping rule (`freeze b306ea6 only if >= 36/51 with 0 false accepts; otherwise revert held-pose fusion to 58a5f97, keep table_plane-required and pad-table compliance from 23f4f24, run pytest suite only, no new table`):
+- **Frozen commit**: `65761e8` (plus this handoff update).
+- **Retained from `23f4f24`**:
+  1. **`table_plane` required everywhere**: `_require_table_plane()` raises `TypeError` if `table_plane` is omitted or `None`; `table_plane_world()` raises `RuntimeError` if `sim.scene().table` is absent (zero nominal `z = 0` fallback anywhere, zero `check_table=False` mode switch). Enforced by `test_table_plane_required_everywhere_and_pad_contact_compliance` (runtime `TypeError` checks + AST call-site audit over `brain/symskill/hybrid.py` + `assert "check_table" not in src`).
+  2. **Unified pair clearance with pad-table contact compliance**: `pad_table_compliance_m = GRASP_CONTACT_COMPRESSION_M` (`7.5 mm`) is applied strictly to `pads/fingertips <-> support table` during intended tabletop-contact bolt grasps (`0.0` for all unintended pairs including `pads <-> fixture` and `non-pad robot/camera geoms <-> table`).
+  3. **Disjoint-seed visibility calibration**: Post-release pocket visibility rates in `seat_nut_pocket` refitted strictly on separate calibration seeds **`[200, 201, 202]`** across 6 representative nut tasks (`hv_05`, `on_02`, `gp_04`, `hv_17`, `w_07`, `nc_f2` = 18 perturbed-camera episodes in `/tmp/cal_seeds_200_202/`, completely disjoint from `measurement.json` `[2..58]` and evaluation `[1000..1002]`):
+     - Side views: `0/14` seated detected -> `p_vis_in_side = 1/16` (`0.0625`); `0/5` unseated detected -> `p_vis_out_side = 1/7` (`0.1429`); unobserved `LR = 1.094x`.
+     - Overhead wrist inspection: `0/5` seated detected -> `p_vis_in_wrist = 1/7` (`0.1429`); `0/4` unseated detected -> `p_vis_out_wrist = 1/6` (`0.1667`); unobserved `LR = 1.029x`.
+- **Reverted to `58a5f97`**: held-pose fusion (`start_grasp_tracking`, `update_grasp_tracking`, `update_grasp_covariance`, `verify_grasp_co_motion`, and `ood_held_nut_ori` sample filtering in `seat_nut_pocket` / `grasp_reorient_edge_nut`).
+- **Verification**: `PYTHONPATH=$PWD RC_SAFETY_STOP=enforce uv run pytest -q tests/symskill` -> **198 passed, 0 failed** (including hardened AST leak guard and `table_plane` AST guard).
+
+### 3. Post-Merge Backlog
+1. **Standing bolts (`a4`, `hv_09`, `jm_07`)**: `pad_table_compliance_m` unlocked initial tabletop picks and staging on `jm_07` (`1000`, `1001`) and `a4`, exposing the next blocker: `pick_after_stage` fails with `no fresh observation after verification lift` even though `poses_after` sees the lifted bolt (`_posterior_part_measurement(..., prefer_hand=True)` finds no `"hand"` mode after `stage_regrasp` re-associates to a new track ID).
+2. **Held-nut OOD orientation fusion**: Replace `ood_held_nut_ori` with a proper training/calibration fix in `held_net` (include on-edge hex-flat grasps in the held-nut network's training distribution and calibrated variance) rather than filtering flat-trained predictions downstream in `hybrid.py`.
+3. **Pocket visibility**: Train or extend keypoint/contour detection to observe nuts resting on the cyan fixture rim so post-release inspection provides strong discriminative evidence rather than relying primarily on release dynamics.
+
+
 
 
 
