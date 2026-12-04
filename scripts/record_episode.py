@@ -1114,8 +1114,13 @@ def _run_batch(jobs: list[dict], out_root: Path, workers: int, overwrite: bool) 
         t0 = time.time()
         log_path = out_root / f"{job['episode_id']}.record.log"
         with log_path.open("w") as lf:
-            proc = subprocess.run(cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=1200)
-        return job["episode_id"], proc.returncode, round(time.time() - t0, 1)
+            try:
+                proc = subprocess.run(cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=2400)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                lf.write("\n[record_episode] timed out after 2400s\n")
+                rc = 124
+        return job["episode_id"], rc, round(time.time() - t0, 1)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
         for ep_id, rc, wall in pool.map(run_one, pending):
