@@ -120,14 +120,15 @@ def test_tool_clearance_uses_true_camera_side_not_mirror():
 def test_swept_clearance_catches_collision_between_endpoints():
     R = R_down_with_yaw(0.0)
     fixture = np.array([0.0, 0.0])
+    tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
     hit, witness = swept_fixture_clearance(np.array([-0.08, 0.0, 0.05]), R,
                                            np.array([0.16, 0.0, 0.05]), R,
-                                           fixture, 0.0, 0.05)
+                                           fixture, 0.0, 0.05, table_plane=tplane)
     assert hit < 0.0
     assert witness["kind"] in {"finger_pad", "gripper_body", "wrist_camera"}
     high, _ = swept_fixture_clearance(np.array([-0.08, 0.0, 0.20]), R,
                                       np.array([0.16, 0.0, 0.20]), R,
-                                      fixture, 0.0, 0.05)
+                                      fixture, 0.0, 0.05, table_plane=tplane)
     assert high > 0.0
 
 
@@ -196,6 +197,7 @@ def test_bolt_high_approach_failure_never_descends(monkeypatch):
     Tf = np.eye(4)
     Tf[:3, 3] = [-10.0, 0.0, 0.0]
     h.scene_parts = lambda: {"short_bolt": ("bolt_m16x50", T, None), "fixture": ("fixture", Tf, None)}
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.yaw_total_cost = lambda center, yaw, fx, fyaw, clearance_value=None: (0.0, 0.0, 1.0)
     calls = []
 
@@ -277,7 +279,8 @@ def test_swept_held_part_uses_world_up_grasp_yaw_offset():
     part_rel = (R.T @ Rpart, np.array([0.0, 0.0, 0.005]))
     clearance, witness = swept_fixture_clearance(
         p, R, p, R, np.array([0.0, 0.0]), 0.0, 0.048,
-        part_class="nut_m36", part_rel=part_rel)
+        part_class="nut_m36", part_rel=part_rel,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert clearance > 0.0, (clearance, witness)
 
 
@@ -292,6 +295,7 @@ def test_bolt_head_target_uses_measured_3d_axis_not_flat_projection():
     T[:3, 2] = np.cross(T[:3, 0], T[:3, 1])
     T[:3, 3] = [0.5, -0.2, 0.03]
     h.scene_parts = lambda: {"bolt": ("bolt_m16x50", T, None)}
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     head, _yaw, _width = h.flat_bolt_head_target("bolt")
     true_head = T[:3, 3] + axis * 0.025
     assert abs(head[0] - true_head[0]) < 1e-9
@@ -310,14 +314,17 @@ def test_seat_occupancy_uses_oriented_hull_for_edge_on_nut():
 def test_pure_rotation_sweep_samples_intermediate_collision():
     p = np.array([0.172, 0.0, 0.05])
     sparse_catch, _witness = swept_fixture_clearance(
-        p, R_down_with_yaw(0.025), p, R_down_with_yaw(1.825), np.zeros(2), 0.0, 0.08)
+        p, R_down_with_yaw(0.025), p, R_down_with_yaw(1.825), np.zeros(2), 0.0, 0.08,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert sparse_catch < 0.0
 
 
 def test_tray_wall_is_fixture_collision_geometry():
     p = np.array([-0.1225, 0.0, 0.015])
     R = R_down_with_yaw(math.pi / 2)
-    clearance, _witness = swept_fixture_clearance(p, R, p, R, np.zeros(2), 0.0, 0.08)
+    clearance, _witness = swept_fixture_clearance(
+        p, R, p, R, np.zeros(2), 0.0, 0.08,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert clearance < 0.0
 
 
@@ -404,6 +411,7 @@ def test_bolt_pick_not_successful_when_lift_fails():
     Tb[:3, 3] = [0.5, 0.0, 0.03]
     h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None), "bolt": ("bolt_m16x50", Tb, None)}
     h._world_pos = lambda T: T[:3, 3]
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
     h.rotation_error_to = lambda *_args: 0.0
     h.motion_observer = None
@@ -477,7 +485,8 @@ def test_rotation_sweep_samples_exactly_180_degree_turn():
     R0 = R_down_with_yaw(0.0)
     R180 = np.diag([-1.0, 1.0, -1.0])
     clearance, _witness = swept_fixture_clearance(
-        p, R0, p, R180, np.zeros(2), 0.0, 0.08)
+        p, R0, p, R180, np.zeros(2), 0.0, 0.08,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert clearance < 0.0
 
 
@@ -490,7 +499,8 @@ def test_carried_hull_catches_tray_wall_between_vertices():
     R = np.eye(3)
     clearance, _witness = swept_fixture_clearance(
         tool_pos, R, tool_pos, R, np.zeros(2), 0.0, 0.05,
-        part_class="nut_m36", part_rel=(R, part_pos - tool_pos))
+        part_class="nut_m36", part_rel=(R, part_pos - tool_pos),
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert clearance < 0.0
 
 
@@ -548,6 +558,7 @@ def test_post_release_seat_verification_rejects_lip_rest():
         Tf[2, 3] = -0.187
         h.scene_parts = lambda T=T, Tf=Tf: {"nut": ("nut_m36", T, None), "fixture": ("fixture", Tf, None)}
         h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
+        h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
         h._world_pos = lambda x: x[:3, 3] + np.array([0.0, 0.0, 0.187])
         h.grasp_yaw = math.pi / 2
         h.events = []
@@ -559,9 +570,9 @@ def test_post_release_seat_verification_rejects_lip_rest():
         Rsel = R_down_with_yaw(math.pi / 2)
         high = np.array([0.07735, -0.005, 0.265])
         descent = np.array([0.07735, -0.005, 0.133])
-        h.seat_release_motion = lambda *args: {"yaw": math.pi / 2, "R": Rsel, "high": high,
-                                                "descent": descent, "z_above": 0.018,
-                                                "chance": {"probability": 0.0}}
+        h.seat_release_motion = lambda *args, **kwargs: {"yaw": math.pi / 2, "R": Rsel, "high": high,
+                                                         "descent": descent, "z_above": 0.018,
+                                                         "chance": {"probability": 0.0}}
         assert h.seat_nut_pocket("nut", "hex_m36") is expected
 
 
@@ -657,7 +668,8 @@ def test_candidate_collision_is_rejected_before_send(monkeypatch):
     import brain.symskill.hybrid as hybrid
     monkeypatch.setattr(hybrid, "swept_fixture_clearance", lambda *args, **kwargs: (-0.002, {"kind": "test"}))
     ctx = {"fixture_xy": np.zeros(2), "fixture_yaw": 0.0, "part_class": None,
-           "part_rel": None, "margin": -0.0002}
+           "part_rel": None, "margin": -0.0002,
+           "table_plane": (np.array([0.0, 0.0, 1.0]), 0.0)}
     out = h.move_pinch(np.array([0.5, 0.0, 0.2]), R_down_with_yaw(0.0), 1.0,
                        collision_context=ctx)
     assert not out.ok
@@ -691,6 +703,7 @@ def test_bolt_pick_requires_observed_displacement_even_when_lift_motion_converge
     Tb[:3, 3] = [0.5, 0.0, 0.03]
     h.scene_parts = lambda: {"fixture": ("fixture", np.eye(4), None), "bolt": ("bolt_m16x50", Tb, None)}
     h._world_pos = lambda T: T[:3, 3]
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.fixture_state = lambda _poses: (np.zeros(2), 0.0)
     h.rotation_error_to = lambda *_args: 0.0
     h.motion_observer = None
@@ -763,7 +776,9 @@ def test_holding_uses_verification_aperture_uncertainty_consistently():
 def test_engine_pad_envelope_catches_fixture_overlap_pose():
     p = np.array([0.1595, 0.0, 0.040])
     R = R_down_with_yaw(0.0)
-    clearance, witness = swept_fixture_clearance(p, R, p, R, np.zeros(2), 0.0, 0.08)
+    clearance, witness = swept_fixture_clearance(
+        p, R, p, R, np.zeros(2), 0.0, 0.08,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert clearance < 0.0
     assert witness["kind"] == "finger_pad"
 
@@ -1142,7 +1157,8 @@ def test_nut_seating_rotations_from_rel_handles_tilted_hex_flats_grasp():
         [0.0, sa, -ca],
         [0.0, ca, sa],
     ], dtype=np.float64)
-    rots = HybridExecutor._nut_seating_rotations_from_rel(rel_R, fyaw=0.25)
+    rots = HybridExecutor._nut_seating_rotations_from_rel(
+        rel_R, fyaw=0.25, table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     assert len(rots) >= 6
     n_hat = np.array([0.0, 0.0, 1.0])
     for _yaw_t, R_tool in rots:
@@ -1426,6 +1442,7 @@ def test_continuous_upright_observation_requires_two_seconds_and_resets_on_missi
     h = object.__new__(HybridExecutor)
     h.sim = sim
     h.part_pose_world = lambda T: T
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.out_of_time = lambda: sim.t > 6.0
     h.scene_parts = lambda: {"bolt": ("bolt_m16x50", upright_T(), np.zeros((6, 6)))}
     out = h.observe_continuous_upright("bolt", seconds=2.0)
@@ -1731,10 +1748,12 @@ def test_held_covariance_fuses_in_attachment_frame_not_world_direction_mixture()
     samples = [_grasp_cov_sample(0.0, np.eye(3), local),
                _grasp_cov_sample(math.pi / 2.0, np.eye(3), local)]
     cov = _grasp_covariance_executor(samples).update_grasp_covariance("nut")
-    # Two independent exposures halve the measurement covariance. World-frame averaging would
-    # instead rotate x/y noise into both directions and inflate the minimum eigen-direction.
+    expected = HybridExecutor._condition_tool_covariance_on_jaw_manifold(local / 2.0, "nut_m24")
+    # Two independent exposures halve the measurement covariance in attachment frame (before jaw
+    # manifold conditioning on wy/wz). World-frame averaging would instead mix x/y noise.
     assert cov[:3, :3] == pytest.approx(local[:3, :3] / 2.0, rel=1e-5, abs=1e-10)
-    assert cov[3:, 3:] == pytest.approx(local[3:, 3:] / 2.0, rel=1e-5, abs=1e-10)
+    assert cov[3, 3] == pytest.approx(local[3, 3] / 2.0, rel=1e-5, abs=1e-10)
+    assert cov[3:, 3:] == pytest.approx(expected[3:, 3:], rel=1e-5, abs=1e-10)
 
 
 def test_held_covariance_quotients_c6_symmetry_aliases():
@@ -1743,7 +1762,8 @@ def test_held_covariance_quotients_c6_symmetry_aliases():
     exact = _grasp_covariance_executor([
         _grasp_cov_sample(0.0, np.eye(3), local),
         _grasp_cov_sample(0.4, alias, local)]).update_grasp_covariance("nut")
-    assert exact[5, 5] == pytest.approx(local[5, 5] / 2.0, rel=1e-5, abs=1e-10)
+    expected = HybridExecutor._condition_tool_covariance_on_jaw_manifold(local / 2.0, "nut_m24")
+    assert exact[5, 5] == pytest.approx(expected[5, 5], rel=1e-5, abs=1e-10)
     real = _grasp_covariance_executor([
         _grasp_cov_sample(0.0, np.eye(3), local),
         _grasp_cov_sample(0.4, rz(math.pi / 6.0), local)]).update_grasp_covariance("nut")
@@ -1830,7 +1850,9 @@ def test_persistent_chance_workers_match_serial_swept_clearance():
     R = R_down_with_yaw(0.0)
     p0 = np.array([0.4, 0.2, 0.08])
     p1 = np.array([0.4, 0.2, 0.04])
-    fn = hybrid.SweptFixtureClearanceCall(p0, R, p1, R, np.zeros(2), 0.0, 0.08)
+    fn = hybrid.SweptFixtureClearanceCall(
+        p0, R, p1, R, np.zeros(2), 0.0, 0.08,
+        table_plane=(np.array([0.0, 0.0, 1.0]), 0.0))
     deltas = np.array([[0.0, 0.0, 0.0], [0.001, -0.001, 0.002], [-0.001, 0.001, -0.002]])
     serial = np.array([fn(d) for d in deltas])
     parallel = hybrid._parallel_chance_evaluations(fn, deltas, parallel=True)
@@ -1857,6 +1879,7 @@ def test_failed_pick_lift_reopens_gripper_for_replanning():
                               "fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
     ex.capture_visible_table_reference = lambda _part: None
     ex.fixture_state = lambda poses: (np.array([3.0, 3.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     ex.relative_fixture_covariance = lambda part, poses: np.zeros((6, 6))
     ex._world_pos = lambda x: x[:3, 3]
     ex.grasp_tracking = {"nut": {"active": True}}
@@ -2013,6 +2036,7 @@ def test_closed_grasp_exposure_rebases_preclosure_attachment_before_co_motion():
                                 "stamp": (), "start_time": 4.5, "motion_start_time": 5.0,
                                 "attachment_rebased": False}}
     h.part_pose_world = lambda T: T
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.observed_scene_and_tool_pose = lambda: (state["scene"], state["tool"])
     h.sim = SimpleNamespace(observation_time=lambda: state["scene"].timestamps["left"])
 
@@ -2034,12 +2058,21 @@ def test_closed_grasp_exposure_rebases_preclosure_attachment_before_co_motion():
 
 
 def test_held_covariance_scales_empirical_spread_as_fused_standard_error():
+    from scipy.spatial.transform import Rotation
+
     local = np.diag([1e-8] * 3 + [1e-8] * 3)
-    pair = [_grasp_cov_sample(0.0, rz(0.10), local),
-            _grasp_cov_sample(0.0, rz(-0.10), local)]
-    two = _grasp_covariance_executor(pair).update_grasp_covariance("nut")
-    four = _grasp_covariance_executor(pair + pair).update_grasp_covariance("nut")
-    assert float(four[5, 5]) < 0.65 * float(two[5, 5])
+    # In-plane wx spread (unconstrained by jaw parallelism) halves cleanly with 2x samples;
+    # jaw-clamped wz spread also decreases monotonically after jaw-manifold conditioning.
+    pair_x = [_grasp_cov_sample(0.0, Rotation.from_euler("x", 0.10).as_matrix(), local),
+              _grasp_cov_sample(0.0, Rotation.from_euler("x", -0.10).as_matrix(), local)]
+    two_x = _grasp_covariance_executor(pair_x).update_grasp_covariance("nut")
+    four_x = _grasp_covariance_executor(pair_x + pair_x).update_grasp_covariance("nut")
+    assert float(four_x[3, 3]) < 0.65 * float(two_x[3, 3])
+    pair_z = [_grasp_cov_sample(0.0, rz(0.10), local),
+              _grasp_cov_sample(0.0, rz(-0.10), local)]
+    two_z = _grasp_covariance_executor(pair_z).update_grasp_covariance("nut")
+    four_z = _grasp_covariance_executor(pair_z + pair_z).update_grasp_covariance("nut")
+    assert float(four_z[5, 5]) < float(two_z[5, 5])
 
 
 def test_grasp_rotation_tolerance_uses_measurement_covariance():
@@ -2221,11 +2254,13 @@ def test_seat_release_motion_excludes_previously_failed_candidate():
     fyaw = 0.0
     seat_p = seat_world_pos(fx, fyaw, "hex_m30")
     close = g2f_cmd_for_gap(float(PARTS["nut_m30"]["across_flats"]) - 0.006)
-    first = ex.seat_release_motion("nut", "nut_m30", seat_p, 0.0, fx, fyaw, close, None)
+    tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
+    first = ex.seat_release_motion("nut", "nut_m30", seat_p, 0.0, fx, fyaw, close, None,
+                                   table_plane=tplane)
     assert first is not None
     key1 = (round(float(first["z_above"]), 4), int(round(math.degrees(float(first["yaw"])))))
     second = ex.seat_release_motion("nut", "nut_m30", seat_p, 0.0, fx, fyaw, close, None,
-                                    excluded_candidates={key1})
+                                    table_plane=tplane, excluded_candidates={key1})
     assert second is not None
     key2 = (round(float(second["z_above"]), 4), int(round(math.degrees(float(second["yaw"])))))
     assert key2 != key1
@@ -2560,12 +2595,13 @@ def test_control_seats_held_part_when_other_goal_part_temporarily_occluded():
     assert out["actions"][0]["action"].startswith("seat_nut_pocket")
 
 
-def test_ood_held_nut_ori_preserves_preclosure_orientation_for_edge_grasp():
+def test_student_t_fusion_downweights_inconsistent_high_variance_held_net():
     from types import SimpleNamespace
     from brain.symskill.scene import Scene, SceneObject, TablePlane
     from brain.types import PoseSE3
 
-    # Pre-closure multi-view orientation has the nut on edge in the gripper (|rel[2,2]| < 0.2).
+    # Pre-closure multi-view orientation has the nut on edge in the gripper (|rel[2,2]| < 0.2),
+    # with tight pre-closure rotational variance (~0.01 rad^2).
     pre_rel = np.eye(4)
     pre_rel[:3, :3] = np.array([
         [1.0, 0.0, 0.0],
@@ -2573,34 +2609,43 @@ def test_ood_held_nut_ori_preserves_preclosure_orientation_for_edge_grasp():
         [0.0, 1.0, 0.0],
     ], dtype=np.float64)
     pre_rel[:3, 3] = [0.0, 0.0, 0.0]
+    pre_cov = np.diag([2e-5, 2e-5, 2e-5, 0.01, 0.01, 0.01])
 
-    # Flat-trained held_net predicts flat-in-hand (|rel[2,2]| ~ 1.0) -> 90 deg OOD rotation.
+    # Flat-trained held_net predicts flat-in-hand (90 deg away) with realistic high predictive variance (~0.8 rad^2).
     tool_pose = np.eye(4)
     tool_pose[:3, 3] = [0.5, -0.2, 0.25]
     flat_pred = tool_pose.copy()
+    flat_pred[:3, 3] += np.array([0.002, -0.001, 0.001])
+    held_cov = np.diag([1e-4, 1e-4, 1e-4, 0.8, 0.8, 0.8])
     obj = SceneObject(
-        "nut", "nut_m30", PoseSE3.from_matrix(flat_pred), np.eye(6) * 1e-4,
+        "nut", "nut_m30", PoseSE3.from_matrix(flat_pred), held_cov,
         {"nut_m30": 1.0}, {},
         pose_modes=({"support": "hand", "weight": 1.0, "pose": flat_pred.copy(),
-                     "covariance": np.eye(6) * 1e-4, "label": "held_net"},),
+                     "covariance": held_cov, "label": "held_net"},),
     )
     scene = Scene((obj,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
                   {"left": 2.0, "right": 2.0, "wrist": 2.0})
 
     h = object.__new__(HybridExecutor)
     h.grasp_tracking = {"nut": {"rel": pre_rel.copy(), "pre_closure_rel": pre_rel.copy(),
+                                "pre_closure_cov_tool": pre_cov.copy(),
                                 "samples": [], "active": True, "stamp": (),
                                 "start_time": 1.0, "motion_start_time": 1.5,
                                 "attachment_rebased": False, "part_class": "nut_m30"}}
     h.part_pose_world = lambda T: T
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
     h.observed_scene_and_tool_pose = lambda: (scene, tool_pose)
     h.sim = SimpleNamespace(observation_time=lambda: 2.0)
 
     h.update_grasp_tracking("nut")
     tr = h.grasp_tracking["nut"]
-    assert tr["attachment_rebased"] is False
-    assert tr["rel"][:3, :3] == pytest.approx(pre_rel[:3, :3])
-    assert tr["samples"][-1]["ood_held_nut_ori"] is True
+    # Continuous Student-t Bayesian fusion smoothly down-weights the 90 deg discrepant held_net sample
+    # with zero OOD mode switch: fused orientation stays within < 2 deg of pre_closure_rel.
+    assert "ood_held_nut_ori" not in tr["samples"][-1]
+    assert tr["samples"][-1]["fusion_w_rot"] < 0.70
+    dR = pre_rel[:3, :3].T @ tr["rel"][:3, :3]
+    ang = math.acos(max(-1.0, min(1.0, 0.5 * (float(np.trace(dR)) - 1.0))))
+    assert ang < math.radians(2.0)
 
 
 def test_mujoco_penetration_check_self_catches_elbow_fold_without_changing_default():
@@ -2610,8 +2655,11 @@ def test_mujoco_penetration_check_self_catches_elbow_fold_without_changing_defau
     q_fold = np.array([0.0, -1.5, -2.85, 3.0, 1.5, 0.0], dtype=np.float64)
     T_fix = np.eye(4)
     T_fix[:3, 3] = [2.0, 2.0, 0.0]
-    pen_env_only, contacts_env = mujoco_fixture_robot_penetration(q_fold, T_fix, 0.5, check_self=False)
-    pen_with_self, contacts_self = mujoco_fixture_robot_penetration(q_fold, T_fix, 0.5, check_self=True)
+    tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
+    pen_env_only, contacts_env = mujoco_fixture_robot_penetration(
+        q_fold, T_fix, 0.5, table_plane=tplane, check_self=False)
+    pen_with_self, contacts_self = mujoco_fixture_robot_penetration(
+        q_fold, T_fix, 0.5, table_plane=tplane, check_self=True)
     assert pen_env_only == 0.0
     assert contacts_env == []
     assert pen_with_self < -0.005
@@ -2841,21 +2889,154 @@ def test_jm07_bolt_grasp_candidates_survives_class_flicker_without_keyerror():
     assert out["ok"] is False
 
 
-def test_update_grasp_covariance_preserves_ood_held_nut_orientation_uncertainty():
+def test_jaw_manifold_conditioning_projects_tilt_and_preserves_inplane_rotation():
+    # Unconstrained isotropic 0.8 rad^2 tool-frame orientation covariance (e.g. from held_net on an
+    # on-edge grasp) is conditioned on the closed parallel-jaw contact manifold:
+    # - wy, wz (jaw-clamped tilt axes) collapse to parallel-jaw compliance (~0.011 rad^2 tail / 5e-4 rad^2 1-sigma),
+    # - wx (in-plane rotation about jaw-closing axis) is unconstrained by jaw parallelism and stays ~0.8 rad^2.
+    cov_raw = np.diag([1e-5, 1e-5, 1e-5, 0.80, 0.80, 0.80])
+    cov_tail = HybridExecutor._condition_tool_covariance_on_jaw_manifold(cov_raw, "nut_m30", tail_scaled=True)
+    cov_1s = HybridExecutor._condition_tool_covariance_on_jaw_manifold(cov_raw, "nut_m30", tail_scaled=False)
+    assert float(cov_tail[3, 3]) == pytest.approx(0.80, rel=1e-6)
+    assert float(cov_tail[4, 4]) < 0.02
+    assert float(cov_tail[5, 5]) < 0.02
+    assert float(cov_1s[3, 3]) == pytest.approx(0.80, rel=1e-6)
+    assert float(cov_1s[4, 4]) < 1e-3
+    assert float(cov_1s[5, 5]) < 1e-3
+    # Symmetry and PSD preserved.
+    assert np.allclose(cov_tail, cov_tail.T, atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(cov_tail))) >= 0.0
+
+    # End-to-end via update_grasp_covariance with Student-t weighting against pre-closure prior:
     h = object.__new__(HybridExecutor)
     h.scene_parts = lambda: {"nut": ("nut_m36", np.eye(4), np.zeros((6, 6)))}
-    cov0 = np.diag([1e-5, 1e-5, 1e-5, 0.02, 0.02, 0.02])
+    pre_cov = np.diag([2e-5, 2e-5, 2e-5, 0.01, 0.01, 0.01])
+    cov_noisy = np.diag([1e-5, 1e-5, 1e-5, 0.80, 0.80, 0.80])
     samples = [
         {"part_pose": np.eye(4), "tool_pose": np.eye(4),
-         "measurement_covariance": cov0, "ood_held_nut_ori": True, "exposure_time": float(i + 1)}
-        for i in range(6)
+         "measurement_covariance": cov_noisy, "student_t_ori_weight": 0.1,
+         "exposure_time": float(i + 1)}
+        for i in range(4)
     ]
-    h.grasp_tracking = {"nut": {"samples": samples, "pre_closure_ori_residual_rad": 0.30}}
+    h.grasp_tracking = {"nut": {"samples": samples, "part_class": "nut_m36",
+                                "pre_closure_cov_tool": pre_cov}}
     fused = h.update_grasp_covariance("nut")
     assert fused is not None
-    # Translation shrinks with 1/n, while unrefined OOD orientation preserves cov0 + ori_residual^2.
-    assert float(fused[0, 0]) == pytest.approx(1e-5 / 6.0, rel=1e-3)
-    assert float(fused[3, 3]) >= 0.02 + 0.30 ** 2 - 1e-6
+    # Translation fuses prior + 4 samples; clamped tilt axes (wy, wz) obey jaw-manifold bound.
+    assert float(fused[0, 0]) < float(pre_cov[0, 0])
+    assert float(fused[4, 4]) <= 0.012
+    assert float(fused[5, 5]) <= 0.012
+
+
+def test_table_plane_required_everywhere_and_pad_contact_compliance():
+    import ast
+    from pathlib import Path
+    from brain.symskill.hybrid import (
+        GRASP_CONTACT_COMPRESSION_M,
+        chance_swept_fixture_clearance,
+        mujoco_fixture_robot_penetration,
+    )
+
+    R = R_down_with_yaw(0.0)
+    p = np.array([0.4, -0.2, 0.12])
+    fx = np.array([0.6, 0.2])
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.6, 0.2, 0.0]
+    q_home = np.array([0.0, -1.57, 1.57, -1.57, -1.57, 0.0])
+
+    # 1. Omitting table_plane or passing table_plane=None MUST raise TypeError everywhere.
+    with pytest.raises(TypeError):
+        swept_fixture_clearance(p, R, p, R, fx, 0.0, 0.06)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        swept_fixture_clearance(p, R, p, R, fx, 0.0, 0.06, table_plane=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        chance_swept_fixture_clearance(p, R, p, R, fx, 0.0, 0.06)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        chance_swept_fixture_clearance(p, R, p, R, fx, 0.0, 0.06, table_plane=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        hybrid.SweptFixtureClearanceCall(p, R, p, R, fx, 0.0, 0.06)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        hybrid.SweptFixtureClearanceCall(p, R, p, R, fx, 0.0, 0.06, table_plane=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        mujoco_fixture_robot_penetration(q_home, T_fix, 0.5)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        mujoco_fixture_robot_penetration(q_home, T_fix, 0.5, table_plane=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        HybridExecutor._nut_seating_rotations_from_rel(np.eye(3), 0.0, None)  # type: ignore[arg-type]
+
+    # 2. AST audit of brain/symskill/hybrid.py: every call site passes table_plane (never None),
+    #    and neither `check_table` nor `ood_held_nut_ori` exists anywhere in hybrid.py.
+    src_path = Path(hybrid.__file__)
+    src = src_path.read_text()
+    assert "check_table" not in src
+    assert "ood_held_nut_ori" not in src
+    tree = ast.parse(src)
+    required_fns = {
+        "swept_fixture_clearance",
+        "chance_swept_fixture_clearance",
+        "SweptFixtureClearanceCall",
+        "mujoco_fixture_robot_penetration",
+        "_joint_path_chance_clearance",
+        "seat_release_motion",
+    }
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else None)
+        if name not in required_fns:
+            continue
+        kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+        if "table_plane" not in kw:
+            violations.append(f"line {node.lineno}: {name}() omits table_plane")
+        elif isinstance(kw["table_plane"], ast.Constant) and kw["table_plane"].value is None:
+            violations.append(f"line {node.lineno}: {name}() passes table_plane=None")
+    assert violations == [], violations
+
+    # 3. Unified pair clearance: pad_table_compliance_m applies ONLY to pads/fingertips <-> support table,
+    #    NEVER to non-pad geoms (wrist_camera/gripper_body <-> table) and NEVER to pads <-> fixture.
+    tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
+    # (a) Pad grazing table by 3 mm (within GRASP_CONTACT_COMPRESSION_M = 7.5 mm):
+    p_pad_graze = np.array([0.50, -0.35, -0.003])
+    clr_strict, wit_strict = swept_fixture_clearance(
+        p_pad_graze, R, p_pad_graze, R, np.array([-5.0, 0.0]), 0.0, 0.06,
+        table_plane=tplane, pad_table_compliance_m=0.0)
+    clr_comply, _ = swept_fixture_clearance(
+        p_pad_graze, R, p_pad_graze, R, np.array([-5.0, 0.0]), 0.0, 0.06,
+        table_plane=tplane, pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M)
+    assert clr_strict < 0.0 and wit_strict["kind"] == "finger_pad"
+    assert clr_comply > 0.0
+
+    # (b) Pads penetrating fixture stays strictly negative even with pad_table_compliance_m > 0:
+    p_fix_hit = np.array([0.1595, 0.0, 0.040])
+    clr_fix_strict, _ = swept_fixture_clearance(
+        p_fix_hit, R, p_fix_hit, R, np.zeros(2), 0.0, 0.08,
+        table_plane=tplane, pad_table_compliance_m=0.0)
+    clr_fix_comply, _ = swept_fixture_clearance(
+        p_fix_hit, R, p_fix_hit, R, np.zeros(2), 0.0, 0.08,
+        table_plane=tplane, pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M)
+    assert clr_fix_strict < 0.0
+    assert clr_fix_comply == pytest.approx(clr_fix_strict, abs=1e-12)
+
+    # (c) Wrist camera penetrating table stays strictly negative even with pad_table_compliance_m > 0:
+    # Tilt gripper +110 deg around tool +X so wrist camera (+Y, -Z_tool) dips below the table while pads stay clear.
+    a = math.radians(110.0)
+    R_cam_low = R @ np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, math.cos(a), -math.sin(a)],
+        [0.0, math.sin(a), math.cos(a)],
+    ], dtype=np.float64)
+    p_cam_low = np.array([0.50, -0.35, 0.045])
+    clr_cam_strict, wit_cam = swept_fixture_clearance(
+        p_cam_low, R_cam_low, p_cam_low, R_cam_low, np.array([-5.0, 0.0]), 0.0, 0.06,
+        table_plane=tplane, pad_table_compliance_m=0.0)
+    clr_cam_comply, _ = swept_fixture_clearance(
+        p_cam_low, R_cam_low, p_cam_low, R_cam_low, np.array([-5.0, 0.0]), 0.0, 0.06,
+        table_plane=tplane, pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M)
+    assert clr_cam_strict < 0.0 and wit_cam["kind"] == "wrist_camera"
+    assert clr_cam_comply == pytest.approx(clr_cam_strict, abs=1e-12)
+
 
 
 

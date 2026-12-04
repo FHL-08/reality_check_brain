@@ -147,13 +147,14 @@ def test_fixture_robot_penetration_detects_gripper_link_witness():
         from scipy.spatial.transform import Rotation
         quat = env.data.mocap_quat[0]
         fixture_pose[:3, :3] = Rotation.from_quat(np.roll(quat, -1)).as_matrix()
-        penetration, contacts = mujoco_fixture_robot_penetration(q, fixture_pose, 0.0)
+        tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
+        penetration, contacts = mujoco_fixture_robot_penetration(q, fixture_pose, 0.0, table_plane=tplane)
         assert penetration < -0.001
         assert contacts
         assert any("fixture" in pair[0] or "fixture" in pair[1] for pair in (c["pair"] for c in contacts))
         shifted = fixture_pose.copy()
         shifted[:3, 3] += np.array([-0.08, 0.0, 0.0])
-        shifted_penetration, shifted_contacts = mujoco_fixture_robot_penetration(q, shifted, 0.0)
+        shifted_penetration, shifted_contacts = mujoco_fixture_robot_penetration(q, shifted, 0.0, table_plane=tplane)
         assert shifted_penetration == 0.0
         assert shifted_contacts == []
     finally:
