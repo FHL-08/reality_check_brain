@@ -57,11 +57,12 @@ def test_observed_scene_conversion_discovers_instances_without_task_inventory():
     fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
                               pose_covariance=np.eye(6), existence_probability=1.0,
                               class_distribution={"fixture": 1.0}, pose_modes=())
+    vtable = SimpleNamespace(normal=np.array([0.0, 0.0, 1.0]), offset=0.0, covariance=np.eye(4) * 1e-6)
     viability = SimpleNamespace(
         objects=(obj("nut_m30:1", 0.60, {"nut_m30": 0.8, "nut_m24": 0.2}, 0.91),
                  obj("nut_m30:2", 0.72, {"nut_m30": 0.7, "nut_m36": 0.3}, 0.87),
                  obj("washer_m12:1", 0.50, {"washer_m12": 0.95}, 0.70), fixture),
-        held_parts=(), cross_covariance={}, timestamps={})
+        table=vtable, held_parts=(), cross_covariance={}, timestamps={})
     provider = object.__new__(ObservationSceneProvider)
     scene = provider._convert(viability)
     parts = [o for o in scene.objects if o.id != "fixture"]
@@ -72,6 +73,25 @@ def test_observed_scene_conversion_discovers_instances_without_task_inventory():
     assert len(nuts) == 2
     assert {o.existence_probability for o in nuts} == {0.91, 0.87}
     assert max(o.class_distribution["nut_m30"] for o in nuts) == 0.8
+
+
+def test_observed_scene_conversion_raises_without_table_plane():
+    from types import SimpleNamespace
+    import pytest
+
+    from brain.symskill.cell import base_z
+
+    fixture_T = np.eye(4)
+    fixture_T[:3, 3] = [0.6, 0.0, base_z()]
+    fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
+                              pose_covariance=np.eye(6), existence_probability=1.0,
+                              class_distribution={"fixture": 1.0}, pose_modes=())
+    provider = object.__new__(ObservationSceneProvider)
+    with pytest.raises(ValueError, match="table plane"):
+        provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+    with pytest.raises(ValueError, match="table plane"):
+        provider._convert(SimpleNamespace(objects=(fixture,), table=None, held_parts=(),
+                                          cross_covariance={}, timestamps={}))
 
 
 def test_observed_scene_retains_recently_occluded_tracked_instance():
@@ -93,17 +113,20 @@ def test_observed_scene_retains_recently_occluded_tracked_instance():
     fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
                               pose_covariance=np.eye(6), existence_probability=1.0,
                               class_distribution={"fixture": 1.0}, pose_modes=())
+    vtable = SimpleNamespace(normal=np.array([0.0, 0.0, 1.0]), offset=0.0, covariance=np.eye(4) * 1e-6)
     provider = object.__new__(ObservationSceneProvider)
     first = provider._convert(SimpleNamespace(objects=(obj("nut_m30:1", 0.6), fixture),
-                                              held_parts=(), cross_covariance={}, timestamps={}))
+                                              table=vtable, held_parts=(), cross_covariance={}, timestamps={}))
     object_id = next(o.id for o in first.objects if o.id != "fixture")
-    second = provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+    second = provider._convert(SimpleNamespace(objects=(fixture,), table=vtable, held_parts=(),
+                                               cross_covariance={}, timestamps={}))
     retained = next((o for o in second.objects if o.id == object_id), None)
     assert retained is not None
     assert retained.existence_probability < 0.9
     assert np.trace(retained.pose_covariance) > np.trace(np.eye(6) * 0.01)
     for _ in range(6):
-        scene = provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+        scene = provider._convert(SimpleNamespace(objects=(fixture,), table=vtable, held_parts=(),
+                                                  cross_covariance={}, timestamps={}))
     assert object_id not in {o.id for o in scene.objects}
 
 
@@ -125,14 +148,15 @@ def test_instance_track_class_posterior_does_not_flicker_in_one_frame():
     fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
                               pose_covariance=np.eye(6), existence_probability=1.0,
                               class_distribution={"fixture": 1.0}, pose_modes=())
+    vtable = SimpleNamespace(normal=np.array([0.0, 0.0, 1.0]), offset=0.0, covariance=np.eye(4) * 1e-6)
     provider = object.__new__(ObservationSceneProvider)
     first = provider._convert(SimpleNamespace(
         objects=(obj("nut_m36:1", {"nut_m36": 0.9, "bolt_m30x100": 0.1}), fixture),
-        held_parts=(), cross_covariance={}, timestamps={}))
+        table=vtable, held_parts=(), cross_covariance={}, timestamps={}))
     object_id = next(o.id for o in first.objects if o.id != "fixture")
     second = provider._convert(SimpleNamespace(
         objects=(obj("nut_m36:1", {"nut_m36": 0.2, "bolt_m30x100": 0.8}), fixture),
-        held_parts=(), cross_covariance={}, timestamps={}))
+        table=vtable, held_parts=(), cross_covariance={}, timestamps={}))
     tracked = next(o for o in second.objects if o.id == object_id)
     assert tracked.type_id == "nut_m36"
     assert tracked.class_distribution["bolt_m30x100"] > 0.2

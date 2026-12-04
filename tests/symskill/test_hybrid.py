@@ -955,28 +955,48 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
 
     FORBIDDEN_DYNAMIC_ATTRS = frozenset({
         "data", "model", "part_pose", "fixture_pose", "truth", "parts", "goals",
+        "description", "decoys", "ordered", "seats",
         "cam_xpos", "cam_xmat",
     })
+    FORBIDDEN_TASK_ATTRS = frozenset({"parts", "goals", "description", "decoys", "ordered", "seats"})
+    FORBIDDEN_SEAT_LITERALS = frozenset({"hex_m24", "hex_m30", "hex_m36", "bore_m16", "bore_m24", "bore_m30"})
 
     def violations(src: str, *, allow_own_cad_camera: bool = False,
-                   allow_script_goal_boundary: bool = False) -> list[str]:
+                   forbid_seat_literals: bool = False,
+                   forbid_surveyed_table: bool = False) -> list[str]:
         tree = ast.parse(textwrap.dedent(src))
         out = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 name = dotted(node)
-                if (name.endswith(".task.parts") or name.endswith(".task.goals")
+                parts_dot = name.split(".")
+                if (any(name == f"task.{a}" or name.endswith(f".task.{a}") for a in FORBIDDEN_TASK_ATTRS)
                         or name.endswith("env.data") or name.endswith("env.model")
+                        or name.endswith("env.seats")
                         or name in {"g.part", "goal.part"}
                         or name.endswith("env.part_pose") or name.endswith("env.fixture_pose")):
                     out.append(name)
                 elif (name.endswith(".cam_xpos") or name.endswith(".cam_xmat")):
                     if not (allow_own_cad_camera and name.startswith("self.data.")):
                         out.append(name)
+                elif forbid_surveyed_table and node.attr in {"table_top_z_base", "table_z_in_base"}:
+                    out.append(name)
+            if isinstance(node, ast.Name) and forbid_surveyed_table:
+                if node.id in {"table_top_z_base", "table_z_in_base"}:
+                    out.append(node.id)
+            if isinstance(node, ast.ImportFrom) and forbid_surveyed_table:
+                for alias in node.names:
+                    if alias.name in {"table_top_z_base", "table_z_in_base"}:
+                        out.append(f"import:{alias.name}")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if forbid_seat_literals and node.value in FORBIDDEN_SEAT_LITERALS:
+                    out.append(f"seat_literal:{node.value!r}")
+                if forbid_surveyed_table and node.value in {"table_top_z_base", "table_z_in_base"}:
+                    out.append(f"table_literal:{node.value!r}")
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Attribute) and node.func.attr == "truth":
                     out.append(dotted(node.func))
-                # Dynamic attribute access: getattr(obj, "data"|"part_pose"|...) or attrgetter(...)
+                # Dynamic attribute access: getattr(obj, "data"|"goals"|"description"|"decoys"|...) or attrgetter(...)
                 fn_name = dotted(node.func)
                 if fn_name == "getattr" and len(node.args) >= 2:
                     tgt = dotted(node.args[0])
@@ -984,8 +1004,7 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
                     if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
                         attr_s = attr_node.value
                         if attr_s in FORBIDDEN_DYNAMIC_ATTRS:
-                            if not (allow_script_goal_boundary and tgt == "task" and attr_s == "goals"):
-                                out.append(f"getattr({tgt},{attr_s!r})")
+                            out.append(f"getattr({tgt},{attr_s!r})")
                         elif attr_s == "part" and tgt in {"g", "goal"}:
                             out.append(f"getattr({tgt},'part')")
                     elif tgt in {"env", "self.env", "task"} or tgt.endswith(".env") or tgt.endswith(".task"):
@@ -1060,9 +1079,20 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     assert (brain_root / "perception" / "camera_localization.py") in runtime_files
     assert (brain_root / "symskill" / "hybrid.py") in runtime_files
 
+    surveyed_table_forbidden_files = {
+        "observed_scene.py",
+        "goal_binding.py",
+        "hybrid.py",
+    }
     for path in sorted(runtime_files):
         rel = path.relative_to(repo_root)
-        found = violations(path.read_text(), allow_own_cad_camera=(path.name == "arm_reference.py"))
+        forbid_table = (path.name in surveyed_table_forbidden_files
+                        or (brain_root / "perception") in path.parents)
+        found = violations(
+            path.read_text(),
+            allow_own_cad_camera=(path.name == "arm_reference.py"),
+            forbid_surveyed_table=forbid_table,
+        )
         assert found == [], f"Leak guard violation in {rel}: {found}"
 
     # Scan ALL inherited EngineAdapter methods (excluding oracle-only truth()/scene()) and all of ObservedEngineAdapter.
@@ -1096,15 +1126,38 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     assert any(v.endswith("env.data") for v in inh_violations)
     assert any(v.endswith("env.part_pose") for v in inh_violations)
 
-    # Forbid nominal side-camera poses, solve_rgb, and surveyed nominal fixture poses in runtime perception.
+    # Forbid nominal side-camera poses, solve_rgb, and surveyed nominal fixture/table poses in runtime perception.
     obs_src = (brain_root / "symskill" / "observed_scene.py").read_text()
     assert ".nominal" not in obs_src
     assert "solve_rgb" not in obs_src
+    assert "table_top_z_base" not in obs_src
     jmf_src = (brain_root / "perception" / "joint_multicam_fusion.py").read_text()
     assert '["fixture"]["nominal"]' not in jmf_src
+    gb_src = (brain_root / "symskill" / "goal_binding.py").read_text()
+    assert "_hex_nut_class" not in gb_src
+    assert "InstructionGoalRelation" not in gb_src
 
+    # Scan scripts/symskill_hybrid_eval.py (entire run_hybrid path up to and including planner call)
+    # with ZERO exemption for task.goals / task.description / task.decoys / seat literals.
     eval_src = (repo_root / "scripts" / "symskill_hybrid_eval.py").read_text()
-    assert violations(eval_src, allow_script_goal_boundary=True) == []
+    assert violations(eval_src, forbid_seat_literals=True, forbid_surveyed_table=True) == []
+
+    # Self-poisoning proof 4: injecting task.goals / task.description / task.decoys / env.seats /
+    # seat literals into run_hybrid and surveyed table reads into observed_scene must fail the guard!
+    for snippet, expected_tok in (
+        ("\n_leak = task.goals\n", "task.goals"),
+        ("\n_leak = task.description\n", "task.description"),
+        ("\n_leak = task.decoys\n", "task.decoys"),
+        ("\n_leak = getattr(task, 'goals', ())\n", "getattr(task,'goals')"),
+        ("\n_leak = env.seats\n", "env.seats"),
+        ("\n_leak = 'hex_m30'\n", "seat_literal:'hex_m30'"),
+    ):
+        found_leak = violations(eval_src + snippet, forbid_seat_literals=True, forbid_surveyed_table=True)
+        assert any(expected_tok in v for v in found_leak), f"guard missed {expected_tok}: {found_leak}"
+
+    poisoned_obs = obs_src + "\nfrom brain.symskill.cell import table_top_z_base\n_z = table_top_z_base()\n"
+    obs_leak = violations(poisoned_obs, forbid_surveyed_table=True)
+    assert any("table_top_z_base" in v for v in obs_leak), f"guard missed table_top_z_base: {obs_leak}"
 
 
 def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
@@ -1526,9 +1579,11 @@ def test_observed_scene_conversion_keeps_table_mean_and_carries_hand_posterior()
     fixture_T[:3, 3] = [0.6, 0.0, base_z()]
     fixture = SimpleNamespace(id="fixture", pose=PoseSE3.from_matrix(fixture_T),
                               pose_covariance=np.eye(6), existence_probability=1.0, pose_modes=())
+    vtable = SimpleNamespace(normal=np.array([0.0, 0.0, 1.0]), offset=0.0, covariance=np.eye(4) * 1e-6)
     viability = SimpleNamespace(
         objects=(obj("nut_m30:1", base_z() + 0.01, (table_mode,), 1.0),
                  obj("nut_m30:2", base_z() + 0.17, (hand_mode,), 0.998), fixture),
+        table=vtable,
         held_parts=(SimpleNamespace(object_id="nut_m30:2", probability=1.0),),
         cross_covariance={}, timestamps={})
     provider = object.__new__(ObservationSceneProvider)

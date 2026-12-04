@@ -420,13 +420,11 @@ def support(ep, o_int: str, t: int) -> str | None:
     return support_poses(poses, o_int)
 
 
-def support_poses(poses: dict, o_int: str) -> str:
+def support_poses(poses: dict, o_int: str, table_plane=None) -> str:
     """The nearest supporting surface of o_int among posed objects {name: (mesh_id, pos,
     quat_xyzw)} and the table plane: the candidate with the smallest surface-to-surface
     distance whose closest point lies below o_int's centroid. Always returns the nearest."""
     from scipy.spatial import cKDTree  # noqa: PLC0415
-
-    from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
 
     mesh_id, pos, quat = poses[o_int]
     own = _posed_samples(mesh_id, np.asarray(pos), np.asarray(quat))
@@ -442,7 +440,18 @@ def support_poses(poses: dict, o_int: str) -> str:
             continue  # not a support: the closest surface is not below the centroid
         if best is None or float(d[k]) < best[0]:
             best = (float(d[k]), name)
-    plane_d = float(own[:, 2].min() - table_top_z_base())
+    if table_plane is not None:
+        n = np.asarray(table_plane.normal, dtype=np.float64)
+        norm = float(np.linalg.norm(n))
+        n = n / max(norm, 1e-12)
+        offset = float(table_plane.offset) / max(norm, 1e-12)
+        if n[2] < 0.0:
+            n, offset = -n, -offset
+        plane_d = float((own @ n + offset).min())
+    else:
+        from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
+
+        plane_d = float(own[:, 2].min() - table_top_z_base())
     if best is None or plane_d < best[0]:
         best = (plane_d, "table")
     return best[1]

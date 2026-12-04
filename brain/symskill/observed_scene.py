@@ -290,7 +290,7 @@ class ObservationSceneProvider:
 
     def _convert(self, viability) -> Scene:
         """Convert detector instances to the symskill contract without task-instance renaming."""
-        from brain.symskill.cell import base_z, table_top_z_base  # noqa: PLC0415
+        from brain.symskill.cell import base_z  # noqa: PLC0415
 
         fixture_obj = None
         candidates = []
@@ -382,12 +382,16 @@ class ObservationSceneProvider:
             if first in source_names and second in source_names:
                 cross[(source_names[first], source_names[second])] = np.asarray(covariance, dtype=np.float64)
         vtable = getattr(viability, "table", None)
-        if vtable is not None:
-            n_table = np.asarray(vtable.normal, dtype=np.float64)
-            offset_base = float(vtable.offset) + float(n_table[2]) * base_z()
-            table = TablePlane(n_table, offset_base, np.asarray(vtable.covariance, dtype=np.float64))
-        else:
-            table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
+        if vtable is None:
+            raise ValueError("camera-derived scene lacks the table plane")
+        n_table = np.asarray(vtable.normal, dtype=np.float64)
+        if n_table.shape != (3,) or float(np.linalg.norm(n_table)) <= 1e-9 or abs(float(n_table[2])) <= 1e-6:
+            raise ValueError(f"camera-derived scene has degenerate table normal: {n_table}")
+        cov_table = np.asarray(vtable.covariance, dtype=np.float64)
+        if cov_table.shape != (4, 4) or not np.all(np.isfinite(cov_table)):
+            raise ValueError(f"camera-derived scene has invalid table covariance: shape={cov_table.shape}")
+        offset_base = float(vtable.offset) + float(n_table[2]) * base_z()
+        table = TablePlane(n_table, offset_base, cov_table)
         return Scene(tuple(out), table, dict(viability.timestamps), cross)
 
     def localize_cameras(self, obs, episode: int, timestamp: float) -> dict:

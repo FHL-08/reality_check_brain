@@ -1,7 +1,8 @@
 """Run the geometry-first hybrid SymSkill vertical slice on MuJoCo task specs.
 
-Unlike scripts/symskill_eval.py (pure co-invention evidence path), goals come from the task's
-explicit part/seat contract and symbols are the hand-owned schemas in brain/symskill/hybrid.py.
+Unlike scripts/symskill_eval.py (pure co-invention evidence path), the runtime receives only one
+natural-language instruction string per episode (selected deterministically by the environment
+from the task's `instructions` pool) and binds goals probabilistically over perceived objects.
 """
 from __future__ import annotations
 
@@ -31,9 +32,10 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
         from brain.symskill.goal_binding import (  # noqa: PLC0415
-            InstructionGoalRelation,
             InstructionSpec,
+            expand_quantified_goals,
             parse_goal_specification,
+            parse_instruction_specification,
         )
         from brain.symskill.perception_scoring import (  # noqa: PLC0415
             perturb_cameras_and_table,
@@ -62,15 +64,11 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 perturbation = perturb_cameras_and_table(env, seed)
                 if perception_fed:
                     initial_obs = env._obs()
-            instruction_spec = InstructionSpec(
-                instruction=str(getattr(task, "instruction", "") or ""),
-                description=str(getattr(task, "description", "") or ""),
-                goal_relations=tuple(
-                    InstructionGoalRelation(seat=str(g.seat), pose=str(getattr(g, "pose", "") or ""))
-                    for g in getattr(task, "goals", ())
-                ),
-                ordered=bool(getattr(task, "ordered", False)),
-            )
+            instruction_text = str(env.spec.instruction)
+            out["instruction"] = instruction_text
+            instruction_spec = InstructionSpec(instruction=instruction_text)
+            parsed_instruction = parse_instruction_specification(instruction_spec.instruction)
+            ordered_goals = bool(parsed_instruction["ordered"])
             goal_specifications = parse_goal_specification(instruction_spec)
             standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
             if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
@@ -91,10 +89,12 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 out["discovery"] = discovery_metrics
             else:
                 sim = NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17) if noisy_pose else EngineAdapter(env)
+            goal_specifications = expand_quantified_goals(goal_specifications, sim.scene())
+            standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
             if standing_goal_specs:
                 if len(standing_goal_specs) != 1:
                     raise ValueError("standing vertical slice currently supports one bolt goal")
-                ex = HybridSymbolicExecutor(sim, ordered=instruction_spec.ordered, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
                 ex._refresh_goal_binding()
                 bound_part = ex.bindings[0].object_id if ex.bindings else None
                 if bound_part is None:
@@ -105,7 +105,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 result = {"success": bool(standing.get("ok")), "atoms": set(), "failure": standing.get("failure"),
                           "events": ex.driver.events, "bindings": ex.binding_history}
             else:
-                ex = HybridSymbolicExecutor(sim, ordered=instruction_spec.ordered, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
                 result = ex.run()
                 if result["success"] and not sim.done():
                     # let the engine's own geometric success verdict settle; never use it as a control input

@@ -131,7 +131,7 @@ def relation_records_scene(scene, skip: set) -> list[RelRecord]:
     for name, (mid, T, cov) in poses.items():
         if name in skip or mid == FIXTURE:
             continue
-        ref = support_poses(posed, name)
+        ref = support_poses(posed, name, table_plane=scene.table)
         cm = class_model(mid)
         if ref == TABLE:
             out.append(RelRecord("runtime", "runtime", 0, name, mid, cm.family, TABLE, TABLE, None, T, cov))
