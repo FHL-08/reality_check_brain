@@ -101,34 +101,8 @@ class ObservationSceneProvider:
         """Pass the bound instance's perceived class posterior to the held-part tracker."""
         self.perception.set_held_class_prior(class_distribution)
 
-    def set_active_observation_prior(self, part_class: str, pos_base: np.ndarray,
-                                     orientation_seeds=None):
-        """Enable live multi-view contour estimation around a perceived prior during active observation."""
-        from brain.symskill.cell import base_z  # noqa: PLC0415
-
-        p_w = np.asarray(pos_base, dtype=np.float64).reshape(3).copy()
-        p_w[2] += base_z()
-        seeds_w = None
-        if orientation_seeds is not None:
-            seeds_w = []
-            for lbl, T_b in orientation_seeds:
-                T_w = np.asarray(T_b, dtype=np.float64).copy()
-                T_w[2, 3] += base_z()
-                seeds_w.append((lbl, T_w))
-        self.perception.set_active_observation_prior(part_class, p_w, orientation_seeds=seeds_w)
-        # Clear any stale single-view static posterior near the actively observed target so the
-        # fresh multi-view contour posterior is not diluted by an earlier occluded estimate.
-        p_b = np.asarray(pos_base, dtype=np.float64).reshape(3)
-        for oid in list(self._static_posteriors):
-            mean_pos = np.asarray(self._static_posteriors[oid]["mean"], dtype=np.float64)[:3, 3]
-            if float(np.linalg.norm(mean_pos[:2] - p_b[:2])) <= 0.16:
-                del self._static_posteriors[oid]
-
-    def clear_active_observation_prior(self):
-        self.perception.clear_active_observation_prior()
-
     def invalidate_table_cache(self):
-        """Force the next exposure to re-run table-object estimation instead of reusing the static cache."""
+        """Force the next exposure to re-run the unified multi-view posterior update."""
         self.perception._table_object_cache = None
 
     def _new_instance_id(self) -> str:
@@ -176,9 +150,9 @@ class ObservationSceneProvider:
             modes = [m for c in group for m in c["modes"]]
 
             def _mode_sort_key(m):
-                cov_m = np.asarray(m.get("covariance", np.eye(6)), dtype=np.float64)
-                rot_tr = float(np.trace(cov_m[3:6, 3:6])) if cov_m.shape == (6, 6) else 1e6
-                return (-round(float(m.get("weight", 0.0)), 6), rot_tr)
+                cov_m = np.asarray(m.get("covariance", ()), dtype=np.float64)
+                rot_tr = float(np.trace(cov_m[3:6, 3:6])) if cov_m.shape == (6, 6) else float("inf")
+                return (-float(m.get("weight", 0.0)), rot_tr)
 
             modes.sort(key=_mode_sort_key)
             out["modes"] = modes
@@ -468,16 +442,22 @@ class ObservationSceneProvider:
                     if any(m.get("support") == "hand" and float(m.get("weight", 0.0)) > 0.2
                            for m in (obj.pose_modes or ()))
                 }
+                # Physical contact reach of the Robotiq 2F-85 (0.085 m max stroke) plus the largest
+                # catalogue fastener half-span (`scene_height / 2`) from CAD.
+                jaw_max_span_m = 0.085
+                objs_est = getattr(getattr(self, "perception", None), "objects", None)
+                part_half_span = 0.5 * float(getattr(objs_est, "scene_height", 0.115))
+                contact_reach = jaw_max_span_m + part_half_span
                 for oid in list(self._static_posteriors):
                     mean_pos = np.asarray(self._static_posteriors[oid]["mean"], dtype=np.float64)[:3, 3]
-                    if oid in hand_ids or float(np.linalg.norm(mean_pos - pinch)) < 0.15:
+                    if oid in hand_ids or float(np.linalg.norm(mean_pos - pinch)) < contact_reach:
                         del self._static_posteriors[oid]
-                # Once an instance is picked up by the hand, do not resurrect its stale pre-pick
-                # table location as a tracked prediction ghost while occluded in a pocket.
+                # Once an instance enters the hand contact envelope, clear static-table persistence
+                # using the same CAD reach so a lifted part does not resurrect at its pre-pick pose.
                 for oid, tr in list(getattr(self, "_instance_tracks", {}).items()):
                     tr_pose = tr.get("pose")
                     tr_near = (tr_pose is not None
-                               and float(np.linalg.norm(np.asarray(tr_pose, dtype=np.float64)[:3, 3] - pinch)) < 0.12)
+                               and float(np.linalg.norm(np.asarray(tr_pose, dtype=np.float64)[:3, 3] - pinch)) < contact_reach)
                     if oid in hand_ids or tr_near:
                         tr["ever_table"] = False
             return scene

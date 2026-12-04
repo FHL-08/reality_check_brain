@@ -162,25 +162,6 @@ class MultiCamPerception:
         self._held_tracker = None
         self._held_tracker_class = None
 
-    def set_active_observation_prior(self, part_class, pos_world, orientation_seeds=None):
-        """Register a perceived spatial prior for active multi-view contour observation."""
-        if part_class not in PARTS:
-            self.active_observation_prior = None
-            return
-        self.active_observation_prior = {
-            "class": str(part_class),
-            "pos": np.asarray(pos_world, dtype=float).reshape(3).copy(),
-            "orientation_seeds": (
-                [(str(lbl), np.asarray(T0, dtype=float).copy()) for lbl, T0 in orientation_seeds]
-                if orientation_seeds is not None else None
-            ),
-        }
-        self._table_object_cache = None
-
-    def clear_active_observation_prior(self):
-        """Clear any active multi-view contour observation prior."""
-        self.active_observation_prior = None
-
     def set_held_class_prior(self, class_distribution):
         """Restrict held tracking using the perceived posterior of the instance being grasped.
 
@@ -309,67 +290,17 @@ class MultiCamPerception:
         post_contact = contact_pending and not wrist_closed
         settling = exposure_time < settle_until
         grasp_context = self.held_class_prior is not None
-        wrist_moved = (
-            wrist_frame is not None
-            and cached_q is not None
-            and float(np.linalg.norm(np.asarray(wrist_frame.q, dtype=float) - cached_q)) >= 0.12
-        )
-        active_prior = getattr(self, "active_observation_prior", None)
         if ((contact_seen and cached_table is not None and not wrist_closed
-                and not post_contact and not settling
-                and active_prior is None)
+                and not post_contact and not settling)
                 or (grasp_context and wrist_closed and cached_table is not None)):
             # During an intentional closed grasp the table pixels are occluded and the manipulated
             # instance is represented by the held estimator. Refitting every catalogue-wide static
             # object there is both unreliable and the dominant camera-pipeline latency. Keep the
-            # last open-jaw static fit; reopening or moving the wrist to a new observation viewpoint
-            # explicitly triggers fresh multi-view remeasurement.
+            # last open-jaw static fit; reopening or calling invalidate_table_cache() triggers one
+            # unified multi-view posterior update across all cameras (including wrist).
             objects = deepcopy(cached_table)
         else:
             objects = self.objects.estimate(modes,calibration.plane,calibration.covariance)
-            if active_prior is not None and not wrist_closed:
-                focused = self.objects.estimate_prior_multiview(
-                    active_prior["class"],
-                    active_prior["pos"],
-                    modes,
-                    calibration.plane,
-                    calibration.covariance,
-                    orientation_seeds=active_prior.get("orientation_seeds"),
-                )
-                if focused is not None and len(focused["views"]) >= 2 and focused["mean_score"] >= 0.08:
-                    p_foc = np.asarray(focused["T_world_object"], dtype=float)[:3, 3]
-                    cls_foc = focused["class"]
-                    kind_foc = focused["object_type"]
-                    probs_foc = np.zeros(len(PARTS), dtype=float)
-                    probs_foc[PARTS.index(cls_foc)] = 1.0
-                    focused_entry = {
-                        "object_type": kind_foc,
-                        "class": cls_foc,
-                        "T_world_object": np.asarray(focused["T_world_object"], dtype=float),
-                        "covariance": np.asarray(focused["covariance"], dtype=float),
-                        "shared_jacobian": np.zeros((6, 15), dtype=float),
-                        "pose_modes": focused["pose_modes"],
-                        "area_px": 0.0,
-                        "converged": bool(focused["converged"]),
-                        "raw_existence": float(focused["existence_probability"]),
-                        "existence_probability": float(focused["existence_probability"]),
-                        "assignment": {v: -1 for v in focused["views"]},
-                        "class_distribution": dict(zip(PARTS, probs_foc.tolist(), strict=True)),
-                        "views": list(focused["views"]),
-                        "symmetry_modes": {
-                            "axis": [1, 0, 0] if kind_foc == "bolt" else [0, 0, 1],
-                            "group": {"washer": "O(2)", "nut": "D6"}.get(kind_foc, "C6"),
-                        },
-                    }
-                    # Replace overlapping same-class detections near the observed prior so the
-                    # multi-view contour posterior is the single estimate at that location.
-                    objects = [
-                        obj for obj in objects
-                        if not (obj.get("class") == cls_foc
-                                and float(np.linalg.norm(
-                                    np.asarray(obj["T_world_object"], dtype=float)[:2, 3] - p_foc[:2])) <= 0.16)
-                    ]
-                    objects.append(focused_entry)
             self._table_object_cache = deepcopy(objects)
             self._table_object_cache_q = (
                 np.asarray(wrist_frame.q, dtype=float).copy() if wrist_frame is not None else None
@@ -629,80 +560,77 @@ _BOX_FACES = (
 
 
 def raster_occluder(m, vertices, pose, boxes=None):
-    """Rasterize fixture CAD depth into m.occluder using estimated pose (never truth)."""
+    """Rasterize fixture CAD ray-depth into m.occluder using estimated pose (never truth)."""
     H, W = m.grad.shape[1:]
-    if boxes:
-        Kinv = np.linalg.inv(m.K)
-        R_cw = m.T[:3, :3].T
-        t_w = m.T[:3, 3]
-        for lo, hi in boxes:
-            corners_local = np.array([
-                [lo[0], lo[1], lo[2]],
-                [hi[0], lo[1], lo[2]],
-                [lo[0], hi[1], lo[2]],
-                [hi[0], hi[1], lo[2]],
-                [lo[0], lo[1], hi[2]],
-                [hi[0], lo[1], hi[2]],
-                [lo[0], hi[1], hi[2]],
-                [hi[0], hi[1], hi[2]],
-            ], dtype=np.float64)
-            corners_w = corners_local @ pose[:3, :3].T + pose[:3, 3]
-            corners_c = (corners_w - t_w) @ R_cw.T
-            if not np.all(corners_c[:, 2] > 1e-3):
+    if not boxes:
+        verts = np.asarray(vertices, dtype=np.float64)
+        if verts.size == 0:
+            return
+        boxes = [(verts.min(axis=0), verts.max(axis=0))]
+    Kinv = np.linalg.inv(m.K)
+    R_cw = m.T[:3, :3].T
+    t_w = m.T[:3, 3]
+    eps = float(np.finfo(np.float64).eps)
+    near_clip = float(np.finfo(np.float32).eps)
+    for lo, hi in boxes:
+        corners_local = np.array([
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+        ], dtype=np.float64)
+        corners_w = corners_local @ pose[:3, :3].T + pose[:3, 3]
+        corners_c = (corners_w - t_w) @ R_cw.T
+        if not np.all(corners_c[:, 2] > near_clip):
+            continue
+        uv, front = project_points(corners_w, m.T, m.K)
+        if not front.all():
+            continue
+        for idx in _BOX_FACES:
+            pts_c = corners_c[list(idx)]
+            normal_c = np.cross(pts_c[1] - pts_c[0], pts_c[2] - pts_c[0])
+            norm_n = float(np.linalg.norm(normal_c))
+            if norm_n <= eps:
                 continue
-            uv, front = project_points(corners_w, m.T, m.K)
-            if not front.all():
+            normal_c = normal_c / norm_n
+            # Outward normal faces the camera (origin in camera frame) when n · p0 < 0.
+            d_plane = float(np.dot(normal_c, pts_c[0]))
+            if d_plane >= 0.0:
                 continue
-            for idx in _BOX_FACES:
-                pts_c = corners_c[list(idx)]
-                normal_c = np.cross(pts_c[1] - pts_c[0], pts_c[2] - pts_c[0])
-                norm_n = float(np.linalg.norm(normal_c))
-                if norm_n < 1e-12:
-                    continue
-                normal_c = normal_c / norm_n
-                # Outward normal faces the camera (origin in camera frame) when n · p0 < 0.
-                d_plane = float(np.dot(normal_c, pts_c[0]))
-                if d_plane >= 0.0:
-                    continue
-                poly = np.rint(uv[list(idx)]).astype(np.int32)
-                x0 = max(0, int(poly[:, 0].min()))
-                x1 = min(W - 1, int(poly[:, 0].max()))
-                y0 = max(0, int(poly[:, 1].min()))
-                y1 = min(H - 1, int(poly[:, 1].max()))
-                if x1 < x0 or y1 < y0:
-                    continue
-                sub = np.zeros((y1 - y0 + 1, x1 - x0 + 1), np.uint8)
-                cv2.fillConvexPoly(sub, poly - np.array([x0, y0], dtype=np.int32), 1)
-                ys, xs = np.nonzero(sub)
-                if ys.size == 0:
-                    continue
-                px = xs + x0
-                py = ys + y0
-                # Exact planar ray-depth: z = (n · p0) / (n · K^-1 [u, v, 1])
-                denom = (
-                    (normal_c[0] * Kinv[0, 0] + normal_c[1] * Kinv[1, 0] + normal_c[2] * Kinv[2, 0]) * px
-                    + (normal_c[0] * Kinv[0, 1] + normal_c[1] * Kinv[1, 1] + normal_c[2] * Kinv[2, 1]) * py
-                    + (normal_c[0] * Kinv[0, 2] + normal_c[1] * Kinv[1, 2] + normal_c[2] * Kinv[2, 2])
-                )
-                valid = denom < -1e-9
-                if not np.any(valid):
-                    continue
-                z_vals = d_plane / denom[valid]
-                px_v = px[valid]
-                py_v = py[valid]
-                cur = m.occluder[py_v, px_v]
-                upd = (z_vals > 1e-3) & ((cur <= 0.0) | (z_vals < cur))
-                if np.any(upd):
-                    m.occluder[py_v[upd], px_v[upd]] = z_vals[upd]
-        return
-    world = vertices @ pose[:3, :3].T + pose[:3, 3]
-    uv, front = project_points(world, m.T, m.K)
-    if front.all():
-        z = ((world - m.T[:3, 3]) @ m.T[:3, :3])[:, 2].min()
-        mask = np.zeros((H, W), np.uint8)
-        cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(uv).astype(np.int32)), 1)
-        inside = (mask != 0) & ((m.occluder == 0) | (m.occluder > z))
-        m.occluder[inside] = z
+            poly = np.rint(uv[list(idx)]).astype(np.int32)
+            x0 = max(0, int(poly[:, 0].min()))
+            x1 = min(W - 1, int(poly[:, 0].max()))
+            y0 = max(0, int(poly[:, 1].min()))
+            y1 = min(H - 1, int(poly[:, 1].max()))
+            if x1 < x0 or y1 < y0:
+                continue
+            sub = np.zeros((y1 - y0 + 1, x1 - x0 + 1), np.uint8)
+            cv2.fillConvexPoly(sub, poly - np.array([x0, y0], dtype=np.int32), 1)
+            ys, xs = np.nonzero(sub)
+            if ys.size == 0:
+                continue
+            px = xs + x0
+            py = ys + y0
+            # Exact planar ray-depth: z = (n · p0) / (n · K^-1 [u, v, 1])
+            denom = (
+                (normal_c[0] * Kinv[0, 0] + normal_c[1] * Kinv[1, 0] + normal_c[2] * Kinv[2, 0]) * px
+                + (normal_c[0] * Kinv[0, 1] + normal_c[1] * Kinv[1, 1] + normal_c[2] * Kinv[2, 1]) * py
+                + (normal_c[0] * Kinv[0, 2] + normal_c[1] * Kinv[1, 2] + normal_c[2] * Kinv[2, 2])
+            )
+            valid = denom < -eps
+            if not np.any(valid):
+                continue
+            z_vals = d_plane / denom[valid]
+            px_v = px[valid]
+            py_v = py[valid]
+            cur = m.occluder[py_v, px_v]
+            upd = (z_vals > near_clip) & ((cur <= 0.0) | (z_vals < cur))
+            if np.any(upd):
+                m.occluder[py_v[upd], px_v[upd]] = z_vals[upd]
 
 
 def plane_coefficients(plane):

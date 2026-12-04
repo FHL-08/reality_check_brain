@@ -506,9 +506,9 @@ class JointPose:
                         P=T.copy()
                         P[:3,:3]=Rotation.from_euler("Z",yaw).as_matrix()@Rotation.from_euler("Y",sign*np.pi/2).as_matrix()
                         seeds.append((f"side_{sign:+d}_{yaw_index}",P))
-            if kind=="bolt" and held_centre is None and len(views)==1:
-                # A single-view bolt (e.g. partially occluded in the recessed tray) can stand
-                # upright along the estimated table-plane normal in addition to lying flat.
+            if kind=="bolt" and held_centre is None:
+                # Propose CAD standing support hypotheses along the estimated table-plane normal
+                # for any tabletop bolt evidence configuration (one common support proposal).
                 n_pl = np.array([-float(plane[0]), -float(plane[1]), 1.0], dtype=np.float64)
                 n_pl /= max(float(np.linalg.norm(n_pl)), np.finfo(float).eps)
                 for sign, ulabel in ((-1.0, "upright_down"), (1.0, "upright_up")):
@@ -595,31 +595,55 @@ class JointPose:
             sigma=np.r_[np.tile(self.table_size.max()/np.sqrt(12),3),np.tile(np.sqrt((np.pi**2/3+2)/3),3)]
             converged=True
             previous=None
+            # Calibration-derived depth standard deviation for continuous occluder visibility.
+            cal_c = np.asarray(calibration_covariance, dtype=np.float64)
+            cam_pos_var = (
+                float(np.mean(np.diag(cal_c[:3, :3])) + np.mean(np.diag(cal_c[6:9, 6:9]))) * 0.5
+                + float(max(cal_c[14, 14], 0.0))
+                if cal_c.shape == (15, 15) else 0.0
+            )
+            sigma_depth = max(math.sqrt(max(cam_pos_var, 0.0)), float(np.finfo(np.float32).eps))
+            # Include all assigned views plus any additional calibrated view (e.g. wrist camera
+            # positioned for active observation) whose image frame contains the part silhouette.
+            contour_views = list(views)
+            if held_centre is None:
+                for v_extra in modes:
+                    if v_extra not in contour_views:
+                        contour_views.append(v_extra)
             # Reassociate contours until their pixel locations stop moving at sensor precision.
             # A bounded evaluation budget returns an explicitly unconverged estimate on cycles.
             for _ in range(12):
                 contours={}
-                occ_total = 0
-                occ_masked = 0
-                for v in views:
+                vis_sum = 0.0
+                vis_count = 0
+                for v in contour_views:
                     m=modes[v]
                     support=support_points(vertices,np.linalg.solve(m.T,T),m.K)
                     if support is not None:
                         local,uv,n=support
+                        H_m, W_m = m.grad.shape[1:]
+                        pad_px = float(radius + 1)
+                        in_frame = ((uv[:, 0] >= pad_px) & (uv[:, 0] < float(W_m) - pad_px)
+                                    & (uv[:, 1] >= pad_px) & (uv[:, 1] < float(H_m) - pad_px))
+                        if v not in views:
+                            if not np.all(in_frame):
+                                continue
+                        w_vis = np.ones(len(uv), dtype=np.float64)
                         if held_centre is None and m.occluder is not None and len(uv):
-                            # Measure occlusion fraction for honest Birge-ratio covariance inflation
-                            # without dropping contour residuals (which would bias fit.cost toward
-                            # hypotheses that hide the object behind an occluder).
                             world_s = local @ T[:3, :3].T + T[:3, 3]
                             z_s = ((world_s - m.T[:3, 3]) @ m.T[:3, :3])[:, 2]
                             ix = np.clip(np.rint(uv[:, 0]).astype(int), 0, m.occluder.shape[1] - 1)
                             iy = np.clip(np.rint(uv[:, 1]).astype(int), 0, m.occluder.shape[0] - 1)
                             d_occ = m.occluder[iy, ix]
-                            vis = (d_occ <= 0.0) | (z_s <= d_occ + 0.005)
-                            occ_total += len(uv)
-                            occ_masked += int(len(uv) - np.count_nonzero(vis))
+                            occluded_mask = d_occ > 0.0
+                            if np.any(occluded_mask):
+                                w_vis[occluded_mask] = expit(
+                                    (d_occ[occluded_mask] - z_s[occluded_mask]) / sigma_depth
+                                )
+                            vis_sum += float(np.sum(w_vis))
+                            vis_count += len(uv)
                         observed,score=peaks(m.grad,uv,n,radius)
-                        contours[v]=(local,n,observed,score)
+                        contours[v]=(local,n,observed,score * w_vis)
                 eval_cache = {}
 
                 def evaluate(x, shared=None, want_shared=False):
@@ -743,25 +767,33 @@ class JointPose:
                             else:
                                 endpoint_shared=np.zeros((2*len(front),6))
                             append_shared(endpoint_shared,v,rotation_chain)
-                        if v in contours:
-                            local,n,obs,score=contours[v]
-                            world=local@P[:3,:3].T+P[:3,3]
-                            uv,front=project_points(world,cam,m.K)
-                            delta=((uv-obs)*n).sum(1)[:,None]
-                            r,_,scales,dscales=_landmark_residual(self.edge,delta,score,front,2*radius+1)
-                            divisor=np.sqrt(1+(len(r)-1)*self.sensor["part_rho"])
-                            out.append(r.ravel()/divisor)
-                            Jp=_projection_jacobians(world,cam,m.K)@point_jacobians(local)
-                            scalar=np.einsum("ni,nij->nj",n,Jp)
-                            weights=(scales+2.0*dscales*delta[:,0]**2)*front/divisor
-                            rows.append(weights[:,None]*scalar)
-                            if want_shared:
-                                Jcs=_projection_correction_jacobians(world,m.T,m.K,dcam)
-                                scalar_shared=np.einsum("ni,nij->nj",n,Jcs)
-                                contour_shared=weights[:,None]*scalar_shared
-                            else:
-                                contour_shared=np.zeros((len(scalar),6))
-                            append_shared(contour_shared,v,rotation_chain)
+                    for v, (local, n, obs, score) in contours.items():
+                        m = modes[v]
+                        dcam = dc[:6] if v == "left" else dc[6:12]
+                        rotation_chain = None
+                        if m.shared_rotation is not None:
+                            dcam = (dcam.reshape(2, 3) @ m.shared_rotation.T).ravel()
+                            rotation_chain = np.zeros((6, 6))
+                            rotation_chain[:3, :3] = m.shared_rotation
+                            rotation_chain[3:, 3:] = m.shared_rotation
+                        cam = m.T if v == "wrist" else retract(m.T, dcam)
+                        world = local @ P[:3, :3].T + P[:3, 3]
+                        uv, front = project_points(world, cam, m.K)
+                        delta = ((uv - obs) * n).sum(1)[:, None]
+                        r, _, scales, dscales = _landmark_residual(self.edge, delta, score, front, 2 * radius + 1)
+                        divisor = np.sqrt(1 + (len(r) - 1) * self.sensor["part_rho"])
+                        out.append(r.ravel() / divisor)
+                        Jp = _projection_jacobians(world, cam, m.K) @ point_jacobians(local)
+                        scalar = np.einsum("ni,nij->nj", n, Jp)
+                        weights = (scales + 2.0 * dscales * delta[:, 0] ** 2) * front / divisor
+                        rows.append(weights[:, None] * scalar)
+                        if want_shared:
+                            Jcs = _projection_correction_jacobians(world, m.T, m.K, dcam)
+                            scalar_shared = np.einsum("ni,nij->nj", n, Jcs)
+                            contour_shared = weights[:, None] * scalar_shared
+                        else:
+                            contour_shared = np.zeros((len(scalar), 6))
+                        append_shared(contour_shared, v, rotation_chain)
                     return np.concatenate(out),np.vstack(rows),np.vstack(shared_rows)
 
                 def residual(x, shared=None):
@@ -797,17 +829,16 @@ class JointPose:
             G=-inv@shared_jacobian
             C=inv@inv.T
             chi2_red = 2.0 * fit.cost / max(1, J.shape[0] - J.shape[1])
-            occ_frac = (occ_masked / occ_total) if occ_total > 0 else 0.0
+            occ_frac = (1.0 - vis_sum / vis_count) if vis_count > 0 else 0.0
             if not converged:
                 # Unresolved optimization bias: local Newton correction plus the final trust-region step.
                 step=inv@residual(np.zeros(6))
                 drift=B@(B.T@fit.x)
                 C=C*(1+chi2_red)+np.outer(step,step)+np.outer(drift,drift)
-            elif occ_frac > 0.15 and chi2_red > 1.0:
-                # Empirical dispersion inflation under significant occlusion (e.g. tray rim hiding
-                # a standing bolt head): widen covariance honestly without double-inflating unoccluded
-                # fits that measurement.json already calibrated.
-                C=C*chi2_red
+            else:
+                # Continuous empirical dispersion inflation weighted by occlusion fraction (zero
+                # overhead when unoccluded, smooth Birge inflation as occlusion increases).
+                C = C * (1.0 + occ_frac * max(0.0, chi2_red - 1.0))
             area=[]
             for v in views:
                 m=modes[v]; support=support_points(vertices,np.linalg.solve(m.T,T),m.K)
@@ -818,183 +849,3 @@ class JointPose:
                         shared_covariance=(G@calibration_covariance@G.T).tolist(),
                         shared_jacobian=G.tolist(),log_mass=float(-fit.cost+log_volume),
                         converged=bool(converged),area_px=float(np.mean(area)) if area else 0.)
-
-    def estimate_prior_multiview(self, part_class, prior_pos, modes, plane, calibration_covariance,
-                                 orientation_seeds=None):
-        """Multi-view occluder-masked CAD contour posterior around a perceived spatial prior.
-
-        Used during active wrist-camera observation when static views suffer occlusion or head/tip
-        mode ambiguity: fits competing 3D orientation hypotheses directly against unoccluded image
-        gradients across all visible cameras (left, right, wrist) with no simulator truth.
-        """
-        if part_class not in self.cad or not modes:
-            return None
-        vertices, part = self.cad[part_class]
-        kind = part["kind"]
-        n_pl = np.array([-float(plane[0]), -float(plane[1]), 1.0], dtype=np.float64)
-        n_pl /= max(float(np.linalg.norm(n_pl)), np.finfo(float).eps)
-        p_prior = np.asarray(prior_pos, dtype=np.float64).reshape(3)
-
-        def _basis_from_axis(ax):
-            ax = np.asarray(ax, dtype=np.float64)
-            ax /= max(float(np.linalg.norm(ax)), np.finfo(float).eps)
-            alt = np.array([1.0, 0.0, 0.0]) if abs(float(ax[0])) < 0.8 else np.array([0.0, 1.0, 0.0])
-            y = np.cross(alt, ax)
-            y /= max(float(np.linalg.norm(y)), np.finfo(float).eps)
-            return np.column_stack([ax, y, np.cross(ax, y)])
-
-        if orientation_seeds is not None:
-            seeds = [(str(lbl), np.asarray(T0, dtype=np.float64).copy()) for lbl, T0 in orientation_seeds]
-        else:
-            # Canonical competing hypotheses: upright head-down, upright head-up, and two
-            # orthogonal lying orientations at the lying centroid height.
-            half_w = 0.5 * float(np.ptp(vertices[:, 1])) if kind == "bolt" else 0.5 * float(np.ptp(vertices[:, 2]))
-            half_h = 0.5 * (float(part.get("length", 0.07)) + float(part.get("head_height", 0.015)))
-            p_lying = p_prior.copy()
-            p_lying[2] = max(float(plane[2]) + half_w, p_prior[2] - max(0.0, half_h - half_w))
-            seeds = []
-            for lbl, ax_s, p_s in (
-                ("upright_down", -n_pl, p_prior),
-                ("upright_up", n_pl, p_prior),
-            ):
-                T0 = np.eye(4)
-                T0[:3, :3] = _basis_from_axis(ax_s)
-                T0[:3, 3] = p_s
-                seeds.append((lbl, T0))
-            for deg in (0.0, 90.0):
-                T0 = np.eye(4)
-                T0[:3, :3] = Rotation.from_euler("z", math.radians(deg)).as_matrix()
-                T0[:3, 3] = p_lying
-                seeds.append((f"lying_{int(deg)}", T0))
-
-        radius = self.sensor["radius"]
-        edge = self.edge
-        rho = float(self.sensor["part_rho"])
-        sigma = np.array([0.04, 0.04, 0.04, 0.5, 0.5, 0.5], dtype=np.float64)
-        cal_cov = np.asarray(calibration_covariance, dtype=np.float64)
-        if cal_cov.shape != (15, 15):
-            cal_cov = np.zeros((15, 15), dtype=np.float64)
-
-        fitted = []
-        for label, T_start in seeds:
-            T = T_start.copy()
-            start = T_start.copy()
-            contours = {}
-            converged = False
-            previous = None
-            fit = None
-            for _ in range(10):
-                contours = {}
-                for v, m in modes.items():
-                    sup = support_points(vertices, np.linalg.solve(m.T, T), m.K)
-                    if sup is None:
-                        continue
-                    local, uv, n = sup
-                    vis = ((uv[:, 0] >= 4.0) & (uv[:, 0] < 636.0)
-                           & (uv[:, 1] >= 4.0) & (uv[:, 1] < 356.0))
-                    if m.occluder is not None and len(uv):
-                        ws = local @ T[:3, :3].T + T[:3, 3]
-                        zs = ((ws - m.T[:3, 3]) @ m.T[:3, :3])[:, 2]
-                        ix = np.clip(np.rint(uv[:, 0]).astype(int), 0, m.occluder.shape[1] - 1)
-                        iy = np.clip(np.rint(uv[:, 1]).astype(int), 0, m.occluder.shape[0] - 1)
-                        d_occ = m.occluder[iy, ix]
-                        vis &= (d_occ <= 0.0) | (zs <= d_occ + 0.005)
-                    if int(np.count_nonzero(vis)) < 4:
-                        continue
-                    local, uv, n = local[vis], uv[vis], n[vis]
-                    obs_c, sc_c = peaks(m.grad, uv, n, radius)
-                    contours[v] = (local, n, obs_c, sc_c)
-                if not contours:
-                    break
-
-                def _res(x):
-                    P = retract(T, x)
-                    prior_r = Rotation.from_matrix(P[:3, :3] @ start[:3, :3].T).as_rotvec()
-                    out = [np.r_[P[:3, 3] - start[:3, 3], prior_r] / sigma]
-                    # Physical non-penetration with the estimated table plane: a resting or tray-
-                    # supported fastener cannot sink below the table surface.
-                    rel_v = vertices @ P[:3, :3].T
-                    v_w = rel_v + P[:3, 3]
-                    z_above = v_w[:, 2] - (float(plane[2]) + float(plane[0]) * v_w[:, 0] + float(plane[1]) * v_w[:, 1])
-                    min_z = float(np.min(z_above))
-                    out.append(np.array([min(0.0, min_z) / 0.002], dtype=np.float64))
-                    for v, (local, n, obs_c, sc_c) in contours.items():
-                        m = modes[v]
-                        w = local @ P[:3, :3].T + P[:3, 3]
-                        uv_p, fr = project_points(w, m.T, m.K)
-                        delta = ((uv_p - obs_c) * n).sum(1)[:, None]
-                        r, _, _, _ = _landmark_residual(edge, delta, sc_c, fr, 2 * radius + 1)
-                        out.append(r.ravel() / np.sqrt(1.0 + (len(r) - 1) * rho))
-                    return np.concatenate(out)
-
-                fit = least_squares(_res, np.zeros(6), max_nfev=35)
-                T = retract(T, fit.x)
-                pixels = np.concatenate([c[2].ravel() for c in contours.values()])
-                converged = bool(fit.success and previous is not None and previous.shape == pixels.shape
-                                 and np.max(np.abs(previous - pixels)) <= edge.sigma_px)
-                previous = pixels
-                if converged or not fit.success or float(np.linalg.norm(fit.x)) < 1e-4:
-                    break
-            if fit is None or not contours:
-                continue
-            J = np.asarray(fit.jac, dtype=np.float64)
-            inv = np.linalg.pinv(J)
-            C = inv @ inv.T
-            if not converged:
-                chi2_red = 2.0 * float(fit.cost) / max(1, J.shape[0] - 6)
-                step = inv @ np.asarray(fit.fun, dtype=np.float64)
-                C = C * (1.0 + chi2_red) + np.outer(step, step) + np.outer(fit.x, fit.x)
-            # Propagate shared side-camera calibration uncertainty (approximate upper bound via camera pos/rot block).
-            shared_cov = np.zeros((6, 6), dtype=np.float64)
-            for v_c in ("left", "right"):
-                if v_c in contours:
-                    sl = slice(0, 6) if v_c == "left" else slice(6, 12)
-                    shared_cov += cal_cov[sl, sl] / max(len(contours), 1) ** 2
-            C_tot = C + shared_cov
-            mean_score = float(np.mean([float(np.mean(c[3])) for c in contours.values()]))
-            # Compare competing orientation hypotheses by contour data likelihood (-fit.cost) rather
-            # than adding +0.5*logdet(C), which otherwise rewards poorly constrained lying seeds
-            # with wider covariance over tightly locked upright silhouettes.
-            fitted.append(dict(
-                label=label,
-                pose=T.tolist(),
-                covariance=C_tot.tolist(),
-                local_covariance=C.tolist(),
-                shared_covariance=shared_cov.tolist(),
-                shared_jacobian=np.zeros((6, 15)).tolist(),
-                log_mass=float(-fit.cost),
-                cost=float(fit.cost),
-                converged=bool(converged),
-                views=sorted(contours.keys()),
-                mean_score=mean_score,
-                area_px=0.0,
-            ))
-        if not fitted:
-            return None
-        distinct = []
-        for m in sorted(fitted, key=lambda item: -item["log_mass"]):
-            if not any(np.linalg.norm(quotient_error(m["pose"], other["pose"], kind)[3:]) < 0.05 for other in distinct):
-                distinct.append(m)
-        weights = softmax([m["log_mass"] for m in distinct])
-        for m, w in zip(distinct, weights, strict=True):
-            m["weight"] = float(w)
-        best = distinct[0]
-        T0 = np.asarray(best["pose"], dtype=np.float64)
-        C_mix = np.zeros((6, 6), dtype=np.float64)
-        for m in distinct:
-            w = float(m["weight"])
-            Cm = np.asarray(m["covariance"], dtype=np.float64)
-            dm = quotient_error(np.asarray(m["pose"], dtype=np.float64), T0, kind)
-            C_mix += w * (Cm + np.outer(dm, dm))
-        return {
-            "object_type": kind,
-            "class": part_class,
-            "T_world_object": T0,
-            "covariance": C_mix,
-            "pose_modes": distinct,
-            "views": list(best["views"]),
-            "converged": bool(best["converged"]),
-            "mean_score": float(best["mean_score"]),
-            "cost": float(best["cost"]),
-            "existence_probability": float(np.clip(best["mean_score"] * 4.0, 0.2, 0.95)),
-        }

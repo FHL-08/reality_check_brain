@@ -938,7 +938,13 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
             return f"{base}.{node.attr}" if base else node.attr
         return ""
 
-    def violations(src: str, *, allow_own_cad_camera: bool = False) -> list[str]:
+    FORBIDDEN_DYNAMIC_ATTRS = frozenset({
+        "data", "model", "part_pose", "fixture_pose", "truth", "parts", "goals",
+        "cam_xpos", "cam_xmat",
+    })
+
+    def violations(src: str, *, allow_own_cad_camera: bool = False,
+                   allow_script_goal_boundary: bool = False) -> list[str]:
         tree = ast.parse(textwrap.dedent(src))
         out = []
         for node in ast.walk(tree):
@@ -952,8 +958,46 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
                 elif (name.endswith(".cam_xpos") or name.endswith(".cam_xmat")):
                     if not (allow_own_cad_camera and name.startswith("self.data.")):
                         out.append(name)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "truth":
-                out.append(dotted(node.func))
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "truth":
+                    out.append(dotted(node.func))
+                # Dynamic attribute access: getattr(obj, "data"|"part_pose"|...) or attrgetter(...)
+                fn_name = dotted(node.func)
+                if fn_name == "getattr" and len(node.args) >= 2:
+                    tgt = dotted(node.args[0])
+                    attr_node = node.args[1]
+                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                        attr_s = attr_node.value
+                        if attr_s in FORBIDDEN_DYNAMIC_ATTRS:
+                            if not (allow_script_goal_boundary and tgt == "task" and attr_s == "goals"):
+                                out.append(f"getattr({tgt},{attr_s!r})")
+                        elif attr_s == "part" and tgt in {"g", "goal"}:
+                            out.append(f"getattr({tgt},'part')")
+                    elif tgt in {"env", "self.env", "task"} or tgt.endswith(".env") or tgt.endswith(".task"):
+                        out.append(f"getattr({tgt},<dynamic>)")
+                elif fn_name.endswith("attrgetter"):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            if any(tok in FORBIDDEN_DYNAMIC_ATTRS for tok in arg.value.split(".")):
+                                out.append(f"attrgetter({arg.value!r})")
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "__dict__":
+                if isinstance(node.slice, ast.Constant) and node.slice.value in FORBIDDEN_DYNAMIC_ATTRS:
+                    out.append(f"{dotted(node.value)}[{node.slice.value!r}]")
+        return out
+
+    def scan_sim_interface_source(src: str) -> list[str]:
+        """Scan all inherited EngineAdapter methods (excluding oracle-only truth/scene) and all of ObservedEngineAdapter."""
+        tree = ast.parse(textwrap.dedent(src))
+        out = []
+        oracle_only_methods = {"truth", "scene"}
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "ObservedEngineAdapter":
+                out.extend(violations(ast.unparse(node)))
+            elif isinstance(node, ast.ClassDef) and node.name == "EngineAdapter":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name in oracle_only_methods:
+                        continue
+                    out.extend(violations(ast.unparse(item)))
         return out
 
     # Explicit oracle / scorer / offline-teacher modules excluded from runtime scan.
@@ -1006,11 +1050,11 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
         found = violations(path.read_text(), allow_own_cad_camera=(path.name == "arm_reference.py"))
         assert found == [], f"Leak guard violation in {rel}: {found}"
 
-    # Scan ObservedEngineAdapter and EngineAdapter.__init__ (excluding oracle-only truth()/scene()).
-    assert violations(inspect.getsource(ObservedEngineAdapter)) == []
-    assert violations(inspect.getsource(EngineAdapter.__init__)) == []
+    # Scan ALL inherited EngineAdapter methods (excluding oracle-only truth()/scene()) and all of ObservedEngineAdapter.
+    sim_if_src = (brain_root / "symskill" / "sim_interface.py").read_text()
+    assert scan_sim_interface_source(sim_if_src) == []
 
-    # Self-poisoning proof: inject truth reads into ObservedEngineAdapter AND brain/perception/joint_pose.py.
+    # Self-poisoning proof 1: static truth reads in ObservedEngineAdapter and brain/perception/joint_pose.py.
     adapter_src = inspect.getsource(ObservedEngineAdapter)
     poisoned_adapter = adapter_src + "\nobserved_parts = [p for p in env.task.parts if p.name in goal_parts]\n"
     assert any(name.endswith("env.task.parts") for name in violations(poisoned_adapter))
@@ -1021,6 +1065,22 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     assert any(name.endswith("env.data") for name in jp_violations)
     assert any(name.endswith(".part_pose") for name in jp_violations)
 
+    # Self-poisoning proof 2: dynamic getattr injection (must be rejected!).
+    dyn_poison = "def _dyn(env):\n    return getattr(env, 'data').qpos, getattr(env, 'part_pose')('nut')\n"
+    dyn_violations = violations(dyn_poison)
+    assert any("getattr(env,'data')" in v for v in dyn_violations)
+    assert any("getattr(env,'part_pose')" in v for v in dyn_violations)
+
+    # Self-poisoning proof 3: inherited EngineAdapter method truth-read injection (must be rejected!).
+    poisoned_sim_if = sim_if_src.replace(
+        "def target(self) -> np.ndarray:\n        return np.array(self.env.target, dtype=np.float64)",
+        "def target(self) -> np.ndarray:\n        _ = self.env.data.qpos, self.env.part_pose('p')\n        return np.array(self.env.target, dtype=np.float64)",
+    )
+    assert poisoned_sim_if != sim_if_src
+    inh_violations = scan_sim_interface_source(poisoned_sim_if)
+    assert any(v.endswith("env.data") for v in inh_violations)
+    assert any(v.endswith("env.part_pose") for v in inh_violations)
+
     # Forbid nominal side-camera poses, solve_rgb, and surveyed nominal fixture poses in runtime perception.
     obs_src = (brain_root / "symskill" / "observed_scene.py").read_text()
     assert ".nominal" not in obs_src
@@ -1029,7 +1089,7 @@ def test_camera_runtime_never_reads_task_inventory_or_engine_object_state():
     assert '["fixture"]["nominal"]' not in jmf_src
 
     eval_src = (repo_root / "scripts" / "symskill_hybrid_eval.py").read_text()
-    assert violations(eval_src) == []
+    assert violations(eval_src, allow_script_goal_boundary=True) == []
 
 
 def test_observation_provider_output_changes_with_camera_pixels(monkeypatch):
@@ -2616,6 +2676,86 @@ def test_plan_edge_nut_grasp_prefers_direct_seat_and_falls_back_to_place_flat_wh
     assert plan_noisy is not None
     assert plan_noisy["strategy"] == "place_flat"
     assert plan_noisy["ori_residual_deg"] == pytest.approx(25.0, abs=1.0)
+
+
+def test_hv09_bolt_class_posterior_survives_class_flicker_without_keyerror():
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import PARTS
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    T = np.eye(4)
+    T[:3, 3] = [0.55, -0.20, 0.025]
+    # Live frame flickers MAP class to washer_m33 while carrying 15% bolt_m30x100 likelihood.
+    obj_flicker = SceneObject(
+        "perceived_005", "washer_m33", PoseSE3.from_matrix(T), np.eye(6) * 1e-4,
+        {"washer_m33": 0.85, "bolt_m30x100": 0.15}, {},
+    )
+    scene = Scene((obj_flicker,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h._bound_classes = {"perceived_005": "bolt_m30x100"}
+    h.sim = SimpleNamespace(scene=lambda: scene)
+    h.scene_parts = lambda: {"perceived_005": ("washer_m33", T, np.eye(6) * 1e-4)}
+    h._world_pos = lambda X: X[:3, 3]
+    h.table_z_at = lambda _xy: 0.0
+    head, _yaw, width = h.flat_bolt_head_target("perceived_005")
+    assert width == pytest.approx(float(PARTS["bolt_m30x100"]["across_flats"]))
+    assert float(head[0]) == pytest.approx(0.55 + 0.5 * float(PARTS["bolt_m30x100"]["length"]))
+
+    # Without a bolt prior and with 0% bolt mass, flat_bolt_head_target raises ValueError cleanly (never KeyError).
+    h._bound_classes = {}
+    obj_nonbolt = SceneObject(
+        "perceived_005", "washer_m33", PoseSE3.from_matrix(T), np.eye(6) * 1e-4,
+        {"washer_m33": 1.0}, {},
+    )
+    scene_nb = Scene((obj_nonbolt,), TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))), {})
+    h.sim = SimpleNamespace(scene=lambda: scene_nb)
+    with pytest.raises(ValueError, match="unresolved bolt class posterior"):
+        h.flat_bolt_head_target("perceived_005")
+
+
+def test_pose_distribution_marginalizes_full_mixture_below_five_percent():
+    from scipy.spatial.transform import Rotation
+    from brain.perception.pose_distribution import calibrate_object
+
+    T0 = np.eye(4)
+    T0[:3, 3] = [0.6, 0.0, 0.04]
+    T1 = T0.copy()
+    T1[:3, :3] = Rotation.from_euler("y", math.pi).as_matrix()
+    base_cov = np.diag([1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4])
+    obj = {
+        "object_type": "bolt",
+        "views": ["left", "right"],
+        "raw_existence": 0.9,
+        "pose_modes": [
+            {"label": "direct", "weight": 0.98, "pose": T0.tolist(),
+             "covariance": base_cov.tolist(), "shared_covariance": np.zeros((6, 6)).tolist()},
+            {"label": "flip", "weight": 0.02, "pose": T1.tolist(),
+             "covariance": base_cov.tolist(), "shared_covariance": np.zeros((6, 6)).tolist()},
+        ],
+    }
+    cal = calibrate_object(obj)
+    # Even a 2% antipodal mode must contribute 0.02 * pi^2 > 0.15 rad^2 to pose_covariance (no 5% switch).
+    rot_diag = np.diag(np.asarray(cal["pose_covariance"])[3:6, 3:6])
+    assert float(np.max(rot_diag)) > 0.10
+
+
+def test_bolt_axis_event_probabilities_never_defaults_to_certainty_when_covariance_missing():
+    from types import SimpleNamespace
+
+    T = np.eye(4)
+    T[:3, 0] = [0.0, 0.0, -1.0]
+    T[:3, 1] = [0.0, 1.0, 0.0]
+    T[:3, 2] = [1.0, 0.0, 0.0]
+    h = object.__new__(HybridExecutor)
+    h.sim = SimpleNamespace(provider=object())
+    h.scene_parts = lambda: {"bolt": ("bolt_m24x70", T, None)}
+    h.part_pose_world = lambda X: X
+    ev = h._bolt_axis_event_probabilities("bolt", np.array([0.0, 0.0, -1.0]))
+    assert ev["p_upright"] == pytest.approx(0.5)
+    assert ev["p_head_forward"] == pytest.approx(0.5)
+
 
 
 

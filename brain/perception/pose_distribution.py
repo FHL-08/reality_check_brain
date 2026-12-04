@@ -251,20 +251,16 @@ def calibrate_object(o, model=None, held=False):
         C = local + shared
         m["local_covariance"] = ((local+local.T)*.5).tolist()
         m["covariance"] = ((C+C.T)*.5).tolist()
-    # Law of Total Variance across distinct pose modes: when occlusion or head/tip ambiguity splits
-    # posterior mass across basins (e.g. bolt direct vs flip), report the full multimodal spread
-    # rather than only the MAP mode's narrow local Laplace covariance.
+    # Law of Total Variance across all pose modes: always marginalise the full mixture so both
+    # unimodal fits (reduces algebraically to C_0) and multimodal fits share one equation.
     modes_list = o["pose_modes"]
     T0 = np.asarray(modes_list[0]["pose"], dtype=np.float64)
     weights = [max(float(m.get("weight", 0.0)), 0.0) for m in modes_list]
     w_sum = sum(weights)
-    second_weight = (sorted(weights, reverse=True)[1] / w_sum) if (w_sum > 0.0 and len(weights) > 1) else 0.0
-    if w_sum > 0.0 and second_weight >= 0.05:
+    if w_sum > 0.0:
         C_mix = np.zeros((6, 6), dtype=np.float64)
         for m, wm_raw in zip(modes_list, weights, strict=True):
             wm = wm_raw / w_sum
-            if wm <= 1e-9:
-                continue
             Cm = np.asarray(m["covariance"], dtype=np.float64)
             Tm = np.asarray(m["pose"], dtype=np.float64)
             delta_m = quotient_error(Tm, T0, kind)

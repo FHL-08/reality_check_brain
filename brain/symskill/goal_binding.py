@@ -19,6 +19,22 @@ AMBIGUITY_LOG_ODDS = math.log(2.0)
 
 
 @dataclass(frozen=True)
+class InstructionGoalRelation:
+    """Public instruction semantics only: seat type and target posture, never pose coordinates or part IDs."""
+    seat: str
+    pose: str = ""
+
+
+@dataclass(frozen=True)
+class InstructionSpec:
+    """Stripped public instruction boundary carrying only natural-language text, seat/posture semantics, and order."""
+    instruction: str = ""
+    description: str = ""
+    goal_relations: tuple[InstructionGoalRelation, ...] = ()
+    ordered: bool = False
+
+
+@dataclass(frozen=True)
 class GoalSpecification:
     target_class: str
     seat: str
@@ -81,21 +97,22 @@ def _hex_nut_class(seat: str) -> str | None:
     return cls if cls in PART_CLASSES and part_kind(cls) == "nut" else None
 
 
-def parse_goal_specification(task) -> list[GoalSpecification]:
-    """Parse public instruction/goal relations without touching instance names.
+def parse_goal_specification(spec: InstructionSpec) -> list[GoalSpecification]:
+    """Parse public instruction semantics without reading task inventory, part IDs, or seat poses.
 
-    The hybrid nut-pocket slice owns hex-seat goals. Its seat reference (`hex_m24`, `hex_m30`,
-    `hex_m36`) is public fixture geometry and determines the matching nut class exactly. The
-    instruction sentence is parsed and checked as independent shape evidence. Goal `.part` and
-    other instance-name fields are deliberately never accessed.
+    `spec` carries only the natural-language instruction/description and the public `(seat, pose)`
+    semantic relations (and order). All 3D seat poses come strictly from the perceived fixture pose
+    plus static CAD geometry, never from the task specification.
     """
-    texts = [str(getattr(task, "instruction", "") or ""), str(getattr(task, "description", "") or "")]
+    if not isinstance(spec, InstructionSpec):
+        raise TypeError("parse_goal_specification requires an InstructionSpec boundary object")
+    texts = [str(spec.instruction or ""), str(spec.description or "")]
     text = "\n".join(x for x in dict.fromkeys(texts) if x)
     evidence = parse_instruction_specification(text)
     out = []
-    for order, goal in enumerate(getattr(task, "goals", ())):
-        seat = str(getattr(goal, "seat", ""))
-        pose = str(getattr(goal, "pose", ""))
+    for order, rel in enumerate(spec.goal_relations):
+        seat = str(rel.seat)
+        pose = str(rel.pose)
         target = _hex_nut_class(seat)
         if target is None and seat == "tray" and pose == "standing":
             bolts = [cls for cls in evidence["explicit_classes"] if part_kind(cls) == "bolt"]

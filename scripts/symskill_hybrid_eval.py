@@ -30,7 +30,11 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         cell.import_engine()
         from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
 
-        from brain.symskill.goal_binding import parse_goal_specification  # noqa: PLC0415
+        from brain.symskill.goal_binding import (  # noqa: PLC0415
+            InstructionGoalRelation,
+            InstructionSpec,
+            parse_goal_specification,
+        )
         from brain.symskill.perception_scoring import (  # noqa: PLC0415
             perturb_cameras_and_table,
             score_binding_correctness,
@@ -58,7 +62,16 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 perturbation = perturb_cameras_and_table(env, seed)
                 if perception_fed:
                     initial_obs = env._obs()
-            goal_specifications = parse_goal_specification(task)
+            instruction_spec = InstructionSpec(
+                instruction=str(getattr(task, "instruction", "") or ""),
+                description=str(getattr(task, "description", "") or ""),
+                goal_relations=tuple(
+                    InstructionGoalRelation(seat=str(g.seat), pose=str(getattr(g, "pose", "") or ""))
+                    for g in getattr(task, "goals", ())
+                ),
+                ordered=bool(getattr(task, "ordered", False)),
+            )
+            goal_specifications = parse_goal_specification(instruction_spec)
             standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
             if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
                 raise ValueError("hybrid vertical slice supports uniform hex-pocket nut goals or tray-standing bolt goals only")
@@ -81,7 +94,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             if standing_goal_specs:
                 if len(standing_goal_specs) != 1:
                     raise ValueError("standing vertical slice currently supports one bolt goal")
-                ex = HybridSymbolicExecutor(sim, ordered=env.task.ordered, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(sim, ordered=instruction_spec.ordered, goal_specifications=goal_specifications)
                 ex._refresh_goal_binding()
                 bound_part = ex.bindings[0].object_id if ex.bindings else None
                 if bound_part is None:
@@ -92,7 +105,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 result = {"success": bool(standing.get("ok")), "atoms": set(), "failure": standing.get("failure"),
                           "events": ex.driver.events, "bindings": ex.binding_history}
             else:
-                ex = HybridSymbolicExecutor(sim, ordered=env.task.ordered, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(sim, ordered=instruction_spec.ordered, goal_specifications=goal_specifications)
                 result = ex.run()
                 if result["success"] and not sim.done():
                     # let the engine's own geometric success verdict settle; never use it as a control input
