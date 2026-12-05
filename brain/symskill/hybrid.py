@@ -2328,7 +2328,7 @@ class HybridExecutor:
     @staticmethod
     def _score_multiview_cad(
         verts: np.ndarray, T_c: np.ndarray | None, evs: dict, rois: dict, rays_roi: dict, visible_fn,
-        *, side_weight: float = 1.0,
+        *, side_weight: float = 1.0, edge_weight: float = 0.35,
     ) -> float:
         """Sum multi-view ROI Bernoulli log-likelihood + edge alignment for one 3D pose."""
         from brain.perception.grasp_manifold import edge_score  # noqa: PLC0415
@@ -2351,7 +2351,7 @@ class HybridExecutor:
                     + (float(np.log1p(-p_roi[~vis_c_roi]).sum()) if np.any(~vis_c_roi) else 0.0)
                 ) / n_roi
                 ed = float(edge_score(verts, T_c, ev_v))
-            tot += w_v * (ll + 0.35 * ed)
+            tot += w_v * (ll + float(edge_weight) * ed)
         return float(tot)
 
     def verify_nut_seated_with_wrist(self, part: str, mid: str, seat: str) -> tuple[bool, dict]:
@@ -2395,20 +2395,24 @@ class HybridExecutor:
         hole_d = float(cad_meta.get("hole", 0.0)) if isinstance(cad_meta, dict) else 0.0
         bore_r = 0.425 * hole_d if hole_d > 0.0 else 0.0
         seat_spec = FIXTURE_SEATS_LOCAL[seat]
-        z_rest = float(seat_spec["floor_z"]) + 0.5 * float(PARTS[mid]["thickness"])
-        rim_dz = max(0.008, float(seat_spec["top_z"]) - float(seat_spec["floor_z"]))
-        r_pock = 0.5 * float(PARTS[mid]["across_flats"]) / math.cos(math.pi / 6.0) + 0.002
+        top_z, floor_z = float(seat_spec["top_z"]), float(seat_spec["floor_z"])
+        z_mouth = top_z - 0.004
+        z_rest = floor_z + 0.5 * float(PARTS[mid]["thickness"])
+        rim_dz = max(0.008, top_z - floor_z)
+        r_inner = 0.5 * float(seat_spec["flats_m"]) / math.cos(math.pi / 6.0)
+        r_mouth = 0.5 * (float(seat_spec["flats_m"]) + 0.008) / math.cos(math.pi / 6.0)
+        c_wall = max(0.0018, 0.5 * (float(seat_spec["flats_m"]) - float(PARTS[mid]["across_flats"])))
         T_seated = fpose_v.copy()
         T_seated[:3, 3] = fpose_v[:3, :3] @ np.array([seat_spec["xy"][0], seat_spec["xy"][1], z_rest]) + fpose_v[:3, 3]
         T_seated[:3, :3] = fpose_v[:3, :3] @ Rotation.from_euler("z", math.pi / 2.0).as_matrix()
 
-        # Physically non-penetrating static equilibria: empty, seated, rim-hung (never mid-air inside hole), tilted.
+        # Physically non-penetrating static equilibria: empty, seated, rim-hung, and chamfer/wall-jammed tilts.
         cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
-        for dyaw_deg in (-4.0, 0.0, 4.0):
+        for dyaw_deg in (-6.0, 0.0, 6.0):
             R_dy = Rotation.from_euler("z", math.radians(dyaw_deg)).as_matrix()
-            for dx in (-0.002, 0.0, 0.002):
-                for dy in (-0.002, 0.0, 0.002):
-                    if math.hypot(dx, dy) > 0.0025:
+            for dx in (-0.003, -0.0015, 0.0, 0.0015, 0.003):
+                for dy in (-0.003, -0.0015, 0.0, 0.0015, 0.003):
+                    if math.hypot(dx, dy) > 0.0034:
                         continue
                     T_c = T_seated.copy()
                     T_c[:3, :3] = T_seated[:3, :3] @ R_dy
@@ -2427,9 +2431,10 @@ class HybridExecutor:
             T_c[:3, :3] = T_seated[:3, :3] @ Rotation.from_euler("z", math.radians(dyaw_rim)).as_matrix()
             T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, rim_dz])
             cands.append((f"rim_yaw_{dyaw_rim:.0f}", T_c))
-        for tilt_deg in (14.0, 22.0, 35.0, 65.0):
-            for az_i in range(12):
-                az = az_i * math.pi / 6.0
+        xy_shifts_jam = ((0.0, 0.0), (-c_wall, -c_wall), (-c_wall, c_wall), (c_wall, -c_wall), (c_wall, c_wall))
+        for tilt_deg in (22.0, 35.0, 65.0):
+            for az_i in range(8):
+                az = az_i * math.pi / 4.0
                 R_t = (
                     Rotation.from_euler("Z", az).as_matrix()
                     @ Rotation.from_euler("X", math.radians(tilt_deg)).as_matrix()
@@ -2437,15 +2442,18 @@ class HybridExecutor:
                 )
                 pts_r = verts @ R_t.T
                 rad_r = np.hypot(pts_r[:, 0], pts_r[:, 1])
-                req_z = float(seat_spec["floor_z"]) - float(pts_r[:, 2].min())
-                out_r = rad_r > r_pock
-                if np.any(out_r):
-                    req_z = max(req_z, float(seat_spec["top_z"]) - float(pts_r[out_r, 2].min()))
-                dz_t = max(0.35 * rim_dz, req_z - z_rest)
-                T_c = T_seated.copy()
-                T_c[:3, :3] = T_seated[:3, :3] @ R_t
-                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_t])
-                cands.append((f"tilt_{tilt_deg:.0f}", T_c))
+                req_z = floor_z - float(pts_r[:, 2].min())
+                out_in = rad_r > r_inner
+                if np.any(out_in):
+                    frac = np.clip((rad_r[out_in] - r_inner) / max(r_mouth - r_inner, 1e-6), 0.0, 1.0)
+                    wall_z = z_mouth + (top_z - z_mouth) * frac
+                    req_z = max(req_z, float(np.max(wall_z - pts_r[out_in, 2])))
+                dz_t = max(0.45 * rim_dz, req_z - z_rest)
+                for sx, sy in (xy_shifts_jam if tilt_deg <= 28.0 else ((0.0, 0.0),)):
+                    T_c = T_seated.copy()
+                    T_c[:3, :3] = T_seated[:3, :3] @ R_t
+                    T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([sx, sy, dz_t])
+                    cands.append((f"tilt_{tilt_deg:.0f}", T_c))
 
         roi_poses = []
         for dz_r in (0.0, 0.0075, rim_dz):
@@ -2466,7 +2474,9 @@ class HybridExecutor:
         best_sc, best_tag, best_T = float("-inf"), "empty", None
         best_seated_sc, best_other_sc = float("-inf"), float("-inf")
         for tag, T_c in cands:
-            tot = self._score_multiview_cad(verts, T_c, evs, rois, rays_roi, visible_fn, side_weight=0.85)
+            tot = self._score_multiview_cad(
+                verts, T_c, evs, rois, rays_roi, visible_fn, side_weight=0.40, edge_weight=0.15,
+            )
             if tag == "seated":
                 if tot > best_seated_sc:
                     best_seated_sc = tot

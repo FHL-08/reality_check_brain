@@ -3387,6 +3387,66 @@ def test_refresh_goal_binding_continuity_and_quantified_all_slots():
     assert ex_b.goal_seats == {"p2": "hex_m24"}
 
 
+def test_score_multiview_cad_edge_weight_and_side_weighting():
+    """_score_multiview_cad preserves default weights and scales side views and edge alignment cleanly."""
+    from types import SimpleNamespace
+    from brain.perception.contours import gradients
+    from brain.perception.grasp_manifold import edge_score
+
+    r_circ = 0.023 / math.cos(math.pi / 6.0)
+    ang = np.arange(6) * math.pi / 3.0
+    xy = np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang)])
+    verts = np.vstack([np.column_stack([xy, np.full(6, -0.0128)]), np.column_stack([xy, np.full(6, 0.0128)])])
+    T_nut = np.eye(4)
+    T_cam = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.25],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 180.0], [0.0, 0.0, 1.0]])
+    rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+    rgb[140:220, 280:360] = 200
+    grad = gradients(rgb)
+    evs = {
+        v: SimpleNamespace(
+            K=K, T=T_cam,
+            part_probability=np.full((90, 160), 0.85 if v == "wrist" else 0.70, dtype=np.float32),
+            usability=np.ones((90, 160), dtype=np.float32),
+            usability_full=np.ones((360, 640), dtype=np.float32),
+            robot_depth=None,
+            robot_depth_full=None,
+            gradient=grad,
+        )
+        for v in ("wrist", "left")
+    }
+    rois, rays_roi, vis_fn = HybridExecutor._build_verification_rois(verts, evs, {}, [T_nut], bore_radius=0.01275)
+
+    sc_default = HybridExecutor._score_multiview_cad(verts, T_nut, evs, rois, rays_roi, vis_fn)
+    sc_explicit = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=1.0, edge_weight=0.35,
+    )
+    assert abs(sc_default - sc_explicit) < 1e-12
+
+    ed = float(edge_score(verts, T_nut, evs["wrist"]))
+    sc_zero_edge = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.40, edge_weight=0.0,
+    )
+    sc_with_edge = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.40, edge_weight=0.15,
+    )
+    assert abs((sc_with_edge - sc_zero_edge) - (1.0 + 0.40) * 0.15 * ed) < 1e-9
+
+    sc_wrist_only = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.0, edge_weight=0.15,
+    )
+    sc_side_full = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=1.0, edge_weight=0.15,
+    )
+    assert abs((sc_with_edge - sc_wrist_only) - 0.40 * (sc_side_full - sc_wrist_only)) < 1e-9
+
+
+
 
 
 
