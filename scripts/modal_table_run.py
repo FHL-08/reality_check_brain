@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -61,11 +62,24 @@ image = (
 app = modal.App("trackc-table", image=image)
 
 
-@app.function(gpu=["H100", "A100-80GB", "L40S"], cpu=8.0, memory=32768, timeout=3600, retries=1)
+@app.function(gpu="H100", cpu=8.0, memory=32768, timeout=3600, retries=2)
 def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) -> dict:
     py = f"{W}/.venv/bin/python"
     t = time.time()
     out = Path("/tmp/episodes")
+    shutil.rmtree(out, ignore_errors=True)
+    chk = subprocess.run(
+        [
+            py, "-c",
+            "import numpy as np; from brain.symskill import cell; cell.import_engine(); "
+            "from brain.perception.arm_reference import ArmReference; "
+            "r = ArmReference(); d, _ = r.render('left', r.nominal); r.close(); "
+            "assert np.isfinite(d).all() and float(d.max()) > 0.0, 'EGL depth buffer invalid'",
+        ],
+        cwd=W, capture_output=True, text=True, timeout=60,
+    )
+    if chk.returncode != 0:
+        raise RuntimeError(f"Modal host failed EGL depth preflight (retrying on fresh H100): {chk.stderr[-400:]}")
     if mode == "camera_perturbed":
         ep_id = f"{name}_seed{seed}"
         cmd = [py, "scripts/record_episode.py", "--spec", spec, "--seed", str(seed), "--perturb-cameras",
@@ -82,6 +96,8 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             data = json.loads(p.stdout)
         except ValueError:
             data = {"success": False, "failure": f"runner rc {p.returncode} / invalid json"}
+    if "invalid value encountered in cast" in (p.stderr or "") and not data.get("success"):
+        raise RuntimeError("Modal host produced NaN EGL depth buffer during episode")
     data.update(runner_wall_s=round(time.time() - t, 1), mode=mode, case=name, seed=seed)
     buf = io.BytesIO()
     if out.exists():
