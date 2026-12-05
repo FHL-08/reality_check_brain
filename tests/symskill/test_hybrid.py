@@ -3515,6 +3515,9 @@ def test_pick_flat_nut_rejects_on_edge_posture_and_regrasp_retreats():
     assert ex_ret.open_gripper_for_regrasp() is True
     assert call_log[0][0] == "retreat_z" and call_log[0][1] > 0.15
     assert call_log[1] == "invalidate"
+    call_log.clear()
+    assert ex_ret.open_gripper_for_regrasp(retreat_clear=False) is True
+    assert call_log == ["invalidate"]
 
 
 

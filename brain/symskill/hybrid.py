@@ -3130,7 +3130,7 @@ class HybridExecutor:
         else:
             self.sim.hold(g, seconds, until=until)
 
-    def open_gripper_for_regrasp(self) -> bool:
+    def open_gripper_for_regrasp(self, *, retreat_clear: bool = True) -> bool:
         """Open jaws wide, wait one gravity free-fall settle interval, retreat clear of table occlusion, then observe."""
         self.hold_gripper(1.0, 1.2, until=lambda: float(self.sim.gripper()) >= 0.8)
         opened = float(self.sim.gripper()) >= 0.8
@@ -3143,7 +3143,7 @@ class HybridExecutor:
                 drop_h = max(0.0, float(p_now[2]) - float(self.table_z_at(p_now[:2])))
             t_settle = max(0.45, 2.5 * math.sqrt(2.0 * drop_h / 9.81))
             self.hold_gripper(1.0, t_settle)
-            if provider is not None and hasattr(self.sim, "q") and drop_h < 0.14:
+            if retreat_clear and provider is not None and hasattr(self.sim, "q") and drop_h < 0.14:
                 p_now = self.pinch_pos_world()
                 p_ret = np.array([float(p_now[0]), float(p_now[1]), float(self.table_z_at(p_now[:2])) + 0.16], dtype=np.float64)
                 self.move_pinch_checked(p_ret, self.current_tool_rotation(), 1.0, 0.012, 0.12, 0.22)
@@ -3842,7 +3842,7 @@ class HybridExecutor:
                                     part_class=mid, part_name=part, uncertainty_cov=rel_cov)
         self.grasp_tracking.get(part, {})["active"] = False
         self._clear_held_class_prior()
-        ready = self.open_gripper_for_regrasp()
+        ready = self.open_gripper_for_regrasp(retreat_clear=False)
         self.move_pinch_checked(high_drop, R_cur, 1.0, 0.012, 0.14, 0.22, 1.2)
         provider = getattr(getattr(self, "sim", None), "provider", None)
         if provider is not None and hasattr(provider, "invalidate_table_cache"):
@@ -6530,7 +6530,7 @@ class HybridExecutor:
                 m_dn = (self.move_pinch_checked(place_pt, R_place, close, 0.005, 0.06, 0.14, part_class=mid, part_name=part)
                         if m_hi.ok else MoveResult(False, float("inf"), float("inf"), "stage high failed"))
                 if m_dn.ok:
-                    self.open_gripper_for_regrasp()
+                    self.open_gripper_for_regrasp(retreat_clear=False)
                     self.move_pinch_checked(np.array([stage_xy[0], stage_xy[1], z_st_high]), R_down_with_yaw(0.0), 1.0, 0.008, 0.08, 0.24)
                     if hasattr(self, "grasp_tracking"):
                         self.grasp_tracking.pop(part, None)
