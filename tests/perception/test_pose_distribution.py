@@ -224,3 +224,41 @@ def test_rodrigues_and_log_so3_match_scipy():
             np.testing.assert_allclose(rodrigues(rv_got), R_ref, atol=1e-11)
             if abs(th - np.pi) > 1e-12:
                 np.testing.assert_allclose(rv_got, Rotation.from_matrix(R_ref).as_rotvec(), atol=1e-10)
+
+
+def test_tracker_release_only_gravity_projection(monkeypatch):
+    """Static gravity projection runs only on just_released, never on stationary missed frames."""
+    from brain.perception.tracker import Track, UnifiedObjectTracker
+    import brain.perception.tracker as trk_mod
+
+    monkeypatch.setattr(trk_mod, "scene_miss_likelihood", lambda *a, **kw: (0.9, 1))
+    monkeypatch.setattr(trk_mod, "jaw_width_llr", lambda *a, **kw: -5.0)
+    monkeypatch.setattr(trk_mod, "pad_contact_geometry", lambda *a, **kw: {"min_dist_3d_m": 0.25, "cad_width_m": 0.024})
+    monkeypatch.setattr(trk_mod, "stall_gap_llr", lambda *a, **kw: (-5.0, 0.0))
+
+    tracker = UnifiedObjectTracker()
+    T_air = np.eye(4)
+    T_air[:3, 3] = [0.50, 0.0, 0.20]
+    verts = np.array([[x, y, z] for x in (-0.018, 0.018) for y in (-0.018, 0.018) for z in (-0.011, 0.011)])
+    cad = {"nut_m24": (verts, {"kind": "nut"})}
+    ws = {"plane_normal": np.array([0.0, 0.0, 1.0]), "plane_offset": 0.0, "x": (0.2, 0.9), "y": (-0.6, 0.6), "z": (-0.1, 0.6)}
+
+    # 1. Stationary missed frame with prev_held=0.0 must NOT snap static_pose down to z_rest.
+    tracker.tracks["t1"] = Track(
+        id="t1", class_distribution={"nut_m24": 1.0}, map_class="nut_m24",
+        existence=0.95, existence_logit=3.0, held_prob=0.1,
+        static_pose=T_air.copy(), static_local_cov=np.eye(6) * 1e-4,
+        static_shared_cov=np.zeros((6, 6)), confirmed=True,
+    )
+    tracker.update(detections=[], hand_state=None, cad_by_class=cad, modes={}, workspace_bounds=ws)
+    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.20, abs=1e-6)
+
+    # 2. Genuine release (prev_held >= 0.5 -> held_prob < 0.5) drops static_pose to CAD half-height z_rest=0.011.
+    tracker.tracks["t1"].held_prob = 0.9
+    tracker.tracks["t1"].hand_pose = np.eye(4)
+    H_rel = np.eye(4)
+    H_rel[:3, 3] = [0.50, 0.0, 0.20]
+    hs = {"H": H_rel, "pad_centre": np.array([0.50, 0.0, 0.20]), "pad_size": np.array([0.02, 0.02, 0.02]), "aperture": 0.08}
+    tracker.update(detections=[], hand_state=hs, cad_by_class=cad, modes={}, workspace_bounds=ws)
+    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.011, abs=1e-5)
+    assert tracker.tracks["t1"].static_local_cov[0, 0] > 0.001

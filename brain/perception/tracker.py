@@ -353,15 +353,36 @@ class UnifiedObjectTracker:
         measured_opening: float | None = None,
         commanded_opening: float | None = None,
     ) -> tuple[float, dict]:
-        """Direct physical jaw likelihood using stall gap (measured - commanded) when available."""
+        """Direct physical jaw likelihood marginalized over class posterior using stall gap when available."""
         pg = pad_contact_geometry(cad[tr.map_class][0], T_hand, pad_centre_h, pad_size)
-        if measured_opening is not None and commanded_opening is not None:
-            llr_s, _ = stall_gap_llr(
-                measured_opening, commanded_opening, pg["cad_width_m"], pg["min_dim_m"],
-                model, extra_width_sigma_m=extra_w_sigma,
-            )
-            return llr_s, pg
-        return jaw_width_llr(aperture_m, pg, model, extra_width_sigma_m=extra_w_sigma), pg
+        terms: list[tuple[float, float]] = []
+        for cls_name, p_cls in tr.class_distribution.items():
+            p_val = float(p_cls)
+            if p_val < 0.02 or cls_name not in cad:
+                continue
+            pg_c = pg if cls_name == tr.map_class else pad_contact_geometry(cad[cls_name][0], T_hand, pad_centre_h, pad_size)
+            if measured_opening is not None and commanded_opening is not None:
+                llr_c, _ = stall_gap_llr(
+                    measured_opening, commanded_opening, pg_c["cad_width_m"], pg_c["min_dim_m"],
+                    model, extra_width_sigma_m=extra_w_sigma,
+                )
+            else:
+                llr_c = jaw_width_llr(aperture_m, pg_c, model, extra_width_sigma_m=extra_w_sigma)
+            terms.append((p_val, float(llr_c)))
+        if not terms:
+            if measured_opening is not None and commanded_opening is not None:
+                llr_s, _ = stall_gap_llr(
+                    measured_opening, commanded_opening, pg["cad_width_m"], pg["min_dim_m"],
+                    model, extra_width_sigma_m=extra_w_sigma,
+                )
+                return llr_s, pg
+            return jaw_width_llr(aperture_m, pg, model, extra_width_sigma_m=extra_w_sigma), pg
+        p_sum = max(sum(p for p, _ in terms), 1e-12)
+        vals = [math.log(p / p_sum) + llr for p, llr in terms]
+        m_v = max(vals)
+        max_abs = float(model.get("jaw_width", {}).get("max_abs_llr", 10.0))
+        llr_marg = float(np.clip(m_v + math.log(sum(math.exp(v - m_v) for v in vals)), -max_abs, max_abs))
+        return llr_marg, pg
 
     def update(
         self,
@@ -644,8 +665,13 @@ class UnifiedObjectTracker:
                 # 2. Fuse held-net wrist measurement under unified jaw-likelihood gating and SE(3) quotient Kalman update
                 if has_valid_net:
                     T_net_h = np.asarray(net_out["T_hand_object"], dtype=np.float64).copy()
-                    sigma_net = np.asarray(net_out["sigma"], dtype=np.float64)
-                    C_net_full = np.diag(np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2])
+                    cov_net = net_out.get("covariance")
+                    if cov_net is not None and np.asarray(cov_net).shape == (6, 6):
+                        perm = [3, 4, 5, 0, 1, 2]
+                        C_net_full = np.asarray(cov_net, dtype=np.float64)[np.ix_(perm, perm)].copy()
+                    else:
+                        sigma_net = np.asarray(net_out["sigma"], dtype=np.float64)
+                        C_net_full = np.diag(np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2])
                     C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
                     if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < 0.0:
                         T_net_h[:3, :3] = T_net_h[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
@@ -716,7 +742,7 @@ class UnifiedObjectTracker:
                     tr.hand_pose = tr.hand_local_cov = tr.hand_sys_cov = None
                     tr.hand_measured = False
                 if (
-                    (just_released or (h_now < 0.20 and det_idx is None))
+                    just_released
                     and workspace_bounds is not None
                     and workspace_bounds.get("plane_normal") is not None
                     and workspace_bounds.get("plane_offset") is not None
@@ -725,17 +751,29 @@ class UnifiedObjectTracker:
                     n_p = np.asarray(workspace_bounds["plane_normal"], dtype=np.float64)
                     n_p = n_p / max(float(np.linalg.norm(n_p)), 1e-9)
                     h_above = float(np.dot(n_p, tr.static_pose[:3, 3]) + float(workspace_bounds["plane_offset"]))
-                    if h_above > 0.065:
-                        tr.static_pose[:3, 3] = tr.static_pose[:3, 3] - (h_above - 0.022) * n_p
-                        xy_sig = max(0.055, 0.35 * h_above)
+                    z_rest = (
+                        max(0.005, 0.5 * float(min(np.ptp(verts[:, 0]), np.ptp(verts[:, 1]), np.ptp(verts[:, 2]))))
+                        if (verts is not None and len(verts))
+                        else 0.015
+                    )
+                    if h_above > z_rest + 0.040:
+                        drop_h = h_above - z_rest
+                        tr.static_pose[:3, 3] = tr.static_pose[:3, 3] - drop_h * n_p
+                        xy_sig = max(0.025, 0.25 * math.sqrt(2.0 * max(drop_h, 0.0) / 9.81))
+                        z_sig = max(0.015, 0.20 * drop_h)
                         tr.static_local_cov = np.diag(
-                            [xy_sig**2, xy_sig**2, 0.035**2] + [math.radians(45.0) ** 2] * 3
+                            [xy_sig**2, xy_sig**2, z_sig**2] + [math.radians(45.0) ** 2] * 3
                         )
                         tr.static_shared_cov = np.zeros((6, 6), dtype=np.float64)
                         tr.static_samples = 0
                         tr.static_modes = []
 
-                if det_idx is not None and not (not tr.confirmed and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres)):
+                if det_idx is not None and not tr.confirmed and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres):
+                    matched_track_for_det.pop(det_idx, None)
+                    matched_det_for_track.pop(tid, None)
+                    det_idx = None
+                    tr.matched_this_tick = False
+                if det_idx is not None:
                     det = detections[det_idx]
                     tr.unmatched_ticks = 0
                     obs_ex = float(np.clip(det["existence"], 1e-5, 1.0 - 1e-5))

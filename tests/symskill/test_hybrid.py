@@ -3520,6 +3520,117 @@ def test_pick_flat_nut_rejects_on_edge_posture_and_regrasp_retreats():
     assert call_log == ["invalidate"]
 
 
+def test_hybrid_aperture_curve_delegates_to_tracker_model():
+    """Hybrid aperture helpers delegate directly to tracker_model without legacy offset drift."""
+    from brain.perception.tracker_model import aperture_to_opening_cmd, opening_to_aperture_m
+    from brain.symskill.hybrid import g2f_cmd_for_gap
+
+    for cmd in (0.0, 0.1, 0.2, 0.4, 0.7, 1.0):
+        assert gap_for_g2f_cmd(cmd) == pytest.approx(opening_to_aperture_m(cmd), abs=1e-9)
+    for gap_m in (0.0, 0.015, 0.024, 0.046, 0.08):
+        assert g2f_cmd_for_gap(gap_m) == pytest.approx(aperture_to_opening_cmd(gap_m), abs=1e-9)
+
+
+def test_observe_held_part_fuses_orientation_and_preserves_world_translation():
+    """observe_held_part fuses in-tool orientation via _fuse_se3_quotient without distorting world translation."""
+    from types import SimpleNamespace
+    from scipy.spatial.transform import Rotation
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.grasp_tracking = {
+        "n1": {
+            "active": True, "samples": [], "stamp": (1.0, 0),
+            "start_time": 0.0, "motion_start_time": 1.0,
+            "attachment_rebased": False,
+            "rel": np.eye(4),
+        }
+    }
+    T_tool = np.eye(4)
+    T_tool[:3, :3] = Rotation.from_euler("x", 180.0, degrees=True).as_matrix()
+    T_tool[:3, 3] = [0.55, 0.0, 0.25]
+
+    # Simulated part still on table far from T_tool (0.23m below gripper).
+    T_table_part = np.eye(4)
+    T_table_part[:3, :3] = T_tool[:3, :3] @ Rotation.from_euler("y", 40.0, degrees=True).as_matrix()
+    T_table_part[:3, 3] = [0.55, 0.0, 0.02]
+
+    scene = Scene(
+        (SceneObject("n1", "nut_m30", PoseSE3.from_matrix(T_table_part), np.eye(6), {"nut_m30": 1.0}, {}, ()),),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
+        {"left": 2.0, "right": 2.0, "wrist": 2.0},
+    )
+    ex.observed_scene_and_tool_pose = lambda: (scene, T_tool)
+    ex._scene_stamp = lambda _s: (2.0, 1)
+    ex._posterior_part_measurement = lambda _s, _p, _m, **_kw: (
+        T_table_part.copy(),
+        np.diag([0.002**2] * 3 + [math.radians(4.0) ** 2] * 3),
+        {"support": "hand", "label": "held_net"},
+    )
+    ex.table_z_at = lambda _xy: 0.0
+    ex.sim = SimpleNamespace(observation_time=lambda: 2.0)
+
+    ex.update_grasp_tracking("n1")
+    samp = ex.grasp_tracking["n1"]["samples"][-1]
+    # Measured translation at table height must never be dragged up toward pre_closure_rel.
+    np.testing.assert_allclose(samp["part_pose"][:3, 3], T_table_part[:3, 3], atol=1e-9)
+    assert samp["ood_held_nut_ori"] is True
+
+
+def test_unresolved_bolt_class_fails_cleanly_without_m24_fallback():
+    """Unresolved bolt posteriors fail cleanly without falling back to bolt_m24x70."""
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex._bound_classes = {}
+    ex._set_held_class_prior_for_part = lambda _p: None
+    ex._clear_held_class_prior = lambda: None
+    ex.capture_visible_table_reference = lambda _p: {"mid": "washer_m20", "pose": np.eye(4)}
+    T_fix = np.eye(4)
+    ex.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "obj1": ("washer_m20", np.eye(4), np.zeros((6, 6))),
+    }
+    ex.sim = SimpleNamespace(provider=None, scene=lambda: SimpleNamespace(objects=[]), gripper=lambda: 0.5)
+
+    res = ex.pick_flat_bolt_head("obj1")
+    assert res["ok"] is False
+    assert "unresolved bolt class posterior" in res["failure"]
+
+
+def test_hex_pocket_6_flat_chamfer_height_exact():
+    """Exact 6-flat + 4mm chamfer check avoids diagonal corner false penetration on nut_m30/hex_m30."""
+    from scipy.spatial.transform import Rotation
+    from brain.symskill.hybrid import FIXTURE_SEATS_LOCAL, PARTS
+
+    seat = FIXTURE_SEATS_LOCAL["hex_m30"]
+    mid = "nut_m30"
+    f_in = 0.5 * float(seat["flats_m"])
+    f_mouth = f_in + 0.004
+    N_HEX = np.array([[0.0, 1.0], [math.sqrt(3.0) / 2.0, 0.5], [-math.sqrt(3.0) / 2.0, 0.5]])
+    Rz90 = Rotation.from_euler("z", math.pi / 2.0).as_matrix()
+
+    # Exact nut_m30 hex prism at tilted=22 deg must produce positive req_z above floor_z + 0.5*thickness.
+    r_circ = 0.5 * PARTS[mid]["across_flats"] / math.cos(math.pi / 6.0)
+    ang = np.arange(6) * math.pi / 3.0
+    hz = 0.5 * PARTS[mid]["thickness"]
+    verts = np.vstack([
+        np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang), np.full(6, -hz)]),
+        np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang), np.full(6, +hz)]),
+    ])
+    R_t = Rotation.from_euler("X", math.radians(22.0)).as_matrix()
+    pts_loc = verts @ (Rz90 @ R_t).T
+    d_hex = np.max(np.abs(pts_loc[:, :2] @ N_HEX.T), axis=1)
+    assert np.any(d_hex > f_in)
+    frac = np.clip((d_hex[d_hex > f_in] - f_in) / (f_mouth - f_in), 0.0, 1.0)
+    wall_z = (seat["top_z"] - 0.004) + 0.004 * frac
+    req_z = float(np.max(wall_z - pts_loc[d_hex > f_in, 2]))
+    assert req_z - (seat["floor_z"] + hz) > 0.004
+
+
 
 
 

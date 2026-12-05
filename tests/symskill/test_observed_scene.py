@@ -366,7 +366,7 @@ def test_observed_engine_adapter_feeds_open_arm_manipulation_frames_to_localizer
     adapter.time = lambda: 0.5
     adapter.provider = SimpleNamespace(
         localize_cameras=lambda obs, seed, t: calls.__setitem__("loc", calls["loc"] + 1),
-        update=lambda obs, seed, t, block=True: calls.__setitem__("upd", calls["upd"] + 1),
+        update=lambda obs, seed, t, block=True, commanded_opening=None: calls.__setitem__("upd", calls["upd"] + 1),
     )
 
     def step_obs(q, g):

@@ -388,12 +388,9 @@ class ObservedEngineAdapter(EngineAdapter):
                         and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15)):
                     self.provider.localize_cameras(res.obs, self.episode_seed, self.time())
                     self._last_loc_q = q_now.copy()
-                try:
-                    self.provider.update(
-                        res.obs, self.episode_seed, self.time(), block=True, commanded_opening=float(g)
-                    )
-                except TypeError:
-                    self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
+                self.provider.update(
+                    res.obs, self.episode_seed, self.time(), block=True, commanded_opening=float(g)
+                )
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 

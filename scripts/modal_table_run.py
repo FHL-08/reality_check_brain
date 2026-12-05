@@ -71,10 +71,17 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     chk = subprocess.run(
         [
             py, "-c",
-            "import numpy as np; from brain.symskill import cell; cell.import_engine(); "
-            "from brain.perception.arm_reference import ArmReference; "
-            "r = ArmReference(); d, _ = r.render('left', r.nominal); r.close(); "
-            "assert np.isfinite(d).all() and float(d.max()) > 0.0, 'EGL depth buffer invalid'",
+            "import numpy as np\n"
+            "from brain.symskill import cell\n"
+            "cell.import_engine()\n"
+            "from brain.perception.arm_reference import ArmReference\n"
+            "r = ArmReference()\n"
+            "try:\n"
+            "  for v in ('left', 'right'):\n"
+            "    d, t = r.render(v, r.nominal)\n"
+            "    assert d.shape == (360, 640) and t.shape == (360, 640) and np.isfinite(d).all() and float(d.max()) > 0.0, f'EGL preflight invalid for {v}'\n"
+            "finally:\n"
+            "  r.close()\n",
         ],
         cwd=W, capture_output=True, text=True, timeout=60,
     )
@@ -97,10 +104,7 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
         except ValueError:
             data = {"success": False, "failure": f"runner rc {p.returncode} / invalid json"}
     fail_s = str(data.get("failure") or "")
-    if (
-        "invalid value encountered in cast" in (p.stderr or "")
-        or "online side-camera localisation did not initialise" in fail_s
-    ) and not data.get("success"):
+    if "invalid value encountered in cast" in (p.stderr or "") and not data.get("success"):
         raise RuntimeError(f"Modal host EGL fault during episode: {fail_s or 'NaN EGL depth buffer'}")
     data.update(runner_wall_s=round(time.time() - t, 1), mode=mode, case=name, seed=seed)
     buf = io.BytesIO()
@@ -121,7 +125,7 @@ def _seeds(text: str) -> list[int]:
 
 @app.local_entrypoint()
 def main(out: str, cases: str = "", seeds: str = "1000-1002", modes: str = "camera_perturbed",
-         episode_seconds: float = 180.0, keyframes: bool = True):
+         episode_seconds: float = 180.0, keyframes: bool = True, all_keyframes: bool = False):
     sys.path.insert(0, str(REPO / "scripts"))
     from symskill_table_run import DEFAULT_CASES
 
@@ -142,9 +146,22 @@ def main(out: str, cases: str = "", seeds: str = "1000-1002", modes: str = "came
                  if not (outdir / mode / f"{n}_{sd}.json").exists()]
     print(f"{len(jobs)} episodes -> {outdir} (all in parallel)", flush=True)
     t0 = time.time()
-    for i, r in enumerate(episode.starmap(jobs, order_outputs=False, return_exceptions=True)):
+    for i, (job, r) in enumerate(zip(jobs, episode.starmap(jobs, order_outputs=True, return_exceptions=True))):
         if isinstance(r, Exception):
-            print(f"{i + 1:3d}/{len(jobs)} container error: {r!r}", flush=True)
+            mode_j, name_j, _spec_j, seed_j, _ep_sec_j = job
+            stem = outdir / mode_j / f"{name_j}_{seed_j}"
+            d = {
+                "success": False,
+                "symbolic_success": False,
+                "failure": f"container_error: {r!r}",
+                "runner_wall_s": round(time.time() - t0, 1),
+                "mode": mode_j,
+                "case": name_j,
+                "seed": seed_j,
+            }
+            stem.with_suffix(".json").write_text(json.dumps(d, indent=1, default=str))
+            stem.with_suffix(".err").write_text(repr(r))
+            print(f"{i + 1:3d}/{len(jobs)} {mode_j:16s} {name_j:32s} {seed_j} CONTAINER_ERROR: {r!r}", flush=True)
             continue
         d = r["data"]
         stem = outdir / d["mode"] / f"{d['case']}_{d['seed']}"
@@ -158,4 +175,5 @@ def main(out: str, cases: str = "", seeds: str = "1000-1002", modes: str = "came
               flush=True)
     print(f"Table finished in {time.time() - t0:.0f}s", flush=True)
     h = ["uv", "run", "--with", "playwright", "python", "scripts/episode_health.py", str(rec)]
-    subprocess.run(h + (["--keyframes"] if keyframes else []), cwd=REPO, check=False)
+    kf_args = (["--keyframes"] + ([] if all_keyframes else ["--failed-only"])) if keyframes else []
+    subprocess.run(h + kf_args, cwd=REPO, check=False)
