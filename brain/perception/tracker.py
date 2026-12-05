@@ -508,8 +508,8 @@ class UnifiedObjectTracker:
         wrist_mode = modes.get("wrist") if isinstance(modes, dict) else None
         held_odds: dict[str, float] = {}
         held_evidence: dict[str, dict] = {}
-        # Cache held_net outputs by class so we never run DINOv3+LM redundantly for two tracks of same class
-        net_cache: dict[str, dict | None] = {}
+        # Cache held-pose outputs per (track_id, class) within the tick
+        net_cache: dict[tuple[str, str], dict | None] = {}
 
         for tid in track_ids:
             tr = self.tracks[tid]
@@ -529,9 +529,10 @@ class UnifiedObjectTracker:
             jaw_plausible = pr["llr_jaw"] > -6.0 and pr["pad_geom"]["min_dist_3d_m"] < 0.045
             if jaw_plausible and verts is not None:
                 if held_measurer is not None and kind in ("bolt", "nut"):
-                    if tr.map_class not in net_cache:
-                        net_cache[tr.map_class] = held_measurer(tr.map_class, kind, tr.hand_pose)
-                    net_out = net_cache[tr.map_class]
+                    cache_key = (tid, tr.map_class)
+                    if cache_key not in net_cache:
+                        net_cache[cache_key] = held_measurer(tr.map_class, kind, pr["T_hand"])
+                    net_out = net_cache[cache_key]
 
                 feats = wrist_presence_features(verts, pr["T_hand"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out)
                 p_vis_wrist, llr_wrist = wrist_visual_presence_llr(feats, model)
@@ -634,38 +635,37 @@ class UnifiedObjectTracker:
                             label = "camera_carried"
                         tr.last_source_id = det.get("source_id", tr.last_source_id)
 
-                # 2. Fuse held-net wrist measurement (when visually supported and physically consistent)
+                # 2. Fuse held-net wrist measurement under unified jaw-likelihood gating and SE(3) quotient Kalman update
                 if has_valid_net:
                     T_net_h = np.asarray(net_out["T_hand_object"], dtype=np.float64).copy()
                     sigma_net = np.asarray(net_out["sigma"], dtype=np.float64)
                     C_net_full = np.diag(np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2])
                     C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
-                    if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < -0.5:
+                    if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < 0.0:
                         T_net_h[:3, :3] = T_net_h[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
-                    ood_edge_nut = (
-                        kind == "nut"
-                        and abs(float(T_h[2, 2])) < 0.85
-                        and abs(float(np.dot(T_h[:3, 2], T_net_h[:3, 2]))) < 0.85
-                    )
                     pos_only = False
-                    if not ood_edge_nut and kind == "nut" and verts is not None:
-                        e_pr = abs(aperture_t - pad_contact_geometry(verts, T_h, pad_centre_h, pad_size)["cad_width_m"])
-                        e_nt = abs(aperture_t - pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["cad_width_m"])
-                        pos_only = e_nt > max(0.010, e_pr + 0.008)
-                    if not ood_edge_nut:
-                        T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                            T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=80.0
+                    if verts is not None and aperture_t is not None:
+                        llr_w_pr, _ = self._jaw_grasp_llr(
+                            tr, T_h, pad_centre_h, pad_size, aperture_t, 0.003, cad, model,
+                            measured_opening=measured_opening, commanded_opening=commanded_opening,
                         )
-                        if fused:
-                            T_h, C_hl = T_h_new, C_hl_new
-                            C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
-                            measured, label = True, "held_net"
-                        elif not measured and verts is not None and pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["min_dist_3d_m"] < 0.025:
-                            if pos_only:
-                                T_h[:3, 3], C_hl[:3, :3] = T_net_h[:3, 3], C_net_meas[:3, :3]
-                            else:
-                                T_h, C_hl, C_hs = T_net_h, C_net_meas, C_net_sys
-                            measured, label = True, "held_net"
+                        llr_w_net, _ = self._jaw_grasp_llr(
+                            tr, T_net_h, pad_centre_h, pad_size, aperture_t, 0.003, cad, model,
+                            measured_opening=measured_opening, commanded_opening=commanded_opening,
+                        )
+                        pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
+                    T_h_new, C_hl_new, fused = _fuse_se3_quotient(
+                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=25.0
+                    )
+                    if not fused and not pos_only:
+                        pos_only = True
+                        T_h_new, C_hl_new, fused = _fuse_se3_quotient(
+                            T_h, C_hl, T_net_h, C_net_meas, kind, position_only=True, max_mahalanobis2=36.0
+                        )
+                    if fused:
+                        T_h, C_hl = T_h_new, C_hl_new
+                        C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
+                        measured, label = True, "held_net"
 
                 tr.hand_pose = T_h
                 tr.hand_local_cov = _psd(C_hl)

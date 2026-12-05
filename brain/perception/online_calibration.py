@@ -10,23 +10,61 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import cache
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.optimize._numdiff import approx_derivative
-from scipy.spatial.transform import Rotation
 
 from brain.perception.landmark_likelihood import LandmarkNoise
 
 VIEWS = ("left", "right", "wrist")
 
 
+def rodrigues(rotvec: np.ndarray) -> np.ndarray:
+    """Closed-form SO(3) exponential map (matches scipy Rotation.from_rotvec)."""
+    v = np.asarray(rotvec, dtype=np.float64)
+    vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+    theta2 = vx * vx + vy * vy + vz * vz
+    K = np.array([[0.0, -vz, vy], [vz, 0.0, -vx], [-vy, vx, 0.0]], dtype=np.float64)
+    if theta2 < 1e-8:
+        a = 1.0 - theta2 / 6.0 + theta2 * theta2 / 120.0
+        b = 0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0
+        return np.eye(3, dtype=np.float64) + a * K + b * (K @ K)
+    theta = math.sqrt(theta2)
+    a = math.sin(theta) / theta
+    b = (1.0 - math.cos(theta)) / theta2
+    return np.eye(3, dtype=np.float64) + a * K + b * (K @ K)
+
+
+def log_so3(R: np.ndarray) -> np.ndarray:
+    """Closed-form SO(3) logarithm (matches scipy Rotation.from_matrix().as_rotvec())."""
+    R = np.asarray(R, dtype=np.float64)
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=np.float64)
+    c = max(-1.0, min(1.0, 0.5 * (float(R[0, 0] + R[1, 1] + R[2, 2]) - 1.0)))
+    s = 0.5 * math.sqrt(float(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]))
+    theta = math.atan2(s, c)
+    if theta < 1e-5:
+        return (0.5 + theta * theta / 12.0) * w
+    if theta < math.pi - 1e-4:
+        return (theta / (2.0 * s)) * w
+    M = 0.5 * (R + R.T) - c * np.eye(3, dtype=np.float64)
+    diag = np.array([float(M[0, 0]), float(M[1, 1]), float(M[2, 2])], dtype=np.float64)
+    k = int(np.argmax(diag))
+    u = M[:, k].copy()
+    un = float(np.linalg.norm(u))
+    u = u / un if un > 0.0 else np.eye(3, dtype=np.float64)[k]
+    if float(np.dot(u, w)) < -1e-12:
+        u = -u
+    return theta * u
+
+
 def retract(T, x):
     """Tangent in world axes at the camera origin: translation metres, rotation radians."""
     out = T.copy()
     out[:3, 3] += x[:3]
-    out[:3, :3] = Rotation.from_rotvec(x[3:]).as_matrix() @ T[:3, :3]
+    out[:3, :3] = rodrigues(x[3:]) @ T[:3, :3]
     return out
 
 
@@ -153,7 +191,7 @@ def solve_rgb(observations, nominal, plane, fixture_local, fixture0, arm_noise):
         def pose_tangent(z):
             pose = contact_pose(z[:3],z[3:])
             return np.r_[pose[:3,3]-T0[:3,3],
-                         Rotation.from_matrix(pose[:3,:3]@T0[:3,:3].T).as_rotvec()]
+                         log_so3(pose[:3,:3]@T0[:3,:3].T)]
         cols = np.r_[12:15,15+3*i:18+3*i]
         D = approx_derivative(pose_tangent,x_final[cols])
         fixture_covariances[ep] = D @ covariance[np.ix_(cols,cols)] @ D.T

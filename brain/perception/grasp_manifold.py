@@ -46,6 +46,7 @@ class ViewEvidence:
     usability_full: np.ndarray
     robot_depth: np.ndarray | None = None
     gradient: np.ndarray | None = None
+    robot_depth_full: np.ndarray | None = None
 
 
 def hand_state(ref):
@@ -88,9 +89,10 @@ def make_evidence(rgb,K,T,q,opening,view,maps,robot_depth=None):
     part=maps.surface[SURFACES.index("part")].astype(np.float32)
     use_full=exposure_usability(rgb)
     use=cv2.resize(use_full,(part.shape[1],part.shape[0]),interpolation=cv2.INTER_AREA)
-    if robot_depth is not None:
-        robot_depth=cv2.resize(robot_depth.astype(np.float32),(part.shape[1],part.shape[0]),interpolation=cv2.INTER_NEAREST)
-    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,use_full,robot_depth,gradients(rgb))
+    robot_depth_full = None if robot_depth is None else np.asarray(robot_depth, dtype=np.float32)
+    if robot_depth_full is not None:
+        robot_depth=cv2.resize(robot_depth_full,(part.shape[1],part.shape[0]),interpolation=cv2.INTER_NEAREST)
+    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,use_full,robot_depth,gradients(rgb),robot_depth_full)
 
 
 def projected_mask(vertices,T_world_object,evidence,out_shape=(90,160)):
@@ -114,13 +116,17 @@ def edge_score(vertices,T_world_object,e,radius=5,n=32):
         return -1.
     pts,uv,normals=support
     world=pts@T_world_object[:3,:3].T+T_world_object[:3,3]
-    # Occluded contour is missing evidence. Use nearest object depth as a conservative occluder test.
+    # Occluded contour is missing evidence. Test each 3D contour point against its local camera depth.
     pc=(world-e.T[:3,3])@e.T[:3,:3]
-    zmin=float(pc[:,2].min())
-    if e.robot_depth is not None:
+    depth_src = (
+        e.robot_depth_full
+        if e.robot_depth_full is not None
+        else (cv2.resize(e.robot_depth, (640, 360), interpolation=cv2.INTER_NEAREST) if e.robot_depth is not None else None)
+    )
+    if depth_src is not None:
         ij=np.clip(np.rint(uv).astype(int),0,[639,359])
-        depth=cv2.resize(e.robot_depth,(640,360),interpolation=cv2.INTER_NEAREST)[ij[:,1],ij[:,0]]
-        visible=(depth<=0)|(depth>zmin+0.006)
+        depth=depth_src[ij[:,1],ij[:,0]]
+        visible=(depth<=0)|(depth>pc[:,2]-0.003)
     else:
         visible=np.ones(len(uv),bool)
     if visible.sum()<4:

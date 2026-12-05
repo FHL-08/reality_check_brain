@@ -207,3 +207,20 @@ def test_free_evidence_certifies_the_column_not_just_the_plane_point():
     E=surface_evidence(est,{"left":rgb},{"left":m},grid)["E"][:,0]
     assert np.isfinite(E[cell]) and E[cell]>100                 # the plane points alone look like table
     assert np.median(E[np.isfinite(E)])<30
+
+
+def test_rodrigues_and_log_so3_match_scipy():
+    from brain.perception.online_calibration import log_so3, rodrigues
+
+    rng = np.random.default_rng(7)
+    axes = np.vstack([np.eye(3), -np.eye(3), rng.normal(size=(20, 3))])
+    axes = axes / np.maximum(np.linalg.norm(axes, axis=1, keepdims=True), 1e-12)
+    for ax in axes:
+        for th in (0.0, 1e-10, 1e-7, 1e-5, 0.05, 1.2, np.pi - 1e-4, np.pi - 1e-8, np.pi):
+            rv = ax * th
+            R_ref = Rotation.from_rotvec(rv).as_matrix()
+            np.testing.assert_allclose(rodrigues(rv), R_ref, atol=1e-12)
+            rv_got = log_so3(R_ref)
+            np.testing.assert_allclose(rodrigues(rv_got), R_ref, atol=1e-11)
+            if abs(th - np.pi) > 1e-12:
+                np.testing.assert_allclose(rv_got, Rotation.from_matrix(R_ref).as_rotvec(), atol=1e-10)

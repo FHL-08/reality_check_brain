@@ -1,9 +1,9 @@
 """Finite-set association on the retained peaks, including the all-clutter partition."""
 
 from functools import cache
+import math
 
 import numpy as np
-from scipy.special import logsumexp
 
 
 def partition(groups, peaks):
@@ -28,7 +28,9 @@ def partition(groups, peaks):
             weights.append(groups[g] + z)
             if groups[g] + v > best:
                 best, choice = groups[g] + v, (g, *path)
-        return logsumexp(weights), best, choice
+        m_w = max(weights)
+        z_sum = -math.inf if m_w == -math.inf else m_w + math.log(sum(math.exp(x - m_w) for x in weights))
+        return z_sum, best, choice
 
     full = (1 << len(peaks)) - 1
     z, _, choice = solve(full)

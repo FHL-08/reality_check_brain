@@ -5,12 +5,15 @@ scripts.perception_round5_eval on seed-disjoint simulator scenes. A missing mode
 key raises; nothing falls back to unit scales, raw existence or an older detector.
 """
 
+from functools import cache
 import json
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 from scipy.special import expit, logit, logsumexp
+
+from brain.perception.online_calibration import log_so3
 
 MODEL = Path(__file__).with_name("measurement.json")
 _installed = None
@@ -49,8 +52,10 @@ def quotient_error(pose, truth, kind):
         s = np.linalg.norm(n)
         r = n * (np.arctan2(s, a@b) / s) if s > 1e-12 else np.zeros(3)
     else:
-        rot = Rotation.from_matrix(pose[:3, :3]) * Rotation.from_matrix(truth[:3, :3] @ symmetry(kind)).inv()
-        r = rot.as_rotvec()[np.argmin(rot.magnitude())]
+        R_sym = truth[:3, :3] @ symmetry(kind)
+        R_rel = np.einsum("ij,nkj->nik", pose[:3, :3], R_sym)
+        traces = np.einsum("nii->n", R_rel)
+        r = log_so3(R_rel[int(np.argmax(traces))])
     return np.r_[t, r]
 
 
@@ -81,14 +86,18 @@ def reliability_features(p, n, object_type=None, z=0.):
     return np.array(base+[np.tanh(z/.02), float(object_type=="bolt"), float(object_type=="washer")])
 
 
+@cache
 def symmetry(kind):
     """Rotations that map the CAD part onto itself. The bolt's hex head gives C6 about X but no flip
     (head and tip differ). A chamfered hex nut is also symmetric under a half turn about a
     perpendicular axis (D6, 12 elements); the washer's axis sign is irrelevant (O(2), handled on RP2)."""
     if kind == "bolt":
-        return Rotation.create_group("C6", axis="X").as_matrix()
-    c6 = Rotation.create_group("C6", axis="Z").as_matrix()
-    return np.concatenate([c6, c6 @ Rotation.from_euler("x", np.pi).as_matrix()])
+        out = Rotation.create_group("C6", axis="X").as_matrix()
+    else:
+        c6 = Rotation.create_group("C6", axis="Z").as_matrix()
+        out = np.concatenate([c6, c6 @ Rotation.from_euler("x", np.pi).as_matrix()])
+    out.setflags(write=False)
+    return out
 
 
 def directed(kind):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -196,8 +197,9 @@ class MultiCamPerception:
     def measure_held_pose(self, part_class: str, kind: str, T_hand_prior=None):
         """Run the held-pose network + local CAD contour LM refinement as a measurement for one track.
 
-        Never spawns a track by itself and never clamps confidence. Presence is scored separately
-        from calibrated jaw-width and wrist render-and-compare likelihoods.
+        Evaluates the wrist CAD render-and-compare + endpoint + jaw-width + transition log-posterior
+        from both the network prior and (when orientations disagree) the predicted hand prior so OOD
+        grasp geometries (pitched/standing bolts, on-edge nuts) are measured in one unified flow.
         """
         frame = getattr(self, "_last_wrist_frame", None)
         maps = getattr(self, "_last_held_maps", None)
@@ -208,16 +210,38 @@ class MultiCamPerception:
         vertices, part = self.objects.cad[part_class]
         occluders = getattr(self, "_last_occluders", None)
         robot_depth = None if occluders is None else occluders.get("wrist")
-        network = self._held_net.infer(frame.rgb, float(frame.opening), kind)
-        from brain.perception.grasp_manifold import hand_state as gm_hand_state, make_evidence, refine_held_pose
-        from brain.perception.held_keypoint_observations import ENDPOINTS, PARTS as H_PARTS, STRIDE
+        net_cache = getattr(self, "_last_held_net_cache", None)
+        if not isinstance(net_cache, dict):
+            net_cache = {}
+            self._last_held_net_cache = net_cache
+        net_key = (round(float(frame.opening), 6), kind)
+        if net_key in net_cache:
+            network = net_cache[net_key]
+        else:
+            network = self._held_net.infer(frame.rgb, float(frame.opening), kind)
+            net_cache[net_key] = network
+
+        from brain.perception.grasp_manifold import (  # noqa: PLC0415
+            hand_state as gm_hand_state,
+            make_evidence,
+            refine_held_pose,
+            view_score,
+        )
+        from brain.perception.held_keypoint_observations import ENDPOINTS, PARTS as H_PARTS, STRIDE  # noqa: PLC0415
+        from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
+        from brain.perception.tracker_model import (  # noqa: PLC0415
+            jaw_width_llr,
+            load_tracker_model,
+            pad_contact_geometry,
+        )
 
         self.ref.set_joints(np.asarray(frame.q, dtype=float), float(frame.opening))
         K, T_cam = self.ref.camera("wrist")
         if robot_depth is None:
             robot_depth, _ = self.ref.render("wrist", {})
         evidence = make_evidence(frame.rgb, K, T_cam, frame.q, float(frame.opening), "wrist", maps, robot_depth)
-        H_hand, _, _ = gm_hand_state(self.ref)
+        H_hand, pad_c_h, aperture = gm_hand_state(self.ref)
+        pad_sz = self.ref.model.geom("gripper/left_pad1").size.copy()
         endpoints = None
         endpoint_offsets = bolt_endpoint_offsets(part) if kind == "bolt" else None
         if kind == "bolt" and endpoint_offsets is not None:
@@ -226,21 +250,86 @@ class MultiCamPerception:
             if float(heat[y, x]) > 0.08:
                 cell = np.array([x, y], dtype=float)
                 endpoints = STRIDE * (cell + maps.reg[ENDPOINTS, y, x].reshape(2, 2) * 16) + (STRIDE - 1) / 2
+
+        T_net = np.asarray(network["T_hand_object"], dtype=float).copy()
+        sigma_net = np.asarray(network["sigma"], dtype=float).copy()
+        T_pr = None
+        if T_hand_prior is not None:
+            T_pr = np.asarray(T_hand_prior, dtype=float).copy()
+            if kind == "bolt" and float(np.dot(T_net[:3, 0], T_pr[:3, 0])) < 0.0:
+                T_net[:3, :3] = T_net[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
+
         fit = refine_held_pose(
             vertices[::4],
-            network["T_hand_object"],
+            T_net,
             [evidence],
             [H_hand],
-            network["sigma"],
+            sigma_net,
             [endpoints],
             endpoint_offsets,
             max_nfev=8,
         )
+        sigma_out = sigma_net
+        if T_pr is not None:
+            rot_diff = max(
+                float(np.linalg.norm(quotient_error(T_net, T_pr, kind)[3:])),
+                float(np.linalg.norm(quotient_error(fit["T_hand_object"], T_pr, kind)[3:])),
+            )
+            if rot_diff > math.radians(10.0):
+                sigma_prior = np.array([0.12, 0.12, 0.12, 0.012, 0.012, 0.012], dtype=float)
+                fit_prior = refine_held_pose(
+                    vertices[::4],
+                    T_pr,
+                    [evidence],
+                    [H_hand],
+                    sigma_prior,
+                    [endpoints],
+                    endpoint_offsets,
+                    max_nfev=8,
+                )
+                model_trk = load_tracker_model()
+
+                def _wrist_pose_ll(T_cand: np.ndarray) -> float:
+                    Two = H_hand @ T_cand
+                    vs = float(view_score(vertices[::4], Two, evidence))
+                    ep_ll = 0.0
+                    if endpoints is not None and endpoint_offsets is not None:
+                        world_ep = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
+                        pred_ep, front_ep = project_points(world_ep, evidence.T, evidence.K)
+                        r_ep = np.where(front_ep[:, None], (pred_ep - np.asarray(endpoints)) / 16.0, 4.0)
+                        ep_ll = -0.5 * float(np.sum(r_ep ** 2))
+                    jaw_ll = float(
+                        jaw_width_llr(
+                            float(aperture),
+                            pad_contact_geometry(vertices, T_cand, pad_c_h, pad_sz),
+                            model_trk,
+                            extra_width_sigma_m=0.003,
+                        )
+                    )
+                    q_err = quotient_error(T_cand, T_pr, kind)
+                    prior_ll = -0.5 * float(
+                        np.sum((q_err[:3] / 0.025) ** 2) + np.sum((q_err[3:] / math.radians(25.0)) ** 2)
+                    )
+                    return vs + ep_ll + jaw_ll + prior_ll
+
+                if _wrist_pose_ll(fit_prior["T_hand_object"]) > _wrist_pose_ll(fit["T_hand_object"]):
+                    fit = fit_prior
+                    cov_p = fit_prior.get("covariance")
+                    std_p = (
+                        np.sqrt(np.clip(np.diag(cov_p), 0.0, None))
+                        if (cov_p is not None and np.asarray(cov_p).shape == (6, 6))
+                        else np.array([0.08, 0.08, 0.08, 0.006, 0.006, 0.006], dtype=float)
+                    )
+                    sigma_out = np.clip(
+                        1.96 * std_p,
+                        np.array([0.05, 0.05, 0.05, 0.004, 0.004, 0.004], dtype=float),
+                        np.array([0.24, 0.24, 0.24, 0.020, 0.020, 0.020], dtype=float),
+                    )
         return dict(
             T_hand_object=fit["T_hand_object"],
             rotation=fit["T_hand_object"][:3, :3],
             translation=fit["T_hand_object"][:3, 3].copy(),
-            sigma=np.asarray(network["sigma"], dtype=float).copy(),
+            sigma=np.asarray(sigma_out, dtype=float).copy(),
             direction=network["direction"],
             direction_prob=network["direction_prob"],
             flip=network["flip"],
@@ -296,6 +385,7 @@ class MultiCamPerception:
         self._last_modes = modes
         self._last_held_maps = held_maps
         self._last_wrist_frame = wrist_frame
+        self._last_held_net_cache = {}
         self._last_frames = {f.view: f for f in bundle}
         self._last_hands = hands
         self._last_reference = reference
