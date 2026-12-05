@@ -62,7 +62,7 @@ image = (
 app = modal.App("trackc-table", image=image)
 
 
-@app.function(gpu="H100", cpu=8.0, memory=32768, timeout=3600, retries=2)
+@app.function(gpu="H100", cpu=8.0, memory=32768, timeout=3600, retries=3)
 def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) -> dict:
     py = f"{W}/.venv/bin/python"
     t = time.time()
@@ -87,7 +87,7 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     else:
         cmd = [py, "scripts/symskill_hybrid_eval.py", "--spec", spec, "--seed", str(seed),
                "--episode-seconds", str(episode_seconds)]
-    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=3300)
+    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=1500)
     if mode == "camera_perturbed":
         rp = out / ep_id / "result.json"
         data = json.loads(rp.read_text()) if rp.exists() else {"success": False, "failure": f"record rc {p.returncode}"}
@@ -96,8 +96,12 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             data = json.loads(p.stdout)
         except ValueError:
             data = {"success": False, "failure": f"runner rc {p.returncode} / invalid json"}
-    if "invalid value encountered in cast" in (p.stderr or "") and not data.get("success"):
-        raise RuntimeError("Modal host produced NaN EGL depth buffer during episode")
+    fail_s = str(data.get("failure") or "")
+    if (
+        "invalid value encountered in cast" in (p.stderr or "")
+        or "online side-camera localisation did not initialise" in fail_s
+    ) and not data.get("success"):
+        raise RuntimeError(f"Modal host EGL fault during episode: {fail_s or 'NaN EGL depth buffer'}")
     data.update(runner_wall_s=round(time.time() - t, 1), mode=mode, case=name, seed=seed)
     buf = io.BytesIO()
     if out.exists():

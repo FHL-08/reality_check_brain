@@ -2195,8 +2195,9 @@ class HybridExecutor:
         hmaps = getattr(perc, "_last_held_maps", None) if perc is not None else None
         if perc is None or wframe is None or hmaps is None or mid not in perc.objects.cad:
             return False, {"observed_directly": False, "failure": "no wrist verification exposure"}
+        import cv2  # noqa: PLC0415
         from scipy.spatial.transform import Rotation  # noqa: PLC0415
-        from brain.perception.grasp_manifold import make_evidence, projected_mask, view_score  # noqa: PLC0415
+        from brain.perception.grasp_manifold import edge_score, make_evidence, projected_mask  # noqa: PLC0415
 
         poses_v = self.scene_parts()
         fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
@@ -2204,47 +2205,129 @@ class HybridExecutor:
         q_w, open_w = np.asarray(wframe.q, dtype=np.float64), float(wframe.opening)
         ref_use = occ_ref if occ_ref is not None else perc.ref
         ref_use.set_joints(q_w, open_w)
-        fix_depth = ref_use.render_fixture("wrist", {}, fpose_v)[0] if occ_ref is not None else None
+        calib = getattr(provider, "calibration", None)
+        side_T = dict(getattr(calib, "side", None) or {})
+        fix_depth_w = ref_use.render_fixture("wrist", side_T, fpose_v)[0] if occ_ref is not None else None
         K_w, T_w = ref_use.camera("wrist")
-        ev = make_evidence(wframe.rgb, K_w, T_w, q_w, open_w, "wrist", hmaps, robot_depth=fix_depth)
+        evs = {"wrist": make_evidence(wframe.rgb, K_w, T_w, q_w, open_w, "wrist", hmaps, robot_depth=fix_depth_w)}
+        last_frames = getattr(perc, "_last_frames", None) or {}
+        last_modes = getattr(perc, "_last_modes", None) or {}
+        held_kp = getattr(perc, "_held_kp", None)
+        if held_kp is not None and side_T:
+            for v_s in ("left", "right"):
+                if v_s in last_frames and v_s in last_modes and v_s in side_T:
+                    m_s = last_modes[v_s]
+                    fr_s = last_frames[v_s]
+                    fix_d_s = ref_use.render_fixture(v_s, side_T, fpose_v)[0] if occ_ref is not None else None
+                    evs[v_s] = make_evidence(
+                        fr_s.rgb, m_s.K, m_s.T, q_w, open_w, v_s, held_kp.maps(fr_s.rgb), robot_depth=fix_d_s,
+                    )
+
         verts = perc.objects.cad[mid][0]
         seat_spec = FIXTURE_SEATS_LOCAL[seat]
         z_rest = float(seat_spec["floor_z"]) + 0.5 * float(PARTS[mid]["thickness"])
         rim_dz = max(0.008, float(seat_spec["top_z"]) - float(seat_spec["floor_z"]))
+        r_pock = 0.5 * float(PARTS[mid]["across_flats"]) / math.cos(math.pi / 6.0) + 0.002
         T_seated = fpose_v.copy()
         T_seated[:3, 3] = fpose_v[:3, :3] @ np.array([seat_spec["xy"][0], seat_spec["xy"][1], z_rest]) + fpose_v[:3, 3]
         T_seated[:3, :3] = fpose_v[:3, :3] @ Rotation.from_euler("z", math.pi / 2.0).as_matrix()
 
-        mask_s, zmin_s = projected_mask(verts, T_seated, ev)
-        vis_s = mask_s & ((ev.robot_depth <= 0.0) | (ev.robot_depth > zmin_s + 0.006)) if ev.robot_depth is not None else mask_s
-        p_in_seat = float(ev.part_probability[vis_s].mean()) if np.any(vis_s) else 0.0
-        sc_seat = float(view_score(verts, T_seated, ev))
-        best_sc, best_T = sc_seat, T_seated
-
-        # Compare physically non-penetrating hypotheses: seated inside clearance vs rim/top/tilted above rim.
-        cands = [(dx, dy, 0.0, None) for dx in (-0.002, 0.0, 0.002) for dy in (-0.002, 0.0, 0.002)]
-        cands += [(dx, dy, dz, None) for dx in (-0.016, -0.008, 0.0, 0.008, 0.016)
-                  for dy in (-0.016, -0.008, 0.0, 0.008, 0.016) for dz in (rim_dz - 0.002, rim_dz + 0.002, rim_dz + 0.006)]
-        for tilt_ax, sign_t in ((0, -1.0), (0, 1.0), (1, -1.0), (1, 1.0)):
-            ang = [0.0, 0.0, 0.0]
-            ang[tilt_ax] = sign_t * math.radians(22.0)
-            sh = [0.0, 0.0, rim_dz]
-            sh[1 - tilt_ax] = sign_t * 0.010
-            cands.append((sh[0], sh[1], sh[2], Rotation.from_euler("xyz", ang).as_matrix()))
-        for dx, dy, dz, R_t in cands:
-            T_c = T_seated.copy()
-            if R_t is not None:
+        # Physically non-penetrating hypothesis set: empty, seated, half-seated/rim-hung, tilted/cocked.
+        cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
+        for dx in (-0.002, 0.0, 0.002):
+            for dy in (-0.002, 0.0, 0.002):
+                T_c = T_seated.copy()
+                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, 0.0])
+                cands.append(("seated", T_c))
+        for dz in (0.0055, 0.008, 0.011, rim_dz, rim_dz + 0.004):
+            for dx in (-0.010, -0.005, 0.0, 0.005, 0.010):
+                for dy in (-0.010, -0.005, 0.0, 0.005, 0.010):
+                    T_c = T_seated.copy()
+                    T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, dz])
+                    cands.append((f"high_{dz * 1000:.1f}", T_c))
+        for tilt_deg in (22.0, 35.0, 65.0):
+            for az_i in range(6):
+                az = az_i * math.pi / 3.0
+                R_t = (
+                    Rotation.from_euler("Z", az).as_matrix()
+                    @ Rotation.from_euler("X", math.radians(tilt_deg)).as_matrix()
+                    @ Rotation.from_euler("Z", -az).as_matrix()
+                )
+                pts_r = verts @ R_t.T
+                rad_r = np.hypot(pts_r[:, 0], pts_r[:, 1])
+                req_z = float(seat_spec["floor_z"]) - float(pts_r[:, 2].min())
+                out_r = rad_r > r_pock
+                if np.any(out_r):
+                    req_z = max(req_z, float(seat_spec["top_z"]) - float(pts_r[out_r, 2].min()))
+                dz_t = max(0.5 * rim_dz, req_z - z_rest)
+                T_c = T_seated.copy()
                 T_c[:3, :3] = T_seated[:3, :3] @ R_t
-            T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, dz])
-            sc = float(view_score(verts, T_c, ev))
-            if sc > best_sc:
-                best_sc, best_T = sc, T_c
+                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_t])
+                cands.append((f"tilt_{tilt_deg:.0f}", T_c))
 
+        # Fixed pocket ROI per view so every hypothesis explains the exact same pixels.
+        rois = {}
+        for v, ev_v in evs.items():
+            u_m = np.zeros(ev_v.part_probability.shape, dtype=bool)
+            for dz_r in (0.0, 0.0075, rim_dz):
+                T_r = T_seated.copy()
+                T_r[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_r])
+                m_r, _ = projected_mask(verts, T_r, ev_v)
+                u_m |= m_r
+            roi_v = cv2.dilate(u_m.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+            rois[v] = roi_v & (ev_v.usability > 0.05)
+
+        ev_w = evs["wrist"]
+        mask_s, zmin_s = projected_mask(verts, T_seated, ev_w)
+        vis_s = mask_s & ((ev_w.robot_depth <= 0.0) | (ev_w.robot_depth > zmin_s + 0.004)) if ev_w.robot_depth is not None else mask_s
+        p_in_seat = float(ev_w.part_probability[vis_s].mean()) if np.any(vis_s) else 0.0
+
+        best_sc, best_tag, best_T = float("-inf"), "empty", None
+        best_seated_sc, best_other_sc = float("-inf"), float("-inf")
+        for tag, T_c in cands:
+            tot = 0.0
+            for v, ev_v in evs.items():
+                roi_v = rois[v]
+                if not roi_v.any():
+                    continue
+                p_v = np.clip(ev_v.part_probability, 1e-4, 1.0 - 1e-4)
+                if T_c is None:
+                    ll = float(np.log1p(-p_v[roi_v]).mean())
+                    ed = -0.8
+                else:
+                    m_c, zmin_c = projected_mask(verts, T_c, ev_v)
+                    if ev_v.robot_depth is not None:
+                        vis_c = (ev_v.robot_depth <= 0.0) | (ev_v.robot_depth > zmin_c + 0.004)
+                        m_c = m_c & vis_c
+                    inside = roi_v & m_c
+                    outside = roi_v & ~m_c
+                    n_roi = float(roi_v.sum())
+                    ll = (float(np.log(p_v[inside]).sum()) + float(np.log1p(-p_v[outside]).sum())) / n_roi
+                    ed = float(edge_score(verts, T_c, ev_v))
+                tot += ll + 0.35 * ed
+            if tag == "seated":
+                if tot > best_seated_sc:
+                    best_seated_sc = tot
+            elif tot > best_other_sc:
+                best_other_sc = tot
+            if tot > best_sc:
+                best_sc, best_tag, best_T = tot, tag, T_c
+
+        if best_T is None:
+            return False, {
+                "observed_directly": True, "fresh_cad_fit": True, "p_in_seat": round(p_in_seat, 3),
+                "sc_seat": round(best_seated_sc, 3), "best_sc": round(best_sc, 3),
+                "best_tag": best_tag, "seat_margin": round(best_seated_sc - best_other_sc, 3),
+                "views_used": list(evs), "view_ok": bool(view_ev.get("ok")), "failure": "pocket_empty",
+            }
         Tloc = np.linalg.inv(fpose_v) @ best_T
         diag = nut_seat_geometry_diagnostics(mid, Tloc, seat)
-        return bool(p_in_seat >= 0.35 and sc_seat >= -4.5 and nut_seat_geometry_ok(mid, Tloc, seat)), {
+        ok_seat = bool(best_tag == "seated" and nut_seat_geometry_ok(mid, Tloc, seat))
+        return ok_seat, {
             "observed_directly": True, "fresh_cad_fit": True, "p_in_seat": round(p_in_seat, 3),
-            "sc_seat": round(sc_seat, 2), "best_sc": round(best_sc, 2), "view_ok": bool(view_ev.get("ok")), **diag,
+            "sc_seat": round(best_seated_sc, 3), "best_sc": round(best_sc, 3),
+            "best_tag": best_tag, "seat_margin": round(best_seated_sc - best_other_sc, 3),
+            "views_used": list(evs), "view_ok": bool(view_ev.get("ok")), **diag,
         }
 
     def tracked_part_pose_world(self, part: str) -> np.ndarray | None:
@@ -6898,11 +6981,18 @@ class HybridSymbolicExecutor:
                 rec["rebound_from"] = rebound_from
             self.binding_history.append(rec)
 
+        established = getattr(self, "_established_goal_classes", None)
+        if established is None:
+            established = {}
+            self._established_goal_classes = established
+
         if not self.bindings:
             new_bindings = list(bind_goal_instances(
                 self.goal_specifications, scene,
                 cost_of=lambda obj, seat: self._binding_expected_cost(scene, obj, seat)))
             for b in new_bindings:
+                if b.object_id is not None and b.assignment_confidence >= 0.5 and b.class_probability >= 0.5:
+                    established[b.goal_index] = (b.target_class, b.seat)
                 _log_binding(b)
         else:
             pinned_ids, specs_to_rebind, indices_to_rebind = set(), [], []
@@ -6927,6 +7017,13 @@ class HybridSymbolicExecutor:
             for idx, rb in zip(indices_to_rebind, rebound, strict=True):
                 old = new_bindings[idx]
                 updated = replace(rb, goal_index=old.goal_index)
+                est = established.get(old.goal_index)
+                if est is not None and updated.object_id is not None and (updated.target_class != est[0] or updated.seat != est[1]):
+                    # Do not silently switch an established comparative/spatial goal to a different-class
+                    # decoy when the true target is temporarily occluded; leave unbound for active look.
+                    updated = replace(updated, object_id=None, target_class=est[0], seat=est[1])
+                elif est is None and updated.object_id is not None and updated.assignment_confidence >= 0.5 and updated.class_probability >= 0.5:
+                    established[old.goal_index] = (updated.target_class, updated.seat)
                 new_bindings[idx] = updated
                 if updated.object_id != old.object_id or updated.target_class != old.target_class:
                     _log_binding(updated, rebound_from=old.object_id)
@@ -7302,8 +7399,11 @@ class HybridSymbolicExecutor:
         unbound_looks = 0
         while not self.driver.out_of_time():
             self._refresh_goal_binding()
+            holding_bound = any(
+                b.object_id is not None and self._holding_state(b.object_id) for b in self.bindings
+            )
             unbound = [b for b in self.bindings if b.object_id is None]
-            if self.goal_specifications is not None and unbound:
+            if self.goal_specifications is not None and unbound and not holding_bound:
                 if unbound_looks < 3:
                     unbound_looks += 1
                     self._active_look_for_unbound()
@@ -7312,7 +7412,8 @@ class HybridSymbolicExecutor:
                 return {"success": False, "atoms": atoms, "actions": self.actions,
                         "events": self.driver.events,
                         "failure": f"target classes unobserved: {[b.target_class for b in unbound]}"}
-            unbound_looks = 0
+            if not unbound:
+                unbound_looks = 0
             atoms = self.perceive()
             goal = self.goal_atoms()
             if goal <= atoms:

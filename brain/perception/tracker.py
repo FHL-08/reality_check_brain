@@ -294,6 +294,51 @@ class UnifiedObjectTracker:
             return False
         return True
 
+    @staticmethod
+    def _det_single_view(det: dict) -> str | None:
+        views = tuple(det.get("views") or ())
+        if len(views) == 1:
+            return str(views[0])
+        modes_d = det.get("modes") or ()
+        if modes_d:
+            vs = tuple(modes_d[0].get("views") or ())
+            if len(vs) == 1:
+                return str(vs[0])
+        return None
+
+    @classmethod
+    def _ray_occluded_by_carried(
+        cls,
+        det: dict,
+        modes: dict | None,
+        carried_spheres: list[tuple[np.ndarray, float]],
+    ) -> bool:
+        """True when a single-view detection's viewing ray passes through an opaque carried object."""
+        if not carried_spheres or not isinstance(modes, dict):
+            return False
+        v = cls._det_single_view(det)
+        if v is None or v not in modes:
+            return False
+        m = modes[v]
+        T_cam = getattr(m, "T", None)
+        if T_cam is None:
+            return False
+        origin = np.asarray(T_cam, dtype=np.float64)[:3, 3]
+        p_det = np.asarray(det["pose"], dtype=np.float64)[:3, 3]
+        vec = p_det - origin
+        d_det = float(np.linalg.norm(vec))
+        if d_det < 1e-4:
+            return False
+        r_hat = vec / d_det
+        for p_c, r_cad in carried_spheres:
+            rel = p_c - origin
+            depth_c = float(np.dot(rel, r_hat))
+            if 0.02 < depth_c < d_det + r_cad:
+                perp = float(np.linalg.norm(rel - depth_c * r_hat))
+                if perp <= r_cad + 0.015:
+                    return True
+        return False
+
     def _jaw_grasp_llr(
         self,
         tr: Track,
@@ -531,6 +576,16 @@ class UnifiedObjectTracker:
         empty_hand_prob = float(1.0 / (1.0 + odds_sum))
         new_held_prob = {tid: float(held_odds.get(tid, 0.0) * empty_hand_prob) for tid in track_ids}
 
+        # Active opaque carried spheres (for projective ray-occlusion of single-view detections).
+        carried_spheres: list[tuple[np.ndarray, float]] = []
+        if H_t is not None:
+            for tid in track_ids:
+                if new_held_prob.get(tid, 0.0) >= 0.5 and preds[tid]["has_carr"] and preds[tid]["T_carr"] is not None:
+                    tr_c = self.tracks[tid]
+                    v_c = cad[tr_c.map_class][0] if tr_c.map_class in cad else None
+                    r_c = float(np.max(np.linalg.norm(v_c, axis=1))) if (v_c is not None and len(v_c)) else 0.030
+                    carried_spheres.append((preds[tid]["T_carr"][:3, 3].copy(), r_c))
+
         # ---- Phase 4: Update Track State, Pose, Class Posterior, and Existence ----
         p_fa_local = float(model["false_alarm"].get("p_fa_local", 0.01))
         fa_high = float(model["false_alarm"].get("fa_high_per_tick", 0.19))
@@ -587,24 +642,30 @@ class UnifiedObjectTracker:
                     C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
                     if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < -0.5:
                         T_net_h[:3, :3] = T_net_h[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
+                    ood_edge_nut = (
+                        kind == "nut"
+                        and abs(float(T_h[2, 2])) < 0.85
+                        and abs(float(np.dot(T_h[:3, 2], T_net_h[:3, 2]))) < 0.85
+                    )
                     pos_only = False
-                    if kind == "nut" and verts is not None:
+                    if not ood_edge_nut and kind == "nut" and verts is not None:
                         e_pr = abs(aperture_t - pad_contact_geometry(verts, T_h, pad_centre_h, pad_size)["cad_width_m"])
                         e_nt = abs(aperture_t - pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["cad_width_m"])
                         pos_only = e_nt > max(0.010, e_pr + 0.008)
-                    T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=80.0
-                    )
-                    if fused:
-                        T_h, C_hl = T_h_new, C_hl_new
-                        C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
-                        measured, label = True, "held_net"
-                    elif not measured and verts is not None and pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["min_dist_3d_m"] < 0.025:
-                        if pos_only:
-                            T_h[:3, 3], C_hl[:3, :3] = T_net_h[:3, 3], C_net_meas[:3, :3]
-                        else:
-                            T_h, C_hl, C_hs = T_net_h, C_net_meas, C_net_sys
-                        measured, label = True, "held_net"
+                    if not ood_edge_nut:
+                        T_h_new, C_hl_new, fused = _fuse_se3_quotient(
+                            T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=80.0
+                        )
+                        if fused:
+                            T_h, C_hl = T_h_new, C_hl_new
+                            C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
+                            measured, label = True, "held_net"
+                        elif not measured and verts is not None and pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["min_dist_3d_m"] < 0.025:
+                            if pos_only:
+                                T_h[:3, 3], C_hl[:3, :3] = T_net_h[:3, 3], C_net_meas[:3, :3]
+                            else:
+                                T_h, C_hl, C_hs = T_net_h, C_net_meas, C_net_sys
+                            measured, label = True, "held_net"
 
                 tr.hand_pose = T_h
                 tr.hand_local_cov = _psd(C_hl)
@@ -649,7 +710,7 @@ class UnifiedObjectTracker:
                     tr.hand_pose = tr.hand_local_cov = tr.hand_sys_cov = None
                     tr.hand_measured = False
 
-                if det_idx is not None:
+                if det_idx is not None and not (not tr.confirmed and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres)):
                     det = detections[det_idx]
                     tr.unmatched_ticks = 0
                     obs_ex = float(np.clip(det["existence"], 1e-5, 1.0 - 1e-5))
@@ -726,6 +787,8 @@ class UnifiedObjectTracker:
         # ---- Spawn new tracks ONLY from unmatched camera detections (NEVER from held_net!) ----
         for i, det in enumerate(detections):
             if i in matched_track_for_det:
+                continue
+            if self._ray_occluded_by_carried(det, modes, carried_spheres):
                 continue
             p_det = np.asarray(det["pose"], dtype=np.float64)[:3, 3]
             if not self._in_workspace(p_det, workspace_bounds):

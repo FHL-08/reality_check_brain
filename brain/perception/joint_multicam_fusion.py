@@ -296,6 +296,7 @@ class MultiCamPerception:
         self._last_modes = modes
         self._last_held_maps = held_maps
         self._last_wrist_frame = wrist_frame
+        self._last_frames = {f.view: f for f in bundle}
         self._last_hands = hands
         self._last_reference = reference
         self._last_occluders = occluders
