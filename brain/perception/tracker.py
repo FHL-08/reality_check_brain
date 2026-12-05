@@ -655,7 +655,7 @@ class UnifiedObjectTracker:
                         )
                         pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=25.0
+                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=64.0
                     )
                     if not fused and not pos_only:
                         pos_only = True
@@ -761,10 +761,25 @@ class UnifiedObjectTracker:
                             tr.static_shared_cov = eff_shared.copy()
                             tr.static_samples += 1
                         else:
-                            tr.static_pose = z_pose.copy()
-                            tr.static_local_cov = eff_local.copy()
-                            tr.static_shared_cov = eff_shared.copy()
-                            tr.static_samples = 1
+                            near_hand = (
+                                pad_centre_w is not None
+                                and float(np.linalg.norm(tr.static_pose[:3, 3] - pad_centre_w)) < 0.12
+                            )
+                            post_T_p, post_loc_p, pos_fused = _fuse_se3_quotient(
+                                tr.static_pose, tr.static_local_cov, z_pose, eff_local, kind_now,
+                                position_only=True, max_mahalanobis2=30.0,
+                            )
+                            if pos_fused:
+                                tr.static_pose = post_T_p
+                                tr.static_local_cov = post_loc_p
+                                if not near_hand:
+                                    tr.static_local_cov[3:, 3:] += np.eye(3, dtype=np.float64) * (math.radians(8.0) ** 2)
+                                tr.static_shared_cov = eff_shared.copy()
+                            elif tr.static_samples < 2 and not near_hand:
+                                tr.static_pose = z_pose.copy()
+                                tr.static_local_cov = eff_local.copy()
+                                tr.static_shared_cov = eff_shared.copy()
+                                tr.static_samples = 1
                     tr.static_modes = [dict(m) for m in (det.get("modes") or ())]
                 else:
                     # ---- Unmatched static track: REAL CAD-rendered miss likelihood! ----

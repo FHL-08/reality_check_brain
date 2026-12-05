@@ -2167,44 +2167,11 @@ class HybridExecutor:
             "commanded_opening": float(close_cmd), "cad_width_m": float(cad_width_m),
         }
 
-    def verify_nut_seated_with_wrist(self, part: str, mid: str, seat: str) -> tuple[bool, dict]:
-        """Checkpoint 2: look into the pocket with the wrist camera, fit CAD fresh, and decide directly."""
-        poses = self.scene_parts()
-        if "fixture" not in poses:
-            return False, {"failure": "fixture unobserved"}
-        fx, fyaw = self.fixture_state(poses)
-        fpose = fixture_pose_world(poses)
-        seat_p = seat_world_pos(fx, fyaw, seat, fixture_pose=fpose)
-        provider = getattr(getattr(self, "sim", None), "provider", None)
-        if provider is None:
-            if part not in poses:
-                return False, {"observed_directly": False, "failure": "part unobserved after release"}
-            Tloc = np.linalg.inv(fpose) @ self.part_pose_world(poses[part][1])
-            return bool(nut_seat_geometry_ok(mid, Tloc, seat)), {
-                "observed_directly": True, "fresh_cad_fit": False, **nut_seat_geometry_diagnostics(mid, Tloc, seat),
-            }
-
-        view_ev = self.observe_bolt_axis_with_wrist(
-            f"verify_{seat}", seat_p + np.array([0.0, 0.0, 0.015], dtype=np.float64), "bolt_m16x50",
-            elev_range=(math.radians(52.0), math.radians(80.0)), az_range=(0.0, 2.0 * math.pi),
-        )
-        if not view_ev.get("ok"):
-            view_ev = self.observe_bolt_axis_with_wrist(f"verify_{seat}", seat_p, "bolt_m16x50")
-            if not view_ev.get("ok"):
-                self._wait_for_observation_after(self._sim_time() + 1e-9)
-
-        perc = getattr(provider, "perception", None)
-        wframe = getattr(perc, "_last_wrist_frame", None) if perc is not None else None
-        hmaps = getattr(perc, "_last_held_maps", None) if perc is not None else None
-        if perc is None or wframe is None or hmaps is None or mid not in perc.objects.cad:
-            return False, {"observed_directly": False, "failure": "no wrist verification exposure"}
+    def _verification_view_evidences(self, fpose_v: np.ndarray, provider, perc, wframe, hmaps) -> tuple[dict, dict]:
+        """Build wrist + side-camera ViewEvidence objects and full-res arm masks for CAD verification."""
         import cv2  # noqa: PLC0415
-        from scipy.spatial import ConvexHull  # noqa: PLC0415
-        from scipy.spatial.transform import Rotation  # noqa: PLC0415
-        from brain.perception.grasp_manifold import edge_score, make_evidence, projected_mask  # noqa: PLC0415
+        from brain.perception.grasp_manifold import make_evidence  # noqa: PLC0415
 
-        poses_v = self.scene_parts()
-        fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
         occ_ref = getattr(provider, "occlusion_ref", None)
         q_w, open_w = np.asarray(wframe.q, dtype=np.float64), float(wframe.opening)
         ref_use = occ_ref if occ_ref is not None else perc.ref
@@ -2243,59 +2210,24 @@ class HybridExecutor:
                     )
         if occ_ref is not None:
             ref_use.set_fixture(np.eye(4))
+        return evs, arm_masks_full
 
-        verts = perc.objects.cad[mid][0]
+    @staticmethod
+    def _build_verification_rois(
+        verts: np.ndarray, evs: dict, arm_masks_full: dict, roi_poses: list[np.ndarray],
+    ) -> tuple[dict, dict, object]:
+        """Build fixed per-view ROIs, pixel rays, and vectorized convex-hull ray z-buffer occlusion fn."""
+        import cv2  # noqa: PLC0415
+        from scipy.spatial import ConvexHull  # noqa: PLC0415
+        from brain.perception.grasp_manifold import projected_mask  # noqa: PLC0415
+
         faces = ConvexHull(verts).simplices
-        seat_spec = FIXTURE_SEATS_LOCAL[seat]
-        z_rest = float(seat_spec["floor_z"]) + 0.5 * float(PARTS[mid]["thickness"])
-        rim_dz = max(0.008, float(seat_spec["top_z"]) - float(seat_spec["floor_z"]))
-        r_pock = 0.5 * float(PARTS[mid]["across_flats"]) / math.cos(math.pi / 6.0) + 0.002
-        T_seated = fpose_v.copy()
-        T_seated[:3, 3] = fpose_v[:3, :3] @ np.array([seat_spec["xy"][0], seat_spec["xy"][1], z_rest]) + fpose_v[:3, 3]
-        T_seated[:3, :3] = fpose_v[:3, :3] @ Rotation.from_euler("z", math.pi / 2.0).as_matrix()
-
-        # Physically non-penetrating hypothesis set: empty, seated, half-seated/rim-hung, tilted/cocked.
-        cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
-        for dx in (-0.002, 0.0, 0.002):
-            for dy in (-0.002, 0.0, 0.002):
-                T_c = T_seated.copy()
-                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, 0.0])
-                cands.append(("seated", T_c))
-        for dz in (0.0055, 0.008, 0.011, rim_dz, rim_dz + 0.004):
-            for dx in (-0.010, -0.005, 0.0, 0.005, 0.010):
-                for dy in (-0.010, -0.005, 0.0, 0.005, 0.010):
-                    T_c = T_seated.copy()
-                    T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, dz])
-                    cands.append((f"high_{dz * 1000:.1f}", T_c))
-        for tilt_deg in (22.0, 35.0, 65.0):
-            for az_i in range(6):
-                az = az_i * math.pi / 3.0
-                R_t = (
-                    Rotation.from_euler("Z", az).as_matrix()
-                    @ Rotation.from_euler("X", math.radians(tilt_deg)).as_matrix()
-                    @ Rotation.from_euler("Z", -az).as_matrix()
-                )
-                pts_r = verts @ R_t.T
-                rad_r = np.hypot(pts_r[:, 0], pts_r[:, 1])
-                req_z = float(seat_spec["floor_z"]) - float(pts_r[:, 2].min())
-                out_r = rad_r > r_pock
-                if np.any(out_r):
-                    req_z = max(req_z, float(seat_spec["top_z"]) - float(pts_r[out_r, 2].min()))
-                dz_t = max(0.5 * rim_dz, req_z - z_rest)
-                T_c = T_seated.copy()
-                T_c[:3, :3] = T_seated[:3, :3] @ R_t
-                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_t])
-                cands.append((f"tilt_{tilt_deg:.0f}", T_c))
-
-        # Fixed pocket ROI per view (excluding robot-arm silhouette) and camera rays for exact 3D occlusion.
-        rois = {}
-        rays_roi = {}
+        rois: dict[str, np.ndarray] = {}
+        rays_roi: dict[str, np.ndarray] = {}
         for v, ev_v in evs.items():
             h_low, w_low = ev_v.part_probability.shape
             u_m = np.zeros((h_low, w_low), dtype=bool)
-            for dz_r in (0.0, 0.0075, rim_dz):
-                T_r = T_seated.copy()
-                T_r[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_r])
+            for T_r in roi_poses:
                 m_r, _ = projected_mask(verts, T_r, ev_v)
                 u_m |= m_r
             roi_v = cv2.dilate(u_m.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
@@ -2306,10 +2238,8 @@ class HybridExecutor:
             rois[v] = roi_v
             if roi_v.any():
                 gy_idx, gx_idx = np.nonzero(roi_v)
-                scale_x = 640.0 / float(w_low)
-                scale_y = 360.0 / float(h_low)
-                u_px = scale_x * (gx_idx + 0.5) - 0.5
-                v_px = scale_y * (gy_idx + 0.5) - 0.5
+                u_px = (640.0 / float(w_low)) * (gx_idx + 0.5) - 0.5
+                v_px = (360.0 / float(h_low)) * (gy_idx + 0.5) - 0.5
                 Kinv_v = np.linalg.inv(ev_v.K)
                 rays_roi[v] = (Kinv_v @ np.vstack([u_px, v_px, np.ones_like(u_px)])).T
 
@@ -2339,9 +2269,126 @@ class HybridExecutor:
                 vis_roi &= (d_occ <= 0.0) | (z_part < d_occ + 0.002)
             return vis_roi
 
+        return rois, rays_roi, _visible_hull_on_roi
+
+    @staticmethod
+    def _score_multiview_cad(
+        verts: np.ndarray, T_c: np.ndarray | None, evs: dict, rois: dict, rays_roi: dict, visible_fn,
+    ) -> float:
+        """Sum multi-view ROI Bernoulli log-likelihood + edge alignment for one 3D pose."""
+        from brain.perception.grasp_manifold import edge_score  # noqa: PLC0415
+
+        tot = 0.0
+        for v, ev_v in evs.items():
+            roi_v = rois[v]
+            if not roi_v.any():
+                continue
+            p_roi = np.clip(ev_v.part_probability[roi_v], 1e-4, 1.0 - 1e-4)
+            n_roi = float(len(p_roi))
+            if T_c is None:
+                ll = float(np.log1p(-p_roi).mean())
+                ed = -0.8
+            else:
+                vis_c_roi = visible_fn(T_c, ev_v, roi_v, rays_roi[v])
+                ll = (
+                    (float(np.log(p_roi[vis_c_roi]).sum()) if np.any(vis_c_roi) else 0.0)
+                    + (float(np.log1p(-p_roi[~vis_c_roi]).sum()) if np.any(~vis_c_roi) else 0.0)
+                ) / n_roi
+                ed = float(edge_score(verts, T_c, ev_v))
+            tot += ll + 0.35 * ed
+        return float(tot)
+
+    def verify_nut_seated_with_wrist(self, part: str, mid: str, seat: str) -> tuple[bool, dict]:
+        """Checkpoint 2: look into the pocket with the wrist camera, fit CAD fresh, and decide directly."""
+        poses = self.scene_parts()
+        if "fixture" not in poses:
+            return False, {"failure": "fixture unobserved"}
+        fx, fyaw = self.fixture_state(poses)
+        fpose = fixture_pose_world(poses)
+        seat_p = seat_world_pos(fx, fyaw, seat, fixture_pose=fpose)
+        provider = getattr(getattr(self, "sim", None), "provider", None)
+        if provider is None:
+            if part not in poses:
+                return False, {"observed_directly": False, "failure": "part unobserved after release"}
+            Tloc = np.linalg.inv(fpose) @ self.part_pose_world(poses[part][1])
+            return bool(nut_seat_geometry_ok(mid, Tloc, seat)), {
+                "observed_directly": True, "fresh_cad_fit": False, **nut_seat_geometry_diagnostics(mid, Tloc, seat),
+            }
+
+        view_ev = self.observe_bolt_axis_with_wrist(
+            f"verify_{seat}", seat_p + np.array([0.0, 0.0, 0.015], dtype=np.float64), "bolt_m16x50",
+            elev_range=(math.radians(52.0), math.radians(80.0)), az_range=(0.0, 2.0 * math.pi),
+        )
+        if not view_ev.get("ok"):
+            view_ev = self.observe_bolt_axis_with_wrist(f"verify_{seat}", seat_p, "bolt_m16x50")
+            if not view_ev.get("ok"):
+                self._wait_for_observation_after(self._sim_time() + 1e-9)
+
+        perc = getattr(provider, "perception", None)
+        wframe = getattr(perc, "_last_wrist_frame", None) if perc is not None else None
+        hmaps = getattr(perc, "_last_held_maps", None) if perc is not None else None
+        if perc is None or wframe is None or hmaps is None or mid not in perc.objects.cad:
+            return False, {"observed_directly": False, "failure": "no wrist verification exposure"}
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+        poses_v = self.scene_parts()
+        fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
+        evs, arm_masks_full = self._verification_view_evidences(fpose_v, provider, perc, wframe, hmaps)
+
+        verts = perc.objects.cad[mid][0]
+        seat_spec = FIXTURE_SEATS_LOCAL[seat]
+        z_rest = float(seat_spec["floor_z"]) + 0.5 * float(PARTS[mid]["thickness"])
+        rim_dz = max(0.008, float(seat_spec["top_z"]) - float(seat_spec["floor_z"]))
+        r_pock = 0.5 * float(PARTS[mid]["across_flats"]) / math.cos(math.pi / 6.0) + 0.002
+        T_seated = fpose_v.copy()
+        T_seated[:3, 3] = fpose_v[:3, :3] @ np.array([seat_spec["xy"][0], seat_spec["xy"][1], z_rest]) + fpose_v[:3, 3]
+        T_seated[:3, :3] = fpose_v[:3, :3] @ Rotation.from_euler("z", math.pi / 2.0).as_matrix()
+
+        # Physically non-penetrating static equilibria: empty, seated, rim-hung (never mid-air inside hole), tilted.
+        cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
+        for dx in (-0.002, 0.0, 0.002):
+            for dy in (-0.002, 0.0, 0.002):
+                T_c = T_seated.copy()
+                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, 0.0])
+                cands.append(("seated", T_c))
+        for dz in (rim_dz, rim_dz + 0.004):
+            for dx in (-0.012, -0.006, 0.0, 0.006, 0.012):
+                for dy in (-0.012, -0.006, 0.0, 0.006, 0.012):
+                    if math.hypot(dx, dy) < 0.004:
+                        continue
+                    T_c = T_seated.copy()
+                    T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, dz])
+                    cands.append((f"high_{dz * 1000:.1f}", T_c))
+        for tilt_deg in (22.0, 35.0, 65.0):
+            for az_i in range(6):
+                az = az_i * math.pi / 3.0
+                R_t = (
+                    Rotation.from_euler("Z", az).as_matrix()
+                    @ Rotation.from_euler("X", math.radians(tilt_deg)).as_matrix()
+                    @ Rotation.from_euler("Z", -az).as_matrix()
+                )
+                pts_r = verts @ R_t.T
+                rad_r = np.hypot(pts_r[:, 0], pts_r[:, 1])
+                req_z = float(seat_spec["floor_z"]) - float(pts_r[:, 2].min())
+                out_r = rad_r > r_pock
+                if np.any(out_r):
+                    req_z = max(req_z, float(seat_spec["top_z"]) - float(pts_r[out_r, 2].min()))
+                dz_t = max(0.5 * rim_dz, req_z - z_rest)
+                T_c = T_seated.copy()
+                T_c[:3, :3] = T_seated[:3, :3] @ R_t
+                T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_t])
+                cands.append((f"tilt_{tilt_deg:.0f}", T_c))
+
+        roi_poses = []
+        for dz_r in (0.0, 0.0075, rim_dz):
+            T_r = T_seated.copy()
+            T_r[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_r])
+            roi_poses.append(T_r)
+        rois, rays_roi, visible_fn = self._build_verification_rois(verts, evs, arm_masks_full, roi_poses)
+
         ev_w = evs["wrist"]
         if rois["wrist"].any():
-            vis_s_roi = _visible_hull_on_roi(T_seated, ev_w, rois["wrist"], rays_roi["wrist"])
+            vis_s_roi = visible_fn(T_seated, ev_w, rois["wrist"], rays_roi["wrist"])
             p_in_seat = float(ev_w.part_probability[rois["wrist"]][vis_s_roi].mean()) if np.any(vis_s_roi) else 0.0
         else:
             p_in_seat = 0.0
@@ -2349,24 +2396,7 @@ class HybridExecutor:
         best_sc, best_tag, best_T = float("-inf"), "empty", None
         best_seated_sc, best_other_sc = float("-inf"), float("-inf")
         for tag, T_c in cands:
-            tot = 0.0
-            for v, ev_v in evs.items():
-                roi_v = rois[v]
-                if not roi_v.any():
-                    continue
-                p_roi = np.clip(ev_v.part_probability[roi_v], 1e-4, 1.0 - 1e-4)
-                n_roi = float(len(p_roi))
-                if T_c is None:
-                    ll = float(np.log1p(-p_roi).mean())
-                    ed = -0.8
-                else:
-                    vis_c_roi = _visible_hull_on_roi(T_c, ev_v, roi_v, rays_roi[v])
-                    ll = (
-                        (float(np.log(p_roi[vis_c_roi]).sum()) if np.any(vis_c_roi) else 0.0)
-                        + (float(np.log1p(-p_roi[~vis_c_roi]).sum()) if np.any(~vis_c_roi) else 0.0)
-                    ) / n_roi
-                    ed = float(edge_score(verts, T_c, ev_v))
-                tot += ll + 0.35 * ed
+            tot = self._score_multiview_cad(verts, T_c, evs, rois, rays_roi, visible_fn)
             if tag == "seated":
                 if tot > best_seated_sc:
                     best_seated_sc = tot
@@ -6030,6 +6060,101 @@ class HybridExecutor:
         self.events.append(ev)
         return ev
 
+    def measure_bolt_upright_in_tray_with_wrist(self, target_pos: np.ndarray, mid: str) -> dict | None:
+        """Evaluate bolt-in-tray CAD hypotheses (head-down, head-up, fallen, empty) directly on fresh views."""
+        provider = getattr(getattr(self, "sim", None), "provider", None)
+        perc = getattr(provider, "perception", None) if provider is not None else None
+        wframe = getattr(perc, "_last_wrist_frame", None) if perc is not None else None
+        hmaps = getattr(perc, "_last_held_maps", None) if perc is not None else None
+        poses = self.scene_parts()
+        if perc is None or wframe is None or hmaps is None or mid not in perc.objects.cad or "fixture" not in poses:
+            return None
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+        fpose_v = fixture_pose_world(poses)
+        evs, arm_masks_full = self._verification_view_evidences(fpose_v, provider, perc, wframe, hmaps)
+        verts = perc.objects.cad[mid][0]
+        spec = PARTS[mid]
+        L = float(spec["length"])
+        hh = float(spec["head_height"])
+        af = float(spec["across_flats"])
+        floor_z = float(FIXTURE_SEATS_LOCAL["tray"]["floor_z"])
+        loc_target = (np.linalg.inv(fpose_v) @ np.r_[np.asarray(target_pos, dtype=np.float64), 1.0])[:3]
+        x_lo, x_hi = -0.099 + 0.5 * af, -0.048 - 0.5 * af
+        if x_lo > x_hi:
+            x_lo = x_hi = -0.0735
+        y_lo, y_hi = -0.111 + 0.5 * af, 0.111 - 0.5 * af
+        x0 = float(np.clip(loc_target[0], x_lo, x_hi))
+        y0 = float(np.clip(loc_target[1], y_lo, y_hi))
+
+        def _pose_loc(R_loc: np.ndarray, xyz_loc: np.ndarray) -> np.ndarray:
+            T_l = np.eye(4)
+            T_l[:3, :3] = R_loc
+            T_l[:3, 3] = xyz_loc
+            return fpose_v @ T_l
+
+        cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
+        R_hd = Rotation.from_euler("y", math.pi / 2.0).as_matrix()
+        z_hd = floor_z + 0.5 * (L + hh)
+        xs_hd = sorted({float(np.clip(x0 + dx, x_lo, x_hi)) for dx in (-0.016, -0.008, 0.0, 0.008, 0.016)})
+        ys_hd = sorted({float(np.clip(y0 + dy, y_lo, y_hi)) for dy in (-0.024, -0.012, 0.0, 0.012, 0.024)})
+        for x_c in xs_hd:
+            for y_c in ys_hd:
+                cands.append(("upright_head_down", _pose_loc(R_hd, np.array([x_c, y_c, z_hd]))))
+
+        R_hu = Rotation.from_euler("y", -math.pi / 2.0).as_matrix()
+        xs_hu = sorted({float(np.clip(x0 + dx, x_lo, x_hi)) for dx in (-0.010, 0.0, 0.010)})
+        ys_hu = sorted({float(np.clip(y0 + dy, y_lo, y_hi)) for dy in (-0.015, 0.0, 0.015)})
+        for x_c in xs_hu:
+            for y_c in ys_hu:
+                cands.append(("upright_head_up", _pose_loc(R_hu, np.array([x_c, y_c, z_hd]))))
+
+        roi_lying: list[np.ndarray] = []
+        for az_i in range(8):
+            R_ly = Rotation.from_euler("z", math.radians(az_i * 45.0)).as_matrix()
+            z_ly = floor_z - float(np.min((verts @ R_ly.T)[:, 2]))
+            if az_i % 2 == 0:
+                roi_lying.append(_pose_loc(R_ly, np.array([x0, y0, z_ly])))
+            for dx in (-0.012, 0.0, 0.012):
+                for dy in (-0.020, 0.0, 0.020):
+                    x_c = float(np.clip(x0 + dx, -0.125, -0.045))
+                    y_c = float(np.clip(y0 + dy, -0.115, 0.115))
+                    cands.append(("fallen", _pose_loc(R_ly, np.array([x_c, y_c, z_ly]))))
+
+        for tilt_deg in (28.0, 55.0):
+            for az_i in range(8):
+                R_ln = (
+                    Rotation.from_euler("z", math.radians(az_i * 45.0)).as_matrix()
+                    @ Rotation.from_euler("y", math.radians(90.0 - tilt_deg)).as_matrix()
+                )
+                z_ln = floor_z - float(np.min((verts @ R_ln.T)[:, 2]))
+                cands.append(("fallen", _pose_loc(R_ln, np.array([x0, y0, z_ln]))))
+
+        roi_poses = [_pose_loc(R_hd, np.array([x0, y0, z_hd]))] + roi_lying
+        rois, rays_roi, visible_fn = self._build_verification_rois(verts, evs, arm_masks_full, roi_poses)
+
+        sc_by_cat = {"upright_head_down": -1e9, "upright_head_up": -1e9, "fallen": -1e9, "empty": -1e9}
+        best_sc, best_cat, best_T = float("-inf"), "empty", None
+        for cat, T_c in cands:
+            tot = self._score_multiview_cad(verts, T_c, evs, rois, rays_roi, visible_fn)
+            if tot > sc_by_cat[cat]:
+                sc_by_cat[cat] = tot
+            if tot > best_sc:
+                best_sc, best_cat, best_T = tot, cat, T_c
+
+        max_cat_sc = max(sc_by_cat.values())
+        w_cat = {cat: math.exp((sc_by_cat[cat] - max_cat_sc) / 0.20) for cat in sc_by_cat}
+        p_up = float(w_cat["upright_head_down"] / max(sum(w_cat.values()), 1e-12))
+        if best_cat != "upright_head_down":
+            p_up = min(p_up, 0.49)
+        return {
+            "best_tag": best_cat,
+            "best_T": best_T,
+            "p_upright": p_up,
+            "sc_hd": float(sc_by_cat["upright_head_down"]),
+            "best_sc": float(best_sc),
+        }
+
     def observe_continuous_upright(self, part: str, seconds: float = 2.0,
                                    target_pos: np.ndarray | None = None,
                                    part_class: str | None = None) -> dict:
@@ -6052,9 +6177,8 @@ class HybridExecutor:
             if reassoc is not None:
                 obs_part = reassoc
             ev0 = self._bolt_axis_event_probabilities(obs_part, desired)
-            # Take an active wrist view iff expected loss of deciding now exceeds viewing cost.
-            loss_now = min((1.0 - ev0["p_upright"]) * c_false_certify, ev0["p_upright"] * c_restand)
-            if (not ev0["observed"]) or (loss_now > c_view):
+            # Take an active wrist view when the upright axis is unconfirmed or unobserved.
+            if (not ev0["observed"]) or (ev0["p_upright"] < p_certify_req):
                 _T_p, cov_p = self.bolt_pose_world_and_covariance(obs_part)
                 rot_cov_p = (cov_p[3:6, 3:6] if cov_p is not None and np.asarray(cov_p).shape == (6, 6) else None)
                 active_obs_ev = self.observe_bolt_axis_with_wrist(
@@ -6086,17 +6210,32 @@ class HybridExecutor:
                         obs_part = reassoc
                         last_pos = None
                         last_pos_cov = None
-                if obs_part not in poses:
-                    upright_start = None
-                    non_upright_start = None
-                    reset_count += 1
-                else:
+                pose_ok = obs_part in poses
+                T = pos = pos_cov = p_up = tilt = None
+                if pose_ok:
+                    ev_s = self._bolt_axis_event_probabilities(obs_part, desired)
                     T = self.part_pose_world(poses[obs_part][1])
                     pos = T[:3, 3].copy()
                     cov = poses[obs_part][2]
                     pos_cov = (np.asarray(cov, dtype=np.float64)[:3, :3]
                                if cov is not None and np.asarray(cov).shape == (6, 6)
                                else np.zeros((3, 3), dtype=np.float64))
+                    p_up = ev_s["p_upright"]
+                    tilt = ev_s["map_tilt"]
+                if target_pos is not None and part_class is not None and has_provider and ((not pose_ok) or p_up < p_certify_req):
+                    tray_m = self.measure_bolt_upright_in_tray_with_wrist(target_pos, part_class)
+                    if tray_m is not None and tray_m["best_T"] is not None:
+                        T = tray_m["best_T"]
+                        pos = T[:3, 3].copy()
+                        pos_cov = np.diag([0.008**2, 0.012**2, 0.006**2])
+                        p_up = float(tray_m["p_upright"])
+                        tilt = float(math.acos(np.clip(float(np.dot(T[:3, 0], desired)), -1.0, 1.0)))
+                        pose_ok = True
+                if not pose_ok:
+                    upright_start = None
+                    non_upright_start = None
+                    reset_count += 1
+                else:
                     dt = max(obs_time - last_obs_time, 1e-9) if last_obs_time is not None else 0.0
                     speed = float(np.linalg.norm(pos - last_pos) / dt) if last_pos is not None and dt > 0 else 0.0
                     max_speed = max(max_speed, speed)
@@ -6113,10 +6252,6 @@ class HybridExecutor:
                     else:
                         settled = True
 
-                    ev = self._bolt_axis_event_probabilities(obs_part, desired)
-                    p_up = ev["p_upright"]
-                    tilt = ev["map_tilt"]
-
                     if p_up >= p_certify_req and settled:
                         non_upright_start = None
                         if upright_start is None:
@@ -6127,6 +6262,7 @@ class HybridExecutor:
                                     "sample_count": samples, "reset_count": reset_count,
                                     "tilt_tolerance": UPRIGHT_TILT_RAD, "final_tilt": tilt,
                                     "p_upright": p_up, "max_speed": max_speed,
+                                    "settled_pose": pos.tolist(), "settled_axis": T[:3, 0].tolist(),
                                     "active_observation": active_obs_ev}
                     else:
                         upright_start = None
@@ -6138,6 +6274,7 @@ class HybridExecutor:
                                 return {"ok": False, "observed_seconds": 0.0, "sample_count": samples,
                                         "reset_count": reset_count, "tilt_tolerance": UPRIGHT_TILT_RAD,
                                         "final_tilt": tilt, "p_upright": p_up, "max_speed": max_speed,
+                                        "settled_pose": pos.tolist(), "settled_axis": T[:3, 0].tolist(),
                                         "active_observation": active_obs_ev,
                                         "failure": "bolt settled non-upright under pose posterior"}
                         else:
@@ -6717,11 +6854,16 @@ class HybridExecutor:
             both_ok = bool(c["feasible"] and c["open_feasible"])
             max_p = max(float(c["probability"]), float(c["open_probability"]))
             min_c = min(float(c["clearance"]), float(c["open_clearance"]))
-            # Cap clearance preference at 10 mm once chance-feasible so we pick the lowest
-            # well-cleared release height rather than dropping unnecessarily high.
-            capped_cl = min(min_c, 0.010) if both_ok else min_c
-            height_candidates.append((bool(c["robot_endpoint_free"]),
-                                      both_ok, -max_p, capped_cl, -float(height), float(height), c))
+            safe_margin = min(min_c, 0.003) if both_ok else min_c
+            height_candidates.append((
+                bool(c["robot_endpoint_free"]),
+                both_ok,
+                (-float(height) if both_ok else -max_p),
+                safe_margin,
+                -max_p,
+                float(height),
+                c,
+            ))
         height_candidates.sort(key=lambda x: x[:5], reverse=True)
         chosen_tuple = height_candidates[0]
         q_tr_path_chosen = None
@@ -6873,8 +7015,12 @@ class HybridExecutor:
                            if m_c == mid and float(np.linalg.norm(self.part_pose_world(T_c)[:2, 3] - target_pos[:2])) <= 0.15]
             if fin_matches:
                 obs_fin_part = min(fin_matches)[1]
-        final_pose = self.part_pose_world(poses_fin[obs_fin_part][1])[:3, 3].copy() if obs_fin_part in poses_fin else pose_after.copy()
-        final_axis = self.bolt_axis_world(obs_fin_part) if obs_fin_part in poses_fin else desired.copy()
+        if standing_observation.get("settled_pose") is not None and (obs_fin_part not in poses_fin or standing_observation.get("ok")):
+            final_pose = np.asarray(standing_observation["settled_pose"], dtype=np.float64)
+            final_axis = np.asarray(standing_observation["settled_axis"], dtype=np.float64)
+        else:
+            final_pose = self.part_pose_world(poses_fin[obs_fin_part][1])[:3, 3].copy() if obs_fin_part in poses_fin else pose_after.copy()
+            final_axis = self.bolt_axis_world(obs_fin_part) if obs_fin_part in poses_fin else desired.copy()
         out.update({
             "release": {"pose_before": pose_before.tolist(), "pose_after": pose_after.tolist()},
             "retreat": {"ok": retreat.ok, "reason": retreat.reason}, "settled_pose": final_pose.tolist(),

@@ -306,11 +306,8 @@ class MultiCamPerception:
                             extra_width_sigma_m=0.003,
                         )
                     )
-                    q_err = quotient_error(T_cand, T_pr, kind)
-                    prior_ll = -0.5 * float(
-                        np.sum((q_err[:3] / 0.025) ** 2) + np.sum((q_err[3:] / math.radians(25.0)) ** 2)
-                    )
-                    return vs + ep_ll + jaw_ll + prior_ll
+                    pad_ll = -0.5 * float(np.sum(((T_cand[:3, 3] - pad_c_h) / 0.035) ** 2))
+                    return vs + ep_ll + jaw_ll + pad_ll
 
                 if _wrist_pose_ll(fit_prior["T_hand_object"]) > _wrist_pose_ll(fit["T_hand_object"]):
                     fit = fit_prior
