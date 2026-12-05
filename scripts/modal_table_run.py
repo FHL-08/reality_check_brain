@@ -71,17 +71,35 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     chk = subprocess.run(
         [
             py, "-c",
+            "import sys\n"
+            "from pathlib import Path\n"
             "import numpy as np\n"
+            "import torch\n"
+            "assert torch.cuda.is_available(), 'CUDA unavailable in Modal container'\n"
+            "_ = torch.zeros(1, device='cuda')\n"
             "from brain.symskill import cell\n"
             "cell.import_engine()\n"
+            "from rc_engine.tasks.tabletop import TabletopEnv\n"
             "from brain.perception.arm_reference import ArmReference\n"
+            "task = cell.load_task_spec(Path(sys.argv[1]))\n"
+            "env = TabletopEnv(task)\n"
+            "env.render = True\n"
             "r = ArmReference()\n"
             "try:\n"
-            "  for v in ('left', 'right'):\n"
+            "  obs = env.reset(int(sys.argv[2]), {'profile': 'public'})\n"
+            "  for v in ('wrist', 'left', 'right'):\n"
+            "    im = obs.images[v]\n"
+            "    assert im.shape == (360, 640, 3) and np.isfinite(im).all() and float(im.std()) > 2.0, f'Env RGB preflight invalid for {v}: std={float(im.std()):.3f}'\n"
+            "  for v in ('left', 'right', 'wrist'):\n"
             "    d, t = r.render(v, r.nominal)\n"
-            "    assert d.shape == (360, 640) and t.shape == (360, 640) and np.isfinite(d).all() and float(d.max()) > 0.0, f'EGL preflight invalid for {v}'\n"
+            "    assert d.shape == (360, 640) and t.shape == (360, 640) and np.isfinite(d).all() and float(d.max()) > 0.0, f'ArmReference EGL preflight invalid for {v}'\n"
+            "  obs2 = env._obs()\n"
+            "  assert float(obs2.images['wrist'].std()) > 2.0, 'Env RGB corrupted after dual EGL context'\n"
             "finally:\n"
-            "  r.close()\n",
+            "  r.close()\n"
+            "  env.close()\n",
+            spec,
+            str(seed),
         ],
         cwd=W, capture_output=True, text=True, timeout=60,
     )
@@ -103,9 +121,6 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             data = json.loads(p.stdout)
         except ValueError:
             data = {"success": False, "failure": f"runner rc {p.returncode} / invalid json"}
-    fail_s = str(data.get("failure") or "")
-    if "invalid value encountered in cast" in (p.stderr or "") and not data.get("success"):
-        raise RuntimeError(f"Modal host EGL fault during episode: {fail_s or 'NaN EGL depth buffer'}")
     data.update(runner_wall_s=round(time.time() - t, 1), mode=mode, case=name, seed=seed)
     buf = io.BytesIO()
     if out.exists():

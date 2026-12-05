@@ -606,13 +606,13 @@ class JointPose:
         fitted_per_obj=None
         total_seeds=sum(len(item[8]) for item in prepared)
         workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
-        if workers > 1 and total_seeds > 1 and hasattr(os, "fork"):
+        if workers > 1 and total_seeds > 1:
             shm = None
             try:
                 shm, layout = _pack_modes_shared(modes)
                 if getattr(self, "_fit_pool", None) is None or getattr(self, "_fit_pool_workers", 0) != workers:
                     self.close()
-                    ctx = multiprocessing.get_context("fork")
+                    ctx = multiprocessing.get_context("spawn")
                     self._fit_pool = ctx.Pool(processes=workers, initializer=_fit_pool_worker_init,
                                               initargs=(self,))
                     self._fit_pool_workers = workers

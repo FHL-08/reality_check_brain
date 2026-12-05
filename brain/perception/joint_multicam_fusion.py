@@ -194,12 +194,12 @@ class MultiCamPerception:
             return None
         return None
 
-    def measure_held_pose(self, part_class: str, kind: str, T_hand_prior=None):
+    def measure_held_pose(self, part_class: str, kind: str, T_hand_prior=None, C_hand_prior=None):
         """Run the held-pose network + local CAD contour LM refinement as a measurement for one track.
 
         Evaluates the wrist CAD render-and-compare + endpoint + jaw-width + transition log-posterior
-        from both the network prior and (when orientations disagree) the predicted hand prior so OOD
-        grasp geometries (pitched/standing bolts, on-edge nuts) are measured in one unified flow.
+        from both the network prior and (when available) the propagated hand prior covariance so OOD
+        grasp geometries (pitched/standing bolts, on-edge nuts) remain physically consistent across ticks.
         """
         frame = getattr(self, "_last_wrist_frame", None)
         maps = getattr(self, "_last_held_maps", None)
@@ -253,6 +253,7 @@ class MultiCamPerception:
 
         T_net = np.asarray(network["T_hand_object"], dtype=float).copy()
         sigma_net = np.asarray(network["sigma"], dtype=float).copy()
+        sigma_net_1s = sigma_net / 1.96
         T_pr = None
         if T_hand_prior is not None:
             T_pr = np.asarray(T_hand_prior, dtype=float).copy()
@@ -261,26 +262,39 @@ class MultiCamPerception:
 
         # Unified multi-start MAP refinement over network prior and pad-constrained kinematic prior:
         # refine from T_net and (when available) T_pr, then pick the higher-posterior solution
-        # under one consistent log-posterior and propagate its 1-sigma Gauss-Newton covariance.
+        # under one consistent log-posterior (with recursive transition prior) and propagate covariance.
         fit_net = refine_held_pose(
             vertices[::4],
             T_net,
             [evidence],
             [H_hand],
-            sigma_net,
+            sigma_net_1s,
             [endpoints],
             endpoint_offsets,
             max_nfev=8,
         )
         candidates_fit = [fit_net]
+        C_pr_reg = None
         if T_pr is not None:
-            sigma_prior = np.array([0.08, 0.08, 0.08, 0.006, 0.003, 0.006], dtype=float)
+            C_slip_floor = np.diag([
+                0.008 ** 2, 0.004 ** 2, 0.008 ** 2,
+                math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2,
+            ])
+            if (C_hand_prior is not None
+                    and np.asarray(C_hand_prior).shape == (6, 6)
+                    and np.all(np.isfinite(C_hand_prior))):
+                C_pr_arr = np.asarray(C_hand_prior, dtype=float)
+                C_pr_reg = 0.5 * (C_pr_arr + C_pr_arr.T) + C_slip_floor
+            else:
+                C_pr_reg = C_slip_floor
+            std_pr_6 = np.sqrt(np.clip(np.diag(C_pr_reg), 1e-8, None))
+            sigma_prior_1s = std_pr_6[[3, 4, 5, 0, 1, 2]]
             fit_prior = refine_held_pose(
                 vertices[::4],
                 T_pr,
                 [evidence],
                 [H_hand],
-                sigma_prior,
+                sigma_prior_1s,
                 [endpoints],
                 endpoint_offsets,
                 max_nfev=8,
@@ -308,7 +322,9 @@ class MultiCamPerception:
                     )
                 )
                 pad_ll = -0.5 * float(np.sum(((T_cand[:3, 3] - pad_c_h) / 0.035) ** 2))
-                return vs + ep_ll + jaw_ll + pad_ll
+                dq = quotient_error(T_cand, T_pr, kind)
+                prior_ll = -0.5 * float(dq @ np.linalg.solve(C_pr_reg, dq))
+                return vs + ep_ll + jaw_ll + pad_ll + prior_ll
 
             fit = max(candidates_fit, key=lambda f_c: _wrist_pose_ll(f_c["T_hand_object"]))
         else:
@@ -319,7 +335,7 @@ class MultiCamPerception:
             cov_out = np.asarray(cov_fit, dtype=float).copy()
             sigma_out = 1.96 * np.sqrt(np.clip(np.diag(cov_out), 0.0, None))
         else:
-            cov_out = np.diag((sigma_net / 1.96) ** 2)
+            cov_out = np.diag(sigma_net_1s ** 2)
             sigma_out = sigma_net.copy()
         return dict(
             T_hand_object=fit["T_hand_object"],

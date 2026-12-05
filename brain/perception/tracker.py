@@ -558,7 +558,9 @@ class UnifiedObjectTracker:
                 if held_measurer is not None and kind in ("bolt", "nut"):
                     cache_key = (tid, tr.map_class)
                     if cache_key not in net_cache:
-                        net_cache[cache_key] = held_measurer(tr.map_class, kind, pr["T_hand"])
+                        net_cache[cache_key] = held_measurer(
+                            tr.map_class, kind, pr["T_hand"], pr["C_hand_local"] + pr["C_hand_sys"]
+                        )
                     net_out = net_cache[cache_key]
 
                 feats = wrist_presence_features(verts, pr["T_hand"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out)
@@ -687,7 +689,7 @@ class UnifiedObjectTracker:
                         )
                         pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=64.0
+                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=25.0
                     )
                     if not fused and not pos_only:
                         pos_only = True

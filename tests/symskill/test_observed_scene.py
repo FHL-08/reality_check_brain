@@ -180,7 +180,7 @@ def test_empty_jaws_spawn_nothing():
     cad = {"bolt_m30x100": (_box_verts(0.059, 0.023, 0.023), {"kind": "bolt"})}
     fake_net_calls = []
 
-    def fake_measurer(part_class, kind, prior):
+    def fake_measurer(part_class, kind, prior, prior_cov=None):
         fake_net_calls.append(part_class)
         T = np.eye(4)
         T[:3, 3] = [0.0, 0.0, 0.134]

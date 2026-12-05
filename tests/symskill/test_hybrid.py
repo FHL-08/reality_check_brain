@@ -3631,6 +3631,206 @@ def test_hex_pocket_6_flat_chamfer_height_exact():
     assert req_z - (seat["floor_z"] + hz) > 0.004
 
 
+def test_move_pinch_near_tolerance_stall_exits_promptly(monkeypatch):
+    """A gripper stalled in (pos_tol, pos_tol + COMMANDED_PROGRESS_RESOLUTION_M] still exits promptly."""
+    from brain.symskill import ur_ik
+
+    class Sim:
+        PERIOD = 0.05
+        CLAMP = 0.08
+
+        def __init__(self):
+            self.t = 0.0
+
+        def q(self):
+            return np.zeros(6)
+
+        def target(self):
+            return np.zeros(6)
+
+        def time(self):
+            return self.t
+
+        def done(self):
+            return False
+
+        def gripper(self):
+            return 0.36
+
+        def _admissible_step(self, dq):
+            return dq
+
+        def _send(self, _delta, _g):
+            self.t += self.PERIOD
+
+    T_cur = ur_ik.fk_tcp(np.zeros(6))
+    h = object.__new__(HybridExecutor)
+    h.sim = Sim()
+    h.budget_s = 30.0
+    h.t0 = 0.0
+    h.events = []
+    h.motion_observer = None
+    h.tcp_target_for_pinch = lambda p_w, R_t: np.vstack([
+        np.column_stack([R_t @ rz(-math.pi / 2.0), p_w]),
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    R_cur = T_cur[:3, :3] @ rz(math.pi / 2.0)
+    p_tgt = T_cur[:3, 3] + np.array([0.0029, 0.0, 0.0])  # inside dead-zone: > 0.0018, <= 0.0038
+    monkeypatch.setattr(ur_ik, "ik_tcp_all", lambda _T: [])
+
+    out = h.move_pinch(p_tgt, R_cur, 0.36, pos_tol=0.0018, ori_tol=0.05, max_lin=0.10, max_ang=2.0)
+    assert not out.ok
+    assert out.reason == "progress stall"
+    assert h.sim.time() < 1.5
+
+
+def test_seat_nut_pocket_press_in_lifts_open_before_closing_and_reopens_on_fail():
+    """Press-in retry must retreat vertically/above pocket with open jaws before closing and always reopen."""
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h.grasp_yaw = 0.0
+    h.grasp_tracking = {"n1": {"active": True, "rel": np.eye(4)}}
+    h.grasp_evidence = {"n1": {"verified": True, "rel": np.eye(4)}}
+    h.verified_seats = {}
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.40, 0.0, 0.0]
+    h.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix.copy(), np.zeros((6, 6))),
+        "n1": ("nut_m24", np.eye(4), np.zeros((6, 6))),
+    }
+    h.fixture_state = lambda _p: (np.array([0.40, 0.0]), 0.0)
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.relative_fixture_covariance = lambda *_a, **_kw: np.zeros((6, 6))
+    h.tracked_part_pose_world = lambda _p: np.eye(4)
+    h.part_pose_world = lambda T: T
+    h.current_tool_rotation = lambda: R_down_with_yaw(0.0)
+    h.pinch_pos_world = lambda: np.array([0.45, -0.06, 0.12])
+    h.grasp_part_offset_world = lambda *_a, **_kw: np.zeros(3)
+    h.seat_pinch_target = lambda _p, sp, dz, _R, full_3d=False: np.asarray(sp) + np.array([0.0, 0.0, dz])
+    h.seat_release_motion = lambda *_a, **_kw: {
+        "yaw": 0.0, "R": R_down_with_yaw(0.0), "z_above": 0.012,
+        "high": np.array([0.47735, -0.0825, 0.265]),
+        "descent": np.array([0.47735, -0.0825, 0.127]),
+        "chance": {"probability": 0.0},
+    }
+    h.sim = SimpleNamespace(gripper=lambda: 0.30, time=lambda: 1.0, done=lambda: False)
+    h._sim_time = lambda: 1.0
+    h._wait_for_observation_after = lambda _t: True
+    h._clear_held_class_prior = lambda: None
+
+    grip_trace = []
+    h.hold_gripper = lambda g, _s=0.1, **_kw: grip_trace.append(("hold", float(g)))
+
+    def fake_move_or_ik(p, R, grip, *_a, **_kw):
+        grip_trace.append(("or_ik", float(grip), float(p[2])))
+        return MoveResult(True, 0.0, 0.0)
+
+    def fake_move_checked(p, R, grip, *_a, **_kw):
+        grip_trace.append(("checked", float(grip), float(p[2])))
+        # Fail press-in descent (p_press_lo after verify) to verify finally reopens jaws cleanly
+        if verify_calls[0] >= 1 and float(grip) < 0.5:
+            post_verify_closed = [x for x in grip_trace[post_verify_idx[0]:] if x[0] == "checked" and x[1] < 0.5]
+            if len(post_verify_closed) == 2:
+                return MoveResult(False, 0.02, 0.0, "progress stall")
+        return MoveResult(True, 0.0, 0.0)
+
+    h._move_pinch_or_ik = fake_move_or_ik
+    h.move_pinch_checked = fake_move_checked
+    verify_calls = [0]
+    post_verify_idx = [0]
+
+    def fake_verify(_part, _mid, _seat):
+        verify_calls[0] += 1
+        post_verify_idx[0] = len(grip_trace)
+        return False, {"observed_directly": True, "best_T": np.eye(4), "best_tag": "tilt_22", "centre_error": 0.002}
+
+    h.verify_nut_seated_with_wrist = fake_verify
+    assert h.seat_nut_pocket("n1", "hex_m24", part_class="nut_m24") is False
+    assert verify_calls[0] == 1  # p_press_lo failed so re-verify skipped
+    # Verify open-jaw clear lift & above-seat move occurred BEFORE closed hold_gripper(close_press)
+    or_ik_moves = [x for x in grip_trace if x[0] == "or_ik"]
+    assert len(or_ik_moves) == 2
+    assert all(x[1] == 1.0 and x[2] >= 0.275 for x in or_ik_moves)
+    assert grip_trace[-1] == ("hold", 1.0)
+
+
+def test_stand_bolt_in_tray_stage_regrasp_respects_other_part_clearance(monkeypatch):
+    """stage_regrasp avoids tabletop locations within 0.14m of other perceived parts."""
+    from types import SimpleNamespace
+    from brain.symskill.sim_interface import robot_limits_ok
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.grasp_evidence = {"b1": {"verified": True, "rel": np.eye(4)}}
+    ex.grasp_tracking = {"b1": {"active": True, "rel": np.eye(4), "samples": []}}
+    ex._bound_classes = {"b1": "bolt_m16x50"}
+    ex._set_held_class_prior_for_part = lambda _p: None
+    ex._clear_held_class_prior = lambda: None
+    ex._sim_time = lambda: 1.0
+    ex.out_of_time = lambda: False
+
+    # Place fixture at [0.56, 0.00], b1 near [0.58, -0.35], and an obstacle bolt right at [0.58, -0.28]
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.56, 0.0, 0.0]
+    T_other = np.eye(4)
+    T_other[:3, 3] = [0.58, -0.28, 0.015]
+    T_b1 = np.eye(4)
+    T_b1[:3, 3] = [0.58, -0.36, 0.22]
+    poses = {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "b1": ("bolt_m16x50", T_b1, np.zeros((6, 6))),
+        "b2": ("bolt_m24x70", T_other, np.zeros((6, 6))),
+    }
+    ex.scene_parts = lambda: poses
+    ex._resolve_bolt_class_posterior = lambda _p, _ps: ("bolt_m16x50", 0.99)
+    ex.fixture_state = lambda _p: (np.array([0.56, 0.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    ex.table_z_at = lambda _xy: 0.0
+    ex.relative_fixture_covariance = lambda *_a, **_kw: np.zeros((6, 6))
+    ex.bolt_pose_world_and_covariance = lambda _p: (T_b1, np.zeros((6, 6)))
+    ex.bolt_axis_world = lambda _p: np.array([1.0, 0.0, 0.0])
+    ex._standing_bolt_target = lambda _p, _d, _xy=None: (np.array([0.4865, 0.0, 0.05]), R_down_with_yaw(0.0), np.array([0.4865, 0.0, 0.04]), np.eye(4))
+    ex._upright_pad_yaw_delta = lambda _R, _fy: 0.0
+    ex.current_tool_rotation = lambda: R_down_with_yaw(0.0)  # horizontal tool +Z after aligning x -> -z => dot=0 < 0.25
+    ex.pinch_pos_world = lambda: np.array([0.58, -0.36, 0.22])
+    ex.tcp_target_for_pinch = lambda p, R: np.vstack([np.column_stack([R, p]), [0, 0, 0, 1]])
+    ex.open_gripper_for_regrasp = lambda **_kw: True
+    ex._wait_for_observation_after = lambda _t: True
+    ex._associate_bolt_track = lambda *_a, **_kw: "b1"
+    ex.sim = SimpleNamespace(q=lambda: np.zeros(6), gripper=lambda: 0.16, done=lambda: False)
+
+    pick_calls = [0]
+
+    def fake_pick(part, **_kw):
+        pick_calls[0] += 1
+        if pick_calls[0] == 1:
+            return {"part": "b1", "ok": True, "close_cmd": 0.16}
+        # Stop cleanly on second pick after recording out["stage_regrasp"]
+        return {"part": "b1", "ok": False, "failure": "stop_after_stage"}
+
+    ex.pick_flat_bolt_head = fake_pick
+    ex.move_pinch_checked = lambda *_a, **_kw: MoveResult(True, 0.0, 0.0)
+
+    from brain.symskill import ur_ik
+    monkeypatch.setattr(ur_ik, "ik_tcp_all", lambda T: [np.r_[np.asarray(T)[:3, 3], 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(ur_ik, "nearest_branch", lambda sols, _q: sols)
+    monkeypatch.setattr(hybrid, "chance_tool_clearance", lambda *_a, **_kw: {"feasible": True, "probability": 0.0, "clearance": 0.2})
+    monkeypatch.setattr(hybrid, "chance_swept_fixture_clearance", lambda *_a, **_kw: {"feasible": True, "probability": 0.0, "clearance": 0.2})
+    monkeypatch.setattr("brain.symskill.sim_interface.robot_limits_ok", lambda _q: True)
+    monkeypatch.setattr(
+        hybrid,
+        "mujoco_fixture_robot_penetration",
+        lambda q, fpose, g, **_kw: ((-0.02, []) if float(q[0]) < 0.50 and abs(float(q[1])) < 0.08 else (0.0, [])),
+    )
+
+    out = ex.stand_bolt_in_tray("b1")
+    assert "stage_regrasp" in out
+    stage_xy = np.asarray(out["stage_regrasp"]["xy"], dtype=np.float64)
+    assert float(np.linalg.norm(stage_xy - T_other[:2, 3])) >= 0.14
+
+
 
 
 

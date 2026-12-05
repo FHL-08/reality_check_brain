@@ -1242,10 +1242,9 @@ def _persistent_chance_pool(workers: int):
         _CHANCE_POOL.join()
     import multiprocessing as mp  # noqa: PLC0415
 
-    # The pool is created once rather than inside the control loop. Workers receive picklable
-    # swept-CAD tasks and never touch inherited CUDA/GL state; reusing them removes the measured
-    # fork storm without changing collision geometry.
-    ctx = mp.get_context("fork")
+    # Spawn rather than fork so persistent swept-CAD workers never inherit active CUDA/EGL
+    # mappings from MuJoCo or PyTorch under gVisor or driver IPC.
+    ctx = mp.get_context("spawn")
     _CHANCE_POOL = ctx.Pool(processes=workers)
     _CHANCE_POOL_WORKERS = workers
     return _CHANCE_POOL
@@ -1254,7 +1253,7 @@ def _persistent_chance_pool(workers: int):
 def warm_chance_workers() -> None:
     """Create the persistent chance pool before camera/CUDA runtime threads when workers are enabled."""
     workers = int(os.environ.get("CHANCE_SAMPLE_WORKERS", "4"))
-    if workers > 1 and hasattr(os, "fork"):
+    if workers > 1:
         _persistent_chance_pool(workers)
 
 
@@ -1262,12 +1261,14 @@ def _parallel_chance_evaluations(clearance_fn, deltas: np.ndarray, parallel: boo
     workers = int(os.environ.get("CHANCE_SAMPLE_WORKERS", "4"))
     if not parallel or workers <= 1 or len(deltas) <= 1:
         return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
+    import pickle  # noqa: PLC0415
+
     try:
         pool = _persistent_chance_pool(min(workers, len(deltas)))
         tasks = [(clearance_fn, d) for d in deltas]
         chunksize = max(1, len(tasks) // (4 * min(workers, len(deltas))))
         return np.asarray(pool.map(_chance_worker, tasks, chunksize=chunksize), dtype=np.float64)
-    except (OSError, RuntimeError, AttributeError, ValueError):
+    except (OSError, RuntimeError, AttributeError, ValueError, pickle.PickleError):
         return np.array([float(clearance_fn(d)) for d in deltas], dtype=np.float64)
 
 
@@ -2860,10 +2861,10 @@ class HybridExecutor:
                 actual = window_err0 - err_scalar
                 near_tolerance = (pe <= pos_tol + COMMANDED_PROGRESS_RESOLUTION_M
                                   and oe <= ori_tol + COMMANDED_PROGRESS_RESOLUTION_RAD)
-                stall = (not near_tolerance and window_expected > noise_norm
-                         and actual < noise_norm)
+                stall = (window_expected > noise_norm and actual < noise_norm)
                 stall_votes = stall_votes + 1 if stall else 0
-                if stall_votes >= 2:
+                req_votes = 4 if near_tolerance else 2
+                if stall_votes >= req_votes:
                     if q_goal is not None and not joint_fallback:
                         joint_fallback = True
                         stall_votes = 0
@@ -3762,6 +3763,7 @@ class HybridExecutor:
                     candidates.append({"z_above": z_above, "yaw": yaw, "R": R, "high": high,
                                        "descent": descent, "chance": chance, "tilted": True,
                                        "release_cmd": rel_cmd, "q_high": q_hi_best,
+                                       "q_descent": q_desc,
                                        "rotation_cost": dq_cost})
         else:
             for z_above in z_levels:
@@ -4052,9 +4054,19 @@ class HybridExecutor:
         descent_target = np.asarray(release_motion["descent"], dtype=np.float64)
         predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
         centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
-        r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
-                                    part_class=mid, part_name=part, uncertainty_cov=rel_cov,
-                                    fresh_observation=True)
+        if release_motion.get("tilted") and release_motion.get("q_descent") is not None and hasattr(self.sim, "q"):
+            self._wait_for_observation_after(self._sim_time())
+            r = self.move_to_q_checked(
+                release_motion["q_descent"], close, q_tol=0.006,
+                part_class=mid, part_name=part, uncertainty_cov=rel_cov, n_segments=8)
+            if not r.ok:
+                r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
+                                            part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                            fresh_observation=False)
+        else:
+            r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
+                                        part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                        fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "reason": r.reason, "yaw": yaw,
                             "release_height": float(release_motion["z_above"]),
@@ -4105,16 +4117,38 @@ class HybridExecutor:
         ):
             close_press = g2f_cmd_for_gap(0.0)
             R_press = R_down_with_yaw(yaw)
-            self.hold_gripper(close_press, 0.45)
-            seat_spec_p = FIXTURE_SEATS_LOCAL[seat]
-            z_nut_top_local = float(seat_spec_p["floor_z"]) + float(PARTS[mid]["thickness"])
-            p_press_hi = fpose[:3, :3] @ np.array([seat_spec_p["xy"][0], seat_spec_p["xy"][1], z_nut_top_local + 0.05]) + fpose[:3, 3]
-            p_press_lo = fpose[:3, :3] @ np.array([seat_spec_p["xy"][0], seat_spec_p["xy"][1], z_nut_top_local + 0.006]) + fpose[:3, 3]
-            if self.move_pinch_checked(p_press_hi, R_press, close_press, 0.006, 0.08, 0.16, uncertainty_cov=rel_cov).ok:
-                self.move_pinch_checked(p_press_lo, R_press, close_press, 0.003, 0.06, 0.06, uncertainty_cov=rel_cov)
-                self.move_pinch_checked(seat_p + np.array([0.0, 0.0, 0.16]), R_press, close_press, 0.008, 0.10, 0.18)
-                self.hold_gripper(1.0, 0.35)
-                seated_ok, seat_diag = self.verify_nut_seated_with_wrist(part, mid, seat)
+            p_cur_v = self.pinch_pos_world()
+            R_cur_v = self.current_tool_rotation()
+            z_clear = max(float(p_cur_v[2]), float(seat_p[2]) + 0.16, 0.28)
+            p_up_v = np.array([float(p_cur_v[0]), float(p_cur_v[1]), z_clear], dtype=np.float64)
+            p_above_seat = np.array([float(seat_p[0]), float(seat_p[1]), z_clear], dtype=np.float64)
+            up_res = self._move_pinch_or_ik(
+                p_up_v, R_cur_v, 1.0, fpose, tplane,
+                pos_tol=0.010, ori_tol=0.10, max_lin=0.20, uncertainty_cov=rel_cov,
+            )
+            over_res = (
+                self._move_pinch_or_ik(
+                    p_above_seat, R_press, 1.0, fpose, tplane,
+                    pos_tol=0.008, ori_tol=0.08, max_lin=0.22, uncertainty_cov=rel_cov,
+                )
+                if up_res.ok else up_res
+            )
+            if over_res.ok:
+                seat_spec_p = FIXTURE_SEATS_LOCAL[seat]
+                z_nut_top_local = float(seat_spec_p["floor_z"]) + float(PARTS[mid]["thickness"])
+                p_press_hi = fpose[:3, :3] @ np.array([seat_spec_p["xy"][0], seat_spec_p["xy"][1], z_nut_top_local + 0.05]) + fpose[:3, 3]
+                p_press_lo = fpose[:3, :3] @ np.array([seat_spec_p["xy"][0], seat_spec_p["xy"][1], z_nut_top_local + 0.006]) + fpose[:3, 3]
+                pressed = False
+                self.hold_gripper(close_press, 0.45)
+                try:
+                    if self.move_pinch_checked(p_press_hi, R_press, close_press, 0.006, 0.08, 0.16, uncertainty_cov=rel_cov).ok:
+                        dn_res = self.move_pinch_checked(p_press_lo, R_press, close_press, 0.003, 0.06, 0.06, uncertainty_cov=rel_cov)
+                        pressed = bool(dn_res.ok)
+                        self.move_pinch_checked(seat_p + np.array([0.0, 0.0, 0.16]), R_press, close_press, 0.008, 0.10, 0.18)
+                finally:
+                    self.hold_gripper(1.0, 0.35)
+                if pressed and not self.sim.done():
+                    seated_ok, seat_diag = self.verify_nut_seated_with_wrist(part, mid, seat)
         if seated_ok:
             if not hasattr(self, "verified_seats") or self.verified_seats is None:
                 self.verified_seats = {}
@@ -6553,19 +6587,45 @@ class HybridExecutor:
         R_chk = self.current_tool_rotation()
         corr_chk, _ = Rotation.align_vectors([desired], [axis_chk])
         R_al_chk = corr_chk.as_matrix() @ R_chk
+        direct_tray_ok = True
         if (float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
+                and hasattr(getattr(self, "sim", None), "q") and part in poses):
+            direct_tray_ok = False
+            q_dir_ref = self.sim.q()
+            bd_chk = self._upright_pad_yaw_delta(R_al_chk, fyaw)
+            for deg_d in (0, 90, 180, 270):
+                cp_t, cR_t, _tgt_t, _rel_t = self._standing_bolt_target(part, bd_chk + math.radians(deg_d))
+                for h_t in (0.005, 0.016, 0.030):
+                    for q_t in ur_ik.nearest_branch(
+                        ur_ik.ik_tcp_all(self.tcp_target_for_pinch(cp_t + np.array([0.0, 0.0, h_t]), cR_t)),
+                        q_dir_ref,
+                    ):
+                        if not robot_limits_ok(q_t):
+                            continue
+                        if mujoco_fixture_robot_penetration(q_t, fpose, close, table_plane=tplane)[0] == 0.0:
+                            direct_tray_ok = True
+                            break
+                    if direct_tray_ok:
+                        break
+                if direct_tray_ok:
+                    break
+        if (not direct_tray_ok and float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
                 and hasattr(getattr(self, "sim", None), "q") and part in poses):
             width_st = float(PARTS[mid]["across_flats"])
             preopen_st, fixture_cov_st = g2f_cmd_for_gap(width_st + 0.024), poses["fixture"][2]
             p_cur_st, q_cur_st = self.pinch_pos_world(), self.sim.q()
+            other_xys = [self._world_pos(T_o)[:2] for oid, (_m_o, T_o, _c_o) in poses.items() if oid not in (part, "fixture")]
             axis_cur_xy = np.array([axis_chk[0], axis_chk[1], 0.0], dtype=np.float64)
             axis_cur_xy = axis_cur_xy / max(float(np.linalg.norm(axis_cur_xy)), 1e-6) if float(np.linalg.norm(axis_cur_xy)) > 1e-6 else np.array([1.0, 0.0, 0.0])
             cur_shaft_yaw, best_stage = math.atan2(float(axis_cur_xy[1]), float(axis_cur_xy[0])), None
-            for sx in (0.45, 0.52, 0.58):
+            for sx in (0.45, 0.52, 0.58, 0.65):
                 for sy in (-0.28, -0.22, -0.15, 0.0, 0.15, 0.22, 0.28):
                     sxy = np.array([sx, sy], dtype=np.float64)
                     dist_fx = float(np.linalg.norm(sxy - fx))
                     if dist_fx < 0.28:
+                        continue
+                    min_other = min((float(np.linalg.norm(sxy - oxy)) for oxy in other_xys), default=1.0)
+                    if min_other < 0.14:
                         continue
                     hz_st = self.table_z_at(sxy) + 0.5 * width_st
                     head_st = np.array([sx, sy, hz_st], dtype=np.float64)
@@ -6608,7 +6668,8 @@ class HybridExecutor:
                         if not any(robot_limits_ok(qs) and mujoco_fixture_robot_penetration(qs, fpose, close, table_plane=tplane)[0] == 0.0
                                    for qs in ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(place_pt, R_place)), q_cur_st)):
                             continue
-                        score_st = dist_fx - 0.3 * float(np.linalg.norm(sxy - p_cur_st[:2])) - 0.05 * abs(dyaw)
+                        score_st = (dist_fx + 0.25 * min(min_other, 0.30)
+                                    - 0.3 * float(np.linalg.norm(sxy - p_cur_st[:2])) - 0.05 * abs(dyaw))
                         if best_stage is None or score_st > best_stage[0]:
                             best_stage = (score_st, place_pt, R_place, sxy)
             if best_stage is not None:
