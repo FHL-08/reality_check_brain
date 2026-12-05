@@ -259,69 +259,102 @@ class MultiCamPerception:
             if kind == "bolt" and float(np.dot(T_net[:3, 0], T_pr[:3, 0])) < 0.0:
                 T_net[:3, :3] = T_net[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
 
-        fit = refine_held_pose(
-            vertices[::4],
-            T_net,
-            [evidence],
-            [H_hand],
-            sigma_net,
-            [endpoints],
-            endpoint_offsets,
-            max_nfev=8,
+        ood_prior = T_pr is not None and (
+            (kind == "nut" and abs(float(T_pr[2, 2])) < 0.85)
+            or (kind == "bolt" and abs(float(T_pr[2, 0])) > 0.25)
         )
-        sigma_out = sigma_net
-        if T_pr is not None:
-            rot_diff = max(
-                float(np.linalg.norm(quotient_error(T_net, T_pr, kind)[3:])),
-                float(np.linalg.norm(quotient_error(fit["T_hand_object"], T_pr, kind)[3:])),
+        if ood_prior:
+            # HeldNet lacks training support on 3D non-canonical grasps (on-edge nuts, pitched or
+            # standing bolts); refine locally around T_pr within pad-contact uncertainty bounds.
+            sigma_prior = np.array(
+                [0.05, 0.05, 0.004 if kind == "nut" else 0.05, 0.003, 0.0015, 0.003],
+                dtype=float,
             )
-            if rot_diff > math.radians(10.0):
-                sigma_prior = np.array([0.12, 0.12, 0.12, 0.012, 0.012, 0.012], dtype=float)
-                fit_prior = refine_held_pose(
-                    vertices[::4],
-                    T_pr,
-                    [evidence],
-                    [H_hand],
-                    sigma_prior,
-                    [endpoints],
-                    endpoint_offsets,
-                    max_nfev=8,
+            fit = refine_held_pose(
+                vertices[::4],
+                T_pr,
+                [evidence],
+                [H_hand],
+                sigma_prior,
+                [endpoints],
+                endpoint_offsets,
+                max_nfev=6,
+            )
+            cov_p = fit.get("covariance")
+            std_p = (
+                np.sqrt(np.clip(np.diag(cov_p), 0.0, None))
+                if (cov_p is not None and np.asarray(cov_p).shape == (6, 6))
+                else np.array([0.04, 0.04, 0.04, 0.003, 0.0015, 0.003], dtype=float)
+            )
+            sigma_out = np.clip(
+                1.96 * std_p,
+                np.array([0.04, 0.04, 0.04, 0.003, 0.002, 0.003], dtype=float),
+                np.array([0.16, 0.16, 0.16, 0.010, 0.006, 0.010], dtype=float),
+            )
+        else:
+            fit = refine_held_pose(
+                vertices[::4],
+                T_net,
+                [evidence],
+                [H_hand],
+                sigma_net,
+                [endpoints],
+                endpoint_offsets,
+                max_nfev=8,
+            )
+            sigma_out = sigma_net
+            if T_pr is not None:
+                rot_diff = max(
+                    float(np.linalg.norm(quotient_error(T_net, T_pr, kind)[3:])),
+                    float(np.linalg.norm(quotient_error(fit["T_hand_object"], T_pr, kind)[3:])),
                 )
-                model_trk = load_tracker_model()
+                if rot_diff > math.radians(10.0):
+                    sigma_prior = np.array([0.10, 0.10, 0.10, 0.006, 0.003, 0.006], dtype=float)
+                    fit_prior = refine_held_pose(
+                        vertices[::4],
+                        T_pr,
+                        [evidence],
+                        [H_hand],
+                        sigma_prior,
+                        [endpoints],
+                        endpoint_offsets,
+                        max_nfev=8,
+                    )
+                    model_trk = load_tracker_model()
 
-                def _wrist_pose_ll(T_cand: np.ndarray) -> float:
-                    Two = H_hand @ T_cand
-                    vs = float(view_score(vertices[::4], Two, evidence))
-                    ep_ll = 0.0
-                    if endpoints is not None and endpoint_offsets is not None:
-                        world_ep = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
-                        pred_ep, front_ep = project_points(world_ep, evidence.T, evidence.K)
-                        r_ep = np.where(front_ep[:, None], (pred_ep - np.asarray(endpoints)) / 16.0, 4.0)
-                        ep_ll = -0.5 * float(np.sum(r_ep ** 2))
-                    jaw_ll = float(
-                        jaw_width_llr(
-                            float(aperture),
-                            pad_contact_geometry(vertices, T_cand, pad_c_h, pad_sz),
-                            model_trk,
-                            extra_width_sigma_m=0.003,
+                    def _wrist_pose_ll(T_cand: np.ndarray) -> float:
+                        Two = H_hand @ T_cand
+                        vs = float(view_score(vertices[::4], Two, evidence))
+                        ep_ll = 0.0
+                        if endpoints is not None and endpoint_offsets is not None:
+                            world_ep = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
+                            pred_ep, front_ep = project_points(world_ep, evidence.T, evidence.K)
+                            r_ep = np.where(front_ep[:, None], (pred_ep - np.asarray(endpoints)) / 16.0, 4.0)
+                            ep_ll = -0.5 * float(np.sum(r_ep ** 2))
+                        jaw_ll = float(
+                            jaw_width_llr(
+                                float(aperture),
+                                pad_contact_geometry(vertices, T_cand, pad_c_h, pad_sz),
+                                model_trk,
+                                extra_width_sigma_m=0.003,
+                            )
                         )
-                    )
-                    pad_ll = -0.5 * float(np.sum(((T_cand[:3, 3] - pad_c_h) / 0.035) ** 2))
-                    return vs + ep_ll + jaw_ll + pad_ll
+                        pad_ll = -0.5 * float(np.sum(((T_cand[:3, 3] - pad_c_h) / 0.035) ** 2))
+                        return vs + ep_ll + jaw_ll + pad_ll
 
-                if _wrist_pose_ll(fit_prior["T_hand_object"]) > _wrist_pose_ll(fit["T_hand_object"]):
-                    fit = fit_prior
-                    cov_p = fit_prior.get("covariance")
-                    std_p = (
-                        np.sqrt(np.clip(np.diag(cov_p), 0.0, None))
-                        if (cov_p is not None and np.asarray(cov_p).shape == (6, 6))
-                        else np.array([0.08, 0.08, 0.08, 0.006, 0.006, 0.006], dtype=float)
-                    )
-                    sigma_out = np.clip(
-                        1.96 * std_p,
-                        np.array([0.05, 0.05, 0.05, 0.004, 0.004, 0.004], dtype=float),
-                        np.array([0.24, 0.24, 0.24, 0.020, 0.020, 0.020], dtype=float),
-                    )
+                    if _wrist_pose_ll(fit_prior["T_hand_object"]) > _wrist_pose_ll(fit["T_hand_object"]):
+                        fit = fit_prior
+                        cov_p = fit_prior.get("covariance")
+                        std_p = (
+                            np.sqrt(np.clip(np.diag(cov_p), 0.0, None))
+                            if (cov_p is not None and np.asarray(cov_p).shape == (6, 6))
+                            else np.array([0.08, 0.08, 0.08, 0.006, 0.003, 0.006], dtype=float)
+                        )
+                        sigma_out = np.clip(
+                            1.96 * std_p,
+                            np.array([0.05, 0.05, 0.05, 0.004, 0.002, 0.004], dtype=float),
+                            np.array([0.24, 0.24, 0.24, 0.012, 0.008, 0.012], dtype=float),
+                        )
         return dict(
             T_hand_object=fit["T_hand_object"],
             rotation=fit["T_hand_object"][:3, :3],

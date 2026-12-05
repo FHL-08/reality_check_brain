@@ -947,7 +947,13 @@ def _bolt_bore_posterior(objects: list) -> dict[str, float]:
     return {seat: w / total for seat, w in weights.items()}
 
 
-def _goal_candidates(goal: GoalSpecification, scene, objects: list, cost_of=None) -> list[CandidateEvidence]:
+def _goal_candidates(
+    goal: GoalSpecification,
+    scene,
+    objects: list,
+    cost_of=None,
+    occupied_seats: set[str] | None = None,
+) -> list[CandidateEvidence]:
     """Score every `(object, class, resolved_seat)` hypothesis under the scene posteriors."""
     kind = goal.effective_kind()
     bolt_bore_dist = _bolt_bore_posterior(objects) if goal.seat == "matching_bore_of_bolt" else None
@@ -978,6 +984,8 @@ def _goal_candidates(goal: GoalSpecification, scene, objects: list, cost_of=None
             else:
                 resolved = matching_seat_for_class(goal.seat, cls)
                 seat_options = [(resolved, 1.0)] if resolved is not None else []
+            if occupied_seats and not goal.on_kind:
+                seat_options = [(s, p) for s, p in seat_options if s == "tray" or s not in occupied_seats]
             if not seat_options:
                 continue
             p_size = _size_selector_probability(obj, cls, goal, objects)
@@ -991,12 +999,17 @@ def _goal_candidates(goal: GoalSpecification, scene, objects: list, cost_of=None
                     target_class=cls, seat=seat,
                 ))
         per_obj.sort(key=lambda c: (-c.posterior, c.expected_cost, c.target_class))
-        candidates.extend(per_obj[:2])
+        candidates.extend(per_obj[:4])
     candidates.sort(key=lambda c: (-c.posterior, c.expected_cost, c.object_id, c.target_class))
     return candidates[:10]
 
 
-def bind_goal_instances(goal_specifications, scene, cost_of=None) -> list[GoalBinding]:
+def bind_goal_instances(
+    goal_specifications,
+    scene,
+    cost_of=None,
+    occupied_seats: set[str] | None = None,
+) -> list[GoalBinding]:
     """Bind each relational goal specification to perceived instances via joint probabilistic inference.
 
     Never reads simulator truth or task metadata. Posterior combines existence probability, class
@@ -1007,7 +1020,8 @@ def bind_goal_instances(goal_specifications, scene, cost_of=None) -> list[GoalBi
     """
     goals = expand_quantified_goals(list(goal_specifications), scene)
     objects = [o for o in scene.objects if o.id != "fixture"]
-    per_goal = [_goal_candidates(goal, scene, objects, cost_of=cost_of) for goal in goals]
+    occupied = {str(s) for s in (occupied_seats or ()) if s and str(s) != "tray"}
+    per_goal = [_goal_candidates(goal, scene, objects, cost_of=cost_of, occupied_seats=occupied) for goal in goals]
 
     assignments = []
     if per_goal and all(per_goal):
@@ -1033,7 +1047,27 @@ def bind_goal_instances(goal_specifications, scene, cost_of=None) -> list[GoalBi
         cheapest = [a for a in ambiguous if abs(a[1] - min_cost) <= 1e-12]
         chosen = max(cheapest, key=lambda a: a[0])[2]
     else:
-        chosen = tuple(candidates[0] if candidates else None for candidates in per_goal)
+        chosen_list: list[CandidateEvidence | None] = [None] * len(goals)
+        used_ids: set[str] = set()
+        used_seats: set[str] = set(occupied)
+        ranked: list[tuple[float, float, int, CandidateEvidence]] = []
+        for idx_g, cands_g in enumerate(per_goal):
+            for c_g in cands_g:
+                ranked.append((float(c_g.posterior), -float(c_g.expected_cost), idx_g, c_g))
+        ranked.sort(key=lambda item: (-item[0], -item[1], item[2], item[3].object_id, item[3].target_class))
+        for _post, _ncost, idx_g, c_g in ranked:
+            if chosen_list[idx_g] is not None:
+                continue
+            if c_g.object_id in used_ids:
+                continue
+            need_seat = bool(c_g.seat and c_g.seat != "tray" and not goals[idx_g].on_kind)
+            if need_seat and c_g.seat in used_seats:
+                continue
+            chosen_list[idx_g] = c_g
+            used_ids.add(c_g.object_id)
+            if need_seat:
+                used_seats.add(c_g.seat)
+        chosen = tuple(chosen_list)
 
     out = []
     for index, (goal, candidates) in enumerate(zip(goals, per_goal, strict=True)):

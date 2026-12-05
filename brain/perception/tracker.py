@@ -253,7 +253,7 @@ class UnifiedObjectTracker:
             return False
         T_f = np.asarray(T_fix, dtype=np.float64)
         p_loc = T_f[:3, :3].T @ (np.asarray(pos_w, dtype=np.float64) - T_f[:3, 3])
-        return abs(float(p_loc[0])) <= 0.13 and abs(float(p_loc[1])) <= 0.10 and -0.01 <= float(p_loc[2]) <= 0.135
+        return abs(float(p_loc[0])) <= 0.135 and abs(float(p_loc[1])) <= 0.120 and -0.01 <= float(p_loc[2]) <= 0.155
 
     @staticmethod
     def _in_workspace(
@@ -420,7 +420,13 @@ class UnifiedObjectTracker:
             verts = cad[tr.map_class][0] if tr.map_class in cad else None
             T_stat, C_stat = tr.static_pose.copy(), tr.static_total_cov
             pred = {
-                "T_stat": T_stat, "C_stat": C_stat, "C_stat_pos": self._track_pos_cov_1sigma(C_stat, tr.map_class, held=False),
+                "T_stat": T_stat,
+                "C_stat": C_stat,
+                "C_stat_pos": (
+                    self._track_pos_cov_1sigma(C_stat, tr.map_class, held=False)
+                    if tr.static_samples > 0
+                    else self._cap_pos_cov(_psd(C_stat[:3, :3]), max_std=0.10) + np.eye(3) * (0.004**2)
+                ),
                 "has_carr": False, "T_hand": None, "C_hand_local": None, "C_hand_sys": None,
                 "T_carr": None, "C_carr": None, "C_carr_pos": None, "pad_geom": None,
                 "llr_jaw": -10.0, "p_prior": 0.0, "h_pred": 0.0,
@@ -709,6 +715,25 @@ class UnifiedObjectTracker:
                 if h_now < 0.05:
                     tr.hand_pose = tr.hand_local_cov = tr.hand_sys_cov = None
                     tr.hand_measured = False
+                if (
+                    (just_released or (h_now < 0.20 and det_idx is None))
+                    and workspace_bounds is not None
+                    and workspace_bounds.get("plane_normal") is not None
+                    and workspace_bounds.get("plane_offset") is not None
+                    and not self._in_fixture_pocket(tr.static_pose[:3, 3], workspace_bounds)
+                ):
+                    n_p = np.asarray(workspace_bounds["plane_normal"], dtype=np.float64)
+                    n_p = n_p / max(float(np.linalg.norm(n_p)), 1e-9)
+                    h_above = float(np.dot(n_p, tr.static_pose[:3, 3]) + float(workspace_bounds["plane_offset"]))
+                    if h_above > 0.065:
+                        tr.static_pose[:3, 3] = tr.static_pose[:3, 3] - (h_above - 0.022) * n_p
+                        xy_sig = max(0.055, 0.35 * h_above)
+                        tr.static_local_cov = np.diag(
+                            [xy_sig**2, xy_sig**2, 0.035**2] + [math.radians(45.0) ** 2] * 3
+                        )
+                        tr.static_shared_cov = np.zeros((6, 6), dtype=np.float64)
+                        tr.static_samples = 0
+                        tr.static_modes = []
 
                 if det_idx is not None and not (not tr.confirmed and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres)):
                     det = detections[det_idx]

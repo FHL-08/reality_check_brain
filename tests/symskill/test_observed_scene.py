@@ -385,3 +385,63 @@ def test_observed_engine_adapter_feeds_open_arm_manipulation_frames_to_localizer
     assert calls == {"loc": 1, "upd": 3}
     step_obs([0.26, 0, 0, 0, 0, 0], 1.0)
     assert calls == {"loc": 1, "upd": 4}
+
+
+def test_midair_release_outside_fixture_projects_onto_table_and_reassociates():
+    tracker = UnifiedObjectTracker()
+    cad = {"bolt_m24x70": (_box_verts(0.035, 0.018, 0.018), {"kind": "bolt"})}
+    modes = {
+        "left": _pinhole_mode([0.2, 0.6, 0.6], [0.60, -0.32, 0.02], occluder_depth=0.0),
+        "right": _pinhole_mode([1.1, 0.6, 0.6], [0.60, -0.32, 0.02], occluder_depth=0.0),
+    }
+    bounds = {
+        "table_xy": [0.60, 0.0],
+        "table_size": [1.0, 1.0],
+        "table_yaw": 0.0,
+        "plane_normal": [0.0, 0.0, 1.0],
+        "plane_offset": 0.0,
+    }
+
+    p0 = [0.60, -0.32, 0.018]
+    out0 = tracker.update(
+        [_det(p0, "bolt_m24x70")],
+        hand_state=_hand_at(p0, 0.12),
+        modes=modes,
+        cad_by_class=cad,
+        workspace_bounds=bounds,
+    )
+    orig_id = out0[0]["id"]
+
+    p_air = [0.60, -0.32, 0.27]
+    out1 = tracker.update(
+        [_det(p_air, "bolt_m24x70")],
+        hand_state=_hand_at(p_air, 0.033),
+        modes=modes,
+        cad_by_class=cad,
+        workspace_bounds=bounds,
+    )
+    assert out1[0]["held_probability"] > 0.8
+
+    # Release in mid-air while gripper still occludes the falling bolt on frame 2.
+    tracker.update(
+        [],
+        hand_state=_hand_at([0.60, -0.32, 0.30], 0.12),
+        modes=modes,
+        cad_by_class=cad,
+        workspace_bounds=bounds,
+    )
+    assert tracker.tracks[orig_id].held_prob < 0.5
+    assert tracker.tracks[orig_id].static_pose[2, 3] <= 0.065
+
+    # Next tick sees the fallen bolt back on the table near (0.61, -0.31, 0.020): must keep orig_id!
+    p_drop = [0.61, -0.31, 0.020]
+    out3 = tracker.update(
+        [_det(p_drop, "bolt_m24x70", source_id="bolt_m24x70:99")],
+        hand_state=_hand_at([0.60, -0.32, 0.35], 0.12),
+        modes=modes,
+        cad_by_class=cad,
+        workspace_bounds=bounds,
+    )
+    assert len(out3) == 1
+    assert out3[0]["id"] == orig_id
+    assert abs(float(out3[0]["pose"][2, 3]) - 0.020) < 0.005
