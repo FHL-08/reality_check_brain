@@ -3446,6 +3446,77 @@ def test_score_multiview_cad_edge_weight_and_side_weighting():
     assert abs((sc_with_edge - sc_wrist_only) - 0.40 * (sc_side_full - sc_wrist_only)) < 1e-9
 
 
+def test_pick_flat_nut_rejects_on_edge_posture_and_regrasp_retreats():
+    """pick_flat_nut rejects on-edge nuts at entry and pregrasp, and open_gripper_for_regrasp retreats clear first."""
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import MoveResult
+
+    def _make_ex(provider):
+        ex = object.__new__(HybridExecutor)
+        ex.events = []
+        ex.grasp_tracking = {}
+        ex.grasp_evidence = {}
+        ex._clear_held_class_prior = lambda: None
+        ex._set_held_class_prior_for_part = lambda _p: None
+        ex.capture_visible_table_reference = lambda _p: None
+        ex.fixture_state = lambda _poses: (np.array([0.60, 0.0]), 0.0)
+        ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+        ex.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
+        ex.hold_gripper = lambda *_a, **_kw: None
+        ex._sim_time = lambda: 1.0
+        ex._wait_for_observation_after = lambda _t: True
+        ex.pinch_pos_world = lambda: np.array([0.60, -0.30, 0.03], dtype=np.float64)
+        ex.current_tool_rotation = lambda: np.diag([1.0, -1.0, -1.0])
+        ex.sim = SimpleNamespace(
+            q=lambda: np.zeros(6),
+            gripper=lambda: 0.99,
+            hold=lambda *_a, **_kw: None,
+            provider=provider,
+        )
+        return ex
+
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.60, 0.0, -0.187]
+    T_edge = np.eye(4)
+    T_edge[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T_edge[:3, 3] = [0.60, -0.30, -0.17]
+
+    # Case 1: Entry posture guard rejects standing nut immediately.
+    ex_entry = _make_ex(None)
+    ex_entry.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "nut": ("nut_m24", T_edge, np.zeros((6, 6))),
+    }
+    assert ex_entry.pick_flat_nut("nut", 0.0, part_class="nut_m24") is False
+    assert ex_entry.events[-1]["failure"] == "nut_not_flat"
+
+    # Case 2: Flickered flat at table height, then revealed on_edge once arm moves to high_pt.
+    call_log = []
+
+    class DummyProvider:
+        def invalidate_table_cache(self):
+            call_log.append("invalidate")
+
+    T_flat = np.eye(4)
+    T_flat[:3, 3] = [0.60, -0.30, -0.17]
+    scene_seq = iter([
+        {"fixture": ("fixture", T_fix, np.zeros((6, 6))), "nut": ("nut_m24", T_flat, np.zeros((6, 6)))},
+        {"fixture": ("fixture", T_fix, np.zeros((6, 6))), "nut": ("nut_m24", T_edge, np.zeros((6, 6)))},
+    ])
+    ex_hi = _make_ex(DummyProvider())
+    ex_hi.scene_parts = lambda: next(scene_seq)
+    ex_hi.move_pinch_checked = lambda *_a, **_kw: MoveResult(True, 0.0, 0.0, "")
+    assert ex_hi.pick_flat_nut("nut", 0.0, part_class="nut_m24") is False
+    assert ex_hi.events[-1]["failure"] == "nut_on_edge_at_pregrasp"
+
+    # Case 3: open_gripper_for_regrasp retreats above table_z + 0.16 before invalidating table cache.
+    ex_ret = _make_ex(DummyProvider())
+    ex_ret.move_pinch_checked = lambda p, *_a, **_kw: call_log.append(("retreat_z", float(p[2]))) or MoveResult(True, 0.0, 0.0, "")
+    assert ex_ret.open_gripper_for_regrasp() is True
+    assert call_log[0][0] == "retreat_z" and call_log[0][1] > 0.15
+    assert call_log[1] == "invalidate"
+
+
 
 
 

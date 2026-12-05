@@ -3131,9 +3131,10 @@ class HybridExecutor:
             self.sim.hold(g, seconds, until=until)
 
     def open_gripper_for_regrasp(self) -> bool:
-        """Open jaws wide, wait one gravity free-fall settle interval from pinch height, then observe."""
+        """Open jaws wide, wait one gravity free-fall settle interval, retreat clear of table occlusion, then observe."""
         self.hold_gripper(1.0, 1.2, until=lambda: float(self.sim.gripper()) >= 0.8)
         opened = float(self.sim.gripper()) >= 0.8
+        provider = getattr(getattr(self, "sim", None), "provider", None)
         if opened:
             # Physics free-fall + bounce settle duration from current pinch height above estimated table.
             drop_h = 0.20
@@ -3142,7 +3143,10 @@ class HybridExecutor:
                 drop_h = max(0.0, float(p_now[2]) - float(self.table_z_at(p_now[:2])))
             t_settle = max(0.45, 2.5 * math.sqrt(2.0 * drop_h / 9.81))
             self.hold_gripper(1.0, t_settle)
-        provider = getattr(getattr(self, "sim", None), "provider", None)
+            if provider is not None and hasattr(self.sim, "q") and drop_h < 0.14:
+                p_now = self.pinch_pos_world()
+                p_ret = np.array([float(p_now[0]), float(p_now[1]), float(self.table_z_at(p_now[:2])) + 0.16], dtype=np.float64)
+                self.move_pinch_checked(p_ret, self.current_tool_rotation(), 1.0, 0.012, 0.12, 0.22)
         if provider is not None and hasattr(provider, "invalidate_table_cache"):
             provider.invalidate_table_cache()
         settled_at = self._sim_time()
@@ -3334,16 +3338,19 @@ class HybridExecutor:
         tplane = self.table_plane_world()
         n_tbl = np.asarray(tplane[0], dtype=np.float64)
         n_tbl /= max(float(np.linalg.norm(n_tbl)), 1e-9)
-        if abs(float(np.dot(T[:3, 2], n_tbl))) >= 0.5:
-            from scipy.spatial.transform import Rotation  # noqa: PLC0415
+        if abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65:
+            self._clear_held_class_prior()
+            self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "nut_not_flat"})
+            return False
+        from scipy.spatial.transform import Rotation  # noqa: PLC0415
 
-            s_z = 1.0 if float(np.dot(T[:3, 2], n_tbl)) >= 0.0 else -1.0
-            R_align, _ = Rotation.align_vectors([n_tbl], [s_z * T[:3, 2]])
-            T = np.asarray(T, dtype=np.float64).copy()
-            T[:3, :3] = R_align.as_matrix() @ T[:3, :3]
-            z_flat = self.table_z_at(T[:2, 3]) + 0.5 * float(spec["thickness"]) - BASE_Z
-            if float(T[2, 3]) < z_flat + 0.035:
-                T[2, 3] = z_flat
+        s_z = 1.0 if float(np.dot(T[:3, 2], n_tbl)) >= 0.0 else -1.0
+        R_align, _ = Rotation.align_vectors([n_tbl], [s_z * T[:3, 2]])
+        T = np.asarray(T, dtype=np.float64).copy()
+        T[:3, :3] = R_align.as_matrix() @ T[:3, :3]
+        z_flat = self.table_z_at(T[:2, 3]) + 0.5 * float(spec["thickness"]) - BASE_Z
+        if float(T[2, 3]) < z_flat + 0.035:
+            T[2, 3] = z_flat
         center = self._world_pos(T)
         rel_cov = self.relative_fixture_covariance(part, poses)
         candidates = []
@@ -3446,6 +3453,12 @@ class HybridExecutor:
                                        uncertainty_cov=rel_cov).ok:
             _cleanup_open()
             return False
+        if getattr(getattr(self, "sim", None), "provider", None) is not None:
+            poses_hi = self.scene_parts()
+            if part in poses_hi and abs(float(np.dot(poses_hi[part][1][:3, 2], n_tbl))) <= 0.65:
+                _cleanup_open()
+                self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "nut_on_edge_at_pregrasp"})
+                return False
         # Choose the lowest chance-feasible pinch height above the estimated (possibly tilted) table
         # plane while remaining within the nut's vertical flat engagement span.
         preopen_gap = gap_for_g2f_cmd(preopen)
@@ -3523,12 +3536,20 @@ class HybridExecutor:
 
         if ckpt is not None:
             ok, ckpt_lifted, rel_fin = self._finish_checkpoint_lift(part, mid, width, close, rel_close, self._sim_time())
+            fail_lift = None if ok else "dropped_during_lift"
+            if ok and abs(float(rel_fin[2, 2])) <= 0.75:
+                self.move_pinch_checked(
+                    T_part_close[:3, 3] + np.array([0.0, 0.0, 0.045], dtype=np.float64),
+                    R_close, close, 0.010, 0.12, 0.16, part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                )
+                ok = False
+                fail_lift = "tilted_in_jaws_after_flat_pick"
             self.grasp_tracking.get(part, {})["active"] = False
             z1 = float((self.tool_pose_world() @ rel_fin)[2, 3])
             self.events.append({"part": part, "primitive": "pick_flat_nut", "z_before": z0, "z_after": z1,
                                 "co_motion_verified": ok, "ok": ok, "grasp_checkpoint": ckpt_lifted,
                                 "grasp_rel_translation": rel_fin[:3, 3].tolist(),
-                                "failure": (None if ok else "dropped_during_lift")})
+                                "failure": fail_lift})
         else:
             lift_end = self._sim_time()
             self.collect_grasp_observations(part, minimum_samples=1, after_time=lift_end)
