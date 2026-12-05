@@ -95,15 +95,9 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 if len(standing_goal_specs) != 1:
                     raise ValueError("standing vertical slice currently supports one bolt goal")
                 ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
-                ex._refresh_goal_binding()
-                bound_part = ex.bindings[0].object_id if ex.bindings else None
-                if bound_part is None:
-                    raise ValueError("standing bolt target class unobserved")
-                standing = ex.driver.stand_bolt_in_tray(bound_part)
-                if standing.get("ok") and not sim.done():
+                result = ex.run_standing_bolt()
+                if result.get("success") and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
-                result = {"success": bool(standing.get("ok")), "atoms": set(), "failure": standing.get("failure"),
-                          "events": ex.driver.events, "bindings": ex.binding_history}
             else:
                 ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
                 result = ex.run()

@@ -28,6 +28,7 @@ from brain.perception.tracker_model import (
     load_tracker_model,
     pad_contact_geometry,
     scene_miss_likelihood,
+    stall_gap_llr,
     wrist_presence_features,
     wrist_visual_presence_llr,
 )
@@ -293,7 +294,7 @@ class UnifiedObjectTracker:
             return False
         return True
 
-    def _marginal_jaw_width_llr(
+    def _jaw_grasp_llr(
         self,
         tr: Track,
         T_hand: np.ndarray,
@@ -301,54 +302,21 @@ class UnifiedObjectTracker:
         pad_size: np.ndarray,
         aperture_m: float,
         extra_w_sigma: float,
-        sigma_rot: float,
         cad: dict,
         model: dict,
+        *,
+        measured_opening: float | None = None,
+        commanded_opening: float | None = None,
     ) -> tuple[float, dict]:
-        """Expected jaw-width LLR marginalized over the track's plausible classes and orientation uncertainty."""
-        map_verts = cad[tr.map_class][0]
-        map_pg = pad_contact_geometry(map_verts, T_hand, pad_centre_h, pad_size)
-
-        # Build principal-axis orientation hypotheses weighted by the track's own orientation covariance.
-        # On-edge vs flat nuts have 90 deg flip ambiguity (often 1-sigma > 45 deg before grasp), and
-        # closing parallel jaws can align an on-edge nut into the pads.
-        R_hyps = [(np.eye(3, dtype=np.float64), 1.0)]
-        kind_map = part_kind(tr.map_class)
-        if tr.held_prob < 0.5 or sigma_rot > 0.20:
-            p90 = math.exp(-0.5 * ((0.5 * math.pi) / max(sigma_rot, 1e-3)) ** 2)
-            if tr.held_prob < 0.5:
-                p90 = max(p90, 0.12)
-            if p90 > 1e-3:
-                Rx90 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
-                R_hyps.append((Rx90, p90))
-                if kind_map == "nut":
-                    Ry90 = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64)
-                    Rz90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-                    R_hyps.append((Ry90, p90))
-                    R_hyps.append((Rz90, p90))
-
-        # Marginalize across classes carrying >= 5% posterior mass and orientation hypotheses.
-        terms = []
-        weights = []
-        for cls_name, p_c in tr.class_distribution.items():
-            if float(p_c) < 0.05 or cls_name not in cad:
-                continue
-            verts_c = cad[cls_name][0]
-            for R_off, w_ori in R_hyps:
-                if R_off is R_hyps[0][0] and cls_name == tr.map_class:
-                    pg_c = map_pg
-                else:
-                    T_h_c = T_hand.copy()
-                    T_h_c[:3, :3] = T_hand[:3, :3] @ R_off
-                    pg_c = pad_contact_geometry(verts_c, T_h_c, pad_centre_h, pad_size)
-                llr_c = jaw_width_llr(aperture_m, pg_c, model, extra_width_sigma_m=extra_w_sigma)
-                w = float(p_c) * float(w_ori)
-                terms.append(math.log(max(w, 1e-12)) + llr_c)
-                weights.append(w)
-        if not terms:
-            return jaw_width_llr(aperture_m, map_pg, model, extra_width_sigma_m=extra_w_sigma), map_pg
-        llr_marg = float(logsumexp(terms) - math.log(max(sum(weights), 1e-12)))
-        return llr_marg, map_pg
+        """Direct physical jaw likelihood using stall gap (measured - commanded) when available."""
+        pg = pad_contact_geometry(cad[tr.map_class][0], T_hand, pad_centre_h, pad_size)
+        if measured_opening is not None and commanded_opening is not None:
+            llr_s, _ = stall_gap_llr(
+                measured_opening, commanded_opening, pg["cad_width_m"], pg["min_dim_m"],
+                model, extra_width_sigma_m=extra_w_sigma,
+            )
+            return llr_s, pg
+        return jaw_width_llr(aperture_m, pg, model, extra_width_sigma_m=extra_w_sigma), pg
 
     def update(
         self,
@@ -372,40 +340,32 @@ class UnifiedObjectTracker:
         is_initial_tick = self._tick == 0
         self._tick += 1
 
-        H_t = None
-        pad_centre_w = None
-        pad_centre_h = None
-        pad_size = None
-        aperture_t = None
+        H_t = pad_centre_w = pad_centre_h = pad_size = aperture_t = measured_opening = commanded_opening = None
         if hand_state is not None:
             H_t = np.asarray(hand_state["H"], dtype=np.float64)
             pad_centre_w = np.asarray(hand_state["pad_centre"], dtype=np.float64)
             pad_centre_h = np.linalg.solve(H_t, np.r_[pad_centre_w, 1.0])[:3]
             pad_size = np.asarray(hand_state["pad_size"], dtype=np.float64)
             aperture_t = float(hand_state["aperture"])
+            measured_opening = float(hand_state["measured_opening"]) if hand_state.get("measured_opening") is not None else None
+            commanded_opening = float(hand_state["commanded_opening"]) if hand_state.get("commanded_opening") is not None else None
         H_prev = self._prev_H if self._prev_H is not None else H_t
 
-        # Filter physically impossible detections (underground below solid table, outside workspace,
-        # or single-view monocular hallucinations floating high in empty air far from the gripper)
-        # BEFORE both association and birth.
         if workspace_bounds:
-            filtered_dets = []
-            for d in detections:
-                p_d = np.asarray(d["pose"], dtype=np.float64)[:3, 3]
-                d_modes = d.get("modes") or ()
-                n_v = int(d_modes[0].get("n_views", len(d.get("views", ())) or 2)) if d_modes else int(len(d.get("views", ())) or 2)
+            detections = [
+                d for d in detections
                 if self._in_workspace(
-                    p_d, workspace_bounds, hand_pos_w=pad_centre_w, n_views=n_v, is_initial_tick=is_initial_tick
-                ):
-                    filtered_dets.append(d)
-            detections = filtered_dets
+                    np.asarray(d["pose"], dtype=np.float64)[:3, 3], workspace_bounds, hand_pos_w=pad_centre_w,
+                    n_views=int((d.get("modes") or ())[0].get("n_views", len(d.get("views", ())) or 2)) if (d.get("modes") or ()) else int(len(d.get("views", ())) or 2),
+                    is_initial_tick=is_initial_tick,
+                )
+            ]
 
         Q_carry = np.diag([0.0025**2] * 3 + [math.radians(2.5) ** 2] * 3)
         Q_close = np.diag([0.015**2] * 3 + [math.radians(18.0) ** 2] * 3)
-        if self._prev_aperture is not None and aperture_t is not None:
+        if self._prev_aperture is not None and aperture_t is not None and abs(aperture_t - self._prev_aperture) > 0.003:
             da = abs(aperture_t - self._prev_aperture)
-            if da > 0.003:
-                Q_carry = np.diag([max(0.0025, 0.5 * da) ** 2] * 3 + [math.radians(8.0) ** 2] * 3)
+            Q_carry = np.diag([max(0.0025, 0.5 * da) ** 2] * 3 + [math.radians(8.0) ** 2] * 3)
 
         # ---- Phase 1: Two-component prediction for every track ----
         track_ids = list(self.tracks.keys())
@@ -413,76 +373,39 @@ class UnifiedObjectTracker:
         for tid in track_ids:
             tr = self.tracks[tid]
             verts = cad[tr.map_class][0] if tr.map_class in cad else None
-            T_stat = tr.static_pose.copy()
-            C_stat = tr.static_total_cov
-            C_stat_pos = self._track_pos_cov_1sigma(C_stat, tr.map_class, held=False)
-
+            T_stat, C_stat = tr.static_pose.copy(), tr.static_total_cov
             pred = {
-                "T_stat": T_stat,
-                "C_stat": C_stat,
-                "C_stat_pos": C_stat_pos,
-                "has_carr": False,
-                "T_hand": None,
-                "C_hand_local": None,
-                "C_hand_sys": None,
-                "T_carr": None,
-                "C_carr": None,
-                "C_carr_pos": None,
-                "pad_geom": None,
-                "llr_jaw": -10.0,
-                "p_prior": 0.0,
-                "h_pred": 0.0,
+                "T_stat": T_stat, "C_stat": C_stat, "C_stat_pos": self._track_pos_cov_1sigma(C_stat, tr.map_class, held=False),
+                "has_carr": False, "T_hand": None, "C_hand_local": None, "C_hand_sys": None,
+                "T_carr": None, "C_carr": None, "C_carr_pos": None, "pad_geom": None,
+                "llr_jaw": -10.0, "p_prior": 0.0, "h_pred": 0.0,
             }
-
             if H_t is not None and verts is not None:
                 if tr.hand_pose is not None and tr.held_prob > 0.02:
                     T_h = tr.hand_pose.copy()
                     C_hl = _psd((tr.hand_local_cov if tr.hand_local_cov is not None else Q_close) + Q_carry)
-                    C_hs = (
-                        tr.hand_sys_cov.copy()
-                        if tr.hand_sys_cov is not None
-                        else np.diag([0.004**2] * 3 + [math.radians(4.0) ** 2] * 3)
-                    )
-                    pg = pad_contact_geometry(verts, T_h, pad_centre_h, pad_size)
-                    pred["has_carr"] = True
-                    pred["T_hand"] = T_h
-                    pred["C_hand_local"] = C_hl
-                    pred["C_hand_sys"] = C_hs
-                    pred["pad_geom"] = pg
+                    C_hs = tr.hand_sys_cov.copy() if tr.hand_sys_cov is not None else np.diag([0.004**2] * 3 + [math.radians(4.0) ** 2] * 3)
+                    pred.update(has_carr=True, T_hand=T_h, C_hand_local=C_hl, C_hand_sys=C_hs,
+                                pad_geom=pad_contact_geometry(verts, T_h, pad_centre_h, pad_size))
                 else:
-                    T_rel_prev = np.linalg.solve(H_prev, T_stat)
-                    T_rel_curr = np.linalg.solve(H_t, T_stat)
-                    pg_prev = pad_contact_geometry(verts, T_rel_prev, pad_centre_h, pad_size)
-                    pg_curr = pad_contact_geometry(verts, T_rel_curr, pad_centre_h, pad_size)
-                    if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"]:
-                        T_h, pg, R_ref = T_rel_prev, pg_prev, H_prev[:3, :3]
-                    else:
-                        T_h, pg, R_ref = T_rel_curr, pg_curr, H_t[:3, :3]
+                    T_rel_prev, T_rel_curr = np.linalg.solve(H_prev, T_stat), np.linalg.solve(H_t, T_stat)
+                    pg_prev, pg_curr = pad_contact_geometry(verts, T_rel_prev, pad_centre_h, pad_size), pad_contact_geometry(verts, T_rel_curr, pad_centre_h, pad_size)
+                    T_h, pg, R_ref = (T_rel_prev, pg_prev, H_prev[:3, :3]) if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"] else (T_rel_curr, pg_curr, H_t[:3, :3])
                     if pg["min_dist_3d_m"] < 0.055:
-                        C_h_init = _adjoint_rotate_cov(R_ref.T, C_stat)
-                        pred["has_carr"] = True
-                        pred["T_hand"] = T_h
-                        pred["C_hand_local"] = _psd(C_h_init + Q_close)
-                        pred["C_hand_sys"] = np.diag([0.004**2] * 3 + [math.radians(4.0) ** 2] * 3)
-                        pred["pad_geom"] = pg
-
+                        pred.update(has_carr=True, T_hand=T_h, C_hand_local=_psd(_adjoint_rotate_cov(R_ref.T, C_stat) + Q_close),
+                                    C_hand_sys=np.diag([0.004**2] * 3 + [math.radians(4.0) ** 2] * 3), pad_geom=pg)
                 if pred["has_carr"]:
-                    T_carr = H_t @ pred["T_hand"]
                     C_hand_tot = _psd(pred["C_hand_local"] + pred["C_hand_sys"])
                     C_carr = _adjoint_rotate_cov(H_t[:3, :3], C_hand_tot)
-                    pred["T_carr"] = T_carr
-                    pred["C_carr"] = C_carr
-                    pred["C_carr_pos"] = _psd(C_carr[:3, :3]) + np.eye(3) * (0.006**2)
                     sigma_rot = math.sqrt(max(float(np.trace(C_hand_tot[3:, 3:])) / 3.0, 0.0))
-                    extra_w_sigma = min(0.006, 0.5 * float(pred["pad_geom"]["cad_width_m"]) * sigma_rot)
-                    llr_jaw, pg_map = self._marginal_jaw_width_llr(
-                        tr, pred["T_hand"], pad_centre_h, pad_size, aperture_t, extra_w_sigma, sigma_rot, cad, model
+                    llr_jaw, pg_map = self._jaw_grasp_llr(
+                        tr, pred["T_hand"], pad_centre_h, pad_size, aperture_t,
+                        min(0.006, 0.5 * float(pred["pad_geom"]["cad_width_m"]) * sigma_rot), cad, model,
+                        measured_opening=measured_opening, commanded_opening=commanded_opening,
                     )
-                    pred["pad_geom"] = pg_map
-                    pred["llr_jaw"] = llr_jaw
                     p_prior = float(np.clip(tr.held_prob * 0.94 + (1.0 - tr.held_prob) * 0.10, 1e-4, 1.0 - 1e-4))
-                    pred["p_prior"] = p_prior
-                    pred["h_pred"] = float(expit(logit(p_prior) + llr_jaw))
+                    pred.update(T_carr=H_t @ pred["T_hand"], C_carr=C_carr, C_carr_pos=_psd(C_carr[:3, :3]) + np.eye(3) * (0.006**2),
+                                pad_geom=pg_map, llr_jaw=llr_jaw, p_prior=p_prior, h_pred=float(expit(logit(p_prior) + llr_jaw)))
 
             preds[tid] = pred
 
@@ -565,32 +488,14 @@ class UnifiedObjectTracker:
                         net_cache[tr.map_class] = held_measurer(tr.map_class, kind, tr.hand_pose)
                     net_out = net_cache[tr.map_class]
 
-                # Evaluate wrist visual presence strictly at THIS track's predicted pose in hand!
-                # Only also score at `net_out`'s pose if `net_out` spatially agrees with THIS track
-                # (within 2.5 cm), preventing a nearby clutter track from claiming the part in jaws!
-                feats = wrist_presence_features(
-                    verts, pr["T_hand"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out
-                )
+                feats = wrist_presence_features(verts, pr["T_hand"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out)
                 p_vis_wrist, llr_wrist = wrist_visual_presence_llr(feats, model)
-                if net_out is not None:
-                    d_net = float(np.linalg.norm(
-                        np.asarray(net_out["T_hand_object"], dtype=np.float64)[:3, 3] - pr["T_hand"][:3, 3]
-                    ))
-                    if d_net <= 0.030:
-                        feats_n = wrist_presence_features(
-                            verts,
-                            net_out["T_hand_object"],
-                            H_t,
-                            wrist_mode,
-                            held_maps,
-                            pad_centre_h,
-                            pad_size,
-                            aperture_t,
-                            net_out=net_out,
-                        )
-                        p_vis_n, llr_n = wrist_visual_presence_llr(feats_n, model)
-                        if llr_n > llr_wrist:
-                            p_vis_wrist, llr_wrist = p_vis_n, llr_n
+                if net_out is not None and float(np.linalg.norm(np.asarray(net_out["T_hand_object"], dtype=np.float64)[:3, 3] - pr["T_hand"][:3, 3])) <= 0.030:
+                    p_vis_n, llr_n = wrist_visual_presence_llr(
+                        wrist_presence_features(verts, net_out["T_hand_object"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out), model
+                    )
+                    if llr_n > llr_wrist:
+                        p_vis_wrist, llr_wrist = p_vis_n, llr_n
 
             # Co-motion & table-absence evidence from the three cameras
             llr_comotion = 0.0
@@ -678,53 +583,28 @@ class UnifiedObjectTracker:
                 if has_valid_net:
                     T_net_h = np.asarray(net_out["T_hand_object"], dtype=np.float64).copy()
                     sigma_net = np.asarray(net_out["sigma"], dtype=np.float64)
-                    # Network sigma already includes sigma_scale=4.454 calibrated for the recursive
-                    # tracker at 95% coverage (~1.96 sigma) in (rot, trans). Convert to 1-sigma in
-                    # (trans, rot) with a modest 15% systematic floor so repeated frames converge
-                    # without double-counting the recursive calibration scale.
-                    var_net_1s = np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2]
-                    C_net_full = np.diag(var_net_1s)
-                    C_net_sys = 0.15 * C_net_full
-                    C_net_meas = _psd(0.85 * C_net_full)
-
-                    # Bolt head/tip physical continuity: a clamped bolt cannot invert 180 deg in jaws
+                    C_net_full = np.diag(np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2])
+                    C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
                     if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < -0.5:
                         T_net_h[:3, :3] = T_net_h[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
-
-                    # Check physical jaw-width consistency of held_net's orientation (on-edge nuts!)
                     pos_only = False
                     if kind == "nut" and verts is not None:
-                        pg_pred = pad_contact_geometry(verts, T_h, pad_centre_h, pad_size)
-                        pg_net = pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)
-                        err_pred = abs(aperture_t - pg_pred["cad_width_m"])
-                        err_net = abs(aperture_t - pg_net["cad_width_m"])
-                        if err_net > max(0.010, err_pred + 0.008):
-                            pos_only = True
-
+                        e_pr = abs(aperture_t - pad_contact_geometry(verts, T_h, pad_centre_h, pad_size)["cad_width_m"])
+                        e_nt = abs(aperture_t - pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["cad_width_m"])
+                        pos_only = e_nt > max(0.010, e_pr + 0.008)
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
                         T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=80.0
                     )
                     if fused:
                         T_h, C_hl = T_h_new, C_hl_new
                         C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
-                        measured = True
-                        label = "held_net"
-                    elif not measured:
-                        pg_net = (
-                            pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)
-                            if verts is not None
-                            else None
-                        )
-                        if pg_net is not None and pg_net["min_dist_3d_m"] < 0.025:
-                            if pos_only:
-                                T_h[:3, 3] = T_net_h[:3, 3]
-                                C_hl[:3, :3] = C_net_meas[:3, :3]
-                            else:
-                                T_h = T_net_h
-                                C_hl = C_net_meas
-                                C_hs = C_net_sys
-                            measured = True
-                            label = "held_net"
+                        measured, label = True, "held_net"
+                    elif not measured and verts is not None and pad_contact_geometry(verts, T_net_h, pad_centre_h, pad_size)["min_dist_3d_m"] < 0.025:
+                        if pos_only:
+                            T_h[:3, 3], C_hl[:3, :3] = T_net_h[:3, 3], C_net_meas[:3, :3]
+                        else:
+                            T_h, C_hl, C_hs = T_net_h, C_net_meas, C_net_sys
+                        measured, label = True, "held_net"
 
                 tr.hand_pose = T_h
                 tr.hand_local_cov = _psd(C_hl)
@@ -766,43 +646,10 @@ class UnifiedObjectTracker:
                     tr.static_samples = 0
                     tr.static_modes = []
                 if h_now < 0.05:
-                    tr.hand_pose = None
-                    tr.hand_local_cov = None
-                    tr.hand_sys_cov = None
+                    tr.hand_pose = tr.hand_local_cov = tr.hand_sys_cov = None
                     tr.hand_measured = False
 
-                # On a release tick, a dropped part falls under gravity along the vertical drop
-                # column beneath the gripper. Check for a detection directly below the release spot
-                # (either already matched or unmatched) so a dropped part lands cleanly on its
-                # support without leaving a mid-air duplicate.
-                use_det = det_idx is not None
-                if just_released:
-                    rel_pos = tr.static_pose[:3, 3]
-                    if use_det:
-                        p_det_r = np.asarray(detections[det_idx]["pose"], dtype=np.float64)[:3, 3]
-                        dxy_r = float(np.linalg.norm(p_det_r[:2] - rel_pos[:2]))
-                        if dxy_r > 0.07 or float(p_det_r[2]) > float(rel_pos[2]) + 0.03:
-                            use_det = False
-                    if not use_det:
-                        best_drop = None
-                        best_dxy = 0.07
-                        for i_cand, d_cand in enumerate(detections):
-                            if i_cand in matched_track_for_det:
-                                continue
-                            p_c = np.asarray(d_cand["pose"], dtype=np.float64)[:3, 3]
-                            dxy_c = float(np.linalg.norm(p_c[:2] - rel_pos[:2]))
-                            if dxy_c < best_dxy and float(p_c[2]) <= float(rel_pos[2]) + 0.03:
-                                if _class_log_likelihood(d_cand["class_distribution"], tr.class_distribution) > -2.5:
-                                    best_dxy = dxy_c
-                                    best_drop = i_cand
-                        if best_drop is not None:
-                            det_idx = best_drop
-                            matched_det_for_track[tid] = best_drop
-                            matched_track_for_det[best_drop] = tid
-                            tr.matched_this_tick = True
-                            use_det = True
-
-                if use_det:
+                if det_idx is not None:
                     det = detections[det_idx]
                     tr.unmatched_ticks = 0
                     obs_ex = float(np.clip(det["existence"], 1e-5, 1.0 - 1e-5))
@@ -872,13 +719,6 @@ class UnifiedObjectTracker:
                         )
                     else:
                         p_miss = 0.35
-                    if just_released:
-                        h_rel = self._table_height(tr.static_pose[:3, 3], workspace_bounds)
-                        # Only temper an unobserved release if it is BOTH clearly visible as empty
-                        # space (p_miss < 0.25) AND high in mid-air (> 14 cm above table); parts
-                        # released into an occluded pocket/tray stay alive via the miss likelihood.
-                        if p_miss < 0.25 and (h_rel is None or h_rel > 0.14):
-                            tr.existence_logit = min(tr.existence_logit, 0.5)
                     miss_llr = math.log(max(p_miss, 1e-6) / max(1.0 - p_fa_local, 1e-6))
                     tr.existence_logit = float(np.clip(tr.existence_logit + miss_llr, -15.0, 12.0))
                     tr.existence = float(expit(tr.existence_logit))
@@ -977,42 +817,19 @@ class UnifiedObjectTracker:
 
             if s_w >= 0.01:
                 total_stat_cov = tr.static_total_cov
-                if tr.static_modes:
-                    raw_w = [max(float(m.get("weight", 0.0)), 0.0) for m in tr.static_modes]
-                    sum_rw = sum(raw_w)
-                    for idx_m, raw_m in enumerate(tr.static_modes):
-                        m = dict(raw_m)
-                        rel_w = (raw_w[idx_m] / sum_rw) if sum_rw > 0.0 else (1.0 / len(tr.static_modes))
-                        m["support"] = "table"
-                        m["weight"] = float(s_w * rel_w)
-                        if idx_m == 0:
-                            m["pose"] = tr.static_pose.copy()
-                            m["covariance"] = total_stat_cov.copy()
-                            m["local_covariance"] = tr.static_local_cov.copy()
-                            m["shared_covariance"] = tr.static_shared_cov.copy()
-                            m["fusion_samples"] = int(tr.static_samples)
-                        m["tracked_prediction"] = not bool(tr.matched_this_tick)
-                        m["source_id"] = tr.last_source_id or tid
-                        m["source_existence"] = float(tr.existence)
-                        m["source_held_probability"] = h_w
-                        modes_out.append(m)
-                else:
-                    modes_out.append(
-                        {
-                            "support": "table",
-                            "weight": s_w,
-                            "pose": tr.static_pose.copy(),
-                            "covariance": total_stat_cov.copy(),
-                            "local_covariance": tr.static_local_cov.copy(),
-                            "shared_covariance": tr.static_shared_cov.copy(),
-                            "fusion_samples": int(tr.static_samples),
-                            "label": "static",
-                            "tracked_prediction": not bool(tr.matched_this_tick),
-                            "source_id": tr.last_source_id or tid,
-                            "source_existence": float(tr.existence),
-                            "source_held_probability": h_w,
-                        }
-                    )
+                base_meta = {"support": "table", "tracked_prediction": not bool(tr.matched_this_tick),
+                             "source_id": tr.last_source_id or tid, "source_existence": float(tr.existence),
+                             "source_held_probability": h_w}
+                src_modes = tr.static_modes or [{"weight": 1.0, "label": "static"}]
+                raw_w = [max(float(m.get("weight", 0.0)), 0.0) for m in src_modes]
+                sum_rw = sum(raw_w)
+                for idx_m, raw_m in enumerate(src_modes):
+                    m = {**raw_m, **base_meta, "weight": float(s_w * ((raw_w[idx_m] / sum_rw) if sum_rw > 0.0 else (1.0 / len(src_modes))))}
+                    if idx_m == 0:
+                        m.update(pose=tr.static_pose.copy(), covariance=total_stat_cov.copy(),
+                                 local_covariance=tr.static_local_cov.copy(), shared_covariance=tr.static_shared_cov.copy(),
+                                 fusion_samples=int(tr.static_samples))
+                    modes_out.append(m)
 
             modes_out.sort(key=lambda m: -float(m.get("weight", 0.0)))
             top = modes_out[0]

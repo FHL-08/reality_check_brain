@@ -308,7 +308,9 @@ class ObservedEngineAdapter(EngineAdapter):
             raise RuntimeError("online side-camera localisation did not initialise")
         self.localization_seconds = float(self.time())
         self._last_loc_q = self.q().copy()
-        self.provider.update(self.latest_obs, self.episode_seed, self.time(), block=True)
+        self.provider.update(
+            self.latest_obs, self.episode_seed, self.time(), block=True, commanded_opening=float(self.g_cmd)
+        )
         self._last_perception_step = int(self.env.step_count)
         # Cameras are rendered strictly on deterministic sim-time cadence boundaries so episode
         # observations and timing do not depend on CPU/GPU wall-clock latency.
@@ -386,7 +388,12 @@ class ObservedEngineAdapter(EngineAdapter):
                         and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15)):
                     self.provider.localize_cameras(res.obs, self.episode_seed, self.time())
                     self._last_loc_q = q_now.copy()
-                self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
+                try:
+                    self.provider.update(
+                        res.obs, self.episode_seed, self.time(), block=True, commanded_opening=float(g)
+                    )
+                except TypeError:
+                    self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 

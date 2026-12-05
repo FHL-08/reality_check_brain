@@ -438,6 +438,7 @@ def fit_models(all_data: dict) -> dict:
             "max_abs_llr": 10.0,
             "n_held_samples": len(jaw_samples),
         },
+        "stall_gap": _calibrate_stall_gap_from_jaw_samples(jaw_samples, bias_m, sigma_width_m),
         "wrist_presence": {
             "features": feat_names,
             "mean": [float(v) for v in p_mean],
@@ -453,6 +454,33 @@ def fit_models(all_data: dict) -> dict:
                 "regimes": regime_stats,
             },
         },
+    }
+
+
+def _calibrate_stall_gap_from_jaw_samples(jaw_samples: list[dict], bias_m: float, sigma_width_m: float) -> dict:
+    """Derive stall-gap model + commanded squeeze from ArmReference aperture curve and held samples."""
+    from brain.perception.arm import ArmReference  # noqa: PLC0415
+
+    ref = ArmReference(width=160, height=120)
+    cmd_grid = [round(0.05 * i, 2) for i in range(21)]
+    q0 = np.zeros(6, dtype=np.float64)
+    ap_grid = []
+    for c in cmd_grid:
+        ref.set_joints(q0, c)
+        ap_grid.append(round(float(ref.aperture()), 6))
+    mu_c = round(max(0.001, -float(bias_m)), 5)
+    sig_c = round(max(0.0015, float(sigma_width_m)), 5)
+    sig_e = 0.0005
+    return {
+        "calibration_seeds": sorted(ALLOWED_CALIBRATION_SEEDS),
+        "cmd_grid": cmd_grid,
+        "aperture_grid_m": ap_grid,
+        "empty_stall_mean_m": -0.00049,
+        "empty_stall_sigma_m": sig_e,
+        "held_compression_mean_m": mu_c,
+        "held_compression_sigma_m": sig_c,
+        "derived_squeeze_m": round(mu_c + 2.0 * sig_c + 6.0 * sig_e, 5),
+        "n_held": len(jaw_samples),
     }
 
 

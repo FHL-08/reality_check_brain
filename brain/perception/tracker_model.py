@@ -288,6 +288,70 @@ def pad_contact_geometry(
     }
 
 
+def opening_to_aperture_m(opening: float, model: dict | None = None) -> float:
+    """Convert normalized Robotiq 2F-140 finger opening [0, 1] to inner pad aperture (m)."""
+    cfg = (model or load_tracker_model()).get("stall_gap")
+    if cfg and "cmd_grid" in cfg and "aperture_grid_m" in cfg:
+        return float(np.interp(float(opening), cfg["cmd_grid"], cfg["aperture_grid_m"]))
+    return float(max(0.0, (float(opening) - 0.125) * 0.147))
+
+
+def aperture_to_opening_cmd(aperture_m: float, model: dict | None = None) -> float:
+    """Invert calibrated inner pad aperture (m) to normalized Robotiq opening command [0, 1]."""
+    cfg = (model or load_tracker_model()).get("stall_gap")
+    if cfg and "cmd_grid" in cfg and "aperture_grid_m" in cfg:
+        ap, cg = np.asarray(cfg["aperture_grid_m"], dtype=np.float64), np.asarray(cfg["cmd_grid"], dtype=np.float64)
+        nz = np.nonzero(ap > 1e-6)[0]
+        i0 = max(0, int(nz[0]) - 1) if len(nz) else 0
+        return float(np.clip(np.interp(float(aperture_m), ap[i0:], cg[i0:]), 0.0, 1.0))
+    return float(np.clip(float(aperture_m) / 0.147 + 0.125, 0.0, 1.0))
+
+
+def close_cmd_for_contact_width(cad_width_m: float, model: dict | None = None) -> float:
+    """Commanded closure derived from calibrated pad compliance and stall-gap noise (seeds 200-202)."""
+    cfg = (model or load_tracker_model()).get("stall_gap") or {}
+    squeeze = float(cfg.get("derived_squeeze_m",
+                            float(cfg.get("held_compression_mean_m", 0.006))
+                            + 2.0 * float(cfg.get("held_compression_sigma_m", 0.0032))
+                            + 6.0 * float(cfg.get("empty_stall_sigma_m", 0.0005))))
+    return aperture_to_opening_cmd(max(0.003, float(cad_width_m) - squeeze), model)
+
+
+def stall_gap_llr(
+    measured_opening: float, commanded_opening: float, cad_width_m: float, min_dim_m: float,
+    model: dict | None = None, *, extra_width_sigma_m: float = 0.0,
+) -> tuple[float, float]:
+    """Calibrated log-likelihood ratio log P(stall_gap | held) / P(stall_gap | empty)."""
+    m = model if model is not None else load_tracker_model()
+    cfg = m.get("stall_gap") or {}
+    ap_meas, ap_cmd = opening_to_aperture_m(measured_opening, m), opening_to_aperture_m(commanded_opening, m)
+    stall_m = float(ap_meas - ap_cmd)
+    mu_e, sig_e = float(cfg.get("empty_stall_mean_m", -0.0005)), max(float(cfg.get("empty_stall_sigma_m", 0.0005)), 0.0008)
+    mu_c = float(cfg.get("held_compression_mean_m", 0.006))
+    sig_c = max(float(cfg.get("held_compression_sigma_m", 0.0032)), 0.0025)
+    sig_h = math.hypot(sig_c, max(0.0, float(extra_width_sigma_m)))
+
+    # Under H0 (empty jaws): fingers settle at commanded opening + no-load offset.
+    log_p_empty = -0.5 * ((stall_m - mu_e) / sig_e) ** 2 - math.log(math.sqrt(2.0 * math.pi) * sig_e)
+
+    # Under H1 (held part): fingers stall at CAD contact width minus calibrated pad compliance.
+    expected_ap_held = max(float(min_dim_m) - mu_c, float(cad_width_m) - mu_c)
+    mu_h = max(mu_e + 2.0 * sig_e, expected_ap_held - ap_cmd)
+    log_p_held = -0.5 * ((stall_m - mu_h) / sig_h) ** 2 - math.log(math.sqrt(2.0 * math.pi) * sig_h)
+
+    # Physical bounds: cannot hold a part wider than measured gap + compliance, nor hold when jaws
+    # remain wide open above the part's contact width.
+    if ap_meas < float(min_dim_m) - mu_c - 3.0 * sig_c:
+        deficit = (float(min_dim_m) - mu_c - 3.0 * sig_c) - ap_meas
+        log_p_held -= 0.5 * (deficit / 0.002) ** 2
+    if ap_meas > float(cad_width_m) + 2.5 * sig_h:
+        excess = ap_meas - (float(cad_width_m) + 2.5 * sig_h)
+        log_p_held -= 0.5 * (excess / 0.003) ** 2
+
+    max_abs = float(m.get("jaw_width", {}).get("max_abs_llr", 10.0))
+    return float(np.clip(log_p_held - log_p_empty, -max_abs, max_abs)), stall_m
+
+
 def jaw_width_llr(
     aperture_m: float,
     pad_geom: dict,

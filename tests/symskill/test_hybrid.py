@@ -1934,10 +1934,10 @@ def test_seated_goal_occlusion_is_not_missing_part():
     ex = object.__new__(HybridSymbolicExecutor)
     ex.goal_seats = {"big_nut": "hex_m36", "small_nut": "hex_m24"}
     empty_scene = {"fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
-    ex.driver = type("Driver", (), {"inferred_seats": {("big_nut", "hex_m36"): {}},
+    ex.driver = type("Driver", (), {"verified_seats": {("big_nut", "hex_m36"): {}},
                                     "scene_parts": lambda self: empty_scene})()
     assert ex.unobserved_unseated_goal_parts(empty_scene) == ["small_nut"]
-    ex.driver.inferred_seats = {}
+    ex.driver.verified_seats = {}
     assert ex.unobserved_unseated_goal_parts(empty_scene) == ["big_nut", "small_nut"]
 
 
@@ -3066,6 +3066,88 @@ def test_table_plane_required_everywhere_and_pad_contact_compliance():
         table_plane=tplane, pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M)
     assert clr_cam_strict < 0.0 and wit_cam["kind"] == "wrist_camera"
     assert clr_cam_comply == pytest.approx(clr_cam_strict, abs=1e-12)
+
+
+def test_checkpoint1_empty_jaws_stall_gap_fails_grasp():
+    """Checkpoint 1: empty jaws settling at commanded opening (zero stall gap) must fail the grasp."""
+    from types import SimpleNamespace
+    from brain.perception.tracker_model import close_cmd_for_contact_width
+    from brain.symskill.hybrid import PARTS
+
+    h = object.__new__(HybridExecutor)
+    cad_w = float(PARTS["nut_m30"]["across_flats"])
+    cmd = close_cmd_for_contact_width(cad_w)
+    # Empty jaws settle right at commanded opening -> zero stall gap -> rejected.
+    h.sim = SimpleNamespace(gripper=lambda: cmd, provider=None)
+    ev_empty = h.verify_grasp_checkpoint("p1", "nut_m30", cad_w, cmd, np.eye(4))
+    assert not ev_empty["ok"]
+    assert ev_empty["llr_stall"] < -2.0
+    # Held nut stalls fingers well above commanded closure -> accepted.
+    h.sim = SimpleNamespace(gripper=lambda: cmd + 0.075, provider=None)
+    ev_held = h.verify_grasp_checkpoint("p1", "nut_m30", cad_w, cmd, np.eye(4))
+    assert ev_held["ok"]
+    assert ev_held["stall_gap_mm"] > 5.0
+
+
+def test_checkpoint2_released_unseen_not_seated_and_no_prior_accept():
+    """Checkpoint 2: a part released but not directly seen seated must NOT be accepted as success."""
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    h = object.__new__(HybridExecutor)
+    Tfix = np.eye(4)
+    h.scene_parts = lambda: {"fixture": ("fixture", Tfix, np.zeros((6, 6)))}
+    h.fixture_state = lambda _p: (np.zeros(2), 0.0)
+    h.sim = SimpleNamespace(provider=None)
+    ok, diag = h.verify_nut_seated_with_wrist("p1", "nut_m24", "hex_m24")
+    assert not ok
+    assert not diag["observed_directly"]
+
+    # Tracked prediction (unmatched after release) must never count as seated in camera-fed mode.
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.driver = SimpleNamespace(verified_seats={}, scene_parts=lambda: {"fixture": ("fixture", Tfix, np.zeros((6, 6)))})
+    scene = Scene(
+        (SceneObject("p1", "nut_m24", PoseSE3.from_matrix(Tfix), np.eye(6) * 1e-4, {"nut_m24": 1.0},
+                     {"family": "D6"}, ({"tracked_prediction": True},), 0.9),),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {},
+    )
+    ex.sim = SimpleNamespace(provider=object(), scene=lambda: scene)
+    assert not ex._seat_state("p1", "hex_m24")
+
+
+def test_dynamic_rebind_switches_after_track_id_change():
+    """Dynamic goal binding re-binds cleanly when an unseated track changes ID."""
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalSpecification
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    Tfix, Tnut = np.eye(4), np.eye(4)
+    Tnut[:3, 3] = [0.60, -0.20, -0.17]
+    state = {"id": "perceived_001"}
+
+    def make_scene():
+        return Scene(
+            (
+                SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+                SceneObject(state["id"], "nut_m24", PoseSE3.from_matrix(Tnut), np.eye(6) * 1e-5, {"nut_m24": 0.99}, {"family": "D6"}, (), 0.99),
+            ),
+            TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {},
+        )
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_specifications = (GoalSpecification("nut_m24", "hex_m24", "seated", 0),)
+    ex.bindings, ex.binding_history, ex.goal_seats, ex._bound_classes = [], [], {}, {}
+    ex.sim = SimpleNamespace(scene=make_scene)
+    ex.driver = SimpleNamespace(fixture_state=lambda _p: (np.zeros(2), 0.0), nut_posture=lambda _T: "flat", verified_seats={})
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"perceived_001": "hex_m24"}
+    state["id"] = "perceived_042"
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"perceived_042": "hex_m24"}
+    assert ex.binding_history[-1]["rebound_from"] == "perceived_001"
+
 
 
 
