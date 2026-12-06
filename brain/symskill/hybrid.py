@@ -3331,9 +3331,12 @@ class HybridExecutor:
         for q_s in ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p, R)), q_now):
             if not robot_limits_ok(q_s) or (max_elbow is not None and abs(float(q_s[2])) > max_elbow):
                 continue
-            if fpose is not None and mujoco_fixture_robot_penetration(q_s, fpose, grip, table_plane=tplane)[0] != 0.0:
+            if fpose is not None and mujoco_fixture_robot_penetration(q_s, fpose, grip, table_plane=tplane, check_self=True)[0] != 0.0:
                 continue
-            return self.move_to_q_checked(q_s, grip, part_class=part_class, part_name=part_name, uncertainty_cov=uncertainty_cov)
+            res_q = self.move_to_q_checked(q_s, grip, part_class=part_class, part_name=part_name, uncertainty_cov=uncertainty_cov)
+            if res_q.ok:
+                return res_q
+            res = res_q
         return res
 
     def _finish_checkpoint_lift(self, part: str, mid: str, width: float, close_cmd: float,

@@ -428,7 +428,7 @@ class UnifiedObjectTracker:
             ]
 
         Q_carry = np.diag([0.0005**2] * 3 + [math.radians(0.5) ** 2] * 3)
-        Q_close = np.diag([0.004**2] * 3 + [math.radians(5.0) ** 2] * 3)
+        Q_close = np.diag([0.0015**2] * 3 + [math.radians(2.0) ** 2] * 3)
         if self._prev_aperture is not None and aperture_t is not None and abs(aperture_t - self._prev_aperture) > 0.003:
             da = abs(aperture_t - self._prev_aperture)
             Q_carry = np.diag([max(0.0025, 0.5 * da) ** 2] * 3 + [math.radians(8.0) ** 2] * 3)
@@ -456,7 +456,7 @@ class UnifiedObjectTracker:
                 if tr.hand_pose is not None and tr.held_prob > 0.02:
                     T_h = tr.hand_pose.copy()
                     C_hl = _psd((tr.hand_local_cov if tr.hand_local_cov is not None else Q_close) + Q_carry)
-                    C_hs = tr.hand_sys_cov.copy() if tr.hand_sys_cov is not None else np.diag([0.002**2] * 3 + [math.radians(2.0) ** 2] * 3)
+                    C_hs = tr.hand_sys_cov.copy() if tr.hand_sys_cov is not None else np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3)
                     pred.update(has_carr=True, T_hand=T_h, C_hand_local=C_hl, C_hand_sys=C_hs,
                                 pad_geom=pad_contact_geometry(verts, T_h, pad_centre_h, pad_size))
                 else:
@@ -465,7 +465,7 @@ class UnifiedObjectTracker:
                     T_h, pg, R_ref = (T_rel_prev, pg_prev, H_prev[:3, :3]) if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"] else (T_rel_curr, pg_curr, H_t[:3, :3])
                     if pg["min_dist_3d_m"] < 0.055:
                         pred.update(has_carr=True, T_hand=T_h, C_hand_local=_psd(_adjoint_rotate_cov(R_ref.T, C_stat) + Q_close),
-                                    C_hand_sys=np.diag([0.002**2] * 3 + [math.radians(2.0) ** 2] * 3), pad_geom=pg)
+                                    C_hand_sys=np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3), pad_geom=pg)
                 if pred["has_carr"]:
                     C_hand_tot = _psd(pred["C_hand_local"] + pred["C_hand_sys"])
                     C_carr = _adjoint_rotate_cov(H_t[:3, :3], C_hand_tot)

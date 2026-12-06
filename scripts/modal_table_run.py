@@ -67,7 +67,7 @@ app = modal.App("trackc-table", image=image)
     cpu=6.0,
     memory=24576,
     max_containers=10,
-    timeout=720,
+    timeout=1020,
     retries=0,
 )
 def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) -> dict:
@@ -126,7 +126,7 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     else:
         cmd = [py, "scripts/symskill_hybrid_eval.py", "--spec", spec, "--seed", str(seed),
                "--episode-seconds", str(episode_seconds)]
-    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=600)
+    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=900)
     if mode == "camera_perturbed":
         rp = out / ep_id / "result.json"
         data = json.loads(rp.read_text()) if rp.exists() else {"success": False, "failure": f"record rc {p.returncode}"}
