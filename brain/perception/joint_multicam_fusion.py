@@ -261,8 +261,10 @@ class MultiCamPerception:
                 T_net[:3, :3] = T_net[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
 
         # Unified multi-start MAP refinement over network prior and pad-constrained kinematic prior:
-        # refine from T_net and (when available) T_pr, then pick the higher-posterior solution
-        # under one consistent log-posterior (with recursive transition prior) and propagate covariance.
+        # refine from T_net and (when available) T_pr using intrinsic wrist-contour 1-sigma widths
+        # (never exporting tracker prior covariance as measurement covariance), then pick the best
+        # visual/jaw/pad posterior with a rotational basin tie-breaker only when the two starts
+        # disagree by > 35 deg (OOD grasp orientations like on-edge nuts).
         fit_net = refine_held_pose(
             vertices[::4],
             T_net,
@@ -274,21 +276,20 @@ class MultiCamPerception:
             max_nfev=8,
         )
         candidates_fit = [fit_net]
-        C_pr_reg = None
+        C_pr_rot = None
         if T_pr is not None:
-            C_slip_floor = np.diag([
-                0.008 ** 2, 0.004 ** 2, 0.008 ** 2,
-                math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2,
-            ])
+            sigma_prior_1s = np.maximum(
+                sigma_net_1s,
+                np.array([0.05, 0.05, 0.05, 0.0025, 0.0018, 0.0025], dtype=float),
+            )
+            C_rot_floor = np.diag([math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2])
             if (C_hand_prior is not None
                     and np.asarray(C_hand_prior).shape == (6, 6)
                     and np.all(np.isfinite(C_hand_prior))):
                 C_pr_arr = np.asarray(C_hand_prior, dtype=float)
-                C_pr_reg = 0.5 * (C_pr_arr + C_pr_arr.T) + C_slip_floor
+                C_pr_rot = 0.5 * (C_pr_arr[3:6, 3:6] + C_pr_arr[3:6, 3:6].T) + C_rot_floor
             else:
-                C_pr_reg = C_slip_floor
-            std_pr_6 = np.sqrt(np.clip(np.diag(C_pr_reg), 1e-8, None))
-            sigma_prior_1s = std_pr_6[[3, 4, 5, 0, 1, 2]]
+                C_pr_rot = C_rot_floor
             fit_prior = refine_held_pose(
                 vertices[::4],
                 T_pr,
@@ -303,6 +304,8 @@ class MultiCamPerception:
 
         if len(candidates_fit) > 1:
             model_trk = load_tracker_model()
+            dq_starts = quotient_error(fit_net["T_hand_object"], T_pr, kind)
+            cross_basin = float(np.linalg.norm(dq_starts[3:6])) > math.radians(35.0)
 
             def _wrist_pose_ll(T_cand: np.ndarray) -> float:
                 Two = H_hand @ T_cand
@@ -322,8 +325,10 @@ class MultiCamPerception:
                     )
                 )
                 pad_ll = -0.5 * float(np.sum(((T_cand[:3, 3] - pad_c_h) / 0.035) ** 2))
-                dq = quotient_error(T_cand, T_pr, kind)
-                prior_ll = -0.5 * float(dq @ np.linalg.solve(C_pr_reg, dq))
+                prior_ll = 0.0
+                if cross_basin and C_pr_rot is not None:
+                    dq_r = quotient_error(T_cand, T_pr, kind)[3:6]
+                    prior_ll = -0.5 * float(dq_r @ np.linalg.solve(C_pr_rot, dq_r))
                 return vs + ep_ll + jaw_ll + pad_ll + prior_ll
 
             fit = max(candidates_fit, key=lambda f_c: _wrist_pose_ll(f_c["T_hand_object"]))

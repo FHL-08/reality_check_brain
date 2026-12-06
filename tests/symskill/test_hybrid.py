@@ -3831,6 +3831,78 @@ def test_stand_bolt_in_tray_stage_regrasp_respects_other_part_clearance(monkeypa
     assert float(np.linalg.norm(stage_xy - T_other[:2, 3])) >= 0.14
 
 
+def test_nearest_branch_stays_within_2pi_joint_limits():
+    """nearest_branch must wrap 2pi-equivalents back inside +-2pi so joints never rail at -2pi."""
+    from brain.symskill import ur_ik
+
+    q_ref = np.array([-3.0, -1.5, -2.0, -6.20, 1.5, 0.5], dtype=np.float64)
+    q_raw = np.array([-3.0, -1.5, -2.0, -0.30, 1.5, 0.5], dtype=np.float64)  # unwrap near -6.20 would be -6.58 < -2pi
+    sols = ur_ik.nearest_branch([q_raw], q_ref)
+    assert len(sols) == 1
+    assert np.all(np.abs(sols[0]) <= 2.0 * math.pi - 0.14)
+    np.testing.assert_allclose(ur_ik.fk_tcp(sols[0]), ur_ik.fk_tcp(q_raw), atol=1e-9)
+
+
+def test_move_to_q_checked_accepts_tcp_tolerance_under_pd_droop(monkeypatch):
+    """move_to_q_checked succeeds when TCP is within (pos_tol, ori_tol) despite wrist PD droop."""
+    from types import SimpleNamespace
+    from brain.symskill import ur_ik
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.motion_observer = None
+    ex.grasp_tracking = {}
+    ex.grasp_evidence = {}
+    q_goal = np.array([-2.9, -1.3, -2.0, -1.4, 1.5, 0.6], dtype=np.float64)
+    # Wrist_3 droop of 0.03 rad (> q_tol=0.012) leaves TCP pos_err=0 and ori_err=0.03 < 0.08.
+    q_droop = q_goal.copy()
+    q_droop[5] -= 0.03
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.56, 0.0, 0.0]
+    ex.scene_parts = lambda: {"fixture": ("fixture", T_fix, np.zeros((6, 6)))}
+    ex.fixture_state = lambda _p: (np.array([0.56, 0.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    ex.pinch_pos_world = lambda: np.array([0.5, -0.2, 0.25])
+    ex.current_tool_rotation = lambda: R_down_with_yaw(0.0)
+    ex.out_of_time = lambda: False
+    ex._joint_path_chance_clearance = lambda *_a, **_kw: {"feasible": True, "reason": "ok", "clearance": 0.1, "probability": 0.0, "eps": 0.001}
+    monkeypatch.setattr(hybrid, "mujoco_fixture_robot_penetration", lambda *_a, **_kw: (0.0, []))
+    ex.sim = SimpleNamespace(q=lambda: q_droop.copy(), PERIOD=0.05, CLAMP=0.05, time=lambda: 0.0)
+
+    res = ex.move_to_q_checked(q_goal, 0.4, q_tol=0.012, pos_tol=0.008, ori_tol=0.08)
+    assert res.ok
+
+
+def test_refresh_goal_binding_pins_occluded_held_part():
+    """An active held binding must stay pinned even when the held part is occluded from scene.objects."""
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalBinding, GoalSpecification
+    from brain.symskill.scene import Scene, TablePlane
+
+    hse = object.__new__(HybridSymbolicExecutor)
+    hse.goal_specifications = (GoalSpecification(target_class="nut_m30", seat="hex_m30", pose="seated"),)
+    hse._expanded_goal_specs = list(hse.goal_specifications)
+    hse._expanded_from_all = [False]
+    hse._established_goal_targets = {0: ("nut_m30", "hex_m30")}
+    hse.binding_history = []
+    hse.bindings = [GoalBinding(goal_index=0, target_class="nut_m30", seat="hex_m30", object_id="p_held",
+                                posterior=0.99, class_probability=0.99, existence=0.99, expected_cost=10.0,
+                                assignment_confidence=0.99, alternatives=())]
+    hse.goal_seats = {"p_held": "hex_m30"}
+    hse._bound_classes = {"p_held": "nut_m30"}
+    hse._seat_state = lambda _oid, _s: False
+    hse._holding_state = lambda oid: oid == "p_held"
+    hse.driver = SimpleNamespace(_bound_classes={"p_held": "nut_m30"})
+    empty_scene = Scene(objects=(), table=TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
+                        timestamps={}, cross_covariance={})
+    hse.sim = SimpleNamespace(scene=lambda: empty_scene, time=lambda: 10.0)
+
+    hse._refresh_goal_binding()
+    assert hse.bindings[0].object_id == "p_held"
+    assert hse.goal_seats == {"p_held": "hex_m30"}
+
+
+
 
 
 

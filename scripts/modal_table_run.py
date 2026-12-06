@@ -95,13 +95,20 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             "    assert d.shape == (360, 640) and t.shape == (360, 640) and np.isfinite(d).all() and float(d.max()) > 0.0, f'ArmReference EGL preflight invalid for {v}'\n"
             "  obs2 = env._obs()\n"
             "  assert float(obs2.images['wrist'].std()) > 2.0, 'Env RGB corrupted after dual EGL context'\n"
+            "  conv = torch.nn.Conv2d(3, 16, 3, padding=1).cuda()\n"
+            "  x = torch.from_numpy(obs2.images['wrist']).permute(2, 0, 1).unsqueeze(0).float().cuda()\n"
+            "  y = conv(x)\n"
+            "  assert torch.isfinite(y).all()\n"
+            "  torch.cuda.synchronize()\n"
+            "  obs3 = env._obs()\n"
+            "  assert float(obs3.images['wrist'].std()) > 2.0, 'Env RGB corrupted after CUDA+EGL'\n"
             "finally:\n"
             "  r.close()\n"
             "  env.close()\n",
             spec,
             str(seed),
         ],
-        cwd=W, capture_output=True, text=True, timeout=60,
+        cwd=W, capture_output=True, text=True, timeout=120,
     )
     if chk.returncode != 0:
         raise RuntimeError(f"Modal host failed EGL depth preflight (retrying on fresh H100): {chk.stderr[-400:]}")
@@ -116,6 +123,8 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     if mode == "camera_perturbed":
         rp = out / ep_id / "result.json"
         data = json.loads(rp.read_text()) if rp.exists() else {"success": False, "failure": f"record rc {p.returncode}"}
+        if "EGL render corruption" in str(data.get("failure") or ""):
+            raise RuntimeError(f"Modal host hit EGL render corruption (retrying on fresh H100): {data.get('failure')}")
     else:
         try:
             data = json.loads(p.stdout)

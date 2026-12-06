@@ -3043,7 +3043,9 @@ class HybridExecutor:
                           sweep_margin: float = -0.0002,
                           part_name: str | None = None,
                           uncertainty_cov: np.ndarray | None = None,
-                          n_segments: int = 8) -> MoveResult:
+                          n_segments: int = 8,
+                          pos_tol: float = 0.005,
+                          ori_tol: float = 0.06) -> MoveResult:
         """Execute a chance-checked joint-space motion without Cartesian wrist singularities."""
         q_goal = np.asarray(q_goal, dtype=np.float64)
         poses = self.scene_parts()
@@ -3100,6 +3102,7 @@ class HybridExecutor:
         window_start = None
         window_qerr0 = 0.0
         stall_votes = 0
+        q_trim = np.zeros_like(q_goal)
         last = MoveResult(False, 1e9, 1e9, "progress stall")
         while not self.out_of_time():
             qcur = self.sim.q()
@@ -3110,7 +3113,7 @@ class HybridExecutor:
             qnorm = float(np.linalg.norm(qerr))
             qmax = float(np.abs(qerr).max())
             last = MoveResult(False, pe, oe, "progress stall")
-            if qmax <= q_tol:
+            if qmax <= q_tol or (pe <= pos_tol and oe <= ori_tol):
                 return MoveResult(True, pe, oe)
             now = self.sim.time()
             if window_start is None:
@@ -3123,8 +3126,12 @@ class HybridExecutor:
                 else:
                     stall_votes = 0
                 window_start, window_qerr0 = now, qnorm
+            if qmax <= 0.08:
+                q_trim = np.clip(q_trim + 0.15 * qerr, -0.05, 0.05)
+            q_eff_err = (q_goal + q_trim) - qcur
+            q_eff_max = float(np.abs(q_eff_err).max())
             max_jstep = min(0.035, 0.5 * float(self.sim.CLAMP))
-            dq_cmd = qerr * (max_jstep / qmax) if qmax > max_jstep else qerr
+            dq_cmd = q_eff_err * (max_jstep / q_eff_max) if q_eff_max > max_jstep else q_eff_err
             step = self.sim._admissible_step(dq_cmd)
             if not np.any(step):
                 return MoveResult(False, pe, oe, "robot limits veto")
@@ -3949,7 +3956,10 @@ class HybridExecutor:
                         else self._move_pinch_or_ik(vertical_target, R_cur_pre, close, fpose, tplane, pos_tol=0.012,
                                                     ori_tol=0.12, max_lin=0.18, part_class=mid, part_name=part, uncertainty_cov=rel_cov))
             if vertical.ok and pre_q_high is not None and hasattr(self.sim, "q"):
-                transport = self.move_to_q_checked(pre_q_high, close, part_class=mid, part_name=part, uncertainty_cov=rel_cov)
+                transport = self.move_to_q_checked(
+                    pre_q_high, close, part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                    pos_tol=0.008, ori_tol=0.08,
+                )
             elif vertical.ok:
                 transport = self._move_pinch_or_ik(high_target, R, close, fpose, tplane, pos_tol=0.008, ori_tol=0.08,
                                                    max_lin=0.24, part_class=mid, part_name=part, uncertainty_cov=rel_cov, max_elbow=2.45)
@@ -6591,24 +6601,43 @@ class HybridExecutor:
         if (float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
                 and hasattr(getattr(self, "sim", None), "q") and part in poses):
             direct_tray_ok = False
-            q_dir_ref = self.sim.q()
-            bd_chk = self._upright_pad_yaw_delta(R_al_chk, fyaw)
-            for deg_d in (0, 90, 180, 270):
-                cp_t, cR_t, _tgt_t, _rel_t = self._standing_bolt_target(part, bd_chk + math.radians(deg_d))
-                for h_t in (0.005, 0.016, 0.030):
-                    for q_t in ur_ik.nearest_branch(
-                        ur_ik.ik_tcp_all(self.tcp_target_for_pinch(cp_t + np.array([0.0, 0.0, h_t]), cR_t)),
-                        q_dir_ref,
-                    ):
-                        if not robot_limits_ok(q_t):
+            if float(np.dot(R_al_chk[:, 2], desired)) >= -0.05:
+                q_dir_ref = self.sim.q()
+                bd_chk = self._upright_pad_yaw_delta(R_al_chk, fyaw)
+                closed_gap_chk = gap_for_g2f_cmd(close)
+                for deg_d in (0, 90, 180, 270):
+                    cp_t, cR_t, _tgt_t, _rel_t = self._standing_bolt_target(part, bd_chk + math.radians(deg_d))
+                    for h_t in (0.005, 0.016, 0.030):
+                        cp_eval_t = cp_t + np.array([0.0, 0.0, h_t])
+                        chigh_t = cp_eval_t + np.array([0.0, 0.0, 0.15])
+                        has_high_ik = any(
+                            robot_limits_ok(qh_t)
+                            for qh_t in ur_ik.nearest_branch(
+                                ur_ik.ik_tcp_all(self.tcp_target_for_pinch(chigh_t, cR_t)), q_dir_ref
+                            )
+                        )
+                        if not has_high_ik:
                             continue
-                        if mujoco_fixture_robot_penetration(q_t, fpose, close, table_plane=tplane)[0] == 0.0:
-                            direct_tray_ok = True
+                        nom_cl_t, _ = swept_fixture_clearance(
+                            chigh_t, cR_t, cp_eval_t, cR_t, fx, fyaw, closed_gap_chk, mid,
+                            part_rel=(_rel_t[:3, :3].copy(), _rel_t[:3, 3].copy()),
+                            fixture_pose=fpose, table_plane=tplane,
+                        )
+                        if nom_cl_t < -0.0002:
+                            continue
+                        for q_t in ur_ik.nearest_branch(
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(cp_eval_t, cR_t)),
+                            q_dir_ref,
+                        ):
+                            if not robot_limits_ok(q_t):
+                                continue
+                            if mujoco_fixture_robot_penetration(q_t, fpose, close, table_plane=tplane)[0] == 0.0:
+                                direct_tray_ok = True
+                                break
+                        if direct_tray_ok:
                             break
                     if direct_tray_ok:
                         break
-                if direct_tray_ok:
-                    break
         if (not direct_tray_ok and float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
                 and hasattr(getattr(self, "sim", None), "q") and part in poses):
             width_st = float(PARTS[mid]["across_flats"])
@@ -7587,7 +7616,7 @@ class HybridSymbolicExecutor:
                 )
                 is_pinned = (b.object_id is not None and (
                     self._seat_state(b.object_id, b.seat)
-                    or (b.object_id in scene_ids and self._holding_state(b.object_id))
+                    or self._holding_state(b.object_id)
                     or (only_parts is not None and b.object_id not in only_parts)
                 ))
                 if is_pinned:
@@ -8053,6 +8082,8 @@ class HybridSymbolicExecutor:
             self._refresh_goal_binding()
             holding_bound = any(
                 b.object_id is not None and self._holding_state(b.object_id) for b in self.bindings
+            ) or any(
+                self._holding_state(pid) for pid in getattr(self.driver, "grasp_tracking", {})
             )
             unbound = [b for b in self.bindings if b.object_id is None]
             if self.goal_specifications is not None and unbound and not holding_bound:

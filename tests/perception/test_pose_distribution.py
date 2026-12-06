@@ -312,9 +312,11 @@ def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatc
     monkeypatch.setattr(tm, "pad_contact_geometry", lambda *a, **kw: {"cad_width_m": 0.046, "min_dim_m": 0.025})
     monkeypatch.setattr(tm, "jaw_width_llr", lambda *a, **kw: 5.0)
 
-    out = perc.measure_held_pose("nut_m30", "nut", T_hand_prior=T_pr, C_hand_prior=np.diag([0.002**2] * 3 + [0.03**2] * 3))
+    out = perc.measure_held_pose("nut_m30", "nut", T_hand_prior=T_pr, C_hand_prior=np.diag([0.02**2] * 3 + [0.03**2] * 3))
     assert out is not None
     # First refine receives 1-sigma sigma_net / 1.96 (95% -> 1-sigma)
     np.testing.assert_allclose(refine_sigmas[0], sigma_net / 1.96, atol=1e-9)
+    # Second refine uses intrinsic wrist-contour measurement width, NOT inflated C_hand_prior (0.02 m)
+    assert np.all(refine_sigmas[1][3:] <= 0.006)
     # Posterior chooses continuous T_pr over 85 deg flipped T_net under equal likelihood
     np.testing.assert_allclose(out["T_hand_object"][:3, :3], T_pr[:3, :3], atol=1e-6)
