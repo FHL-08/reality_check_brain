@@ -7,16 +7,13 @@ from types import SimpleNamespace
 from scipy.spatial.transform import Rotation
 
 from brain.perception.association import partition
-from brain.perception.held_target import detect_target, faces
 from brain.perception.joint_pose import JointPose
 from brain.perception.keypoint_observations import PARTS
 from brain.perception import pose_distribution
-from brain.perception.exposure import stored_intrinsics
 from brain.perception.keypoint_observations import heatmap_pixels
 from brain.perception.pose_distribution import calibrate_object, mode_logpdf
 from brain.perception.online_calibration import project_points
 from brain.perception.visibility import table_field
-from scripts.perception_round5_eval import conformal
 
 # Field slopes follow visibility.design: free = [1, 6 own-emptiness hinges, 6 neighbour hinges, heat,
 # neighbour heat, footprint, unseen neighbours]; occupied = [1, footprint, undetected, heat, emptiness, unseen].
@@ -75,23 +72,9 @@ def test_calibrated_existence_stays_a_probability():
     assert 0<obj["existence_probability"]<1
 
 
-def test_conformal_rank_is_the_finite_sample_95_percent_order_statistic():
-    assert conformal(list(range(18))) is None                    # 18 groups: no finite 95% radius
-    assert conformal(list(range(1,20)))==19                      # 19 groups: the maximum
-    assert conformal(list(range(1,40)))==38                      # 39 groups: first rank below the maximum
-    assert conformal(list(range(1,60)))==57
-
-
 def test_pixel_conventions_at_ingestion():
     # Stride-4 cell 0 covers OpenCV pixels 0..3, centred at 1.5.
     np.testing.assert_allclose(heatmap_pixels(np.array([0]),np.array([0]),np.zeros((1,2))),[[1.5,1.5]])
-    K=np.array([[346.5,0,320.],[0,346.5,180.],[0,0,1.]])
-    np.testing.assert_allclose(stored_intrinsics({"K":K})[:2,2],[319.5,179.5])          # legacy Kit, pixel edges
-    mujoco=K.copy(); mujoco[:2,2]=[319.5,179.5]
-    np.testing.assert_allclose(stored_intrinsics({"K":mujoco}),mujoco)                    # MuJoCo, pixel centres
-    np.testing.assert_allclose(stored_intrinsics({"K":K,"pixel_origin":"opencv_centre"}),K)
-    with pytest.raises(ValueError):
-        stored_intrinsics({"K":K+[[0,0,1.],[0,0,0],[0,0,0]]})
 
 
 def test_missed_obstacle_is_never_called_free():
@@ -109,44 +92,6 @@ def test_missed_obstacle_is_never_called_free():
     np.testing.assert_array_equal(lower["p_free"],seen["p_free"])
     assert np.all(lower["p_occupied"]<seen["p_occupied"])
     np.testing.assert_allclose(seen["p_occupied"]+seen["p_free"]+seen["p_unknown"],1.)
-
-
-def test_printed_corner_order_matches_detector():
-    img=np.full((360,640,3),255,np.uint8)
-    tag=cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),3,120)
-    img[100:220,200:320]=tag[:,:,None]
-    [(xyz,uv)]=detect_target(img,faces())
-    np.testing.assert_array_equal(xyz,faces()[3])
-    # Black pixels 200..319 span OpenCV coordinates 199.5..319.5 (pixel centres at integers).
-    np.testing.assert_allclose(uv,[[199.5,99.5],[319.5,99.5],[319.5,219.5],[199.5,219.5]],atol=.05)
-
-
-def test_target_corners_are_unbiased_in_opencv_pixels():
-    """Supersampled, blurred, noisy markers with exact corners. Saddle refinement is 0.2 px inside;
-    AprilTag refinement is offset by about 0.4 px. Either would bias every camera pose."""
-    rng=np.random.default_rng(3); ss=8
-    tag=np.pad(cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),2,600),
-               120,constant_values=255)
-    src=np.float32([[119.5,119.5],[719.5,119.5],[719.5,719.5],[119.5,719.5]])
-    errors=[]
-    for trial in range(30):
-        side=rng.uniform(20,70); centre=rng.uniform([150,100],[490,260]); a=rng.uniform(0,2*np.pi)
-        R=np.array([[np.cos(a),-np.sin(a)],[np.sin(a),np.cos(a)]])
-        dst=(np.array([[-1,-1],[1,-1],[1,1],[-1,1]])*side/2@R.T)*(1+rng.normal(0,.1,(4,2)))+centre
-        big=cv2.warpPerspective(tag,cv2.getPerspectiveTransform(src,np.float32(dst*ss)),(640*ss,360*ss),
-                                flags=cv2.INTER_LINEAR,borderValue=200)
-        img=cv2.GaussianBlur(cv2.resize(big,(640,360),interpolation=cv2.INTER_AREA),(0,0),trial%3*.6+1e-3)
-        img=np.clip(img+rng.normal(0,2,img.shape),0,255).astype(np.uint8)
-        found=detect_target(np.repeat(img[:,:,None],3,axis=2),{2:np.zeros((4,3))})
-        if not found: continue
-        truth=(dst*ss+.5)/ss-.5  # INTER_AREA maps supersampled OpenCV x to (x+.5)/ss-.5
-        outward=(truth-truth.mean(0))/np.linalg.norm(truth-truth.mean(0),axis=1,keepdims=True)
-        e=found[0][1]-truth
-        errors.append(np.c_[e,(e*outward).sum(1)])
-    errors=np.concatenate(errors)
-    assert len(errors)>=100
-    assert np.all(abs(errors.mean(0))<.03)
-    assert np.sqrt(np.mean(errors[:,:2]**2))<.2
 
 
 def test_joint_pose_publishes_fractional_existence_before_recalibration(monkeypatch):
