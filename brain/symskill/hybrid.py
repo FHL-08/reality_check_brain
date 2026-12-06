@@ -3045,8 +3045,8 @@ class HybridExecutor:
                           part_name: str | None = None,
                           uncertainty_cov: np.ndarray | None = None,
                           n_segments: int = 8,
-                          pos_tol: float = 0.005,
-                          ori_tol: float = 0.06) -> MoveResult:
+                          pos_tol: float | None = None,
+                          ori_tol: float | None = None) -> MoveResult:
         """Execute a chance-checked joint-space motion without Cartesian wrist singularities."""
         q_goal = np.asarray(q_goal, dtype=np.float64)
         poses = self.scene_parts()
@@ -3114,7 +3114,7 @@ class HybridExecutor:
             qnorm = float(np.linalg.norm(qerr))
             qmax = float(np.abs(qerr).max())
             last = MoveResult(False, pe, oe, "progress stall")
-            if qmax <= q_tol or (pe <= pos_tol and oe <= ori_tol):
+            if qmax <= q_tol or (pos_tol is not None and ori_tol is not None and pe <= pos_tol and oe <= ori_tol):
                 return MoveResult(True, pe, oe)
             now = self.sim.time()
             if window_start is None:
