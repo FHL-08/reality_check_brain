@@ -706,6 +706,17 @@ class UnifiedObjectTracker:
                             C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
                         measured, label = True, "held_net"
 
+                # One-time mechanical parallel-jaw contact constraint at grasp closure for flat-faced nuts:
+                # rigid parallel pads along gripperframe Local Y align X/Z rotation to the pad plane (~2 deg)
+                # and center Y translation (~1.5 mm) while leaving in-plane X/Z translation and Y rotation free.
+                if prev_held < 0.5 and kind == "nut":
+                    I_pad = np.diag([
+                        0.0, 1.0 / (0.0015 ** 2), 0.0,
+                        1.0 / (math.radians(2.0) ** 2), 0.0, 1.0 / (math.radians(2.0) ** 2),
+                    ])
+                    I_hl = np.linalg.pinv(_psd(C_hl))
+                    C_hl = _psd(np.linalg.pinv(I_hl + I_pad))
+
                 tr.hand_pose = T_h
                 tr.hand_local_cov = _psd(C_hl)
                 tr.hand_sys_cov = _psd(C_hs)
