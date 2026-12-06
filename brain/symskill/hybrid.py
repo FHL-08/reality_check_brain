@@ -5004,6 +5004,8 @@ class HybridExecutor:
                     fused_r = symmetry_medoid_rotation([x[:3, :3] for x in rels_r], mid)
                     if fused_r is not None:
                         tr["rel"][:3, :3] = fused_r
+                    if part in self.grasp_evidence:
+                        self.grasp_evidence[part]["rel"] = tr["rel"].copy()
                     self.update_grasp_covariance(part)
             self.grasp_yaw = float(math.atan2(float(R_reor[1, 0]), float(R_reor[0, 0])))
             self.events.append({

@@ -38,12 +38,12 @@ if modal.is_local():
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("libgl1", "libegl1", "libgles2", "libglib2.0-0", "libgomp1")
+    .apt_install("libgl1", "libegl1", "libgles2", "libosmesa6", "libglib2.0-0", "libgomp1")
     .pip_install("uv")
     .add_local_file(REPO / "pyproject.toml", f"{W}/pyproject.toml", copy=True)
     .add_local_file(REPO / "uv.lock", f"{W}/uv.lock", copy=True)
     .run_commands(f"cd {W} && uv sync --frozen --no-install-project --extra policy")
-    .env({"MUJOCO_GL": "egl", "PYTHONUNBUFFERED": "1", "PYTHONPATH": W, "RC_SAFETY_STOP": "enforce",
+    .env({"MUJOCO_GL": "osmesa", "PYTHONUNBUFFERED": "1", "PYTHONPATH": W, "RC_SAFETY_STOP": "enforce",
           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
           "JOINT_POSE_FIT_WORKERS": "6", "CHANCE_SAMPLE_WORKERS": "6",
           "RC_PACK_DIR": f"{W}/out/contestant_pack_latest/reality-check-practice"})
