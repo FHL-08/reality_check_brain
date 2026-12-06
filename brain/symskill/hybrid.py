@@ -2523,11 +2523,12 @@ class HybridExecutor:
             }
         Tloc = np.linalg.inv(fpose_v) @ best_T
         diag = nut_seat_geometry_diagnostics(mid, Tloc, seat)
-        ok_seat = bool(best_tag == "seated" and nut_seat_geometry_ok(mid, Tloc, seat))
+        seat_margin = float(best_seated_sc - best_other_sc)
+        ok_seat = bool(best_tag == "seated" and seat_margin >= 0.030 and nut_seat_geometry_ok(mid, Tloc, seat))
         return ok_seat, {
             "observed_directly": True, "fresh_cad_fit": True, "p_in_seat": round(p_in_seat, 3),
             "sc_seat": round(best_seated_sc, 3), "best_sc": round(best_sc, 3),
-            "best_tag": best_tag, "seat_margin": round(best_seated_sc - best_other_sc, 3),
+            "best_tag": best_tag, "seat_margin": round(seat_margin, 3),
             "views_used": list(evs), "view_ok": bool(view_ev.get("ok")), "best_T": best_T.copy(), **diag,
         }
 
@@ -6242,6 +6243,8 @@ class HybridExecutor:
                     T_tcp_b[2, 3] -= BASE_Z
                     sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_tcp_b), q_cur)
                     q_best = None
+                    cl_best = -1.0
+                    open_gap_obs = gap_for_g2f_cmd(1.0)
                     for q_c in sols:
                         if not robot_limits_ok(q_c):
                             continue
@@ -6253,7 +6256,14 @@ class HybridExecutor:
                         pen_c, _ = mujoco_fixture_robot_penetration(q_c, fpose, 1.0, table_plane=tplane, check_self=True)
                         if pen_c < 0.0:
                             continue
+                        R_pinch_c = self.tool_rotation_for_q(q_c)
+                        cl_c, _ = swept_fixture_clearance(
+                            p_pinch_c, R_pinch_c, p_pinch_c, R_pinch_c, fx, fyaw, open_gap_obs,
+                            fixture_pose=fpose, table_plane=tplane)
+                        if cl_c < 0.012:
+                            continue
                         q_best = q_c
+                        cl_best = float(cl_c)
                         break
                     if q_best is None:
                         continue
@@ -6279,14 +6289,21 @@ class HybridExecutor:
                     _, logdet_post = np.linalg.slogdet(I_prior + I_views)
                     ig_nats = float(max(0.0, 0.5 * (logdet_post - logdet_prior)))
                     travel_s = float(np.linalg.norm(q_best - q_cur)) / ROTATION_RATE_RAD_S
-                    # Objective: expected information value minus travel-time cost.
+                    # Objective: prefer viewpoints with >= 25 mm fixture clearance so the next
+                    # manipulation move never traps at t=0.0, then maximize info value minus travel.
                     score = ig_nats - 0.5 * travel_s
-                    candidates.append((score, ig_nats, math.degrees(el), math.degrees(az), dist_cam, q_best))
+                    candidates.append((cl_best >= 0.025, score, ig_nats, math.degrees(el), math.degrees(az), dist_cam, q_best))
 
-        candidates.sort(key=lambda c: c[0], reverse=True)
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
         fixture_cov = poses["fixture"][2]
         chosen = None
-        for score, ig_nats, elev_deg, az_deg, dist_cam, q_cand in candidates:
+        for _wide_cl, score, ig_nats, elev_deg, az_deg, dist_cam, q_cand in candidates:
+            if any(
+                mujoco_fixture_robot_penetration(
+                    q_cur + s_wp * (q_cand - q_cur), fpose, 1.0, table_plane=tplane, check_self=True)[0] < 0.0
+                for s_wp in (0.2, 0.4, 0.6, 0.8, 1.0)
+            ):
+                continue
             ch = self._joint_path_chance_clearance(
                 q_cur, q_cand, 1.0, fx, fyaw, covariance=fixture_cov,
                 fixture_pose=fpose, table_plane=tplane, n_segments=6)
