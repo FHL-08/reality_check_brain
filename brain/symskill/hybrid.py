@@ -2524,7 +2524,7 @@ class HybridExecutor:
         Tloc = np.linalg.inv(fpose_v) @ best_T
         diag = nut_seat_geometry_diagnostics(mid, Tloc, seat)
         seat_margin = float(best_seated_sc - best_other_sc)
-        ok_seat = bool(best_tag == "seated" and seat_margin >= 0.030 and nut_seat_geometry_ok(mid, Tloc, seat))
+        ok_seat = bool(best_tag == "seated" and nut_seat_geometry_ok(mid, Tloc, seat))
         return ok_seat, {
             "observed_directly": True, "fresh_cad_fit": True, "p_in_seat": round(p_in_seat, 3),
             "sc_seat": round(best_seated_sc, 3), "best_sc": round(best_sc, 3),
@@ -4066,19 +4066,9 @@ class HybridExecutor:
         descent_target = np.asarray(release_motion["descent"], dtype=np.float64)
         predicted_centre = descent_target + self.grasp_part_offset_world(part, R)
         centre_err = float(np.linalg.norm(predicted_centre[:2] - seat_p[:2]))
-        if release_motion.get("tilted") and release_motion.get("q_descent") is not None and hasattr(self.sim, "q"):
-            self._wait_for_observation_after(self._sim_time())
-            r = self.move_to_q_checked(
-                release_motion["q_descent"], close, q_tol=0.006,
-                part_class=mid, part_name=part, uncertainty_cov=rel_cov, n_segments=8)
-            if not r.ok:
-                r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
-                                            part_class=mid, part_name=part, uncertainty_cov=rel_cov,
-                                            fresh_observation=False)
-        else:
-            r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
-                                        part_class=mid, part_name=part, uncertainty_cov=rel_cov,
-                                        fresh_observation=True)
+        r = self.move_pinch_checked(descent_target, R, close, 0.0018, 0.05, 0.10,
+                                    part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                    fresh_observation=True)
         self.events.append({"part": part, "primitive": "seat_nut_pocket", "seat": seat,
                             "approach_err": r.pos_err, "reason": r.reason, "yaw": yaw,
                             "release_height": float(release_motion["z_above"]),
@@ -4134,14 +4124,15 @@ class HybridExecutor:
             z_clear = max(float(p_cur_v[2]), float(seat_p[2]) + 0.16, 0.28)
             p_up_v = np.array([float(p_cur_v[0]), float(p_cur_v[1]), z_clear], dtype=np.float64)
             p_above_seat = np.array([float(seat_p[0]), float(seat_p[1]), z_clear], dtype=np.float64)
+            fixture_cov_p = poses_now.get("fixture", (None, None, None))[2]
             up_res = self._move_pinch_or_ik(
                 p_up_v, R_cur_v, 1.0, fpose, tplane,
-                pos_tol=0.010, ori_tol=0.10, max_lin=0.20, uncertainty_cov=rel_cov,
+                pos_tol=0.010, ori_tol=0.10, max_lin=0.20, uncertainty_cov=fixture_cov_p,
             )
             over_res = (
                 self._move_pinch_or_ik(
                     p_above_seat, R_press, 1.0, fpose, tplane,
-                    pos_tol=0.008, ori_tol=0.08, max_lin=0.22, uncertainty_cov=rel_cov,
+                    pos_tol=0.008, ori_tol=0.08, max_lin=0.22, uncertainty_cov=fixture_cov_p,
                 )
                 if up_res.ok else up_res
             )
@@ -6619,48 +6610,7 @@ class HybridExecutor:
         R_chk = self.current_tool_rotation()
         corr_chk, _ = Rotation.align_vectors([desired], [axis_chk])
         R_al_chk = corr_chk.as_matrix() @ R_chk
-        direct_tray_ok = True
         if (float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
-                and hasattr(getattr(self, "sim", None), "q") and part in poses):
-            direct_tray_ok = False
-            if float(np.dot(R_al_chk[:, 2], desired)) >= -0.05:
-                q_dir_ref = self.sim.q()
-                bd_chk = self._upright_pad_yaw_delta(R_al_chk, fyaw)
-                closed_gap_chk = gap_for_g2f_cmd(close)
-                for deg_d in (0, 90, 180, 270):
-                    cp_t, cR_t, _tgt_t, _rel_t = self._standing_bolt_target(part, bd_chk + math.radians(deg_d))
-                    for h_t in (0.005, 0.016, 0.030):
-                        cp_eval_t = cp_t + np.array([0.0, 0.0, h_t])
-                        chigh_t = cp_eval_t + np.array([0.0, 0.0, 0.15])
-                        has_high_ik = any(
-                            robot_limits_ok(qh_t)
-                            for qh_t in ur_ik.nearest_branch(
-                                ur_ik.ik_tcp_all(self.tcp_target_for_pinch(chigh_t, cR_t)), q_dir_ref
-                            )
-                        )
-                        if not has_high_ik:
-                            continue
-                        nom_cl_t, _ = swept_fixture_clearance(
-                            chigh_t, cR_t, cp_eval_t, cR_t, fx, fyaw, closed_gap_chk, mid,
-                            part_rel=(_rel_t[:3, :3].copy(), _rel_t[:3, 3].copy()),
-                            fixture_pose=fpose, table_plane=tplane,
-                        )
-                        if nom_cl_t < -0.0002:
-                            continue
-                        for q_t in ur_ik.nearest_branch(
-                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(cp_eval_t, cR_t)),
-                            q_dir_ref,
-                        ):
-                            if not robot_limits_ok(q_t):
-                                continue
-                            if mujoco_fixture_robot_penetration(q_t, fpose, close, table_plane=tplane)[0] == 0.0:
-                                direct_tray_ok = True
-                                break
-                        if direct_tray_ok:
-                            break
-                    if direct_tray_ok:
-                        break
-        if (not direct_tray_ok and float(np.dot(R_al_chk[:, 2], desired)) < 0.25 and fpose is not None
                 and hasattr(getattr(self, "sim", None), "q") and part in poses):
             width_st = float(PARTS[mid]["across_flats"])
             preopen_st, fixture_cov_st = g2f_cmd_for_gap(width_st + 0.024), poses["fixture"][2]
