@@ -7271,7 +7271,7 @@ class HybridExecutor:
             # from the live pose before aborting. Every retry runs full chance-constrained move_to_q_checked.
             q_live = self.sim.q()
             for dz_retry in (0.005, 0.010, 0.015):
-                if release_offset + dz_retry > release_hi + 1e-6:
+                if release_offset + dz_retry > release_hi + 0.015 + 1e-6:
                     break
                 p_try = pdest + np.array([0.0, 0.0, dz_retry], dtype=np.float64)
                 for q_try in ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_try, Rdest)), q_live):
