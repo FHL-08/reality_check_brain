@@ -3484,8 +3484,18 @@ class HybridExecutor:
 
         fixture_cov_hi = poses.get("fixture", (None, None, None))[2]
         high_pt = center + np.array([0.0, 0.0, 0.14])
-        if not self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
-                                       uncertainty_cov=fixture_cov_hi).ok:
+        hi_move = self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
+                                          uncertainty_cov=fixture_cov_hi)
+        if not hi_move.ok and hasattr(getattr(self, "sim", None), "q"):
+            now_p = self.pinch_pos_world()
+            z_clr = max(float(now_p[2]), float(high_pt[2]), 0.28)
+            p_lift_clr = np.array([float(now_p[0]), float(now_p[1]), z_clr], dtype=np.float64)
+            up_clr = self.move_pinch_checked(p_lift_clr, self.current_tool_rotation(), preopen, 0.010, 0.12, 0.24,
+                                             uncertainty_cov=fixture_cov_hi)
+            if up_clr.ok:
+                hi_move = self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
+                                                  uncertainty_cov=fixture_cov_hi)
+        if not hi_move.ok:
             _cleanup_open()
             return False
         if getattr(getattr(self, "sim", None), "provider", None) is not None:

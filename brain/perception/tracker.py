@@ -689,7 +689,7 @@ class UnifiedObjectTracker:
                         )
                         pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=25.0
+                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=64.0
                     )
                     if not fused and not pos_only:
                         pos_only = True
