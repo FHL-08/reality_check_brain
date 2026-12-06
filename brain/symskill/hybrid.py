@@ -14,7 +14,6 @@ from functools import lru_cache
 
 import numpy as np
 
-from brain.perception.tracker_model import aperture_to_opening_cmd, opening_to_aperture_m
 from brain.symskill import ur_ik
 from brain.symskill.scene import object_poses, scene_cross_covariance
 
@@ -22,6 +21,12 @@ BASE_Z = 0.187  # robot base is 187 mm above the tabletop world frame
 PAD_PINCH_Z = 0.264  # proven 2F-140 pinch point along tool0 +Z
 TCP_Z = 0.1314  # compiled gripperframe offset along tool0 +Z
 PINCH_BEYOND_TCP = PAD_PINCH_Z - TCP_Z
+
+# Robotiq 2F-140 inner-pad gap measured in MuJoCo (matching _PAD_CAL[:, 0] below).
+# Used for pre-grasp/release gap commands and pad collision geometry; distinct from
+# ArmReference.aperture used by the tracker's stall-gap LLR (which differs by ~4 mm).
+_G2F_CMD = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0])
+_G2F_GAP = np.array([-0.0006, -0.0004, 0.0107, 0.0265, 0.0421, 0.0574, 0.0725, 0.1011, 0.1272])
 
 # Compiled-model pad kinematics measured in MuJoCo at the same free-space apertures. Columns are
 # aperture (m), absolute pad-centre opening coordinate (m), and pad-centre depth behind the pinch
@@ -90,7 +95,7 @@ def R_down_with_yaw(finger_open_yaw: float) -> np.ndarray:
 
 
 def g2f_cmd_for_gap(gap_m: float) -> float:
-    return aperture_to_opening_cmd(float(gap_m))
+    return float(np.clip(np.interp(gap_m, _G2F_GAP[1:], _G2F_CMD[1:]), 0.0, 1.0))
 
 
 def seat_world_pos(fixture_xy: np.ndarray, fixture_yaw: float, seat_id: str,
@@ -543,8 +548,8 @@ def collision_margin_against_fixture(shape: dict, colliders: list[dict], sdf_hin
 
 
 def gap_for_g2f_cmd(cmd: float) -> float:
-    """Calibrated 2F-140 inner pad aperture for a normalized command (via tracker_model.opening_to_aperture_m)."""
-    return opening_to_aperture_m(float(cmd))
+    """Measured 2F-140 inner pad gap for a normalized command, inverse of the calibration curve."""
+    return float(np.interp(cmd, _G2F_CMD, _G2F_GAP))
 
 
 _HULL_CACHE: dict[str, np.ndarray] = {}
@@ -3488,10 +3493,26 @@ class HybridExecutor:
                                           uncertainty_cov=fixture_cov_hi)
         if not hi_move.ok and hasattr(getattr(self, "sim", None), "q"):
             now_p = self.pinch_pos_world()
+            now_R = self.current_tool_rotation()
             z_clr = max(float(now_p[2]), float(high_pt[2]), 0.28)
             p_lift_clr = np.array([float(now_p[0]), float(now_p[1]), z_clr], dtype=np.float64)
-            up_clr = self.move_pinch_checked(p_lift_clr, self.current_tool_rotation(), preopen, 0.010, 0.12, 0.24,
+            up_clr = self.move_pinch_checked(p_lift_clr, now_R, preopen, 0.010, 0.12, 0.24,
                                              uncertainty_cov=fixture_cov_hi)
+            if not up_clr.ok and z_clr > float(now_p[2]) + 0.03:
+                # If already sitting at t=0.0 slightly inside the fixture clearance margin
+                # (e.g. after a tight wrist observation pose), verify the upward escape above
+                # +25 mm is chance-feasible and lift straight up away from the fixture first.
+                cur_gap_esc = gap_for_g2f_cmd(float(self.sim.gripper()))
+                cl0_esc, _ = swept_fixture_clearance(
+                    now_p, now_R, now_p, now_R, fx, fyaw, cur_gap_esc,
+                    fixture_pose=fpose, table_plane=tplane)
+                p_above = now_p + np.array([0.0, 0.0, 0.025], dtype=np.float64)
+                ch_esc = chance_swept_fixture_clearance(
+                    p_above, now_R, p_lift_clr, now_R, fx, fyaw, cur_gap_esc,
+                    covariance=fixture_cov_hi, gap1_m=gap_for_g2f_cmd(preopen),
+                    fixture_pose=fpose, table_plane=tplane)
+                if -0.012 <= cl0_esc < 0.005 and ch_esc["feasible"]:
+                    up_clr = self.move_pinch(p_lift_clr, now_R, preopen, 0.010, 0.12, 0.24)
             if up_clr.ok:
                 hi_move = self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
                                                   uncertainty_cov=fixture_cov_hi)
@@ -6264,7 +6285,7 @@ class HybridExecutor:
                         cl_c, _ = swept_fixture_clearance(
                             p_pinch_c, R_pinch_c, p_pinch_c, R_pinch_c, fx, fyaw, open_gap_obs,
                             fixture_pose=fpose, table_plane=tplane)
-                        if cl_c < 0.020:
+                        if cl_c < 0.025:
                             continue
                         q_best = q_c
                         cl_best = float(cl_c)
@@ -6293,10 +6314,10 @@ class HybridExecutor:
                     _, logdet_post = np.linalg.slogdet(I_prior + I_views)
                     ig_nats = float(max(0.0, 0.5 * (logdet_post - logdet_prior)))
                     travel_s = float(np.linalg.norm(q_best - q_cur)) / ROTATION_RATE_RAD_S
-                    # Objective: prefer viewpoints with >= 25 mm fixture clearance so the next
+                    # Objective: prefer viewpoints with >= 35 mm fixture clearance so the next
                     # manipulation move never traps at t=0.0, then maximize info value minus travel.
                     score = ig_nats - 0.5 * travel_s
-                    candidates.append((cl_best >= 0.025, score, ig_nats, math.degrees(el), math.degrees(az), dist_cam, q_best))
+                    candidates.append((cl_best >= 0.035, score, ig_nats, math.degrees(el), math.degrees(az), dist_cam, q_best))
 
         candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
         fixture_cov = poses["fixture"][2]

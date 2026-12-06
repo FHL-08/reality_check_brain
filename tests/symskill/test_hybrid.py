@@ -3520,15 +3520,16 @@ def test_pick_flat_nut_rejects_on_edge_posture_and_regrasp_retreats():
     assert call_log == ["invalidate"]
 
 
-def test_hybrid_aperture_curve_delegates_to_tracker_model():
-    """Hybrid aperture helpers delegate directly to tracker_model without legacy offset drift."""
-    from brain.perception.tracker_model import aperture_to_opening_cmd, opening_to_aperture_m
-    from brain.symskill.hybrid import g2f_cmd_for_gap
+def test_hybrid_aperture_curve_matches_pad_cal():
+    """Hybrid aperture helpers match _PAD_CAL[:, 0] (MuJoCo inner-pad gap) and invert cleanly."""
+    from brain.symskill.hybrid import _G2F_CMD, _G2F_GAP, _PAD_CAL, g2f_cmd_for_gap
 
-    for cmd in (0.0, 0.1, 0.2, 0.4, 0.7, 1.0):
-        assert gap_for_g2f_cmd(cmd) == pytest.approx(opening_to_aperture_m(cmd), abs=1e-9)
-    for gap_m in (0.0, 0.015, 0.024, 0.046, 0.08):
-        assert g2f_cmd_for_gap(gap_m) == pytest.approx(aperture_to_opening_cmd(gap_m), abs=1e-9)
+    assert np.allclose(_G2F_GAP, _PAD_CAL[:, 0], atol=1e-9)
+    for cmd, gap in zip(_G2F_CMD, _G2F_GAP):
+        assert gap_for_g2f_cmd(float(cmd)) == pytest.approx(float(gap), abs=1e-9)
+    for gap_m in (0.015, 0.024, 0.046, 0.054, 0.08):
+        cmd = g2f_cmd_for_gap(gap_m)
+        assert gap_for_g2f_cmd(cmd) == pytest.approx(gap_m, abs=1e-6)
 
 
 def test_observe_held_part_fuses_orientation_and_preserves_world_translation():
