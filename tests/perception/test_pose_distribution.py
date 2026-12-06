@@ -304,7 +304,11 @@ def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatc
 
     def fake_refine(_verts, T_init, *_a, **_kw):
         refine_sigmas.append(np.asarray(_a[2], dtype=float).copy())
-        return {"T_hand_object": np.asarray(T_init, dtype=float).copy(), "covariance": np.diag([1e-3] * 6)}
+        return {
+            "T_hand_object": np.asarray(T_init, dtype=float).copy(),
+            "covariance": np.diag([1e-3] * 6),
+            "evidence_information": np.zeros((6, 6), dtype=float),
+        }
 
     monkeypatch.setattr(gm, "refine_held_pose", fake_refine)
     monkeypatch.setattr(gm, "view_score", lambda *a, **kw: -2.0)
@@ -320,3 +324,8 @@ def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatc
     assert np.all(refine_sigmas[1][3:] <= 0.006)
     # Posterior chooses continuous T_pr over 85 deg flipped T_net under equal likelihood
     np.testing.assert_allclose(out["T_hand_object"][:3, :3], T_pr[:3, :3], atol=1e-6)
+    # With zero wrist evidence, fit_prior must NOT feed back a tight covariance to the tracker
+    assert out["from_prior"] is True
+    sd_out = np.sqrt(np.diag(out["covariance"]))
+    assert np.all(sd_out[:3] >= 0.24)
+    assert np.all(sd_out[3:] >= 0.024)

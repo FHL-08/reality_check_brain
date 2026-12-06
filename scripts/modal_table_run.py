@@ -45,7 +45,7 @@ image = (
     .run_commands(f"cd {W} && uv sync --frozen --no-install-project --extra policy")
     .env({"MUJOCO_GL": "osmesa", "PYTHONUNBUFFERED": "1", "PYTHONPATH": W, "RC_SAFETY_STOP": "enforce",
           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-          "JOINT_POSE_FIT_WORKERS": "6", "CHANCE_SAMPLE_WORKERS": "6",
+          "JOINT_POSE_FIT_WORKERS": "4", "CHANCE_SAMPLE_WORKERS": "4",
           "RC_PACK_DIR": f"{W}/out/contestant_pack_latest/reality-check-practice"})
     .add_local_dir(REPO / "out/contestant_pack_latest/reality-check-practice",
                    f"{W}/out/contestant_pack_latest/reality-check-practice", ignore=IGNORE)
@@ -62,7 +62,14 @@ image = (
 app = modal.App("trackc-table", image=image)
 
 
-@app.function(gpu="H100", cpu=8.0, memory=32768, timeout=3600, retries=3)
+@app.function(
+    gpu=["L4", "A10G", "L40S", "A100", "H100"],
+    cpu=4.0,
+    memory=16384,
+    max_containers=102,
+    timeout=3600,
+    retries=3,
+)
 def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) -> dict:
     py = f"{W}/.venv/bin/python"
     t = time.time()

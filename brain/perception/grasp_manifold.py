@@ -233,7 +233,8 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
 
     if max_nfev <= 0:
         return {"T_hand_object": np.asarray(T_prior).copy(), "correction": np.zeros(6), "nfev": 0,
-                "cost": float(np.sum(residual(np.zeros(6)) ** 2)), "covariance": None}
+                "cost": float(np.sum(residual(np.zeros(6)) ** 2)), "covariance": None,
+                "evidence_information": np.zeros((6, 6), dtype=float)}
     fit = least_squares(residual, np.zeros(6), method="lm", x_scale="jac", max_nfev=max_nfev)
     T = retract_hand_pose(T_prior, fit.x)
     covariance = None
@@ -241,5 +242,8 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
         covariance = np.linalg.pinv(fit.jac.T @ fit.jac)
     except np.linalg.LinAlgError:
         pass
-    return dict(T_hand_object=T, correction=fit.x, covariance=covariance, cost=float(fit.cost),
+    jac_ev = fit.jac[6:, :] if fit.jac.shape[0] > 6 else np.zeros((0, 6), dtype=float)
+    evidence_information = jac_ev.T @ jac_ev
+    return dict(T_hand_object=T, correction=fit.x, covariance=covariance,
+                evidence_information=evidence_information, cost=float(fit.cost),
                 nfev=int(fit.nfev), optimality=float(fit.optimality), success=bool(fit.success))

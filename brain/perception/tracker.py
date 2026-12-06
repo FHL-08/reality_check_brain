@@ -674,7 +674,11 @@ class UnifiedObjectTracker:
                     else:
                         sigma_net = np.asarray(net_out["sigma"], dtype=np.float64)
                         C_net_full = np.diag(np.r_[(sigma_net[3:] / 1.96) ** 2, (sigma_net[:3] / 1.96) ** 2])
-                    C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
+                    from_prior_net = bool(net_out.get("from_prior", False))
+                    if from_prior_net:
+                        C_net_sys, C_net_meas = None, _psd(C_net_full)
+                    else:
+                        C_net_sys, C_net_meas = 0.15 * C_net_full, _psd(0.85 * C_net_full)
                     if kind == "bolt" and float(np.dot(T_net_h[:3, 0], T_h[:3, 0])) < 0.0:
                         T_net_h[:3, :3] = T_net_h[:3, :3] @ np.diag([-1.0, -1.0, 1.0])
                     pos_only = False
@@ -698,7 +702,8 @@ class UnifiedObjectTracker:
                         )
                     if fused:
                         T_h, C_hl = T_h_new, C_hl_new
-                        C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
+                        if C_net_sys is not None:
+                            C_hs = np.maximum(C_hs, C_net_sys) if pos_only else C_net_sys
                         measured, label = True, "held_net"
 
                 tr.hand_pose = T_h

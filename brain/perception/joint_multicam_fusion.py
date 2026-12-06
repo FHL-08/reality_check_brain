@@ -277,15 +277,9 @@ class MultiCamPerception:
         )
         candidates_fit = [fit_net]
         C_pr_rot = None
+        fit_prior = None
         if T_pr is not None:
-            # Closed parallel pads physically constrain the grasped part within pad-contact
-            # compliance bounds; bound the kinematic-prior refinement by those physical pad
-            # tolerances rather than HeldNet's OOD uncertainty.
-            sigma_pad_1s = np.array(
-                [0.04, 0.04, 0.004 if kind == "nut" else 0.04, 0.003, 0.0015, 0.003],
-                dtype=float,
-            )
-            sigma_prior_1s = np.minimum(sigma_net_1s, sigma_pad_1s)
+            sigma_prior_1s = sigma_net_1s.copy()
             C_rot_floor = np.diag([math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2])
             if (C_hand_prior is not None
                     and np.asarray(C_hand_prior).shape == (6, 6)
@@ -339,19 +333,38 @@ class MultiCamPerception:
         else:
             fit = fit_net
 
-        cov_fit = fit.get("covariance")
-        if cov_fit is not None and np.asarray(cov_fit).shape == (6, 6):
-            cov_out = np.asarray(cov_fit, dtype=float).copy()
+        from_prior = fit_prior is not None and fit is fit_prior
+        if from_prior:
+            # Export evidence-only information (excluding the tracker-prior regularization rows)
+            # so weak wrist evidence never double-counts the tracker's own prediction as a tight
+            # measurement. Regularize with an uninformative floor (at least sigma_net_1s) for
+            # numerical invertibility.
+            ev_info = fit.get("evidence_information")
+            weak_1s = np.maximum(
+                sigma_net_1s,
+                np.array([0.25, 0.25, 0.25, 0.025, 0.025, 0.025], dtype=float),
+            )
+            info_floor = np.diag(1.0 / (weak_1s ** 2))
+            if ev_info is not None and np.asarray(ev_info).shape == (6, 6) and np.all(np.isfinite(ev_info)):
+                cov_out = np.linalg.pinv(0.5 * (ev_info + ev_info.T) + info_floor)
+            else:
+                cov_out = np.diag(weak_1s ** 2)
             sigma_out = 1.96 * np.sqrt(np.clip(np.diag(cov_out), 0.0, None))
         else:
-            cov_out = np.diag(sigma_net_1s ** 2)
-            sigma_out = sigma_net.copy()
+            cov_fit = fit.get("covariance")
+            if cov_fit is not None and np.asarray(cov_fit).shape == (6, 6):
+                cov_out = np.asarray(cov_fit, dtype=float).copy()
+                sigma_out = 1.96 * np.sqrt(np.clip(np.diag(cov_out), 0.0, None))
+            else:
+                cov_out = np.diag(sigma_net_1s ** 2)
+                sigma_out = sigma_net.copy()
         return dict(
             T_hand_object=fit["T_hand_object"],
             rotation=fit["T_hand_object"][:3, :3],
             translation=fit["T_hand_object"][:3, 3].copy(),
             sigma=np.asarray(sigma_out, dtype=float).copy(),
             covariance=cov_out,
+            from_prior=from_prior,
             direction=network["direction"],
             direction_prob=network["direction_prob"],
             flip=network["flip"],
