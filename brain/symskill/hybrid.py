@@ -3482,9 +3482,10 @@ class HybridExecutor:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
                 self.hold_gripper(1.0, 0.8, until=lambda: float(self.sim.gripper()) >= 0.8)
 
+        fixture_cov_hi = poses.get("fixture", (None, None, None))[2]
         high_pt = center + np.array([0.0, 0.0, 0.14])
         if not self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
-                                       uncertainty_cov=rel_cov).ok:
+                                       uncertainty_cov=fixture_cov_hi).ok:
             _cleanup_open()
             return False
         if getattr(getattr(self, "sim", None), "provider", None) is not None:
@@ -4796,8 +4797,10 @@ class HybridExecutor:
                 self.hold_gripper(1.0, 0.8, until=lambda: float(self.sim.gripper()) >= 0.8)
 
         # 1. Move to high approach -> pre-grasp -> grasp pinch along finger axis.
+        # Empty-handed high approach uses fixture_cov (not part_cov + fixture_cov).
+        fixture_cov_edge = poses.get("fixture", (None, None, None))[2]
         m_hi = self._move_pinch_or_ik(p_high, R_pick, pre_cmd, fpose, tplane, pos_tol=0.008, ori_tol=0.08,
-                                      max_lin=0.24, uncertainty_cov=rel_cov)
+                                      max_lin=0.24, uncertainty_cov=fixture_cov_edge)
         if not m_hi.ok:
             _cleanup_open()
             self.events.append({"part": part, "primitive": "grasp_reorient_edge_nut", "mode": mode,
@@ -6260,7 +6263,7 @@ class HybridExecutor:
                         cl_c, _ = swept_fixture_clearance(
                             p_pinch_c, R_pinch_c, p_pinch_c, R_pinch_c, fx, fyaw, open_gap_obs,
                             fixture_pose=fpose, table_plane=tplane)
-                        if cl_c < 0.012:
+                        if cl_c < 0.020:
                             continue
                         q_best = q_c
                         cl_best = float(cl_c)
