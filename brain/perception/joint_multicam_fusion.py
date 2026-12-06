@@ -278,10 +278,7 @@ class MultiCamPerception:
         candidates_fit = [fit_net]
         C_pr_rot = None
         if T_pr is not None:
-            sigma_prior_1s = np.maximum(
-                sigma_net_1s,
-                np.array([0.05, 0.05, 0.05, 0.0025, 0.0018, 0.0025], dtype=float),
-            )
+            sigma_prior_1s = sigma_net_1s.copy()
             C_rot_floor = np.diag([math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2])
             if (C_hand_prior is not None
                     and np.asarray(C_hand_prior).shape == (6, 6)
@@ -314,7 +311,7 @@ class MultiCamPerception:
                 if endpoints is not None and endpoint_offsets is not None:
                     world_ep = np.asarray(endpoint_offsets)[:, None] * Two[:3, 0] + Two[:3, 3]
                     pred_ep, front_ep = project_points(world_ep, evidence.T, evidence.K)
-                    r_ep = np.where(front_ep[:, None], (pred_ep - np.asarray(endpoints)) / 48.0, 8.0)
+                    r_ep = np.where(front_ep[:, None], (pred_ep - np.asarray(endpoints)) / 16.0, 4.0)
                     ep_ll = -0.5 * float(np.sum(r_ep ** 2))
                 jaw_ll = float(
                     jaw_width_llr(
