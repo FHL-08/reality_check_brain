@@ -18,7 +18,6 @@ import numpy as np
 import trimesh
 from scipy.optimize import least_squares
 from scipy.spatial import ConvexHull
-from scipy.spatial.transform import Rotation
 from scipy.special import expit, logit, logsumexp, softmax
 from scipy.stats import norm
 
@@ -26,7 +25,7 @@ from brain.perception.contours import gradients, peaks, support_points
 from brain.perception.association import partition
 from brain.perception.keypoint_observations import PARTS, heatmap_pixels
 from brain.perception.landmark_likelihood import LandmarkNoise
-from brain.perception.online_calibration import project_points, retract
+from brain.perception.online_calibration import log_so3, project_points, retract, rodrigues
 from brain.perception.pose_distribution import calibration, quotient_error, require
 
 
@@ -127,15 +126,15 @@ def _unpack_modes_shared(shm, layout):
 
 def _fit_mode_shared_worker(task):
     """Fit one seed in a persistent worker using shared-memory mode arrays."""
-    label, start, views, assignment, shm_name, layout, plane, calibration_covariance, vertices, part, held_centre = task
+    obj_idx, label, start, views, assignment, shm_name, layout, plane, calibration_covariance, vertices, part, held_centre = task
     shm = multiprocessing.shared_memory.SharedMemory(name=shm_name)
     # Parent owns unlinking. Prevent each short-lived worker resource tracker from treating the
     # intentionally shared segment as a worker-owned leak.
     multiprocessing.resource_tracker.unregister(shm._name, "shared_memory")
     try:
         modes = _unpack_modes_shared(shm, layout)
-        result = (label, _FIT_POOL_ESTIMATOR._fit_mode(start, views, assignment, modes, plane,
-                                                       calibration_covariance, vertices, part, held_centre))
+        result = (obj_idx, label, _FIT_POOL_ESTIMATOR._fit_mode(start, views, assignment, modes, plane,
+                                                                calibration_covariance, vertices, part, held_centre))
         del modes
         return result
     finally:
@@ -248,7 +247,7 @@ def _projection_correction_jacobians(world, T, K, correction):
     R = T[:3, :3]
     t = T[:3, 3] + correction[:3]
     xrot = correction[3:]
-    inverse_rotation = Rotation.from_rotvec(-xrot).as_matrix()
+    inverse_rotation = rodrigues(-xrot)
     cam = retract(T, correction)
     p = (world - t) @ cam[:3, :3]
     fx, fy = float(K[0, 0]), float(K[1, 1])
@@ -308,14 +307,32 @@ class JointPose:
         self.table_xy=np.asarray(table["centre_xy"])
         self.table_yaw=np.deg2rad(table["yaw_deg"])
         self.cad={}
+        self.cad_size={}
+        self.cad_half_height={}
         manifest=json.loads((assets/"fasteners/manifest.json").read_text())
         for part in manifest["parts"]:
             path=assets/"fasteners"/part["file"]
-            xyz=trimesh.load_mesh(path,process=False).vertices
-            self.cad[path.stem]=(xyz[ConvexHull(xyz).vertices],part)
+            xyz=np.asarray(trimesh.load_mesh(path,process=False).vertices,dtype=np.float64)
+            verts=np.ascontiguousarray(xyz[ConvexHull(xyz).vertices],dtype=np.float64)
+            self.cad[path.stem]=(verts,part)
+            self.cad_size[path.stem]=float(np.ptp(verts,axis=0).max())
+            self.cad_half_height[path.stem]=float((np.ptp(verts[:,1]) if path.stem.startswith("bolt") else np.ptp(verts[:,2]))/2)
 
         self.scene_height=max(np.ptp(v,axis=0).max() for v,_ in self.cad.values())
         self.allowed_classes = None
+
+    def _part_size(self, name: str) -> float:
+        cache = getattr(self, "cad_size", None)
+        if cache is not None and name in cache:
+            return cache[name]
+        return float(np.ptp(self.cad[name][0], axis=0).max())
+
+    def _part_half_height(self, name: str) -> float:
+        cache = getattr(self, "cad_half_height", None)
+        if cache is not None and name in cache:
+            return cache[name]
+        verts = self.cad[name][0]
+        return float((np.ptp(verts[:, 1]) if name.startswith("bolt") else np.ptp(verts[:, 2])) / 2)
 
     def detected_probability(self, X, m, size):
         uv,front=project_points(np.atleast_2d(X),m.T,m.K)
@@ -348,9 +365,8 @@ class JointPose:
         for v,m in modes.items():
             for i,r in enumerate(m.ray):
                 origin=m.T[:3,3]; name=PARTS[prob[v][i].argmax()]
-                verts=self.cad[name][0]
-                size=np.ptp(verts,axis=0).max()
-                height=(np.ptp(verts[:,1]) if name.startswith("bolt") else np.ptp(verts[:,2]))/2
+                size=self._part_size(name)
+                height=self._part_half_height(name)
                 # Gaussian table-height prior plus finite workspace depth handles grazing rays.
                 mu=np.linalg.norm(np.r_[self.table_xy,plane[2]]-origin)
                 var=self.table_size.max()**2/12
@@ -381,16 +397,22 @@ class JointPose:
         def evidence(X,v):
             m=modes[v]
             xy,front=project_points(X[None],m.T,m.K)
+            if not front[0]:
+                return np.full(len(m.uv),-np.inf)
             sq=((xy-m.uv)**2).sum(1)
             noise=view_noise(X,v)
             _,_,tail=noise.terms(presence[v],sq,1)
             detected=np.full(len(sq),-np.inf)
+            det_by_size={}
             for i in range(len(sq)):
                 name=PARTS[prob[v][i].argmax()]
-                size=np.ptp(self.cad[name][0],axis=0).max()
-                detected[i]=log_detection(X,m,size)
-            return (odds[v]+detected+np.log(m.grad.shape[1]*m.grad.shape[2]/(2*np.pi*noise.sigma_px**2))+tail
-                    if front[0] else np.full(len(sq),-np.inf))
+                size=self._part_size(name)
+                d_log=det_by_size.get(size)
+                if d_log is None:
+                    d_log=log_detection(X,m,size)
+                    det_by_size[size]=d_log
+                detected[i]=d_log
+            return odds[v]+detected+np.log(m.grad.shape[1]*m.grad.shape[2]/(2*np.pi*noise.sigma_px**2))+tail
         for a,b in combinations(views,2):
             ma,mb=modes[a],modes[b]
             for ia,ib in product(range(len(ma.uv)),range(len(mb.uv))):
@@ -427,7 +449,7 @@ class JointPose:
                     likelihood=evidence(X,v)
                     # The extra view may contribute a match or a missed detection.
                     joint=likelihood[:,None]+np.log(prob[v]*len(PARTS))
-                    size=np.ptp(self.cad[PARTS[ev.argmax()]][0],axis=0).max()
+                    size=self._part_size(PARTS[ev.argmax()])
                     miss=np.log1p(-np.clip(self.detected_probability(X,modes[v],size)[0],0,1-1e-12))
                     for idx,row in enumerate(joint):
                         store({**used,v:idx},ev+row)
@@ -453,15 +475,17 @@ class JointPose:
     def estimate(self, modes, plane, calibration_covariance, held_centre=None, allowed_classes=None):
         result=[]
         associations=[]
+        allowed = getattr(self, "allowed_classes", None) if allowed_classes is None else allowed_classes
         for assignment,probability,probs,X in self.associate(modes, plane, held_centre, calibration_covariance):
             if held_centre is not None and "wrist" not in assignment:
                 continue
             idx=int(probs.argmax()); name=PARTS[idx]
-            allowed = self.allowed_classes if allowed_classes is None else allowed_classes
             if allowed is not None and name not in allowed:
                 continue
             associations.append((assignment,probability,probs,X,name))
         multiview={name for assignment,_,_,_,name in associations if len(assignment)>1}
+        flip=np.diag([-1.0,1.0,-1.0])
+        prepared=[]
         for assignment,probability,probs,X,name in associations:
             # A faint one-camera duplicate of a class already triangulated in several cameras costs
             # several CAD fits but carries no decision mass. Keep faint singletons: they may be the
@@ -492,9 +516,10 @@ class JointPose:
             elif kind=="nut":
                 angles=[np.arctan2(modes[v].reg[i,8],modes[v].reg[i,7])+
                         6*np.arctan2(modes[v].T[1,0],modes[v].T[0,0]) for v,i in assignment.items()]
-                T[:3,:3]=Rotation.from_euler("z",np.angle(np.mean(np.exp(1j*np.array(angles))))/6).as_matrix()
+                az_nut=float(np.angle(np.mean(np.exp(1j*np.array(angles))))/6)
+                ca,sa=math.cos(az_nut),math.sin(az_nut)
+                T[:3,:3]=np.array([[ca,-sa,0.0],[sa,ca,0.0],[0.0,0.0,1.0]])
             seeds=[("direct",T.copy())]
-            flip=Rotation.from_euler("y",np.pi).as_matrix()
             reverse=T.copy(); reverse[:3,:3]=T[:3,:3]@flip
             seeds.append(("flip",reverse))
             if kind=="nut":
@@ -502,9 +527,12 @@ class JointPose:
                 # bore yaw is independent of the camera direction; seed the circle coarsely rather than
                 # only the two/three viewing rays, which can be more than 50 degrees away.
                 for yaw_index,yaw in enumerate(np.linspace(0.0,np.pi,4,endpoint=False)):
+                    cy,sy=math.cos(yaw),math.sin(yaw)
+                    Rz_y=np.array([[cy,-sy,0.0],[sy,cy,0.0],[0.0,0.0,1.0]])
                     for sign in (-1,1):
+                        Ry_s=np.array([[0.0,0.0,float(sign)],[0.0,1.0,0.0],[-float(sign),0.0,0.0]])
                         P=T.copy()
-                        P[:3,:3]=Rotation.from_euler("Z",yaw).as_matrix()@Rotation.from_euler("Y",sign*np.pi/2).as_matrix()
+                        P[:3,:3]=Rz_y@Ry_s
                         seeds.append((f"side_{sign:+d}_{yaw_index}",P))
             if kind=="bolt" and held_centre is None:
                 # Propose CAD standing support hypotheses along the estimated table-plane normal
@@ -529,7 +557,7 @@ class JointPose:
                                                  (part["length"]+.5*part["head_height"])))
                 tilt=np.arccos(fraction)
                 for sign,label in ((1,"near"),(-1,"far")):
-                    R=Rotation.from_rotvec(sign*tilt*np.cross(T[:3,0],ray)).as_matrix()
+                    R=rodrigues(sign*tilt*np.cross(T[:3,0],ray))
                     P=T.copy(); P[:3,:3]=R@T[:3,:3]; seeds.append((label,P))
                     Q=P.copy(); Q[:3,:3]=P[:3,:3]@flip; seeds.append((label+"_flip",Q))
             # Select extra calibrated contour views ONCE per object (shared identically across all
@@ -538,7 +566,7 @@ class JointPose:
             # the centre is unoccluded, and (for wrist) the camera is actively aimed closer than
             # the side cameras (avoiding parked/off-axis home wrist frames injecting clutter).
             contour_views = list(views)
-            if held_centre is None:
+            if held_centre is None and len(modes) > len(contour_views) and getattr(self, "sensor", None) is not None:
                 r_obj = float(np.max(np.linalg.norm(vertices, axis=1))) if len(vertices) else 0.0
                 pad_px = float(self.sensor["radius"] + 1)
                 side_dists = [float(np.linalg.norm(X - modes[vs].T[:3, 3]))
@@ -570,34 +598,49 @@ class JointPose:
                         if d_occ_c > 0.0 and z_c > d_occ_c + r_obj:
                             continue
                     contour_views.append(v_extra)
-            workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
-            fitted_pairs=None
-            if workers > 1 and len(seeds) > 1 and hasattr(os, "fork"):
-                shm = None
-                try:
-                    worker_count = min(workers, len(seeds))
-                    if getattr(self, "_fit_pool", None) is None or getattr(self, "_fit_pool_workers", 0) != worker_count:
-                        self.close()
-                        ctx = multiprocessing.get_context("fork")
-                        self._fit_pool = ctx.Pool(processes=worker_count, initializer=_fit_pool_worker_init,
-                                                  initargs=(self,))
-                        self._fit_pool_workers = worker_count
-                    shm, layout = _pack_modes_shared(modes)
-                    tasks = [(label, start.copy(), contour_views, assignment, shm.name, layout, plane,
-                              calibration_covariance, vertices, part, held_centre)
-                             for label, start in seeds]
-                    fitted_pairs = self._fit_pool.map(_fit_mode_shared_worker, tasks, chunksize=1)
-                except (OSError, RuntimeError, AttributeError, ValueError):
-                    fitted_pairs = None
-                finally:
-                    if shm is not None:
-                        shm.close()
-                        shm.unlink()
-            if fitted_pairs is None:
-                fitted_pairs=[(label,self._fit_mode(start,contour_views,assignment,modes,plane,
-                                                    calibration_covariance,vertices,part,held_centre))
-                              for label,start in seeds]
-            fitted_by_label={label:fit for label,fit in fitted_pairs}
+            prepared.append((assignment, probability, probs, name, vertices, part, views, kind, seeds, contour_views))
+
+        if not prepared:
+            return result
+
+        fitted_per_obj=None
+        total_seeds=sum(len(item[8]) for item in prepared)
+        workers=int(os.environ.get("JOINT_POSE_FIT_WORKERS", "4"))
+        if workers > 1 and total_seeds > 1:
+            shm = None
+            try:
+                shm, layout = _pack_modes_shared(modes)
+                if getattr(self, "_fit_pool", None) is None or getattr(self, "_fit_pool_workers", 0) != workers:
+                    self.close()
+                    ctx = multiprocessing.get_context("spawn")
+                    self._fit_pool = ctx.Pool(processes=workers, initializer=_fit_pool_worker_init,
+                                              initargs=(self,))
+                    self._fit_pool_workers = workers
+                tasks = [
+                    (obj_idx, label, start.copy(), contour_views, assignment, shm.name, layout, plane,
+                     calibration_covariance, vertices, part, held_centre)
+                    for obj_idx, (assignment, _prob, _probs, _name, vertices, part, _views, _kind, seeds, contour_views) in enumerate(prepared)
+                    for label, start in seeds
+                ]
+                fitted_per_obj = [{} for _ in prepared]
+                for obj_idx, label, fit in self._fit_pool.map(_fit_mode_shared_worker, tasks, chunksize=1):
+                    fitted_per_obj[obj_idx][label] = fit
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                fitted_per_obj = None
+            finally:
+                if shm is not None:
+                    shm.close()
+                    shm.unlink()
+
+        for obj_idx, (assignment, probability, probs, name, vertices, part, views, kind, seeds, contour_views) in enumerate(prepared):
+            if fitted_per_obj is not None:
+                fitted_by_label = fitted_per_obj[obj_idx]
+            else:
+                fitted_by_label = {
+                    label: self._fit_mode(start, contour_views, assignment, modes, plane,
+                                          calibration_covariance, vertices, part, held_centre)
+                    for label, start in seeds
+                }
             fitted=[fitted_by_label[label] for label,_ in seeds]
             # Starts reaching the same quotient basin are not separate observations.
             distinct=[]
@@ -683,7 +726,7 @@ class JointPose:
                 def evaluate(x, shared=None, want_shared=False):
                     P=retract(T,x);out=[];rows=[];shared_rows=[]
                     dc=np.zeros(15) if shared is None else shared
-                    prior_rotation=Rotation.from_matrix(P[:3,:3]@start[:3,:3].T).as_rotvec()
+                    prior_rotation=log_so3(P[:3,:3]@start[:3,:3].T)
                     delta=np.r_[P[:3,3]-start[:3,3],prior_rotation]
                     out.append(delta/sigma)
 
@@ -691,7 +734,7 @@ class JointPose:
                     if np.linalg.norm(xrot)<1e-12:
                         rotation_factor=np.eye(3)
                     else:
-                        rotation_factor=(Rotation.from_rotvec(xrot).as_matrix()
+                        rotation_factor=(rodrigues(xrot)
                                          @_so3_right_jacobian(xrot))
                     prior_jacobian=np.diag(1.0/sigma)
                     prior_jacobian[3:,3:]=(_so3_left_jacobian_inverse(prior_rotation)

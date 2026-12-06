@@ -1934,10 +1934,10 @@ def test_seated_goal_occlusion_is_not_missing_part():
     ex = object.__new__(HybridSymbolicExecutor)
     ex.goal_seats = {"big_nut": "hex_m36", "small_nut": "hex_m24"}
     empty_scene = {"fixture": ("fixture", np.eye(4), np.zeros((6, 6)))}
-    ex.driver = type("Driver", (), {"inferred_seats": {("big_nut", "hex_m36"): {}},
+    ex.driver = type("Driver", (), {"verified_seats": {("big_nut", "hex_m36"): {}},
                                     "scene_parts": lambda self: empty_scene})()
     assert ex.unobserved_unseated_goal_parts(empty_scene) == ["small_nut"]
-    ex.driver.inferred_seats = {}
+    ex.driver.verified_seats = {}
     assert ex.unobserved_unseated_goal_parts(empty_scene) == ["big_nut", "small_nut"]
 
 
@@ -3066,6 +3066,845 @@ def test_table_plane_required_everywhere_and_pad_contact_compliance():
         table_plane=tplane, pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M)
     assert clr_cam_strict < 0.0 and wit_cam["kind"] == "wrist_camera"
     assert clr_cam_comply == pytest.approx(clr_cam_strict, abs=1e-12)
+
+
+def test_checkpoint1_empty_jaws_stall_gap_fails_grasp():
+    """Checkpoint 1: empty jaws settling at commanded opening (zero stall gap) must fail the grasp."""
+    from types import SimpleNamespace
+    from brain.perception.tracker_model import close_cmd_for_contact_width
+    from brain.symskill.hybrid import PARTS
+
+    h = object.__new__(HybridExecutor)
+    cad_w = float(PARTS["nut_m30"]["across_flats"])
+    cmd = close_cmd_for_contact_width(cad_w)
+    # Empty jaws settle right at commanded opening -> zero stall gap -> rejected.
+    h.sim = SimpleNamespace(gripper=lambda: cmd, provider=None)
+    ev_empty = h.verify_grasp_checkpoint("p1", "nut_m30", cad_w, cmd, np.eye(4))
+    assert not ev_empty["ok"]
+    assert ev_empty["llr_stall"] < -2.0
+    # Held nut stalls fingers well above commanded closure -> accepted.
+    h.sim = SimpleNamespace(gripper=lambda: cmd + 0.075, provider=None)
+    ev_held = h.verify_grasp_checkpoint("p1", "nut_m30", cad_w, cmd, np.eye(4))
+    assert ev_held["ok"]
+    assert ev_held["stall_gap_mm"] > 5.0
+
+
+def test_checkpoint2_released_unseen_not_seated_and_no_prior_accept():
+    """Checkpoint 2: a part released but not directly seen seated must NOT be accepted as success."""
+    from types import SimpleNamespace
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    h = object.__new__(HybridExecutor)
+    Tfix = np.eye(4)
+    h.scene_parts = lambda: {"fixture": ("fixture", Tfix, np.zeros((6, 6)))}
+    h.fixture_state = lambda _p: (np.zeros(2), 0.0)
+    h.sim = SimpleNamespace(provider=None)
+    ok, diag = h.verify_nut_seated_with_wrist("p1", "nut_m24", "hex_m24")
+    assert not ok
+    assert not diag["observed_directly"]
+
+    # Tracked prediction (unmatched after release) must never count as seated in camera-fed mode.
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.driver = SimpleNamespace(verified_seats={}, scene_parts=lambda: {"fixture": ("fixture", Tfix, np.zeros((6, 6)))})
+    scene = Scene(
+        (SceneObject("p1", "nut_m24", PoseSE3.from_matrix(Tfix), np.eye(6) * 1e-4, {"nut_m24": 1.0},
+                     {"family": "D6"}, ({"tracked_prediction": True},), 0.9),),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {},
+    )
+    ex.sim = SimpleNamespace(provider=object(), scene=lambda: scene)
+    assert not ex._seat_state("p1", "hex_m24")
+
+
+def test_dynamic_rebind_switches_after_track_id_change():
+    """Dynamic goal binding re-binds cleanly when an unseated track changes ID."""
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalSpecification
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    Tfix, Tnut = np.eye(4), np.eye(4)
+    Tnut[:3, 3] = [0.60, -0.20, -0.17]
+    state = {"id": "perceived_001"}
+
+    def make_scene():
+        return Scene(
+            (
+                SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+                SceneObject(state["id"], "nut_m24", PoseSE3.from_matrix(Tnut), np.eye(6) * 1e-5, {"nut_m24": 0.99}, {"family": "D6"}, (), 0.99),
+            ),
+            TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {},
+        )
+
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_specifications = (GoalSpecification("nut_m24", "hex_m24", "seated", 0),)
+    ex.bindings, ex.binding_history, ex.goal_seats, ex._bound_classes = [], [], {}, {}
+    ex.sim = SimpleNamespace(scene=make_scene)
+    ex.driver = SimpleNamespace(fixture_state=lambda _p: (np.zeros(2), 0.0), nut_posture=lambda _T: "flat", verified_seats={})
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"perceived_001": "hex_m24"}
+    state["id"] = "perceived_042"
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"perceived_042": "hex_m24"}
+    assert ex.binding_history[-1]["rebound_from"] == "perceived_001"
+
+
+def test_verification_roi_carves_central_bore_and_hits_inner_wall():
+    """Hollow-bore ray carving rejects straight-through bore rays while keeping ring and oblique inner-wall hits."""
+    from types import SimpleNamespace
+
+    # Regular hex prism vertices matching nut_m30 outer flats (46 mm) and thickness (25.6 mm).
+    r_circ = 0.023 / math.cos(math.pi / 6.0)
+    ang = np.arange(6) * math.pi / 3.0
+    xy = np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang)])
+    verts = np.vstack([
+        np.column_stack([xy, np.full(6, -0.0128)]),
+        np.column_stack([xy, np.full(6, 0.0128)]),
+    ])
+    T_cam = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.25],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 180.0], [0.0, 0.0, 1.0]])
+    ev_w = SimpleNamespace(
+        K=K, T=T_cam,
+        part_probability=np.full((90, 160), 0.9, dtype=np.float32),
+        usability=np.ones((90, 160), dtype=np.float32),
+        robot_depth=None,
+    )
+    T_nut = np.eye(4)
+    bore_r = 0.425 * 0.030  # 12.75 mm minor bore radius
+    rois, rays_roi, vis_fn = HybridExecutor._build_verification_rois(
+        verts, {"wrist": ev_w}, {}, [T_nut], bore_radius=bore_r,
+    )
+    assert rois["wrist"].any()
+    # Center straight-through ray (along -Z at x=0, y=0) vs solid hex ring (x=0.018) vs oblique bore-wall hit.
+    test_rays = np.array([
+        [0.0, 0.0, 1.0],             # straight through center of bore -> False
+        [0.018 / 0.25, 0.0, 1.0],    # solid top hex ring -> True
+        [0.012 / 0.25, 0.0, 1.0],    # enters top at x=11.4 mm (< bore_r), hits inner bore wall at x=12.75 mm before z=-12.8 mm!
+    ], dtype=np.float64)
+    # Use an off-center camera for the 3rd ray (oblique ~25 deg) to verify inner bore wall hit:
+    vis_overhead = vis_fn(T_nut, ev_w, rois["wrist"], test_rays[:2])
+    assert not bool(vis_overhead[0]), "straight-through bore ray must not claim visible nut metal"
+    assert bool(vis_overhead[1]), "solid hex ring ray must be visible"
+
+    # Oblique camera at x=-0.10, z=0.25 pointing roughly down toward origin: ray at x_top=0.011 exits bottom at > 0.013 -> hits inner wall.
+    T_obl = T_cam.copy()
+    T_obl[0, 3] = -0.10
+    ev_obl = SimpleNamespace(
+        K=K, T=T_obl,
+        part_probability=np.full((90, 160), 0.9, dtype=np.float32),
+        usability=np.ones((90, 160), dtype=np.float32),
+        robot_depth=None,
+    )
+    ray_dir_w = np.array([0.010 - (-0.10), 0.0, 0.0128 - 0.25])  # crosses top face (z=+0.0128) at x=0.010 (<0.01275), bottom (z=-0.0128) at x=0.022 (>0.01275)
+    ray_dir_c = T_obl[:3, :3].T @ ray_dir_w
+    ray_dir_c /= ray_dir_c[2]
+    vis_obl = vis_fn(T_nut, ev_obl, rois["wrist"], ray_dir_c[None, :])
+    assert bool(vis_obl[0]), "oblique ray entering bore and striking inner wall must remain visible"
+
+
+def test_edge_nut_jaw_manifold_preserves_seating_rotations_under_servo_yaw():
+    """Pad-occluded wrist-servo yaw during grasp descent must not corrupt closed-jaw `rel` or break seating yaws."""
+    from types import SimpleNamespace
+    from scipy.spatial.transform import Rotation
+
+    h = object.__new__(HybridExecutor)
+    h.grasp_tracking = {}
+    h.grasp_evidence = {}
+    h.events = []
+    h._bound_classes = {}
+    h._retry_bias_xy = {}
+    h._held_class_prior = None
+    T_tool = np.array([
+        [0.0, 1.0, 0.0, 0.64],
+        [1.0, 0.0, 0.0, -0.26],
+        [0.0, 0.0, -1.0, 0.02],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    # Nut stands on-edge with hole axis along tool_y ([1, 0, 0] in world) -> orthogonal to tool_x ([0, 1, 0]).
+    R_nut_stable = np.array([
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+    ])
+    T_part_table = np.eye(4)
+    T_part_table[:3, :3] = R_nut_stable
+    T_part_table[:3, 3] = [0.64, -0.26, 0.015]
+    # Simulated wrist-servo yaw drift of 35 deg around world +Z.
+    T_servo_noisy = T_part_table.copy()
+    T_servo_noisy[:3, :3] = Rotation.from_euler("z", math.radians(35.0)).as_matrix() @ R_nut_stable
+
+    class DummySim:
+        PERIOD = 0.05
+        provider = None
+
+        @staticmethod
+        def q():
+            return np.zeros(6)
+
+        @staticmethod
+        def gripper():
+            return 0.30
+
+        @staticmethod
+        def observation_time():
+            return 1.0
+
+        @staticmethod
+        def time():
+            return 1.0
+
+        @staticmethod
+        def hold(*_a, **_kw):
+            return None
+
+    h.sim = DummySim()
+    tplane = (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.scene_parts = lambda: {
+        "fixture": ("fixture", np.eye(4), np.zeros((6, 6))),
+        "p1": ("nut_m30", T_part_table, np.zeros((6, 6))),
+    }
+    h.fixture_state = lambda _p: (np.array([0.58, 0.0]), 0.0)
+    h.table_plane_world = lambda: tplane
+    h.relative_fixture_covariance = lambda *_a, **_kw: np.zeros((6, 6))
+    h.tool_pose_world = lambda: T_tool
+    h.observed_scene_and_tool_pose = lambda: (SimpleNamespace(objects=()), T_tool)
+    h._scene_stamp = lambda _s: 1
+    h.capture_visible_table_reference = lambda _p: None
+    h.hold_gripper = lambda *_a, **_kw: None
+    h.open_gripper_for_regrasp = lambda: True
+    h._move_pinch_or_ik = lambda *_a, **_kw: MoveResult(True, 0.0, 0.0, "")
+    h.move_pinch_checked = lambda *_a, **_kw: (
+        MoveResult(False, 0.0, 0.0, "stop_at_lift") if len(h.grasp_tracking) else MoveResult(True, 0.0, 0.0, "")
+    )
+    h.servo_descent_to_grasp = lambda *_a, **_kw: (
+        MoveResult(True, 0.0, 0.0, ""),
+        {"T_final_world": T_servo_noisy, "p_target": np.array([0.64, -0.26, 0.02])},
+    )
+    h.plan_edge_nut_grasp = lambda *_a, **_kw: {
+        "mode": "hex_flats",
+        "strategy": "direct_seat",
+        "key": ("hex_flats", 1, 1, 10),
+        "R_pick": T_tool[:3, :3],
+        "p_pick": T_tool[:3, 3],
+        "p_pre": T_tool[:3, 3] + np.array([0.0, 0.0, 0.05]),
+        "p_high": T_tool[:3, 3] + np.array([0.0, 0.0, 0.12]),
+        "pre_cmd": 0.55,
+        "ori_residual_deg": 2.0,
+        "R_nut_stable": R_nut_stable,
+        "rel_pred": np.linalg.inv(T_tool) @ T_part_table,
+    }
+    assert not h.grasp_reorient_edge_nut("p1", seat="hex_m30", part_class="nut_m30")
+    rel = np.asarray(h.grasp_tracking["p1"]["rel"], dtype=np.float64)
+    assert abs(float(rel[0, 2])) < 1e-6
+    rot_cands = h._nut_seating_rotations_from_rel(rel[:3, :3], 0.0, tplane)
+    assert len(rot_cands) >= 4
+
+
+def test_refresh_goal_binding_continuity_and_quantified_all_slots():
+    """Same-track size-posterior wobble keeps binding while decoy swap stays blocked and `all` slots don't duplicate."""
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalSpecification
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    Tfix = np.eye(4)
+    Tnear = np.eye(4)
+    Tnear[:3, 3] = [0.64, -0.26, -0.17]
+    Tfar = np.eye(4)
+    Tfar[:3, 3] = [0.85, -0.50, -0.17]
+
+    # Case A: comparative `smallest` goal with `quantifier="one"` keeps same track during size flicker, blocks decoy switch.
+    objs_a = [
+        (
+            SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+            SceneObject("p_small", "nut_m24", PoseSE3.from_matrix(Tnear), np.eye(6) * 1e-5,
+                        {"nut_m24": 0.72, "nut_m30": 0.28}, {"family": "D6"}, (), 0.99),
+            SceneObject("p_large", "nut_m36", PoseSE3.from_matrix(Tfar), np.eye(6) * 1e-5,
+                        {"nut_m36": 0.99}, {"family": "D6"}, (), 0.99),
+        )
+    ]
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_specifications = (GoalSpecification(seat="matching_hex", part_kind="nut", size_selector="smallest", order=0),)
+    ex.bindings, ex.binding_history, ex.goal_seats, ex._bound_classes = [], [], {}, {}
+    state = {"idx": 0}
+    ex.sim = SimpleNamespace(scene=lambda: Scene(objs_a[state["idx"]], TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {}))
+    ex.driver = SimpleNamespace(fixture_state=lambda _p: (np.zeros(2), 0.0), nut_posture=lambda _T: "flat", verified_seats={})
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"p_small": "hex_m24"}
+
+    # Wobble: MAP shifts to nut_m30 on same physical object p_small, P(nut_m24) = 0.30 >= 0.15 -> stays bound to p_small / nut_m24.
+    objs_a.append((
+        SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+        SceneObject("p_small", "nut_m30", PoseSE3.from_matrix(Tnear), np.eye(6) * 1e-5,
+                    {"nut_m30": 0.65, "nut_m24": 0.30}, {"family": "D6"}, (), 0.99),
+        SceneObject("p_large", "nut_m36", PoseSE3.from_matrix(Tfar), np.eye(6) * 1e-5,
+                    {"nut_m36": 0.99}, {"family": "D6"}, (), 0.99),
+    ))
+    state["idx"] = 1
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"p_small": "hex_m24"}
+    assert ex.bindings[0].target_class == "nut_m24"
+
+    # Disappearance of p_small must NOT silently switch goal to decoy p_large (nut_m36).
+    objs_a.append((
+        SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+        SceneObject("p_large", "nut_m36", PoseSE3.from_matrix(Tfar), np.eye(6) * 1e-5,
+                    {"nut_m36": 0.99}, {"family": "D6"}, (), 0.99),
+    ))
+    state["idx"] = 2
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {}
+    assert ex.bindings[0].object_id is None and ex.bindings[0].target_class == "nut_m24"
+
+    # Case B: `quantifier="all"` preserves missing class without duplicating already-bound class.
+    ex_b = object.__new__(HybridSymbolicExecutor)
+    ex_b.goal_specifications = (GoalSpecification(part_kind="nut", seat="matching_hex", quantifier="all", order=0),)
+    ex_b.bindings, ex_b.binding_history, ex_b.goal_seats, ex_b._bound_classes = [], [], {}, {}
+    state_b = {"idx": 0}
+    objs_b = [
+        (
+            SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+            SceneObject("p1", "nut_m36", PoseSE3.from_matrix(Tfar), np.eye(6) * 1e-5, {"nut_m36": 0.99}, {"family": "D6"}, (), 0.99),
+            SceneObject("p2", "nut_m24", PoseSE3.from_matrix(Tnear), np.eye(6) * 1e-5, {"nut_m24": 0.99}, {"family": "D6"}, (), 0.99),
+        ),
+        (
+            SceneObject("fixture", "fixture", PoseSE3.from_matrix(Tfix), np.zeros((6, 6)), {"fixture": 1.0}, {"family": "C1"}),
+            SceneObject("p2", "nut_m24", PoseSE3.from_matrix(Tnear), np.eye(6) * 1e-5, {"nut_m24": 0.99}, {"family": "D6"}, (), 0.99),
+        ),
+    ]
+    ex_b.sim = SimpleNamespace(scene=lambda: Scene(objs_b[state_b["idx"]], TablePlane(np.array([0.0, 0.0, 1.0]), 0.187, np.zeros((4, 4))), {}, {}))
+    ex_b.driver = SimpleNamespace(fixture_state=lambda _p: (np.zeros(2), 0.0), nut_posture=lambda _T: "flat", verified_seats={})
+    ex_b._refresh_goal_binding()
+    assert {b.target_class for b in ex_b.bindings} == {"nut_m36", "nut_m24"}
+    state_b["idx"] = 1
+    ex_b._refresh_goal_binding()
+    assert {b.target_class for b in ex_b.bindings} == {"nut_m36", "nut_m24"}
+    assert ex_b.goal_seats == {"p2": "hex_m24"}
+
+
+def test_score_multiview_cad_edge_weight_and_side_weighting():
+    """_score_multiview_cad preserves default weights and scales side views and edge alignment cleanly."""
+    from types import SimpleNamespace
+    from brain.perception.contours import gradients
+    from brain.perception.grasp_manifold import edge_score
+
+    r_circ = 0.023 / math.cos(math.pi / 6.0)
+    ang = np.arange(6) * math.pi / 3.0
+    xy = np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang)])
+    verts = np.vstack([np.column_stack([xy, np.full(6, -0.0128)]), np.column_stack([xy, np.full(6, 0.0128)])])
+    T_nut = np.eye(4)
+    T_cam = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.25],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 180.0], [0.0, 0.0, 1.0]])
+    rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+    rgb[140:220, 280:360] = 200
+    grad = gradients(rgb)
+    evs = {
+        v: SimpleNamespace(
+            K=K, T=T_cam,
+            part_probability=np.full((90, 160), 0.85 if v == "wrist" else 0.70, dtype=np.float32),
+            usability=np.ones((90, 160), dtype=np.float32),
+            usability_full=np.ones((360, 640), dtype=np.float32),
+            robot_depth=None,
+            robot_depth_full=None,
+            gradient=grad,
+        )
+        for v in ("wrist", "left")
+    }
+    rois, rays_roi, vis_fn = HybridExecutor._build_verification_rois(verts, evs, {}, [T_nut], bore_radius=0.01275)
+
+    sc_default = HybridExecutor._score_multiview_cad(verts, T_nut, evs, rois, rays_roi, vis_fn)
+    sc_explicit = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=1.0, edge_weight=0.35,
+    )
+    assert abs(sc_default - sc_explicit) < 1e-12
+
+    ed = float(edge_score(verts, T_nut, evs["wrist"]))
+    sc_zero_edge = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.40, edge_weight=0.0,
+    )
+    sc_with_edge = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.40, edge_weight=0.15,
+    )
+    assert abs((sc_with_edge - sc_zero_edge) - (1.0 + 0.40) * 0.15 * ed) < 1e-9
+
+    sc_wrist_only = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=0.0, edge_weight=0.15,
+    )
+    sc_side_full = HybridExecutor._score_multiview_cad(
+        verts, T_nut, evs, rois, rays_roi, vis_fn, side_weight=1.0, edge_weight=0.15,
+    )
+    assert abs((sc_with_edge - sc_wrist_only) - 0.40 * (sc_side_full - sc_wrist_only)) < 1e-9
+
+
+def test_pick_flat_nut_rejects_on_edge_posture_and_regrasp_retreats():
+    """pick_flat_nut rejects on-edge nuts at entry and pregrasp, and open_gripper_for_regrasp retreats clear first."""
+    from types import SimpleNamespace
+    from brain.symskill.hybrid import MoveResult
+
+    def _make_ex(provider):
+        ex = object.__new__(HybridExecutor)
+        ex.events = []
+        ex.grasp_tracking = {}
+        ex.grasp_evidence = {}
+        ex._clear_held_class_prior = lambda: None
+        ex._set_held_class_prior_for_part = lambda _p: None
+        ex.capture_visible_table_reference = lambda _p: None
+        ex.fixture_state = lambda _poses: (np.array([0.60, 0.0]), 0.0)
+        ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+        ex.relative_fixture_covariance = lambda _p, _poses: np.zeros((6, 6))
+        ex.hold_gripper = lambda *_a, **_kw: None
+        ex._sim_time = lambda: 1.0
+        ex._wait_for_observation_after = lambda _t: True
+        ex.pinch_pos_world = lambda: np.array([0.60, -0.30, 0.03], dtype=np.float64)
+        ex.current_tool_rotation = lambda: np.diag([1.0, -1.0, -1.0])
+        ex.sim = SimpleNamespace(
+            q=lambda: np.zeros(6),
+            gripper=lambda: 0.99,
+            hold=lambda *_a, **_kw: None,
+            provider=provider,
+        )
+        return ex
+
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.60, 0.0, -0.187]
+    T_edge = np.eye(4)
+    T_edge[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T_edge[:3, 3] = [0.60, -0.30, -0.17]
+
+    # Case 1: Entry posture guard rejects standing nut immediately.
+    ex_entry = _make_ex(None)
+    ex_entry.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "nut": ("nut_m24", T_edge, np.zeros((6, 6))),
+    }
+    assert ex_entry.pick_flat_nut("nut", 0.0, part_class="nut_m24") is False
+    assert ex_entry.events[-1]["failure"] == "nut_not_flat"
+
+    # Case 2: Flickered flat at table height, then revealed on_edge once arm moves to high_pt.
+    call_log = []
+
+    class DummyProvider:
+        def invalidate_table_cache(self):
+            call_log.append("invalidate")
+
+    T_flat = np.eye(4)
+    T_flat[:3, 3] = [0.60, -0.30, -0.17]
+    scene_seq = iter([
+        {"fixture": ("fixture", T_fix, np.zeros((6, 6))), "nut": ("nut_m24", T_flat, np.zeros((6, 6)))},
+        {"fixture": ("fixture", T_fix, np.zeros((6, 6))), "nut": ("nut_m24", T_edge, np.zeros((6, 6)))},
+    ])
+    ex_hi = _make_ex(DummyProvider())
+    ex_hi.scene_parts = lambda: next(scene_seq)
+    ex_hi.move_pinch_checked = lambda *_a, **_kw: MoveResult(True, 0.0, 0.0, "")
+    assert ex_hi.pick_flat_nut("nut", 0.0, part_class="nut_m24") is False
+    assert ex_hi.events[-1]["failure"] == "nut_on_edge_at_pregrasp"
+
+    # Case 3: open_gripper_for_regrasp retreats above table_z + 0.16 before invalidating table cache.
+    ex_ret = _make_ex(DummyProvider())
+    ex_ret.move_pinch_checked = lambda p, *_a, **_kw: call_log.append(("retreat_z", float(p[2]))) or MoveResult(True, 0.0, 0.0, "")
+    assert ex_ret.open_gripper_for_regrasp() is True
+    assert call_log[0][0] == "retreat_z" and call_log[0][1] > 0.15
+    assert call_log[1] == "invalidate"
+    call_log.clear()
+    assert ex_ret.open_gripper_for_regrasp(retreat_clear=False) is True
+    assert call_log == ["invalidate"]
+
+
+def test_hybrid_aperture_curve_matches_pad_cal():
+    """Hybrid aperture helpers match _PAD_CAL[:, 0] (MuJoCo inner-pad gap) and invert cleanly."""
+    from brain.symskill.hybrid import _G2F_CMD, _G2F_GAP, _PAD_CAL, g2f_cmd_for_gap
+
+    assert np.allclose(_G2F_GAP, _PAD_CAL[:, 0], atol=1e-9)
+    for cmd, gap in zip(_G2F_CMD, _G2F_GAP):
+        assert gap_for_g2f_cmd(float(cmd)) == pytest.approx(float(gap), abs=1e-9)
+    for gap_m in (0.015, 0.024, 0.046, 0.054, 0.08):
+        cmd = g2f_cmd_for_gap(gap_m)
+        assert gap_for_g2f_cmd(cmd) == pytest.approx(gap_m, abs=1e-6)
+
+
+def test_observe_held_part_fuses_orientation_and_preserves_world_translation():
+    """observe_held_part fuses in-tool orientation via _fuse_se3_quotient without distorting world translation."""
+    from types import SimpleNamespace
+    from scipy.spatial.transform import Rotation
+    from brain.symskill.scene import Scene, SceneObject, TablePlane
+    from brain.types import PoseSE3
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.grasp_tracking = {
+        "n1": {
+            "active": True, "samples": [], "stamp": (1.0, 0),
+            "start_time": 0.0, "motion_start_time": 1.0,
+            "attachment_rebased": False,
+            "rel": np.eye(4),
+        }
+    }
+    T_tool = np.eye(4)
+    T_tool[:3, :3] = Rotation.from_euler("x", 180.0, degrees=True).as_matrix()
+    T_tool[:3, 3] = [0.55, 0.0, 0.25]
+
+    # Simulated part still on table far from T_tool (0.23m below gripper).
+    T_table_part = np.eye(4)
+    T_table_part[:3, :3] = T_tool[:3, :3] @ Rotation.from_euler("y", 40.0, degrees=True).as_matrix()
+    T_table_part[:3, 3] = [0.55, 0.0, 0.02]
+
+    scene = Scene(
+        (SceneObject("n1", "nut_m30", PoseSE3.from_matrix(T_table_part), np.eye(6), {"nut_m30": 1.0}, {}, ()),),
+        TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
+        {"left": 2.0, "right": 2.0, "wrist": 2.0},
+    )
+    ex.observed_scene_and_tool_pose = lambda: (scene, T_tool)
+    ex._scene_stamp = lambda _s: (2.0, 1)
+    ex._posterior_part_measurement = lambda _s, _p, _m, **_kw: (
+        T_table_part.copy(),
+        np.diag([0.002**2] * 3 + [math.radians(4.0) ** 2] * 3),
+        {"support": "hand", "label": "held_net"},
+    )
+    ex.table_z_at = lambda _xy: 0.0
+    ex.sim = SimpleNamespace(observation_time=lambda: 2.0)
+
+    ex.update_grasp_tracking("n1")
+    samp = ex.grasp_tracking["n1"]["samples"][-1]
+    # Measured translation at table height must never be dragged up toward pre_closure_rel.
+    np.testing.assert_allclose(samp["part_pose"][:3, 3], T_table_part[:3, 3], atol=1e-9)
+    assert samp["ood_held_nut_ori"] is True
+
+
+def test_unresolved_bolt_class_fails_cleanly_without_m24_fallback():
+    """Unresolved bolt posteriors fail cleanly without falling back to bolt_m24x70."""
+    from types import SimpleNamespace
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex._bound_classes = {}
+    ex._set_held_class_prior_for_part = lambda _p: None
+    ex._clear_held_class_prior = lambda: None
+    ex.capture_visible_table_reference = lambda _p: {"mid": "washer_m20", "pose": np.eye(4)}
+    T_fix = np.eye(4)
+    ex.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "obj1": ("washer_m20", np.eye(4), np.zeros((6, 6))),
+    }
+    ex.sim = SimpleNamespace(provider=None, scene=lambda: SimpleNamespace(objects=[]), gripper=lambda: 0.5)
+
+    res = ex.pick_flat_bolt_head("obj1")
+    assert res["ok"] is False
+    assert "unresolved bolt class posterior" in res["failure"]
+
+
+def test_hex_pocket_6_flat_chamfer_height_exact():
+    """Exact 6-flat + 4mm chamfer check avoids diagonal corner false penetration on nut_m30/hex_m30."""
+    from scipy.spatial.transform import Rotation
+    from brain.symskill.hybrid import FIXTURE_SEATS_LOCAL, PARTS
+
+    seat = FIXTURE_SEATS_LOCAL["hex_m30"]
+    mid = "nut_m30"
+    f_in = 0.5 * float(seat["flats_m"])
+    f_mouth = f_in + 0.004
+    N_HEX = np.array([[0.0, 1.0], [math.sqrt(3.0) / 2.0, 0.5], [-math.sqrt(3.0) / 2.0, 0.5]])
+    Rz90 = Rotation.from_euler("z", math.pi / 2.0).as_matrix()
+
+    # Exact nut_m30 hex prism at tilted=22 deg must produce positive req_z above floor_z + 0.5*thickness.
+    r_circ = 0.5 * PARTS[mid]["across_flats"] / math.cos(math.pi / 6.0)
+    ang = np.arange(6) * math.pi / 3.0
+    hz = 0.5 * PARTS[mid]["thickness"]
+    verts = np.vstack([
+        np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang), np.full(6, -hz)]),
+        np.column_stack([r_circ * np.cos(ang), r_circ * np.sin(ang), np.full(6, +hz)]),
+    ])
+    R_t = Rotation.from_euler("X", math.radians(22.0)).as_matrix()
+    pts_loc = verts @ (Rz90 @ R_t).T
+    d_hex = np.max(np.abs(pts_loc[:, :2] @ N_HEX.T), axis=1)
+    assert np.any(d_hex > f_in)
+    frac = np.clip((d_hex[d_hex > f_in] - f_in) / (f_mouth - f_in), 0.0, 1.0)
+    wall_z = (seat["top_z"] - 0.004) + 0.004 * frac
+    req_z = float(np.max(wall_z - pts_loc[d_hex > f_in, 2]))
+    assert req_z - (seat["floor_z"] + hz) > 0.004
+
+
+def test_move_pinch_near_tolerance_stall_exits_promptly(monkeypatch):
+    """A gripper stalled in (pos_tol, pos_tol + COMMANDED_PROGRESS_RESOLUTION_M] still exits promptly."""
+    from brain.symskill import ur_ik
+
+    class Sim:
+        PERIOD = 0.05
+        CLAMP = 0.08
+
+        def __init__(self):
+            self.t = 0.0
+
+        def q(self):
+            return np.zeros(6)
+
+        def target(self):
+            return np.zeros(6)
+
+        def time(self):
+            return self.t
+
+        def done(self):
+            return False
+
+        def gripper(self):
+            return 0.36
+
+        def _admissible_step(self, dq):
+            return dq
+
+        def _send(self, _delta, _g):
+            self.t += self.PERIOD
+
+    T_cur = ur_ik.fk_tcp(np.zeros(6))
+    h = object.__new__(HybridExecutor)
+    h.sim = Sim()
+    h.budget_s = 30.0
+    h.t0 = 0.0
+    h.events = []
+    h.motion_observer = None
+    h.tcp_target_for_pinch = lambda p_w, R_t: np.vstack([
+        np.column_stack([R_t @ rz(-math.pi / 2.0), p_w]),
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    R_cur = T_cur[:3, :3] @ rz(math.pi / 2.0)
+    p_tgt = T_cur[:3, 3] + np.array([0.0029, 0.0, 0.0])  # inside dead-zone: > 0.0018, <= 0.0038
+    monkeypatch.setattr(ur_ik, "ik_tcp_all", lambda _T: [])
+
+    out = h.move_pinch(p_tgt, R_cur, 0.36, pos_tol=0.0018, ori_tol=0.05, max_lin=0.10, max_ang=2.0)
+    assert not out.ok
+    assert out.reason == "progress stall"
+    assert h.sim.time() < 1.5
+
+
+def test_seat_nut_pocket_press_in_lifts_open_before_closing_and_reopens_on_fail():
+    """Press-in retry must retreat vertically/above pocket with open jaws before closing and always reopen."""
+    from types import SimpleNamespace
+
+    h = object.__new__(HybridExecutor)
+    h.events = []
+    h.grasp_yaw = 0.0
+    h.grasp_tracking = {"n1": {"active": True, "rel": np.eye(4)}}
+    h.grasp_evidence = {"n1": {"verified": True, "rel": np.eye(4)}}
+    h.verified_seats = {}
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.40, 0.0, 0.0]
+    h.scene_parts = lambda: {
+        "fixture": ("fixture", T_fix.copy(), np.zeros((6, 6))),
+        "n1": ("nut_m24", np.eye(4), np.zeros((6, 6))),
+    }
+    h.fixture_state = lambda _p: (np.array([0.40, 0.0]), 0.0)
+    h.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    h.relative_fixture_covariance = lambda *_a, **_kw: np.zeros((6, 6))
+    h.tracked_part_pose_world = lambda _p: np.eye(4)
+    h.part_pose_world = lambda T: T
+    h.current_tool_rotation = lambda: R_down_with_yaw(0.0)
+    h.pinch_pos_world = lambda: np.array([0.45, -0.06, 0.12])
+    h.grasp_part_offset_world = lambda *_a, **_kw: np.zeros(3)
+    h.seat_pinch_target = lambda _p, sp, dz, _R, full_3d=False: np.asarray(sp) + np.array([0.0, 0.0, dz])
+    h.seat_release_motion = lambda *_a, **_kw: {
+        "yaw": 0.0, "R": R_down_with_yaw(0.0), "z_above": 0.012,
+        "high": np.array([0.47735, -0.0825, 0.265]),
+        "descent": np.array([0.47735, -0.0825, 0.127]),
+        "chance": {"probability": 0.0},
+    }
+    h.sim = SimpleNamespace(gripper=lambda: 0.30, time=lambda: 1.0, done=lambda: False)
+    h._sim_time = lambda: 1.0
+    h._wait_for_observation_after = lambda _t: True
+    h._clear_held_class_prior = lambda: None
+
+    grip_trace = []
+    h.hold_gripper = lambda g, _s=0.1, **_kw: grip_trace.append(("hold", float(g)))
+
+    def fake_move_or_ik(p, R, grip, *_a, **_kw):
+        grip_trace.append(("or_ik", float(grip), float(p[2])))
+        return MoveResult(True, 0.0, 0.0)
+
+    def fake_move_checked(p, R, grip, *_a, **_kw):
+        grip_trace.append(("checked", float(grip), float(p[2])))
+        # Fail press-in descent (p_press_lo after verify) to verify finally reopens jaws cleanly
+        if verify_calls[0] >= 1 and float(grip) < 0.5:
+            post_verify_closed = [x for x in grip_trace[post_verify_idx[0]:] if x[0] == "checked" and x[1] < 0.5]
+            if len(post_verify_closed) == 2:
+                return MoveResult(False, 0.02, 0.0, "progress stall")
+        return MoveResult(True, 0.0, 0.0)
+
+    h._move_pinch_or_ik = fake_move_or_ik
+    h.move_pinch_checked = fake_move_checked
+    verify_calls = [0]
+    post_verify_idx = [0]
+
+    def fake_verify(_part, _mid, _seat):
+        verify_calls[0] += 1
+        post_verify_idx[0] = len(grip_trace)
+        return False, {"observed_directly": True, "best_T": np.eye(4), "best_tag": "tilt_22", "centre_error": 0.002}
+
+    h.verify_nut_seated_with_wrist = fake_verify
+    assert h.seat_nut_pocket("n1", "hex_m24", part_class="nut_m24") is False
+    assert verify_calls[0] == 1  # p_press_lo failed so re-verify skipped
+    # Verify open-jaw clear lift & above-seat move occurred BEFORE closed hold_gripper(close_press)
+    or_ik_moves = [x for x in grip_trace if x[0] == "or_ik"]
+    assert len(or_ik_moves) == 2
+    assert all(x[1] == 1.0 and x[2] >= 0.275 for x in or_ik_moves)
+    assert grip_trace[-1] == ("hold", 1.0)
+
+
+def test_stand_bolt_in_tray_stage_regrasp_respects_other_part_clearance(monkeypatch):
+    """stage_regrasp avoids tabletop locations within 0.14m of other perceived parts."""
+    from types import SimpleNamespace
+    from brain.symskill.sim_interface import robot_limits_ok
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.grasp_evidence = {"b1": {"verified": True, "rel": np.eye(4)}}
+    ex.grasp_tracking = {"b1": {"active": True, "rel": np.eye(4), "samples": []}}
+    ex._bound_classes = {"b1": "bolt_m16x50"}
+    ex._set_held_class_prior_for_part = lambda _p: None
+    ex._clear_held_class_prior = lambda: None
+    ex._sim_time = lambda: 1.0
+    ex.out_of_time = lambda: False
+
+    # Place fixture at [0.56, 0.00], b1 near [0.58, -0.35], and an obstacle bolt right at [0.58, -0.28]
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.56, 0.0, 0.0]
+    T_other = np.eye(4)
+    T_other[:3, 3] = [0.58, -0.28, 0.015]
+    T_b1 = np.eye(4)
+    T_b1[:3, 3] = [0.58, -0.36, 0.22]
+    poses = {
+        "fixture": ("fixture", T_fix, np.zeros((6, 6))),
+        "b1": ("bolt_m16x50", T_b1, np.zeros((6, 6))),
+        "b2": ("bolt_m24x70", T_other, np.zeros((6, 6))),
+    }
+    ex.scene_parts = lambda: poses
+    ex._resolve_bolt_class_posterior = lambda _p, _ps: ("bolt_m16x50", 0.99)
+    ex.fixture_state = lambda _p: (np.array([0.56, 0.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    ex.table_z_at = lambda _xy: 0.0
+    ex.relative_fixture_covariance = lambda *_a, **_kw: np.zeros((6, 6))
+    ex.bolt_pose_world_and_covariance = lambda _p: (T_b1, np.zeros((6, 6)))
+    ex.bolt_axis_world = lambda _p: np.array([1.0, 0.0, 0.0])
+    ex._standing_bolt_target = lambda _p, _d, _xy=None: (np.array([0.4865, 0.0, 0.05]), R_down_with_yaw(0.0), np.array([0.4865, 0.0, 0.04]), np.eye(4))
+    ex._upright_pad_yaw_delta = lambda _R, _fy: 0.0
+    ex.current_tool_rotation = lambda: R_down_with_yaw(0.0)  # horizontal tool +Z after aligning x -> -z => dot=0 < 0.25
+    ex.pinch_pos_world = lambda: np.array([0.58, -0.36, 0.22])
+    ex.tcp_target_for_pinch = lambda p, R: np.vstack([np.column_stack([R, p]), [0, 0, 0, 1]])
+    ex.open_gripper_for_regrasp = lambda **_kw: True
+    ex._wait_for_observation_after = lambda _t: True
+    ex._associate_bolt_track = lambda *_a, **_kw: "b1"
+    ex.sim = SimpleNamespace(q=lambda: np.zeros(6), gripper=lambda: 0.16, done=lambda: False)
+
+    pick_calls = [0]
+
+    def fake_pick(part, **_kw):
+        pick_calls[0] += 1
+        if pick_calls[0] == 1:
+            return {"part": "b1", "ok": True, "close_cmd": 0.16}
+        # Stop cleanly on second pick after recording out["stage_regrasp"]
+        return {"part": "b1", "ok": False, "failure": "stop_after_stage"}
+
+    ex.pick_flat_bolt_head = fake_pick
+    ex.move_pinch_checked = lambda *_a, **_kw: MoveResult(True, 0.0, 0.0)
+
+    from brain.symskill import ur_ik
+    monkeypatch.setattr(ur_ik, "ik_tcp_all", lambda T: [np.r_[np.asarray(T)[:3, 3], 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(ur_ik, "nearest_branch", lambda sols, _q: sols)
+    monkeypatch.setattr(hybrid, "chance_tool_clearance", lambda *_a, **_kw: {"feasible": True, "probability": 0.0, "clearance": 0.2})
+    monkeypatch.setattr(hybrid, "chance_swept_fixture_clearance", lambda *_a, **_kw: {"feasible": True, "probability": 0.0, "clearance": 0.2})
+    monkeypatch.setattr("brain.symskill.sim_interface.robot_limits_ok", lambda _q: True)
+    monkeypatch.setattr(
+        hybrid,
+        "mujoco_fixture_robot_penetration",
+        lambda q, fpose, g, **_kw: ((-0.02, []) if float(q[0]) < 0.50 and abs(float(q[1])) < 0.08 else (0.0, [])),
+    )
+
+    out = ex.stand_bolt_in_tray("b1")
+    assert "stage_regrasp" in out
+    stage_xy = np.asarray(out["stage_regrasp"]["xy"], dtype=np.float64)
+    assert float(np.linalg.norm(stage_xy - T_other[:2, 3])) >= 0.14
+
+
+def test_nearest_branch_stays_within_2pi_joint_limits():
+    """nearest_branch must wrap 2pi-equivalents back inside +-2pi so joints never rail at -2pi."""
+    from brain.symskill import ur_ik
+
+    q_ref = np.array([-3.0, -1.5, -2.0, -6.20, 1.5, 0.5], dtype=np.float64)
+    q_raw = np.array([-3.0, -1.5, -2.0, -0.30, 1.5, 0.5], dtype=np.float64)  # unwrap near -6.20 would be -6.58 < -2pi
+    sols = ur_ik.nearest_branch([q_raw], q_ref)
+    assert len(sols) == 1
+    assert np.all(np.abs(sols[0]) <= 2.0 * math.pi - 0.14)
+    np.testing.assert_allclose(ur_ik.fk_tcp(sols[0]), ur_ik.fk_tcp(q_raw), atol=1e-9)
+
+
+def test_move_to_q_checked_accepts_tcp_tolerance_under_pd_droop(monkeypatch):
+    """move_to_q_checked succeeds when TCP is within (pos_tol, ori_tol) despite wrist PD droop."""
+    from types import SimpleNamespace
+    from brain.symskill import ur_ik
+
+    ex = object.__new__(HybridExecutor)
+    ex.events = []
+    ex.motion_observer = None
+    ex.grasp_tracking = {}
+    ex.grasp_evidence = {}
+    q_goal = np.array([-2.9, -1.3, -2.0, -1.4, 1.5, 0.6], dtype=np.float64)
+    # Wrist_3 droop of 0.03 rad (> q_tol=0.012) leaves TCP pos_err=0 and ori_err=0.03 < 0.08.
+    q_droop = q_goal.copy()
+    q_droop[5] -= 0.03
+    T_fix = np.eye(4)
+    T_fix[:3, 3] = [0.56, 0.0, 0.0]
+    ex.scene_parts = lambda: {"fixture": ("fixture", T_fix, np.zeros((6, 6)))}
+    ex.fixture_state = lambda _p: (np.array([0.56, 0.0]), 0.0)
+    ex.table_plane_world = lambda: (np.array([0.0, 0.0, 1.0]), 0.0)
+    ex.pinch_pos_world = lambda: np.array([0.5, -0.2, 0.25])
+    ex.current_tool_rotation = lambda: R_down_with_yaw(0.0)
+    ex.out_of_time = lambda: False
+    ex._joint_path_chance_clearance = lambda *_a, **_kw: {"feasible": True, "reason": "ok", "clearance": 0.1, "probability": 0.0, "eps": 0.001}
+    monkeypatch.setattr(hybrid, "mujoco_fixture_robot_penetration", lambda *_a, **_kw: (0.0, []))
+    ex.sim = SimpleNamespace(q=lambda: q_droop.copy(), PERIOD=0.05, CLAMP=0.05, time=lambda: 0.0)
+
+    res = ex.move_to_q_checked(q_goal, 0.4, q_tol=0.012, pos_tol=0.008, ori_tol=0.08)
+    assert res.ok
+
+
+def test_refresh_goal_binding_pins_occluded_held_part():
+    """An active held binding must stay pinned even when the held part is occluded from scene.objects."""
+    from types import SimpleNamespace
+    from brain.symskill.goal_binding import GoalBinding, GoalSpecification
+    from brain.symskill.scene import Scene, TablePlane
+
+    hse = object.__new__(HybridSymbolicExecutor)
+    hse.goal_specifications = (GoalSpecification(target_class="nut_m30", seat="hex_m30", pose="seated"),)
+    hse._expanded_goal_specs = list(hse.goal_specifications)
+    hse._expanded_from_all = [False]
+    hse._established_goal_targets = {0: ("nut_m30", "hex_m30")}
+    hse.binding_history = []
+    hse.bindings = [GoalBinding(goal_index=0, target_class="nut_m30", seat="hex_m30", object_id="p_held",
+                                posterior=0.99, class_probability=0.99, existence=0.99, expected_cost=10.0,
+                                assignment_confidence=0.99, alternatives=())]
+    hse.goal_seats = {"p_held": "hex_m30"}
+    hse._bound_classes = {"p_held": "nut_m30"}
+    hse._seat_state = lambda _oid, _s: False
+    hse._holding_state = lambda oid: oid == "p_held"
+    hse.driver = SimpleNamespace(_bound_classes={"p_held": "nut_m30"})
+    empty_scene = Scene(objects=(), table=TablePlane(np.array([0.0, 0.0, 1.0]), 0.0, np.zeros((4, 4))),
+                        timestamps={}, cross_covariance={})
+    hse.sim = SimpleNamespace(scene=lambda: empty_scene, time=lambda: 10.0)
+
+    hse._refresh_goal_binding()
+    assert hse.bindings[0].object_id == "p_held"
+    assert hse.goal_seats == {"p_held": "hex_m30"}
+
+
+
+
 
 
 

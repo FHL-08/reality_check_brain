@@ -163,10 +163,16 @@ def nearest_branch(sols: list[np.ndarray], q_ref: np.ndarray) -> list[np.ndarray
     """Solutions with every joint unwrapped to the 2pi-equivalent nearest q_ref, sorted by
     distance to q_ref (joint ranges permitting: the arm's revolute joints span +-2pi)."""
     q_ref = np.asarray(q_ref, dtype=np.float64)
+    limit = 2.0 * math.pi - 0.15
     out = []
     for q in sols:
-        q = q_ref + _wrap(q - q_ref)
-        out.append(q)
+        q_u = q_ref + _wrap(q - q_ref)
+        for j in range(len(q_u)):
+            while q_u[j] > limit:
+                q_u[j] -= 2.0 * math.pi
+            while q_u[j] < -limit:
+                q_u[j] += 2.0 * math.pi
+        out.append(q_u)
     return sorted(out, key=lambda q: float(np.abs(q - q_ref).max()))
 
 

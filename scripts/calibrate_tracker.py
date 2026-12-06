@@ -223,6 +223,7 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                     )
 
             held_truths = [tp for tp in truth_parts if tp["is_held"]]
+            cmd_open = getattr(sim, "g_cmd", None)
             if held_truths:
                 tp = held_truths[0]
                 if tp["kind"] in ("bolt", "nut") and perc._held_net is not None:
@@ -238,8 +239,11 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                     jaw_samples.append(
                         {
                             "seed": seed,
+                            "held": True,
                             "part_id": tp["part_id"],
                             "kind": tp["kind"],
+                            "opening": opening,
+                            "commanded_opening": float(cmd_open) if cmd_open is not None else None,
                             "aperture_m": aperture_m,
                             "cad_width_m": tp["pad_geom"]["cad_width_m"],
                             "err_m": aperture_m - tp["pad_geom"]["cad_width_m"],
@@ -250,6 +254,16 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                     presence_samples.append({"seed": seed, "label": 1, "regime": "held_truth_pose", **feats})
                     presence_samples.append({"seed": seed, "label": 1, "regime": "held_net_pose", **feats_net})
             else:
+                if cmd_open is not None and float(cmd_open) < 0.8 and opening <= float(cmd_open) + 0.005:
+                    jaw_samples.append(
+                        {
+                            "seed": seed,
+                            "held": False,
+                            "opening": opening,
+                            "commanded_opening": float(cmd_open),
+                            "aperture_m": aperture_m,
+                        }
+                    )
                 candidates_neg = [tp for tp in truth_parts if tp["kind"] in ("bolt", "nut")]
                 if candidates_neg and perc._held_net is not None:
                     tp = candidates_neg[0]
@@ -362,12 +376,13 @@ def fit_models(all_data: dict) -> dict:
     workspace_vol = 0.85 * 1.45 * 0.25
     clutter_density = max(0.05, fa_high_per_tick / workspace_vol)
 
-    if jaw_samples:
-        errs = np.array([r["err_m"] for r in jaw_samples], dtype=np.float64)
+    held_jaw = [r for r in jaw_samples if r.get("held", True)]
+    if held_jaw:
+        errs = np.array([r["err_m"] for r in held_jaw], dtype=np.float64)
         bias_m = float(np.median(errs))
         mad = float(1.4826 * np.median(np.abs(errs - bias_m)))
         rms = float(np.sqrt(np.mean((errs - bias_m) ** 2)))
-        sigma_width_m = float(np.clip(max(mad, rms), 0.0035, 0.012))
+        sigma_width_m = float(np.clip(max(mad, rms), 0.0032, 0.012))
     else:
         bias_m = 0.0
         sigma_width_m = 0.006
@@ -438,6 +453,7 @@ def fit_models(all_data: dict) -> dict:
             "max_abs_llr": 10.0,
             "n_held_samples": len(jaw_samples),
         },
+        "stall_gap": _calibrate_stall_gap_from_jaw_samples(jaw_samples, bias_m, sigma_width_m),
         "wrist_presence": {
             "features": feat_names,
             "mean": [float(v) for v in p_mean],
@@ -453,6 +469,55 @@ def fit_models(all_data: dict) -> dict:
                 "regimes": regime_stats,
             },
         },
+    }
+
+
+def _calibrate_stall_gap_from_jaw_samples(jaw_samples: list[dict], bias_m: float, sigma_width_m: float) -> dict:
+    """Derive stall-gap model + commanded squeeze from ArmReference aperture curve and held/empty samples."""
+    from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
+
+    cmd_grid = [round(0.025 * i, 3) for i in range(41)]
+    q0 = np.zeros(6, dtype=np.float64)
+    ap_grid = []
+    ref = ArmReference()
+    try:
+        for c in cmd_grid:
+            ref.set_joints(q0, c)
+            ap_grid.append(round(float(ref.aperture), 6))
+    finally:
+        ref.close()
+    held_jaw = [r for r in jaw_samples if r.get("held", True)]
+    empty_jaw = [r for r in jaw_samples if not r.get("held", True)]
+    empty_stalls = [
+        float(r["aperture_m"]) - float(np.interp(float(r["commanded_opening"]), cmd_grid, ap_grid))
+        for r in empty_jaw if r.get("commanded_opening") is not None
+    ]
+    held_stalls = [
+        float(r["aperture_m"]) - float(np.interp(float(r["commanded_opening"]), cmd_grid, ap_grid))
+        for r in held_jaw if r.get("commanded_opening") is not None
+    ]
+    if not empty_stalls:
+        raise ValueError("no empty-jaw stall samples collected")
+    arr_e = np.asarray(empty_stalls, dtype=np.float64)
+    mu_e = round(float(np.median(arr_e)), 6)
+    mad_e = 1.4826 * float(np.median(np.abs(arr_e - mu_e)))
+    rms_e = float(np.sqrt(np.mean((arr_e - mu_e) ** 2)))
+    sig_e = round(float(np.clip(max(mad_e, rms_e), 0.0003, 0.003)), 5)
+    mu_c = round(max(0.001, -float(bias_m)), 6)
+    sig_c = round(max(0.0015, float(sigma_width_m)), 5)
+    return {
+        "calibration_seeds": sorted(ALLOWED_CALIBRATION_SEEDS),
+        "cmd_grid": cmd_grid,
+        "aperture_grid_m": ap_grid,
+        "empty_stall_mean_m": mu_e,
+        "empty_stall_sigma_m": sig_e,
+        "held_compression_mean_m": mu_c,
+        "held_compression_sigma_m": sig_c,
+        "derived_squeeze_m": round(mu_c + 2.0 * sig_c + 6.0 * sig_e, 6),
+        "n_empty": len(empty_stalls),
+        "n_held": len(held_jaw),
+        "held_stall_min_mm": (round(float(min(held_stalls) * 1000.0), 2) if held_stalls else None),
+        "empty_stall_max_mm": round(float(max(empty_stalls) * 1000.0), 2),
     }
 
 

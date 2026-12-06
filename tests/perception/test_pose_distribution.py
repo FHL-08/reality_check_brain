@@ -207,3 +207,125 @@ def test_free_evidence_certifies_the_column_not_just_the_plane_point():
     E=surface_evidence(est,{"left":rgb},{"left":m},grid)["E"][:,0]
     assert np.isfinite(E[cell]) and E[cell]>100                 # the plane points alone look like table
     assert np.median(E[np.isfinite(E)])<30
+
+
+def test_rodrigues_and_log_so3_match_scipy():
+    from brain.perception.online_calibration import log_so3, rodrigues
+
+    rng = np.random.default_rng(7)
+    axes = np.vstack([np.eye(3), -np.eye(3), rng.normal(size=(20, 3))])
+    axes = axes / np.maximum(np.linalg.norm(axes, axis=1, keepdims=True), 1e-12)
+    for ax in axes:
+        for th in (0.0, 1e-10, 1e-7, 1e-5, 0.05, 1.2, np.pi - 1e-4, np.pi - 1e-8, np.pi):
+            rv = ax * th
+            R_ref = Rotation.from_rotvec(rv).as_matrix()
+            np.testing.assert_allclose(rodrigues(rv), R_ref, atol=1e-12)
+            rv_got = log_so3(R_ref)
+            np.testing.assert_allclose(rodrigues(rv_got), R_ref, atol=1e-11)
+            if abs(th - np.pi) > 1e-12:
+                np.testing.assert_allclose(rv_got, Rotation.from_matrix(R_ref).as_rotvec(), atol=1e-10)
+
+
+def test_tracker_release_only_gravity_projection(monkeypatch):
+    """Static gravity projection runs only on just_released, never on stationary missed frames."""
+    from brain.perception.tracker import Track, UnifiedObjectTracker
+    import brain.perception.tracker as trk_mod
+
+    monkeypatch.setattr(trk_mod, "scene_miss_likelihood", lambda *a, **kw: (0.9, 1))
+    monkeypatch.setattr(trk_mod, "jaw_width_llr", lambda *a, **kw: -5.0)
+    monkeypatch.setattr(trk_mod, "pad_contact_geometry", lambda *a, **kw: {"min_dist_3d_m": 0.25, "cad_width_m": 0.024})
+    monkeypatch.setattr(trk_mod, "stall_gap_llr", lambda *a, **kw: (-5.0, 0.0))
+
+    tracker = UnifiedObjectTracker()
+    T_air = np.eye(4)
+    T_air[:3, 3] = [0.50, 0.0, 0.20]
+    verts = np.array([[x, y, z] for x in (-0.018, 0.018) for y in (-0.018, 0.018) for z in (-0.011, 0.011)])
+    cad = {"nut_m24": (verts, {"kind": "nut"})}
+    ws = {"plane_normal": np.array([0.0, 0.0, 1.0]), "plane_offset": 0.0, "x": (0.2, 0.9), "y": (-0.6, 0.6), "z": (-0.1, 0.6)}
+
+    # 1. Stationary missed frame with prev_held=0.0 must NOT snap static_pose down to z_rest.
+    tracker.tracks["t1"] = Track(
+        id="t1", class_distribution={"nut_m24": 1.0}, map_class="nut_m24",
+        existence=0.95, existence_logit=3.0, held_prob=0.1,
+        static_pose=T_air.copy(), static_local_cov=np.eye(6) * 1e-4,
+        static_shared_cov=np.zeros((6, 6)), confirmed=True,
+    )
+    tracker.update(detections=[], hand_state=None, cad_by_class=cad, modes={}, workspace_bounds=ws)
+    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.20, abs=1e-6)
+
+    # 2. Genuine release (prev_held >= 0.5 -> held_prob < 0.5) drops static_pose to CAD half-height z_rest=0.011.
+    tracker.tracks["t1"].held_prob = 0.9
+    tracker.tracks["t1"].hand_pose = np.eye(4)
+    H_rel = np.eye(4)
+    H_rel[:3, 3] = [0.50, 0.0, 0.20]
+    hs = {"H": H_rel, "pad_centre": np.array([0.50, 0.0, 0.20]), "pad_size": np.array([0.02, 0.02, 0.02]), "aperture": 0.08}
+    tracker.update(detections=[], hand_state=hs, cad_by_class=cad, modes={}, workspace_bounds=ws)
+    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.011, abs=1e-5)
+    assert tracker.tracks["t1"].static_local_cov[0, 0] > 0.001
+
+
+def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatch):
+    """Multi-start held refinement scales sigma_net by 1/1.96 and scores the transition prior."""
+    from brain.perception.joint_multicam_fusion import MultiCamPerception
+    import brain.perception.grasp_manifold as gm
+    import brain.perception.tracker_model as tm
+
+    perc = object.__new__(MultiCamPerception)
+    T_pr = np.eye(4)
+    T_pr[:3, :3] = Rotation.from_euler("y", 90.0, degrees=True).as_matrix()
+    T_pr[:3, 3] = [0.0, 0.0, 0.14]
+    T_net = np.eye(4)
+    T_net[:3, :3] = Rotation.from_euler("y", 5.0, degrees=True).as_matrix()  # ~85 deg out of pad flip
+    T_net[:3, 3] = [0.0, 0.0, 0.14]
+    sigma_net = np.array([0.098, 0.098, 0.098, 0.0098, 0.0098, 0.0098], dtype=float)
+    verts = np.array([[x, y, z] for x in (-0.02, 0.02) for y in (-0.02, 0.02) for z in (-0.012, 0.012)])
+    perc.objects = SimpleNamespace(cad={"nut_m30": (verts, {"kind": "nut"})})
+    perc._last_wrist_frame = SimpleNamespace(rgb=np.zeros((360, 640, 3), dtype=np.uint8), q=np.zeros(6), opening=0.35, view="wrist")
+    perc._last_held_maps = object()
+    perc._last_occluders = {"wrist": np.zeros((360, 640), dtype=np.float32)}
+    perc._held_kp = object()
+    perc._held_net = SimpleNamespace(infer=lambda rgb, opening, kind: {
+        "T_hand_object": T_net.copy(),
+        "sigma": sigma_net.copy(),
+        "direction": 1,
+        "direction_prob": 0.9,
+        "flip": 1,
+        "flip_prob": 0.9,
+    })
+    perc.ref = SimpleNamespace(
+        set_joints=lambda q, op: None,
+        camera=lambda v: (np.eye(3), np.eye(4)),
+        model=SimpleNamespace(geom=lambda name: SimpleNamespace(size=np.array([0.01, 0.01, 0.01]))),
+    )
+
+    monkeypatch.setattr(gm, "hand_state", lambda ref: (np.eye(4), np.array([0.0, 0.0, 0.14]), 0.046))
+    monkeypatch.setattr(gm, "make_evidence", lambda *a, **kw: SimpleNamespace(T=np.eye(4), K=np.eye(3)))
+    refine_sigmas = []
+
+    def fake_refine(_verts, T_init, *_a, **_kw):
+        refine_sigmas.append(np.asarray(_a[2], dtype=float).copy())
+        return {
+            "T_hand_object": np.asarray(T_init, dtype=float).copy(),
+            "covariance": np.diag([1e-3] * 6),
+            "evidence_information": np.zeros((6, 6), dtype=float),
+        }
+
+    monkeypatch.setattr(gm, "refine_held_pose", fake_refine)
+    monkeypatch.setattr(gm, "view_score", lambda *a, **kw: -2.0)
+    monkeypatch.setattr(tm, "load_tracker_model", lambda *a, **kw: {})
+    monkeypatch.setattr(tm, "pad_contact_geometry", lambda *a, **kw: {"cad_width_m": 0.046, "min_dim_m": 0.025})
+    monkeypatch.setattr(tm, "jaw_width_llr", lambda *a, **kw: 5.0)
+
+    out = perc.measure_held_pose("nut_m30", "nut", T_hand_prior=T_pr, C_hand_prior=np.diag([0.02**2] * 3 + [0.03**2] * 3))
+    assert out is not None
+    # First refine receives 1-sigma sigma_net / 1.96 (95% -> 1-sigma)
+    np.testing.assert_allclose(refine_sigmas[0], sigma_net / 1.96, atol=1e-9)
+    # Second refine uses intrinsic wrist-contour measurement width, NOT inflated C_hand_prior (0.02 m)
+    assert np.all(refine_sigmas[1][3:] <= 0.006)
+    # Posterior chooses continuous T_pr over 85 deg flipped T_net under equal likelihood
+    np.testing.assert_allclose(out["T_hand_object"][:3, :3], T_pr[:3, :3], atol=1e-6)
+    # With zero wrist evidence, fit_prior must NOT feed back a tight covariance to the tracker
+    assert out["from_prior"] is True
+    sd_out = np.sqrt(np.diag(out["covariance"]))
+    assert np.all(sd_out[:3] >= 0.24)
+    assert np.all(sd_out[3:] >= 0.024)

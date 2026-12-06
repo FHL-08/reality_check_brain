@@ -262,7 +262,11 @@ class ObservationSceneProvider:
         viability = self.perception.publish(record, arrays)
         ref_v = getattr(self.perception, "_last_reference", None)
         hands = getattr(self.perception, "_last_hands", {}) or {}
-        hand_state = hands.get(ref_v) if ref_v is not None else None
+        hand_state = dict(hands[ref_v]) if (ref_v is not None and ref_v in hands) else None
+        if hand_state is not None:
+            hand_state["measured_opening"] = float(packed["wrist"][2])
+            if packed.get("commanded_opening") is not None:
+                hand_state["commanded_opening"] = float(packed["commanded_opening"])
         vtable = getattr(viability, "table", None)
         workspace_bounds = {
             "table_xy": self.perception.objects.table_xy,
@@ -295,7 +299,7 @@ class ObservationSceneProvider:
             out[view] = cv2.warpPerspective(z, K @ np.linalg.inv(K), (640, 360), flags=cv2.INTER_NEAREST)
         return out
 
-    def _pack(self, obs, episode: int, timestamp: float):
+    def _pack(self, obs, episode: int, timestamp: float, commanded_opening: float | None = None):
         packed = {
             view: (
                 np.array(obs.images[view], copy=True),
@@ -308,9 +312,11 @@ class ObservationSceneProvider:
         packed["episode"] = int(episode)
         packed["calibration"] = getattr(self, "calibration", None)
         packed["occluders"] = self._capture_occluders(obs)
+        packed["commanded_opening"] = (None if commanded_opening is None else float(commanded_opening))
         return packed
 
-    def update(self, obs, episode: int, timestamp: float, *, block: bool = False) -> None:
+    def update(self, obs, episode: int, timestamp: float, *, block: bool = False,
+               commanded_opening: float | None = None) -> None:
         """Submit one observation. The first measurement blocks; later measurements are asynchronous."""
         if self._closed:
             return
@@ -320,7 +326,7 @@ class ObservationSceneProvider:
             running = self._worker is not None and self._worker.is_alive()
         if not block and running:
             return
-        packed = self._pack(obs, episode, timestamp)
+        packed = self._pack(obs, episode, timestamp, commanded_opening=commanded_opening)
         if block:
             scene, elapsed = self._measure(packed)
             with self._lock:

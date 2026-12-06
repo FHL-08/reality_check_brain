@@ -299,3 +299,44 @@ def test_heldout_pack_phrasings_parse_and_bind():
     ok, total, failures = _score_phrasings(phrasing_records, holdout_list)
     accuracy = ok / total if total else 1.0
     assert accuracy >= 0.90, f"held-out accuracy {ok}/{total} ({100*accuracy:.1f}%); failures: {failures[:10]}"
+
+
+def test_occupied_seats_excludes_pinned_pocket_for_ambiguous_nut_and_rejects_duplicate():
+    goals = [GoalSpecification(seat="matching_hex", part_kind="nut")]
+    ambiguous = _object("p2", 0.4, {"nut_m36": 0.68, "nut_m30": 0.31}, 0.99)
+    bindings_amb = bind_goal_instances(goals, _scene([ambiguous]), occupied_seats={"hex_m36"})
+    assert len(bindings_amb) == 1
+    assert bindings_amb[0].object_id == "p2"
+    assert bindings_amb[0].target_class == "nut_m30"
+    assert bindings_amb[0].seat == "hex_m30"
+
+    pure_dup = _object("p_dup", 0.4, {"nut_m36": 1.0}, 0.99)
+    bindings_dup = bind_goal_instances(goals, _scene([pure_dup]), occupied_seats={"hex_m36"})
+    assert len(bindings_dup) == 1
+    assert bindings_dup[0].object_id is None
+
+
+def test_refresh_goal_binding_quantifier_all_respects_pinned_seat():
+    from brain.symskill.hybrid import HybridSymbolicExecutor
+
+    scene = _scene([
+        _object("p1", 0.3, {"nut_m36": 0.99}, 0.99),
+        _object("p2", 0.4, {"nut_m36": 0.68, "nut_m30": 0.31}, 0.99),
+    ])
+    ex = object.__new__(HybridSymbolicExecutor)
+    ex.goal_specifications = tuple(parse_goal_specification(InstructionSpec("Seat each nut in its matching hex pocket.")))
+    ex.bindings, ex.binding_history, ex.goal_seats, ex._bound_classes = [], [], {}, {}
+    ex._seat_state = lambda oid, seat: (oid == "p1" and seat == "hex_m36")
+    ex._holding_state = lambda _oid: False
+    ex.driver = SimpleNamespace(
+        fixture_state=lambda _p: (np.array([0.594, 0.009]), -math.pi / 2.0),
+        nut_posture=lambda _T: "edge",
+        verified_seats={},
+    )
+    ex.sim = SimpleNamespace(scene=lambda: scene)
+
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"p1": "hex_m36", "p2": "hex_m30"}
+    ex._refresh_goal_binding()
+    assert ex.goal_seats == {"p1": "hex_m36", "p2": "hex_m30"}
+    assert ex._bound_classes["p2"] == "nut_m30"

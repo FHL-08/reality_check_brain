@@ -180,5 +180,33 @@ class ArmReference:
         mask = seg[:, :, 0] == self.fixture_geom
         return np.where(mask, depth, 0), mask
 
+    def render_occluders(self, view, side, fixture_pose):
+        """Visible robot-arm + cyan-fixture depth and arm-only mask under a candidate camera and fixture pose."""
+        import mujoco
+
+        self.set_fixture(fixture_pose)
+        if view != "wrist":
+            cid = self.model.camera(view).id
+            self.model.cam_pos[cid] = side[view][:3, 3]
+            R = side[view][:3, :3] @ np.diag([1, -1, -1])
+            self.model.cam_quat[cid] = np.roll(Rotation.from_matrix(R).as_quat(), 1)
+            mujoco.mj_forward(self.model, self.data)
+        r = self.renderer
+        r.enable_depth_rendering()
+        r.update_scene(self.data, camera=view)
+        depth = r.render().copy()
+        r.disable_depth_rendering()
+        r.enable_segmentation_rendering()
+        r.update_scene(self.data, camera=view)
+        seg = r.render().copy()
+        r.disable_segmentation_rendering()
+        table = seg[:, :, 0] == self.model.geom("footprint").id
+        geom_id = seg[:, :, 0]
+        fixture = np.isin(geom_id, list(self.fixture_ids))
+        is_geom = seg[:, :, 1] == int(mujoco.mjtObj.mjOBJ_GEOM)
+        occ_valid = is_geom & ~table
+        arm_mask = is_geom & ~table & ~fixture
+        return np.where(occ_valid, depth, 0), arm_mask
+
     def close(self):
         self.renderer.close()

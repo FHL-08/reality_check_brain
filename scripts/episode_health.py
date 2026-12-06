@@ -457,6 +457,7 @@ def main() -> None:
     ap.add_argument("episodes_dir", type=str)
     ap.add_argument("--episode", action="append", default=[], help="Specific episode id(s) to process")
     ap.add_argument("--keyframes", action="store_true", help="Also render Playwright key-frame PNGs")
+    ap.add_argument("--failed-only", action="store_true", help="Render key-frame PNGs only for failed or false-accept episodes")
     ap.add_argument("--overwrite-keyframes", action="store_true")
     ap.add_argument("--port", type=int, default=18779)
     args = ap.parse_args()
@@ -469,11 +470,18 @@ def main() -> None:
             sub.name for sub in ep_root.iterdir()
             if sub.is_dir() and not sub.name.startswith("_") and (sub / "meta.json").exists()
         )
+    health_by_ep = {}
     for ep_id in ep_ids:
         h = compute_episode_health(ep_root / ep_id)
+        health_by_ep[ep_id] = h
         print(h["summary_line"])
     if args.keyframes:
-        render_keyframes_playwright(ep_root, ep_ids, overwrite=args.overwrite_keyframes, port=args.port)
+        kf_ids = (
+            [eid for eid in ep_ids if not health_by_ep[eid]["success"] or health_by_ep[eid]["false_accept"]]
+            if args.failed_only else ep_ids
+        )
+        if kf_ids:
+            render_keyframes_playwright(ep_root, kf_ids, overwrite=args.overwrite_keyframes, port=args.port)
     summary_p, index_p = write_run_index(ep_root)
     print(f"Wrote {summary_p} and {index_p}")
 

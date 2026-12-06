@@ -46,6 +46,7 @@ class ViewEvidence:
     usability_full: np.ndarray
     robot_depth: np.ndarray | None = None
     gradient: np.ndarray | None = None
+    robot_depth_full: np.ndarray | None = None
 
 
 def hand_state(ref):
@@ -88,9 +89,10 @@ def make_evidence(rgb,K,T,q,opening,view,maps,robot_depth=None):
     part=maps.surface[SURFACES.index("part")].astype(np.float32)
     use_full=exposure_usability(rgb)
     use=cv2.resize(use_full,(part.shape[1],part.shape[0]),interpolation=cv2.INTER_AREA)
-    if robot_depth is not None:
-        robot_depth=cv2.resize(robot_depth.astype(np.float32),(part.shape[1],part.shape[0]),interpolation=cv2.INTER_NEAREST)
-    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,use_full,robot_depth,gradients(rgb))
+    robot_depth_full = None if robot_depth is None else np.asarray(robot_depth, dtype=np.float32)
+    if robot_depth_full is not None:
+        robot_depth=cv2.resize(robot_depth_full,(part.shape[1],part.shape[0]),interpolation=cv2.INTER_NEAREST)
+    return ViewEvidence(rgb,np.asarray(K,float),np.asarray(T,float),np.asarray(q,float),float(opening),view,part,use,use_full,robot_depth,gradients(rgb),robot_depth_full)
 
 
 def projected_mask(vertices,T_world_object,evidence,out_shape=(90,160)):
@@ -114,13 +116,17 @@ def edge_score(vertices,T_world_object,e,radius=5,n=32):
         return -1.
     pts,uv,normals=support
     world=pts@T_world_object[:3,:3].T+T_world_object[:3,3]
-    # Occluded contour is missing evidence. Use nearest object depth as a conservative occluder test.
+    # Occluded contour is missing evidence. Test each 3D contour point against its local camera depth.
     pc=(world-e.T[:3,3])@e.T[:3,:3]
-    zmin=float(pc[:,2].min())
-    if e.robot_depth is not None:
+    depth_src = (
+        e.robot_depth_full
+        if e.robot_depth_full is not None
+        else (cv2.resize(e.robot_depth, (640, 360), interpolation=cv2.INTER_NEAREST) if e.robot_depth is not None else None)
+    )
+    if depth_src is not None:
         ij=np.clip(np.rint(uv).astype(int),0,[639,359])
-        depth=cv2.resize(e.robot_depth,(640,360),interpolation=cv2.INTER_NEAREST)[ij[:,1],ij[:,0]]
-        visible=(depth<=0)|(depth>zmin+0.006)
+        depth=depth_src[ij[:,1],ij[:,0]]
+        visible=(depth<=0)|(depth>pc[:,2]-0.003)
     else:
         visible=np.ones(len(uv),bool)
     if visible.sum()<4:
@@ -227,7 +233,8 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
 
     if max_nfev <= 0:
         return {"T_hand_object": np.asarray(T_prior).copy(), "correction": np.zeros(6), "nfev": 0,
-                "cost": float(np.sum(residual(np.zeros(6)) ** 2)), "covariance": None}
+                "cost": float(np.sum(residual(np.zeros(6)) ** 2)), "covariance": None,
+                "evidence_information": np.zeros((6, 6), dtype=float)}
     fit = least_squares(residual, np.zeros(6), method="lm", x_scale="jac", max_nfev=max_nfev)
     T = retract_hand_pose(T_prior, fit.x)
     covariance = None
@@ -235,5 +242,8 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
         covariance = np.linalg.pinv(fit.jac.T @ fit.jac)
     except np.linalg.LinAlgError:
         pass
-    return dict(T_hand_object=T, correction=fit.x, covariance=covariance, cost=float(fit.cost),
+    jac_ev = fit.jac[6:, :] if fit.jac.shape[0] > 6 else np.zeros((0, 6), dtype=float)
+    evidence_information = jac_ev.T @ jac_ev
+    return dict(T_hand_object=T, correction=fit.x, covariance=covariance,
+                evidence_information=evidence_information, cost=float(fit.cost),
                 nfev=int(fit.nfev), optimality=float(fit.optimality), success=bool(fit.success))

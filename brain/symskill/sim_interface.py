@@ -67,18 +67,22 @@ def _limits():
 
 
 def robot_limits_ok(q) -> bool:
-    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges and
-    every UR joint origin inside the safety planes (PLANE_MARGIN inside), URDF link chain."""
+    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges,
+    all revolute joints inside +-2pi, and every UR joint origin inside the safety planes
+    (PLANE_MARGIN inside), URDF link chain."""
     global _KIN
     L = _limits()
     BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES = L.BOX_BODIES, L.J1_RANGE, L.J3_RANGE, L.SAFETY_PLANES
-    if not (J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]):
+    q_arr = np.asarray(q, dtype=np.float64)
+    if np.any(np.abs(q_arr) > 2.0 * math.pi - 0.02):
+        return False
+    if not (J1_RANGE[0] <= q_arr[0] <= J1_RANGE[1] and J3_RANGE[0] <= q_arr[2] <= J3_RANGE[1]):
         return False
     if _KIN is None:
         from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: PLC0415
 
         _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
-    frames, _, _ = _KIN.fk_chain(np.asarray(q, dtype=np.float64))
+    frames, _, _ = _KIN.fk_chain(q_arr)
     pts = np.array([frames[b][0] for b in BOX_BODIES])
     return all(np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values())
 
@@ -305,10 +309,22 @@ class ObservedEngineAdapter(EngineAdapter):
         finally:
             self._localizing = False
         if self.provider.calibration is None:
-            raise RuntimeError("online side-camera localisation did not initialise")
+            loc = getattr(self.provider, "localizer", None)
+            diag = ""
+            if loc is not None:
+                n_stereo = sum(1 for _f, _d, st in getattr(loc, "_pending", {}).get("wrist", []) if st is not None)
+                diag = (
+                    f" (frames={getattr(loc, 'frames_seen', 0)}, "
+                    f"fixture_guess={getattr(loc, '_fixture_guess', None) is not None}, "
+                    f"side_guesses={sorted(getattr(loc, '_side_guess', {}).keys())}, "
+                    f"wrist_stereo={n_stereo})"
+                )
+            raise RuntimeError(f"online side-camera localisation did not initialise{diag}")
         self.localization_seconds = float(self.time())
         self._last_loc_q = self.q().copy()
-        self.provider.update(self.latest_obs, self.episode_seed, self.time(), block=True)
+        self.provider.update(
+            self.latest_obs, self.episode_seed, self.time(), block=True, commanded_opening=float(self.g_cmd)
+        )
         self._last_perception_step = int(self.env.step_count)
         # Cameras are rendered strictly on deterministic sim-time cadence boundaries so episode
         # observations and timing do not depend on CPU/GPU wall-clock latency.
@@ -321,7 +337,15 @@ class ObservedEngineAdapter(EngineAdapter):
         synchronous RGB/encoder bundles into Track E's SideCameraLocalizer at the calibrated
         10-step (0.5 s) stride. No nominal or true camera pose is read.
         """
+        def _validate_rgb(obs) -> None:
+            for v in ("wrist", "left", "right"):
+                im = obs.images.get(v)
+                if im is None or not np.all(np.isfinite(im)) or float(np.std(im)) < 2.0:
+                    std_v = float(np.std(im)) if im is not None else -1.0
+                    raise RuntimeError(f"EGL render corruption: degenerate {v} frame (std={std_v:.3f})")
+
         q0 = self.q()
+        _validate_rgb(self.latest_obs)
         self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
         offsets = (
             np.array([0.35, -0.28, 0.22, 0.18, -0.32, 0.20]),
@@ -351,6 +375,7 @@ class ObservedEngineAdapter(EngineAdapter):
                 finally:
                     self.env.render = False
                 if capture and self.latest_obs.images:
+                    _validate_rgb(self.latest_obs)
                     self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
         # Ensure one final rendered observation at the returned home pose for initial scene discovery.
         self.env.render = True
@@ -359,6 +384,7 @@ class ObservedEngineAdapter(EngineAdapter):
         finally:
             self.env.render = False
         if self.latest_obs.images:
+            _validate_rgb(self.latest_obs)
             self.provider.localize_cameras(self.latest_obs, self.episode_seed, self.time())
 
     def _perception_due(self) -> bool:
@@ -386,7 +412,9 @@ class ObservedEngineAdapter(EngineAdapter):
                         and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15)):
                     self.provider.localize_cameras(res.obs, self.episode_seed, self.time())
                     self._last_loc_q = q_now.copy()
-                self.provider.update(res.obs, self.episode_seed, self.time(), block=True)
+                self.provider.update(
+                    res.obs, self.episode_seed, self.time(), block=True, commanded_opening=float(g)
+                )
         if self._user_on_step is not None:
             self._user_on_step(res, g)
 
