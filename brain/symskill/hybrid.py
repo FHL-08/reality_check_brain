@@ -2509,19 +2509,51 @@ class HybridExecutor:
                 d_s = max(float(np.linalg.norm(evs[v_s].T[:3, 3] - T_seated[:3, 3])), 0.1)
                 view_weights[v_s] = min(1.0, (float(evs[v_s].K[0, 0]) / d_s) / scale_w)
 
-        best_sc, best_tag, best_T = float("-inf"), "empty", None
-        best_seated_sc, best_other_sc = float("-inf"), float("-inf")
-        for tag, T_c in cands:
-            tot = self._score_multiview_cad(
-                verts, T_c, evs, rois, rays_roi, visible_fn, side_weight=view_weights, edge_weight=0.15,
+        def _score_all() -> tuple[float, str, np.ndarray | None, float, float]:
+            b_sc, b_tag, b_T = float("-inf"), "empty", None
+            b_seated, b_other = float("-inf"), float("-inf")
+            for tag, T_c in cands:
+                tot = self._score_multiview_cad(
+                    verts, T_c, evs, rois, rays_roi, visible_fn, side_weight=view_weights, edge_weight=0.15,
+                )
+                if tag == "seated":
+                    if tot > b_seated:
+                        b_seated = tot
+                elif tot > b_other:
+                    b_other = tot
+                if tot > b_sc:
+                    b_sc, b_tag, b_T = tot, tag, T_c
+            return b_sc, b_tag, b_T, b_seated, b_other
+
+        best_sc, best_tag, best_T, best_seated_sc, best_other_sc = _score_all()
+
+        # Complementary oblique wrist view on non-empty disagreement (e.g. gripper shadow across the pocket).
+        if (
+            best_tag not in ("seated", "empty")
+            and view_ev.get("ok")
+            and "az_deg" in view_ev
+            and not self.sim.done()
+        ):
+            az1 = math.radians(float(view_ev["az_deg"]))
+            view_ev2 = self.observe_bolt_axis_with_wrist(
+                f"verify_{seat}_alt", seat_p + np.array([0.0, 0.0, 0.015], dtype=np.float64), mid,
+                elev_range=(math.radians(35.0), math.radians(55.0)),
+                az_range=(az1 + 0.5 * math.pi, az1 + 1.5 * math.pi),
             )
-            if tag == "seated":
-                if tot > best_seated_sc:
-                    best_seated_sc = tot
-            elif tot > best_other_sc:
-                best_other_sc = tot
-            if tot > best_sc:
-                best_sc, best_tag, best_T = tot, tag, T_c
+            wframe2 = getattr(perc, "_last_wrist_frame", None)
+            hmaps2 = getattr(perc, "_last_held_maps", None)
+            if view_ev2.get("ok") and wframe2 is not None and hmaps2 is not None:
+                evs2, arm_masks2 = self._verification_view_evidences(fpose_v, provider, perc, wframe2, hmaps2)
+                if "wrist" in evs2:
+                    evs["wrist2"] = evs2["wrist"]
+                    if "wrist" in arm_masks2:
+                        arm_masks_full["wrist2"] = arm_masks2["wrist"]
+                    d_w2 = max(float(np.linalg.norm(evs["wrist2"].T[:3, 3] - T_seated[:3, 3])), 0.1)
+                    view_weights["wrist2"] = min(1.0, (float(evs["wrist2"].K[0, 0]) / d_w2) / scale_w)
+                    rois, rays_roi, visible_fn = self._build_verification_rois(
+                        verts, evs, arm_masks_full, roi_poses, bore_radius=bore_r,
+                    )
+                    best_sc, best_tag, best_T, best_seated_sc, best_other_sc = _score_all()
 
         if best_T is None:
             return False, {
