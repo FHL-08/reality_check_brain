@@ -278,7 +278,14 @@ class MultiCamPerception:
         candidates_fit = [fit_net]
         C_pr_rot = None
         if T_pr is not None:
-            sigma_prior_1s = sigma_net_1s.copy()
+            # Closed parallel pads physically constrain the grasped part within pad-contact
+            # compliance bounds; bound the kinematic-prior refinement by those physical pad
+            # tolerances rather than HeldNet's OOD uncertainty.
+            sigma_pad_1s = np.array(
+                [0.04, 0.04, 0.004 if kind == "nut" else 0.04, 0.003, 0.0015, 0.003],
+                dtype=float,
+            )
+            sigma_prior_1s = np.minimum(sigma_net_1s, sigma_pad_1s)
             C_rot_floor = np.diag([math.radians(8.0) ** 2, math.radians(10.0) ** 2, math.radians(8.0) ** 2])
             if (C_hand_prior is not None
                     and np.asarray(C_hand_prior).shape == (6, 6)
