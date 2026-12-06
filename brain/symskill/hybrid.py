@@ -3498,21 +3498,6 @@ class HybridExecutor:
             p_lift_clr = np.array([float(now_p[0]), float(now_p[1]), z_clr], dtype=np.float64)
             up_clr = self.move_pinch_checked(p_lift_clr, now_R, preopen, 0.010, 0.12, 0.24,
                                              uncertainty_cov=fixture_cov_hi)
-            if not up_clr.ok and z_clr > float(now_p[2]) + 0.03:
-                # If already sitting at t=0.0 slightly inside the fixture clearance margin
-                # (e.g. after a tight wrist observation pose), verify the upward escape above
-                # +25 mm is chance-feasible and lift straight up away from the fixture first.
-                cur_gap_esc = gap_for_g2f_cmd(float(self.sim.gripper()))
-                cl0_esc, _ = swept_fixture_clearance(
-                    now_p, now_R, now_p, now_R, fx, fyaw, cur_gap_esc,
-                    fixture_pose=fpose, table_plane=tplane)
-                p_above = now_p + np.array([0.0, 0.0, 0.025], dtype=np.float64)
-                ch_esc = chance_swept_fixture_clearance(
-                    p_above, now_R, p_lift_clr, now_R, fx, fyaw, cur_gap_esc,
-                    covariance=fixture_cov_hi, gap1_m=gap_for_g2f_cmd(preopen),
-                    fixture_pose=fpose, table_plane=tplane)
-                if -0.012 <= cl0_esc < 0.005 and ch_esc["feasible"]:
-                    up_clr = self.move_pinch(p_lift_clr, now_R, preopen, 0.010, 0.12, 0.24)
             if up_clr.ok:
                 hi_move = self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08, 0.28,
                                                   uncertainty_cov=fixture_cov_hi)
