@@ -3760,11 +3760,24 @@ class HybridExecutor:
                         continue
                     high = self.seat_pinch_target(part, seat_p, 0.15, R, full_3d=True)
                     descent = self.seat_pinch_target(part, seat_p, z_above, R, full_3d=True)
+                    # Check IK-independent descent and jaw-opening chance constraints first
+                    # before running the 6-segment joint-path chance checks across IK branches.
+                    chance = chance_swept_fixture_clearance(
+                        high, R, descent, R, fx, fyaw, gap, part_class,
+                        part_rel=part_rel, covariance=covariance,
+                        fixture_pose=fixture_pose, table_plane=table_plane)
+                    if not chance["feasible"]:
+                        continue
+                    ch_open = chance_swept_fixture_clearance(
+                        descent, R, descent, R, fx, fyaw, rel_gap,
+                        covariance=covariance, fixture_pose=fixture_pose, table_plane=table_plane)
+                    if not ch_open["feasible"]:
+                        continue
                     q_hi_best = None
+                    q_desc = None
                     if has_sim:
                         sols = ur_ik.nearest_branch(
                             ur_ik.ik_tcp_all(self.tcp_target_for_pinch(descent, R)), q_ref)
-                        q_desc = None
                         for q_s in sols:
                             if not robot_limits_ok(q_s) or abs(float(q_s[2])) > 2.45:
                                 continue
@@ -3810,17 +3823,6 @@ class HybridExecutor:
                             break
                         if q_desc is None or q_hi_best is None:
                             continue
-                    chance = chance_swept_fixture_clearance(
-                        high, R, descent, R, fx, fyaw, gap, part_class,
-                        part_rel=part_rel, covariance=covariance,
-                        fixture_pose=fixture_pose, table_plane=table_plane)
-                    if not chance["feasible"]:
-                        continue
-                    ch_open = chance_swept_fixture_clearance(
-                        descent, R, descent, R, fx, fyaw, rel_gap,
-                        covariance=covariance, fixture_pose=fixture_pose, table_plane=table_plane)
-                    if not ch_open["feasible"]:
-                        continue
                     dq_cost = (float(np.linalg.norm(q_hi_best - q_ref))
                                if (has_sim and q_hi_best is not None and q_ref is not None)
                                else self.rotation_error_to(R, high))
@@ -3829,6 +3831,8 @@ class HybridExecutor:
                                        "release_cmd": rel_cmd, "q_high": q_hi_best,
                                        "q_descent": q_desc,
                                        "rotation_cost": dq_cost})
+                if candidates:
+                    break
         else:
             for z_above in z_levels:
                 for k in range(6):
@@ -3848,6 +3852,8 @@ class HybridExecutor:
                     candidates.append({"z_above": z_above, "yaw": yaw, "R": R, "high": high,
                                        "descent": descent, "chance": chance, "tilted": False,
                                        "rotation_cost": rotation_cost})
+                if any(c["chance"]["feasible"] for c in candidates):
+                    break
         for z_above in z_levels:
             feasible = [c for c in candidates if c["z_above"] == z_above and c["chance"]["feasible"]]
             if feasible:
