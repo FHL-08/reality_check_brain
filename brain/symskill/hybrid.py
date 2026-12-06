@@ -2095,7 +2095,7 @@ class HybridExecutor:
         last_chance_p = np.asarray(p_tgt, dtype=np.float64).copy()
         last_obs_t, sigma_xy, sigma_yaw = -1.0, 0.004, 0.05
         updates = paused_ticks = consec_unseen = stall_steps = 0
-        T_final_rel, prev_pe, start_t = None, float("inf"), self._sim_time()
+        T_final_rel, prev_err, start_t = None, float("inf"), self._sim_time()
         last_res = MoveResult(False, 1e9, 1e9, "progress stall")
         while not self.out_of_time() and self._sim_time() - start_t <= 16.0:
             obs_t = float(self.sim.observation_time()) if hasattr(self.sim, "observation_time") else self._sim_time()
@@ -2123,6 +2123,7 @@ class HybridExecutor:
                     if feasible_u:
                         T_est, p_tgt, R_tgt, T_final_rel = T_cand, p_cand, R_cand, wres["T_rel"]
                         sigma_xy, sigma_yaw = float(wres["sigma_xy"]), float(wres["sigma_yaw"])
+                        prev_err, stall_steps = float("inf"), 0
                         updates += 1
                 else:
                     consec_unseen += 1
@@ -2138,11 +2139,14 @@ class HybridExecutor:
             if pe <= pos_tol and oe <= ori_tol:
                 last_res = MoveResult(True, pe, oe)
                 break
-            stall_steps = (stall_steps + 1) if pe >= prev_pe - 1e-4 else 0
+            err_comb = pe + 0.05 * oe
+            stall_steps = (stall_steps + 1) if err_comb >= prev_err - 1e-4 else 0
             if stall_steps >= 25:
+                if pe <= pos_tol + 0.002 and oe <= ori_tol + 0.03:
+                    last_res = MoveResult(True, pe, oe)
                 break
             if stall_steps == 0:
-                prev_pe = pe
+                prev_err = err_comb
             max_lin = float(np.clip(0.13 / (1.0 + (sigma_xy / 0.005) ** 2), 0.03, 0.13))
             max_ang = float(np.clip(1.6 / (1.0 + (sigma_yaw / 0.10) ** 2), 0.4, 1.6))
             J = ur_ik.jacobian_tcp(qcur)
