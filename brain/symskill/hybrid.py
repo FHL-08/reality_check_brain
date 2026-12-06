@@ -7646,6 +7646,15 @@ class HybridSymbolicExecutor:
                     )
                 )
                 est = established.get(old.goal_index)
+                spec_upd = (
+                    expanded_specs[old.goal_index]
+                    if old.goal_index < len(expanded_specs)
+                    else (
+                        self.goal_specifications[old.goal_index]
+                        if old.goal_index < len(self.goal_specifications)
+                        else None
+                    )
+                )
                 if not is_quant_all:
                     if est is not None and updated.object_id is not None and (updated.target_class != est[0] or updated.seat != est[1]):
                         p_est = 0.0
@@ -7655,6 +7664,14 @@ class HybridSymbolicExecutor:
                                 p_est = float(_normalized_distribution(obj_same).get(est[0], 0.0))
                         if updated.object_id == old.object_id and p_est >= 0.15:
                             updated = replace(updated, target_class=est[0], seat=est[1], class_probability=p_est)
+                        elif (
+                            updated.object_id == old.object_id
+                            and updated.class_probability >= 0.70
+                            and (spec_upd is None or getattr(spec_upd, "target_class", None) is None)
+                        ):
+                            # Same physical track refined its class posterior under a wildcard/size-matching
+                            # goal spec; adopt the refined class/seat instead of hallucinating the stale one.
+                            established[old.goal_index] = (updated.target_class, updated.seat)
                         else:
                             # Do not silently switch an established comparative/spatial goal to a different-class
                             # decoy when the true target is temporarily occluded; leave unbound for active look.
