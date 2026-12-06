@@ -64,7 +64,7 @@ class Episode:
     def tcp(self) -> tuple[np.ndarray, np.ndarray]:
         """(pos(T,3), quat_xyzw(T,4)) from q via kinematics.tcp_poses — same function for every source."""
         if self._tcp_cache is None:
-            from brain.symskill.kinematics import tcp_poses  # noqa: PLC0415
+            from brain.symskill.kinematics import tcp_poses
 
             object.__setattr__(self, "_tcp_cache", tcp_poses(self.q))
         return self._tcp_cache  # type: ignore[return-value]

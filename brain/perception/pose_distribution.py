@@ -5,8 +5,8 @@ scripts.perception_round5_eval on seed-disjoint simulator scenes. A missing mode
 key raises; nothing falls back to unit scales, raw existence or an older detector.
 """
 
-from functools import cache
 import json
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -83,7 +83,7 @@ def reliability_features(p, n, object_type=None, z=0.):
     base=[1., logit(np.clip(p, 1e-9, 1-1e-9)), np.log(n)]
     if object_type is None:
         return np.array(base)
-    return np.array(base+[np.tanh(z/.02), float(object_type=="bolt"), float(object_type=="washer")])
+    return np.array([*base, np.tanh(z / 0.02), float(object_type == "bolt"), float(object_type == "washer")])
 
 
 @cache
@@ -324,7 +324,7 @@ def calibrate_object(o, model=None, held=False):
         raise ValueError(f"existence model has {len(existence)} coefficients for {len(x)} features")
     o["existence_probability"] = float(expit(x @ existence))
     keys = hierarchy(kind, n, "")[:3]
-    o["axis_sets"] = {task: dict(threshold=sets[task][cell(sets[task], keys)], directed=task == "insertion" and directed(kind),
-                                 components=[dict(axis=a.tolist(), sigma=s, weight=w) for a, s, w in axis_components(o)])
+    o["axis_sets"] = {task: {"threshold": sets[task][cell(sets[task], keys)], "directed": task == "insertion" and directed(kind),
+                                 "components": [{"axis": a.tolist(), "sigma": s, "weight": w} for a, s, w in axis_components(o)]}
                       for task in ("grasp", "insertion")}
     return o

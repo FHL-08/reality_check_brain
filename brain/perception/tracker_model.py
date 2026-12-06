@@ -11,7 +11,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.special import expit, logit
+from scipy.special import expit
 
 from brain.perception.held_keypoint_observations import SURFACES
 from brain.perception.online_calibration import project_points
@@ -107,7 +107,7 @@ def cad_view_visibility(
     shifted = hull - np.array([[[x0, y0]]], dtype=np.int32)
     cv2.fillConvexPoly(sub, shifted, 1)
     ys, xs = np.nonzero(sub)
-    in_frame_px = int(len(ys))
+    in_frame_px = len(ys)
     if in_frame_px == 0:
         return {
             "in_front": True,

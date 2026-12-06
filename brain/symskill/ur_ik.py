@@ -152,8 +152,8 @@ def ik_tcp_all(T_tcp: np.ndarray) -> list[np.ndarray]:
     T06[:3, :3] = _RZ_PI.T @ T_tool0[:3, :3]
     T06[:3, 3] = _RZ_PI.T @ T_tool0[:3, 3]
     out = []
-    for q in ik_tool0_dh(T06):
-        q = _polish(q, T_tcp)
+    for q_raw in ik_tool0_dh(T06):
+        q = _polish(q_raw, T_tcp)
         if np.linalg.norm(_pose_err(fk_tcp(q), T_tcp)) < 1e-6:
             out.append(q)
     return out

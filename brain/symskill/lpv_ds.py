@@ -30,7 +30,7 @@ from dataclasses import dataclass
 import cvxpy as cp
 import numpy as np
 
-from brain.symskill.invention import chordal_mean, exp_so3, log_so3
+from brain.symskill.invention import chordal_mean, log_so3
 
 EPS = 1e-3  # strict negative-definiteness margin of the Lyapunov inequalities
 END_COVARIANCE_FLOOR = 1e-12  # numerical PSD floor only; physical spread comes from demonstrations
@@ -48,7 +48,7 @@ def _noise_floor(x: np.ndarray) -> float:
 
 
 def _bic_gmm(X: np.ndarray):
-    from sklearn.mixture import GaussianMixture  # noqa: PLC0415
+    from sklearn.mixture import GaussianMixture
 
     best, best_bic = None, np.inf
     for k in range(1, min(BIC_MAX_K, max(1, len(X) // 10)) + 1):
@@ -190,7 +190,7 @@ class SE3LPVDS:
     def flow(self, x, R, duration: float, scale: float | None = None):
         """The field's flow over `duration` seconds from (x, R) (adaptive ODE integration; any
         stiffness is resolved by the solver, not by a fixed step)."""
-        from scipy.integrate import solve_ivp  # noqa: PLC0415
+        from scipy.integrate import solve_ivp
 
         s = self.time_scale if scale is None else scale
         sol = solve_ivp(self._ode(s), (0.0, float(duration)), np.concatenate([x, np.asarray(R).ravel()]),
@@ -200,7 +200,7 @@ class SE3LPVDS:
         return y[:3], U @ Vt
 
     @staticmethod
-    def fit(demos: list, orientation: bool = True) -> "SE3LPVDS":
+    def fit(demos: list, orientation: bool = True) -> SE3LPVDS:
         """demos: list of (times (T,) seconds, poses (T, 4, 4)) of the controlled frame in the
         reference frame -- timestamped, so any sampling rate works. orientation=False fits a
         position-only skill (the executor holds orientation)."""
@@ -213,7 +213,7 @@ class SE3LPVDS:
         x_att = ends.mean(axis=0)
         R_att = chordal_mean([t[-1][:3, :3] for t in trajs])
         Xs, Vs, Es, Ws = [], [], [], []
-        for ts, t in zip(times, trajs):
+        for ts, t in zip(times, trajs, strict=False):
             p = t[:, :3, 3]
             v = np.gradient(p, ts, axis=0)
             om = np.array([log_so3(t[i + 1][:3, :3] @ t[i][:3, :3].T) / (ts[i + 1] - ts[i])
@@ -279,7 +279,7 @@ class SE3LPVDS:
         matching the demonstrated durations: median over demos of (time for the unscaled field
         to bring the demo's start into the demonstrated end distribution) / (demo duration).
         Continuous time: adaptive ODE integration with a terminal event, no step size."""
-        from scipy.integrate import solve_ivp  # noqa: PLC0415
+        from scipy.integrate import solve_ivp
 
         Sp = np.linalg.inv(self.end_cov[0] + END_COVARIANCE_FLOOR * np.eye(3))
         Sr = np.linalg.inv(self.end_cov[1] + END_COVARIANCE_FLOOR * np.eye(3))

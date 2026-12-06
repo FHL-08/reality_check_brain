@@ -6,11 +6,11 @@ The caller supplies a fresh wrist transform for every exposure. Side transforms 
 
 from __future__ import annotations
 
+import json
+import math
 from collections import Counter
 from dataclasses import dataclass
 from functools import cache
-import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -188,10 +188,10 @@ def solve_rgb(observations, nominal, plane, fixture_local, fixture0, arm_noise):
     fixture_covariances = {}
     for i, ep in enumerate(episodes):
         T0 = fixtures[ep]
-        def pose_tangent(z):
+        def pose_tangent(z, _T0=T0):
             pose = contact_pose(z[:3],z[3:])
-            return np.r_[pose[:3,3]-T0[:3,3],
-                         log_so3(pose[:3,:3]@T0[:3,:3].T)]
+            return np.r_[pose[:3,3]-_T0[:3,3],
+                         log_so3(pose[:3,:3]@_T0[:3,:3].T)]
         cols = np.r_[12:15,15+3*i:18+3*i]
         D = approx_derivative(pose_tangent,x_final[cols])
         fixture_covariances[ep] = D @ covariance[np.ix_(cols,cols)] @ D.T

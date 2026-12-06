@@ -29,7 +29,7 @@ from brain.symskill.segmentation import _holding_intervals, _release_frame
 
 def fixture_prior():
     """(T_base_fixture, 6x6 covariance) from the cell survey (cell.json)."""
-    from brain.symskill.cell import cell_spec, table_top_z_base  # noqa: PLC0415
+    from brain.symskill.cell import cell_spec, table_top_z_base
 
     fx = cell_spec()["fixture"]
     nom, scan = fx["nominal"], fx["scan_pose"]
@@ -95,7 +95,7 @@ def estimate(ep, gm, lib, open_stats: dict) -> tuple[dict, dict]:
     for t in range(n):
         tt = min(max(t, g), r)  # static before the grasp and after the release
         T_tcp = np.eye(4)
-        from brain.symskill.kinematics import quat_xyzw_to_mat  # noqa: PLC0415
+        from brain.symskill.kinematics import quat_xyzw_to_mat
 
         T_tcp[:3, :3], T_tcp[:3, 3] = quat_xyzw_to_mat(tcp_q[tt]), tcp_p[tt]
         T = T_tcp @ T_go

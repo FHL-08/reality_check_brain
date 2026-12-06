@@ -70,7 +70,7 @@ def _write_mesh_bin(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
     f = np.ascontiguousarray(faces, dtype=np.uint32)
     tmp = path.with_suffix(f".tmp.{os.getpid()}")
     with tmp.open("wb") as fh:
-        fh.write(struct.pack("<II", int(len(v)), int(len(f))))
+        fh.write(struct.pack("<II", len(v), len(f)))
         fh.write(v.tobytes())
         fh.write(f.tobytes())
     tmp.replace(path)
@@ -197,6 +197,7 @@ def _save_jpeg(path: Path, rgb: np.ndarray, quality: int = 86) -> None:
 def _compute_dinov3_maps(held_kp, rgbs_by_view: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Run DINOv3 backbone + heads on all views for PCA feature RGB, surface masks, and part heat."""
     import torch
+
     from brain.perception.held_keypoint_observations import HEIGHT, STRIDE, backbone_tokens, normalise
 
     views = [v for v in VIEWS if v in rgbs_by_view]
@@ -219,7 +220,7 @@ def _compute_dinov3_maps(held_kp, rgbs_by_view: dict[str, np.ndarray]) -> tuple[
     centered = flat - flat.mean(axis=0, keepdims=True)
     # Economy SVD via covariance (C x C is small, e.g. 384x384 or 768x768)
     cov = (centered.T @ centered) / max(len(centered) - 1, 1)
-    eigvals, eigvecs = np.linalg.eigh(cov)
+    _eigvals, eigvecs = np.linalg.eigh(cov)
     top3 = eigvecs[:, -3:][:, ::-1].copy()  # (C, 3)
     # Deterministic sign orientation so colours stay stable across frames
     for c_idx in range(3):
@@ -236,7 +237,7 @@ def _compute_dinov3_maps(held_kp, rgbs_by_view: dict[str, np.ndarray]) -> tuple[
     dino_heat: dict[str, np.ndarray] = {}
     for i, v in enumerate(views):
         # Crop bottom padding rows proportionally (360 / 368)
-        crop_h = max(1, int(round(h * 360.0 / 368.0)))
+        crop_h = max(1, round(h * 360.0 / 368.0))
         img_small = (normed[i, :crop_h] * 255.0).astype(np.uint8)
         pca_imgs[v] = cv2.resize(img_small, (640, 360), interpolation=cv2.INTER_LINEAR)
         surf_maps[v] = surf[i]
@@ -277,12 +278,12 @@ def _render_det_overlay(
             if best_p < 0.08:
                 continue
             color = (40, 220, 120) if best_p >= 0.5 else (40, 185, 255) if best_p >= 0.2 else (120, 140, 255)
-            cx, cy = int(round(u)), int(round(v))
+            cx, cy = round(u), round(v)
             cv2.circle(canvas, (cx, cy), 6, color, 2, cv2.LINE_AA)
             cv2.circle(canvas, (cx, cy), 2, (255, 255, 255), -1, cv2.LINE_AA)
             if ep is not None and cls_name.startswith("bolt"):
-                p0 = (int(round(ep[0][0])), int(round(ep[0][1])))
-                p1 = (int(round(ep[1][0])), int(round(ep[1][1])))
+                p0 = (round(ep[0][0]), round(ep[0][1]))
+                p1 = (round(ep[1][0]), round(ep[1][1]))
                 cv2.line(canvas, p1, p0, (0, 255, 255), 2, cv2.LINE_AA)
                 cv2.circle(canvas, p0, 4, (0, 120, 255), -1, cv2.LINE_AA)  # head
             label = f"{cls_name} {best_p:.2f}"
@@ -299,7 +300,7 @@ def _render_det_overlay(
         uv_all, prob_all = ConvKp.decode(*conv_maps)
         for j in range(15, len(uv_all)):
             if float(prob_all[j]) >= 0.25:
-                fx, fy = int(round(float(uv_all[j, 0]))), int(round(float(uv_all[j, 1])))
+                fx, fy = round(float(uv_all[j, 0])), round(float(uv_all[j, 1]))
                 cv2.drawMarker(canvas, (fx, fy), (235, 220, 40), cv2.MARKER_CROSS, 7, 1, cv2.LINE_AA)
 
     # Small legend bar at bottom-left
@@ -404,7 +405,7 @@ def _render_reproj_overlay(
         # Label at projected centroid
         c_uv, c_front = project_points(T[:3, 3][None], T_cam_world, K)
         if c_front[0]:
-            cx, cy = int(round(float(c_uv[0, 0]))), int(round(float(c_uv[0, 1])))
+            cx, cy = round(float(c_uv[0, 0])), round(float(c_uv[0, 1]))
             if -20 <= cx <= 660 and -20 <= cy <= 380:
                 cv2.drawMarker(canvas, (cx, cy), color, cv2.MARKER_TILTED_CROSS, 8, 1, cv2.LINE_AA)
                 sup = obj.get("support", "")
@@ -616,11 +617,14 @@ def record_single_episode(
     episode_seconds: float = 180.0,
     episode_id: str | None = None,
 ) -> dict:
-    import torch
     import symskill_hybrid_eval as ev
+    import torch
+
     from brain.perception.joint_multicam_fusion import MultiCamPerception
-    from brain.perception.keypoint_observations import Keypoints as ConvKeypoints, PARTS as CONV_PARTS
-    from brain.symskill import cell, hybrid, perception_scoring, sim_interface as si
+    from brain.perception.keypoint_observations import PARTS as CONV_PARTS
+    from brain.perception.keypoint_observations import Keypoints as ConvKeypoints
+    from brain.symskill import cell, hybrid, perception_scoring
+    from brain.symskill import sim_interface as si
 
     cell.import_engine()
     task = cell.load_task_spec(Path(spec))
@@ -1058,7 +1062,7 @@ def _collect_from_run(run_dir: Path, include_false_rejects: bool = False) -> lis
         for jp in sorted(sdir.glob("*.json")):
             try:
                 data = json.loads(jp.read_text())
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 continue
             if "spec" not in data or "seed" not in data:
                 continue
@@ -1115,7 +1119,7 @@ def _run_batch(jobs: list[dict], out_root: Path, workers: int, overwrite: bool) 
         log_path = out_root / f"{job['episode_id']}.record.log"
         with log_path.open("w") as lf:
             try:
-                proc = subprocess.run(cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=2400)
+                proc = subprocess.run(cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=2400, check=False)
                 rc = proc.returncode
             except subprocess.TimeoutExpired:
                 lf.write("\n[record_episode] timed out after 2400s\n")

@@ -104,7 +104,7 @@ def _env_camera_pose(env, view: str) -> np.ndarray:
 
 
 def _set_env_camera_pose(env, view: str, pose: np.ndarray) -> None:
-    import mujoco  # noqa: PLC0415
+    import mujoco
 
     cid = env.model.camera(view).id
     env.model.cam_pos[cid] = pose[:3, 3]
@@ -125,10 +125,12 @@ def perturb_cameras_and_table(env, seed: int) -> dict:
     scorer's cached `env.seats` to match the perturbed fixture pose. Runtime code never reads the
     returned ground-truth extrinsics or plane.
     """
-    from dataclasses import replace  # noqa: PLC0415
-    import mujoco  # noqa: PLC0415
-    from scipy.spatial.transform import Rotation  # noqa: PLC0415
-    from brain.perception.online_calibration import retract  # noqa: PLC0415
+    from dataclasses import replace
+
+    import mujoco
+    from scipy.spatial.transform import Rotation
+
+    from brain.perception.online_calibration import retract
 
     rng = np.random.default_rng(int(seed) * 9973 + 31)
     true_cameras = {}
@@ -208,7 +210,7 @@ def perturb_cameras_and_table(env, seed: int) -> dict:
 
 def score_camera_localization(sim, env, true_plane: np.ndarray | None = None) -> dict:
     """Scorer-only evaluation of estimated side-camera extrinsics and table plane vs MuJoCo truth."""
-    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+    from scipy.spatial.transform import Rotation
 
     localizer = getattr(getattr(sim, "provider", None), "localizer", None)
     if localizer is None or not localizer.initialized:

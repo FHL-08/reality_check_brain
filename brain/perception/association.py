@@ -1,7 +1,7 @@
 """Finite-set association on the retained peaks, including the all-clutter partition."""
 
-from functools import cache
 import math
+from functools import cache
 
 import numpy as np
 

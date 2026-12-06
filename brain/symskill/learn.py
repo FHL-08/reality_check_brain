@@ -15,20 +15,18 @@ import numpy as np
 from brain.symskill.cell import table_top_z_base
 from brain.symskill.invention import (
     CONSENSUS,
-    MIN_SUPPORT,
-    active_dims,
     TABLE,
     GraspPredicate,
-    Library,
     Operator,
     RelPredicate,
-    mixture_clusters,
+    T_of,
+    active_dims,
     chordal_mean,
     class_model,
     feature_jacobian_cov,
     inv,
+    mixture_clusters,
     rel_feature,
-    T_of,
 )
 from brain.symskill.segmentation import GripperModel, segment, support
 from brain.symskill.skills import FRAME_ARGS
@@ -56,9 +54,9 @@ def _apex(z: np.ndarray, a: int, b: int) -> int:
 
 def _gap(ep, o_int: str, ref: str, t: int) -> float:
     """Surface gap (m) between o_int and its support `ref` (an object or the table plane) at t."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
+    from scipy.spatial import cKDTree
 
-    from brain.symskill.segmentation import _posed_samples  # noqa: PLC0415
+    from brain.symskill.segmentation import _posed_samples
 
     tr = ep.objects[o_int]
     own = _posed_samples(tr.mesh_id, tr.pos[t], tr.quat_xyzw[t])
@@ -72,7 +70,7 @@ def _lift_off(ep, o_int: str, t_g: int, t_r: int) -> int:
     """First frame after the grasp at which the part has left its start support by more than the
     geometric resolution of the surface sampling that measured the gap; the transport apex if it
     never does. The resolution is derived from mesh area and sample count, not a servo constant."""
-    from brain.symskill.segmentation import surface_sample_resolution  # noqa: PLC0415
+    from brain.symskill.segmentation import surface_sample_resolution
 
     ref = support(ep, o_int, max(t_g - 1, 0))
     g0 = _gap(ep, o_int, ref, max(t_g - 1, 0))
@@ -189,7 +187,7 @@ def _clusters_to_predicates(groups_X: dict, make) -> list:
         for k in sorted(set(lab) - {-1}):
             found.append((key, dims, np.flatnonzero(lab == k)))
     var = [np.var(groups_X[key][0][np.ix_(idx, dims)], axis=0) for key, dims, idx in found]
-    pos = np.concatenate(var + [np.zeros(0)])
+    pos = np.concatenate([*var, np.zeros(0)])
     pos = pos[pos > NUMERICAL_ZERO_VAR]
     floor = float(np.median(pos)) if len(pos) else NUMERICAL_ZERO_VAR
     out = []
@@ -358,7 +356,7 @@ def instances_of(x: dict, rels, grasps, R0, plane_z) -> list[Instance]:
         if g is None:
             continue  # the held part fits no grasp mode: the transition has no symbolic explanation
         S_a, sup_a = state_from_records(x["records"][ev.t_a], rels, R0, plane_z)
-        S_m, sup_m = state_from_records(x["records"][ev.t_m], rels, R0, plane_z, held=ev.o_int, held_grasp=g)
+        S_m, _sup_m = state_from_records(x["records"][ev.t_m], rels, R0, plane_z, held=ev.o_int, held_grasp=g)
         S_e, sup_e = state_from_records(x["records"][ev.t_s], rels, R0, plane_z)
         r_start, r_end = sup_a.get(ev.o_int), sup_e.get(ev.o_int)
         if r_start is not None:  # no identified reference: the event cannot ground an operator
@@ -408,8 +406,8 @@ def validate_operators(ops: list[Operator]) -> list[str]:
     """Problems that would stop an operator from being planned or executed (empty = publishable):
     every operator must ground on objects of its demonstrated classes, bind its skill frame's
     arguments (skills.FRAME_ARGS), carry a certified skill and gripper commands for its kind."""
-    from brain.symskill.lpv_ds import certify  # noqa: PLC0415
-    from brain.symskill.planner import ground  # noqa: PLC0415
+    from brain.symskill.lpv_ds import certify
+    from brain.symskill.planner import ground
 
     out = []
     for op in ops:
@@ -430,6 +428,6 @@ def validate_operators(ops: list[Operator]) -> list[str]:
             out.append(f"{op.name}: grounded action lacks skill frame arguments")
         if op.skill is None or not certify(op.skill)["ok"]:
             out.append(f"{op.name}: no certified skill")
-        if op.kind == "pick" and "close" not in op.gripper or op.kind == "place" and "release" not in op.gripper:
+        if (op.kind == "pick" and "close" not in op.gripper) or (op.kind == "place" and "release" not in op.gripper):
             out.append(f"{op.name}: no learned gripper command")
     return out

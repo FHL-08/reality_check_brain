@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -67,7 +67,7 @@ def _rot(axis: np.ndarray, angle: float) -> np.ndarray:
 
 def _chamfer(a: np.ndarray, b: np.ndarray) -> float:
     """Symmetric mean chamfer distance between point sets (scipy cKDTree)."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
+    from scipy.spatial import cKDTree
 
     ta, tb = cKDTree(a), cKDTree(b)
     return float(0.5 * (ta.query(b)[0].mean() + tb.query(a)[0].mean()))
@@ -84,7 +84,7 @@ def analyze_mesh(path: str | Path, n_samples: int = N_SAMPLES) -> Symmetry:
     return _analyze_cached(str(Path(path).resolve()), n_samples)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _analyze_cached(path_str: str, n_samples: int) -> Symmetry:
     mesh = trimesh.load(path_str, force="mesh")
     if isinstance(mesh, trimesh.Scene):
@@ -93,7 +93,7 @@ def _analyze_cached(path_str: str, n_samples: int) -> Symmetry:
     center = np.asarray(mesh.center_mass if mesh.is_volume else mesh.centroid, dtype=np.float64)
     # principal inertia axes through the volume centroid
     inertia = np.asarray(mesh.moment_inertia, dtype=np.float64)
-    eigval, eigvec = np.linalg.eigh(inertia)
+    _eigval, eigvec = np.linalg.eigh(inertia)
     # scale invariance of tolerance: bounding-box diagonal
     diag = float(np.linalg.norm(mesh.bounding_box.extents))
     tol = TOL_FRAC * diag
@@ -102,7 +102,7 @@ def _analyze_cached(path_str: str, n_samples: int) -> Symmetry:
     detail: dict = {"tol": tol, "bbox_diag": diag, "axes": []}
 
     best: tuple[float, np.ndarray, int | None, list] | None = None  # (rank, axis, order, margins)
-    for ai, axis in enumerate(axes):
+    for _ai, axis in enumerate(axes):
         margins = []
         continuous = True
         for ang in INCOMMENSURATE:

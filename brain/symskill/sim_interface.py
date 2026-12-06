@@ -17,9 +17,8 @@ driver replaces it by implementing the same small interface; nothing above this 
 from __future__ import annotations
 
 import math
-import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Callable
 
 import numpy as np
 
@@ -58,10 +57,10 @@ _KIN = None
 
 def _limits():
     """The robot's published limits (rc_engine/arm_limits.py) -- data, read from the engine pack."""
-    from brain.symskill.cell import import_engine  # noqa: PLC0415
+    from brain.symskill.cell import import_engine
 
     import_engine()
-    from rc_engine import arm_limits  # noqa: PLC0415
+    from rc_engine import arm_limits
 
     return arm_limits
 
@@ -79,7 +78,7 @@ def robot_limits_ok(q) -> bool:
     if not (J1_RANGE[0] <= q_arr[0] <= J1_RANGE[1] and J3_RANGE[0] <= q_arr[2] <= J3_RANGE[1]):
         return False
     if _KIN is None:
-        from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: PLC0415
+        from brain.control.dq_kinematics import UR12eDQKinematics
 
         _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
     frames, _, _ = _KIN.fk_chain(q_arr)
@@ -166,7 +165,7 @@ class ServoAdapter:
         return bool(np.any(step))
 
     def hold(self, g: float, seconds: float, until: Callable[[], bool] | None = None) -> None:
-        for _ in range(max(1, int(math.ceil(seconds / self.PERIOD)))):
+        for _ in range(max(1, math.ceil(seconds / self.PERIOD))):
             if self.done():
                 return
             self._send(np.zeros(6), g)
@@ -200,8 +199,8 @@ class EngineAdapter(ServoAdapter):
 
     def __init__(self, env, on_step: Callable | None = None, initial_obs=None):
         super().__init__()
-        from rc_engine.arm_limits import JOINT_STEP_CLAMP  # noqa: PLC0415
-        from rc_engine.tasks.tabletop import CONTROL_DT  # noqa: PLC0415
+        from rc_engine.arm_limits import JOINT_STEP_CLAMP
+        from rc_engine.tasks.tabletop import CONTROL_DT
 
         self.env = env
         self.PERIOD = float(CONTROL_DT)
@@ -216,7 +215,7 @@ class EngineAdapter(ServoAdapter):
         self.peaks: dict = {}
 
     def _send(self, delta, g):
-        from rc_engine.schema import JointDelta  # noqa: PLC0415
+        from rc_engine.schema import JointDelta
 
         res = self.env.step(JointDelta(np.asarray(delta, dtype=np.float64), float(g)))
         self.g_cmd = float(g)
@@ -258,7 +257,7 @@ class EngineAdapter(ServoAdapter):
 
     def truth(self):
         """The simulator's true object poses (evaluation, and the perception stand-in's input)."""
-        from brain.symskill.scene import sim_scene  # noqa: PLC0415
+        from brain.symskill.scene import sim_scene
 
         return sim_scene(self.env)
 
@@ -287,8 +286,8 @@ class ObservedEngineAdapter(EngineAdapter):
     def __init__(self, env, initial_obs=None, seed: int = 0, on_step=None):
         obs0 = initial_obs if initial_obs is not None else env._obs()
         super().__init__(env, on_step=on_step, initial_obs=obs0)
-        from brain.symskill.observed_scene import ObservationSceneProvider  # noqa: PLC0415
-        from brain.symskill.hybrid import warm_chance_workers  # noqa: PLC0415
+        from brain.symskill.hybrid import warm_chance_workers
+        from brain.symskill.observed_scene import ObservationSceneProvider
 
         # Fork chance workers before CUDA, GL and camera threads exist. They then persist for the
         # episode instead of being recreated inside the control loop.
@@ -490,8 +489,9 @@ class NoisyPoseEngineAdapter(EngineAdapter):
         self._initial_z = {}
 
     def scene(self):
-        from scipy.spatial.transform import Rotation  # noqa: PLC0415
-        from brain.types import PoseSE3  # noqa: PLC0415
+        from scipy.spatial.transform import Rotation
+
+        from brain.types import PoseSE3
 
         scene = super().scene()
         objs = []

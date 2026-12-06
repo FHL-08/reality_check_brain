@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.transform import Rotation
-from scipy.special import expit, logit, logsumexp
+from scipy.special import expit, logit
 
 from brain.perception.part_catalog import PART_CLASSES, part_kind
 from brain.perception.pose_distribution import gaussian_covariance, quotient_error
@@ -290,9 +290,7 @@ class UnifiedObjectTracker:
         if is_initial_tick and h_above > 0.10 and not near_hand:
             return False
         # A single-view monocular hallucination cannot float high in empty air far from the gripper.
-        if n_views <= 1 and h_above > 0.12 and not near_hand:
-            return False
-        return True
+        return not (n_views <= 1 and h_above > 0.12 and not near_hand)
 
     @staticmethod
     def _det_single_view(det: dict) -> str | None:

@@ -106,7 +106,7 @@ class Keypoints(nn.Module):
         ]
         batch = x.shape[0]
         xy = torch.cat((xs[None, None], ys[None, None]), dim=1).expand(batch, -1, -1, -1)
-        fused = self.fuse(torch.cat(p + [xy], dim=1))
+        fused = self.fuse(torch.cat([*p, xy], dim=1))
         scores = self.hm(fused)[:, :, :90].sigmoid().cpu().numpy()
         offsets = self.reg(fused)[:, :, :90].cpu().numpy()
         return [(scores[i], offsets[i]) for i in range(batch)]

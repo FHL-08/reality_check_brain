@@ -33,14 +33,14 @@ class ObservationSceneProvider:
     """Newest completed camera-derived scene posterior, discovered without task inventory."""
 
     def __init__(self, weights: Path | None = None, assets: Path | None = None):
-        from brain.symskill import cell  # noqa: PLC0415
+        from brain.symskill import cell
 
         cell.import_engine()
-        from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
-        from brain.perception.camera_localization import SideCameraLocalizer  # noqa: PLC0415
-        from brain.perception.joint_multicam_fusion import MultiCamPerception  # noqa: PLC0415
+        import torch
 
-        import torch  # noqa: PLC0415
+        from brain.perception.arm_reference import ArmReference
+        from brain.perception.camera_localization import SideCameraLocalizer
+        from brain.perception.joint_multicam_fusion import MultiCamPerception
 
         torch.set_num_threads(4)
         self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
@@ -99,7 +99,7 @@ class ObservationSceneProvider:
         workspace_bounds: dict | None = None,
     ) -> Scene:
         """Associate all camera detections under the unified two-component motion model and export Scene."""
-        from brain.symskill.cell import base_z  # noqa: PLC0415
+        from brain.symskill.cell import base_z
 
         bz = float(base_z())
         fixture_obj = None
@@ -218,8 +218,8 @@ class ObservationSceneProvider:
         Runs strictly on the control thread so inverse rendering never crosses GL contexts.
         Publishes no substitute pose before motion-stereo initialisation succeeds.
         """
-        from brain.perception.camera_localization import CameraFrame  # noqa: PLC0415
-        from brain.perception.online_calibration import RGBFit  # noqa: PLC0415
+        from brain.perception.camera_localization import CameraFrame
+        from brain.perception.online_calibration import RGBFit
 
         q = np.asarray(obs.joint_pos, dtype=float)
         opening = float(obs.gripper)
@@ -245,7 +245,7 @@ class ObservationSceneProvider:
         return {"initialized": initialized, "converged": converged, "frames_seen": int(self.localizer.frames_seen)}
 
     def _measure(self, packed):
-        from brain.perception.scene_contract import Exposure  # noqa: PLC0415
+        from brain.perception.scene_contract import Exposure
 
         calibration = packed["calibration"]
         if calibration is None:

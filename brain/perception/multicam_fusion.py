@@ -7,24 +7,32 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import cv2
+import numpy as np
 from safetensors.torch import load_file
 from scipy.optimize import least_squares
 from scipy.optimize._numdiff import approx_derivative
-from scipy.special import expit, logsumexp
 from scipy.spatial.transform import Rotation
+from scipy.special import expit, logsumexp
 
+from brain.perception import scene_contract as contract
 from brain.perception.arm_landmarks import ArmLandmarks, fk_points
 from brain.perception.arm_reference import ArmReference
 from brain.perception.contours import arm_outline, gradients, peaks
-from brain.perception.keypoint_observations import Keypoints, fixture_points
 from brain.perception.joint_pose import JointPose, image_modes
+from brain.perception.keypoint_observations import Keypoints, fixture_points
 from brain.perception.landmark_likelihood import LandmarkNoise
-from brain.perception.online_calibration import RGBObservation, contact_pose, fixture_factor, project_points, retract, solve_rgb
-from brain.perception.pose_distribution import axis_components, calibrate_object, calibration as calibration_model
+from brain.perception.online_calibration import (
+    RGBObservation,
+    contact_pose,
+    fixture_factor,
+    project_points,
+    retract,
+    solve_rgb,
+)
+from brain.perception.pose_distribution import axis_components, calibrate_object
+from brain.perception.pose_distribution import calibration as calibration_model
 from brain.perception.visibility import features, part_occupancy, surface_evidence, table_field, table_grid
-from brain.perception import scene_contract as contract
 from brain.types import PoseSE3
 
 
@@ -107,8 +115,8 @@ class MultiCamPerception:
         pads=[self.ref.data.geom(f"gripper/{side}_pad1") for side in ("left","right")]
         site=self.ref.data.site("gripperframe")
         H=np.eye(4); H[:3,:3]=site.xmat.reshape(3,3); H[:3,3]=site.xpos
-        return dict(H=H,pad_centre=(pads[0].xpos+pads[1].xpos)/2,
-                    pad_size=self.ref.model.geom("gripper/left_pad1").size.copy(),aperture=float(self.ref.aperture))
+        return {"H": H,"pad_centre": (pads[0].xpos+pads[1].xpos)/2,
+                    "pad_size": self.ref.model.geom("gripper/left_pad1").size.copy(),"aperture": float(self.ref.aperture)}
 
     def raw_scene(self, bundle, calibration, episode):
         """All image-dependent work, returned as a serialisable record plus arrays. Nothing here
@@ -138,14 +146,14 @@ class MultiCamPerception:
                                        held_centre=hands[reference]["pad_centre"])
         grid=table_grid(self.objects,calibration.plane)
         evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
-        record=dict(timestamps={f.view:f.timestamp for f in bundle},reference=reference,
-                    hands={v:{k:np.asarray(x).tolist() for k,x in h.items()} for v,h in hands.items()},
-                    objects=objects,held=held,fixture=dict(T=F,covariance=Fcov,jacobian=Fjac),
-                    plane=np.asarray(calibration.plane).tolist(),calibration_covariance=calibration.covariance,
-                    grid={k:grid[k] for k in ("step","size","shape","yaw")},
-                    cameras={v:dict(K=m.K,T=m.T,threshold=m.threshold if np.isfinite(m.threshold) else None)
-                             for v,m in modes.items()})
-        arrays=dict(xyz=grid["xyz"],E=evidence["E"],heat=evidence["heat"],miss=evidence["miss"])
+        record={"timestamps": {f.view:f.timestamp for f in bundle},"reference": reference,
+                    "hands": {v:{k:np.asarray(x).tolist() for k,x in h.items()} for v,h in hands.items()},
+                    "objects": objects,"held": held,"fixture": {"T": F,"covariance": Fcov,"jacobian": Fjac},
+                    "plane": np.asarray(calibration.plane).tolist(),"calibration_covariance": calibration.covariance,
+                    "grid": {k:grid[k] for k in ("step","size","shape","yaw")},
+                    "cameras": {v:{"K": m.K,"T": m.T,"threshold": m.threshold if np.isfinite(m.threshold) else None}
+                             for v,m in modes.items()}}
+        arrays={"xyz": grid["xyz"],"E": evidence["E"],"heat": evidence["heat"],"miss": evidence["miss"]}
         return contract._serializable(record),arrays
 
     def measure(self, bundle, calibration, episode) -> contract.ViabilityScene:
@@ -207,8 +215,8 @@ def published_objects(estimator, record, model):
         log_volume=np.log(estimator.table_size.prod()*estimator.scene_height)
         static={o["assignment"]["wrist"]:o for o in objs if "wrist" in o["assignment"]}
         candidates=[]
-        for h in record["held"]:
-            h=calibrate_object(h,model)
+        for h_raw in record["held"]:
+            h=calibrate_object(h_raw,model)
             conditioned=[]
             for m in h["pose_modes"]:
                 # Condition every pose mode on the measured pad volume, not only the leading one.
@@ -246,7 +254,7 @@ def published_objects(estimator, record, model):
             obj["existence_probability"]=float(exist)
             obj["held_probability"]=p_held
             for task in obj["axis_sets"].values():
-                task["components"]=[dict(axis=a.tolist(),sigma=s,weight=w) for a,s,w in axis_components(obj)]
+                task["components"]=[{"axis": a.tolist(),"sigma": s,"weight": w} for a,s,w in axis_components(obj)]
             top=obj["pose_modes"][0]
             obj["T_world_object"]=top["pose"]; obj["pose_covariance"]=np.asarray(top["covariance"])
             axes=np.kron(np.eye(2),R.T)
@@ -269,7 +277,7 @@ def field_features(estimator, record, arrays, objs, prior):
         if total>0:
             table_parts.append(dict(o,existence_probability=o["existence_probability"]-o.get("held_probability",0.),
                                     pose_modes=[dict(m,weight=m["weight"]/total) for m in modes]))
-    evidence=dict(E=np.asarray(arrays["E"]),heat=np.asarray(arrays["heat"]),miss=np.asarray(arrays["miss"]))
+    evidence={"E": np.asarray(arrays["E"]),"heat": np.asarray(arrays["heat"]),"miss": np.asarray(arrays["miss"])}
     return features(evidence,part_occupancy(estimator,grid,table_parts),prior,tuple(grid["shape"]))
 
 

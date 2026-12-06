@@ -28,8 +28,8 @@ structure above never changes. No field ever branches on the episode source.
 from __future__ import annotations
 
 import math
-from functools import lru_cache
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
@@ -82,7 +82,7 @@ class GripperModel:
         return _debounce(raw, max(1, self.settle_frames))
 
     @staticmethod
-    def fit(episodes, fps: float | None = None) -> "GripperModel":
+    def fit(episodes, fps: float | None = None) -> GripperModel:
         opens = [np.asarray(e.gripper_open, dtype=np.float64) for e in episodes]
         cmds = [np.asarray(e.gripper_cmd, dtype=np.float64) for e in episodes]
         ep_fps = np.array([float(e.fps) for e in episodes], dtype=np.float64)
@@ -97,7 +97,7 @@ class GripperModel:
         # converted to seconds within each episode before pooling; pooling frame counts would make
         # the answer depend on the first episode's FPS whenever rates differ.
         settle_s = []
-        for o, c, nf, rate in zip(opens, cmds, floors, ep_fps):
+        for o, c, nf, rate in zip(opens, cmds, floors, ep_fps, strict=False):
             dc = np.abs(np.diff(c))
             if len(dc) == 0:
                 continue
@@ -116,11 +116,11 @@ class GripperModel:
                             break
                     else:
                         s = 0
-        settle_frames = int(round(float(np.median(settle_s)) * fps)) if settle_s else 1
+        settle_frames = round(float(np.median(settle_s)) * fps) if settle_s else 1
 
         # stationary-frame residuals
         res = []
-        for o, c, nf in zip(opens, cmds, floors):
+        for o, c, nf in zip(opens, cmds, floors, strict=False):
             do = np.abs(np.diff(o, prepend=o[0]))
             stat = do <= nf
             r = o - c
@@ -158,8 +158,8 @@ class GripperModel:
 
     def describe(self) -> str:
         lines = [
-            f"noise_floor={self.noise_floor:.3e}, settle_frames={self.settle_frames} "
-            f"({self.settle_frames / self.fps:.2f}s), components:"
+            (f"noise_floor={self.noise_floor:.3e}, settle_frames={self.settle_frames} "
+            f"({self.settle_frames / self.fps:.2f}s), components:")
         ]
         for k in range(len(self.means)):
             tag = "blocked" if self.blocked[k] else "free"
@@ -196,7 +196,7 @@ def _debounce(mask: np.ndarray, min_len: int) -> np.ndarray:
         t1 = t
         while t1 < len(out) and not out[t1]:
             t1 += 1
-        if 0 < t and t1 < len(out) and t1 - t < min_len:
+        if t > 0 and t1 < len(out) and t1 - t < min_len:
             out[t:t1] = True
         t = t1
     res = np.zeros_like(mask)
@@ -316,7 +316,7 @@ def segment(ep, model: GripperModel) -> list[Segment]:
         return [_seg_stats(ep, "premotion", 0, n - 1)]
 
     events = []  # (grasp, release) per holding interval
-    for k, (g, he) in enumerate(intervals):
+    for g, he in intervals:
         rel = _release_frame(ep, g, he)
         events.append((g, max(rel, g)))
 
@@ -384,12 +384,12 @@ def _fill_object_fields(ep, segments: list[Segment]) -> None:
 SUPPORT_SAMPLE_N = 2000  # dense surface samples per mesh for surface-to-surface distance
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mesh_samples(mesh_id: str) -> np.ndarray:
     """Dense contact-mesh surface samples in the object body frame (cached)."""
-    import trimesh  # noqa: PLC0415
+    import trimesh
 
-    from brain.symskill.cell import contact_mesh_path  # noqa: PLC0415
+    from brain.symskill.cell import contact_mesh_path
 
     mesh = trimesh.load(str(contact_mesh_path(mesh_id)), force="mesh")
     if mesh_id == "fixture":
@@ -402,10 +402,10 @@ def _posed_samples(mesh_id: str, pos: np.ndarray, quat_xyzw: np.ndarray) -> np.n
     return _mesh_samples(mesh_id) @ quat_xyzw_to_mat(quat_xyzw).T + pos
 
 
-@lru_cache(maxsize=None)
+@cache
 def surface_sample_resolution(mesh_id: str) -> float:
     """Mean surface sampling spacing sqrt(area/N): the geometric resolution of _posed_samples."""
-    from brain.symskill.cell import load_mesh  # noqa: PLC0415
+    from brain.symskill.cell import load_mesh
 
     return float(np.sqrt(float(load_mesh(mesh_id).area) / SUPPORT_SAMPLE_N))
 
@@ -424,7 +424,7 @@ def support_poses(poses: dict, o_int: str, table_plane=None) -> str:
     """The nearest supporting surface of o_int among posed objects {name: (mesh_id, pos,
     quat_xyzw)} and the table plane: the candidate with the smallest surface-to-surface
     distance whose closest point lies below o_int's centroid. Always returns the nearest."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
+    from scipy.spatial import cKDTree
 
     mesh_id, pos, quat = poses[o_int]
     own = _posed_samples(mesh_id, np.asarray(pos), np.asarray(quat))
@@ -449,7 +449,7 @@ def support_poses(poses: dict, o_int: str, table_plane=None) -> str:
             n, offset = -n, -offset
         plane_d = float((own @ n + offset).min())
     else:
-        from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
+        from brain.symskill.cell import table_top_z_base
 
         plane_d = float(own[:, 2].min() - table_top_z_base())
     if best is None or plane_d < best[0]:

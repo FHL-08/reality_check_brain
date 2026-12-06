@@ -14,13 +14,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 import trimesh
-from scipy.optimize import least_squares, minimize
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
-from scipy.spatial.transform import Rotation as _Rotation
 
+from brain.perception.contours import gradients, peaks, support_points
 from brain.perception.held_keypoint_observations import SURFACES, exposure_usability
 from brain.perception.online_calibration import project_points
-from brain.perception.contours import gradients, peaks, support_points
 
 
 @dataclass
@@ -168,7 +167,7 @@ def score_pose(ref,vertices,sign,theta,slide_x,slide_z,evidences):
     total=0.
     for e in evidences:
         ref.set_joints(e.q,e.opening)
-        H,centre,aperture=hand_state(ref)
+        H,centre,_aperture=hand_state(ref)
         T_ho=bolt_pose(sign,theta,slide_x,slide_z,centre)
         total+=view_score(vertices,H@T_ho,e)
     return total
@@ -182,14 +181,14 @@ def mixture_modes(hypotheses,reference_H,temperature=1.):
     w=np.exp([(h.log_likelihood-top)/max(temperature,1e-9) for h in hypotheses])
     w/=w.sum()
     out=[]
-    for h,weight in zip(hypotheses,w):
+    for h,weight in zip(hypotheses,w, strict=False):
         T_world=reference_H@h.T_hand_object
         # Curvature is fitted upstream in production.  This conservative diagonal covariance keeps the
         # published interface valid and honestly represents the tightly constrained manifold directions.
         covariance=np.diag([2e-6,1e-6,2e-6,3e-4,1e-4,3e-4])
-        out.append(dict(pose=T_world.tolist(),covariance=covariance.tolist(),local_covariance=covariance.tolist(),
-                        shared_covariance=np.zeros((6,6)).tolist(),shared_jacobian=np.zeros((6,15)).tolist(),
-                        weight=float(weight),label=f"grasp/{h.sign:+d}",support="hand"))
+        out.append({"pose": T_world.tolist(),"covariance": covariance.tolist(),"local_covariance": covariance.tolist(),
+                        "shared_covariance": np.zeros((6,6)).tolist(),"shared_jacobian": np.zeros((6,15)).tolist(),
+                        "weight": float(weight),"label": f"grasp/{h.sign:+d}","support": "hand"})
     return out
 
 
@@ -244,6 +243,6 @@ def refine_held_pose(vertices, T_prior, evidences, hand_poses, sigma, endpoint_o
         pass
     jac_ev = fit.jac[6:, :] if fit.jac.shape[0] > 6 else np.zeros((0, 6), dtype=float)
     evidence_information = jac_ev.T @ jac_ev
-    return dict(T_hand_object=T, correction=fit.x, covariance=covariance,
-                evidence_information=evidence_information, cost=float(fit.cost),
-                nfev=int(fit.nfev), optimality=float(fit.optimality), success=bool(fit.success))
+    return {"T_hand_object": T, "correction": fit.x, "covariance": covariance,
+                "evidence_information": evidence_information, "cost": float(fit.cost),
+                "nfev": int(fit.nfev), "optimality": float(fit.optimality), "success": bool(fit.success)}

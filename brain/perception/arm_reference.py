@@ -97,7 +97,7 @@ class ArmReference:
 
         def equality_residual(unknowns):
             for side in ("left", "right"):
-                for suffix, value in zip(coupled_suffixes, unknowns):
+                for suffix, value in zip(coupled_suffixes, unknowns, strict=False):
                     self.data.qpos[sides[side][suffix]] = value
             mujoco.mj_forward(self.model, self.data)
             return self.data.efc_pos[: self.data.ne].copy()
@@ -107,7 +107,7 @@ class ArmReference:
         if not solution.success:
             raise RuntimeError(f"gripper equality-constraint solve failed: {solution.message}")
         for side in ("left", "right"):
-            for suffix, value in zip(coupled_suffixes, solution.x):
+            for suffix, value in zip(coupled_suffixes, solution.x, strict=False):
                 self.data.qpos[sides[side][suffix]] = value
         mujoco.mj_forward(self.model, self.data)
 

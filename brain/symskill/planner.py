@@ -58,7 +58,7 @@ def ground(operators, objects: dict) -> list[GroundedAction]:
         for combo in itertools.product(*doms):
             if len(set(combo)) < len(combo):
                 continue
-            b = dict(zip(op.params, combo))
+            b = dict(zip(op.params, combo, strict=False))
             out.append(GroundedAction(op, tuple(sorted(b.items())), _subst(op.pre, b), _subst(op.add, b),
                                       _subst(op.delete, b)))
     return out
@@ -149,7 +149,7 @@ def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_e
     for a in actions:
         atoms |= a.pre | a.add | a.delete
     bit = {x: 1 << i for i, x in enumerate(sorted(atoms, key=repr))}
-    mask = lambda s: sum(bit[x] for x in s)  # noqa: E731
+    mask = lambda s: sum(bit[x] for x in s)
     pre = [mask(a.pre) for a in actions]
     add = [mask(a.add) for a in actions]
     dele = [mask(a.delete) for a in actions]

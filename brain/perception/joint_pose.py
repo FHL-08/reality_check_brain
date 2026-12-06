@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+import multiprocessing
+import multiprocessing.resource_tracker
+import multiprocessing.shared_memory
+import os
 from dataclasses import dataclass
 from functools import cache
 from itertools import combinations, product
 from pathlib import Path
 
 import cv2
-import math
-import multiprocessing
-import multiprocessing.shared_memory
-import multiprocessing.resource_tracker
-import os
 import numpy as np
 import trimesh
 from scipy.optimize import least_squares
@@ -21,8 +21,8 @@ from scipy.spatial import ConvexHull
 from scipy.special import expit, logit, logsumexp, softmax
 from scipy.stats import norm
 
-from brain.perception.contours import gradients, peaks, support_points
 from brain.perception.association import partition
+from brain.perception.contours import gradients, peaks, support_points
 from brain.perception.keypoint_observations import PARTS, heatmap_pixels
 from brain.perception.landmark_likelihood import LandmarkNoise
 from brain.perception.online_calibration import log_so3, project_points, retract, rodrigues
@@ -439,11 +439,11 @@ class JointPose:
                 # The prior is centred on the surveyed workspace, not at infinity.
                 if held_centre is None:
                     ev-=.5*((normal@X-plane[2]) / self.scene_height)**2
-                def store(ids, score):
+                def store(ids, score, _X=X):
                     key=tuple(sorted(ids.items()))
                     gain=float(logsumexp(score))
                     if np.isfinite(gain) and (key not in candidates or candidates[key][0]<gain):
-                        candidates[key]=(gain,softmax(score),X)
+                        candidates[key]=(gain,softmax(score),_X)
                 for v in views:
                     if v in used: continue
                     likelihood=evidence(X,v)
@@ -580,10 +580,9 @@ class JointPose:
                     if z_c <= max(r_obj + 0.02, 0.05):
                         continue
                     dist_c = float(np.linalg.norm(rel_c))
-                    if v_extra == "wrist":
-                        # Include unassigned wrist contours only for close, centered active views.
-                        if dist_c >= min_side_dist or (z_c / max(dist_c, 1e-9)) < 0.92:
-                            continue
+                    # Include unassigned wrist contours only for close, centered active views.
+                    if v_extra == "wrist" and (dist_c >= min_side_dist or (z_c / max(dist_c, 1e-9)) < 0.92):
+                        continue
                     H_ex, W_ex = m_ex.grad.shape[1:]
                     u_c = float(m_ex.K[0, 0] * rel_c[0] / z_c + m_ex.K[0, 2])
                     v_c = float(m_ex.K[1, 1] * rel_c[1] / z_c + m_ex.K[1, 2])
@@ -723,8 +722,8 @@ class JointPose:
                         contours[v]=(local,n,observed,score * w_vis)
                 eval_cache = {}
 
-                def evaluate(x, shared=None, want_shared=False):
-                    P=retract(T,x);out=[];rows=[];shared_rows=[]
+                def evaluate(x, shared=None, want_shared=False, _T=T, _contours=contours):
+                    P=retract(_T,x);out=[];rows=[];shared_rows=[]
                     dc=np.zeros(15) if shared is None else shared
                     prior_rotation=log_so3(P[:3,:3]@start[:3,:3].T)
                     delta=np.r_[P[:3,3]-start[:3,3],prior_rotation]
@@ -809,7 +808,7 @@ class JointPose:
                         local=np.zeros((1,3))
                         uv,front=project_points(world,cam,m.K)
                         delta=uv-m.uv[i]
-                        rc,hit,scale,dscale=_landmark_residual(self.center,delta,np.atleast_1d(confidence),front,640*360)
+                        rc,_hit,scale,dscale=_landmark_residual(self.center,delta,np.atleast_1d(confidence),front,640*360)
                         out.append(rc[0].ravel())
                         Jp=_projection_jacobian(world[0],cam,m.K)@point_jacobian(np.zeros(3))
                         weight=scale[0]*np.eye(2)+2.0*dscale[0]*np.outer(delta[0],delta[0])
@@ -826,7 +825,7 @@ class JointPose:
                             world=local@P[:3,:3].T+P[:3,3]
                             uv,front=project_points(world,cam,m.K)
                             delta=uv-m.endpoints[i]
-                            rb,hit,scales,dscales=_landmark_residual(self.center,delta,np.repeat(confidence,2),front,640*360)
+                            rb,_hit,scales,dscales=_landmark_residual(self.center,delta,np.repeat(confidence,2),front,640*360)
                             out.append(rb.ravel())
                             jr=[]
                             for q,l,f,sc,dsc,dd in zip(world,local,front,scales,dscales,delta,strict=True):
@@ -844,7 +843,7 @@ class JointPose:
                             else:
                                 endpoint_shared=np.zeros((2*len(front),6))
                             append_shared(endpoint_shared,v,rotation_chain)
-                    for v, (local, n, obs, score) in contours.items():
+                    for v, (local, n, obs, score) in _contours.items():
                         m = modes[v]
                         dcam = dc[:6] if v == "left" else dc[6:12]
                         rotation_chain = None
@@ -873,17 +872,17 @@ class JointPose:
                         append_shared(contour_shared, v, rotation_chain)
                     return np.concatenate(out),np.vstack(rows),np.vstack(shared_rows)
 
-                def residual(x, shared=None):
+                def residual(x, shared=None, _eval_cache=eval_cache):
                     value,J,_shared_jacobian=evaluate(x,shared)
                     if shared is None:
-                        eval_cache[tuple(np.asarray(x,dtype=np.float64))]=(value,J)
+                        _eval_cache[tuple(np.asarray(x,dtype=np.float64))]=(value,J)
                     return value
 
-                def jacobian(x):
+                def jacobian(x, _eval_cache=eval_cache):
                     key=tuple(np.asarray(x,dtype=np.float64))
-                    if key not in eval_cache:
-                        eval_cache[key]=evaluate(x)
-                    return eval_cache[key][1]
+                    if key not in _eval_cache:
+                        _eval_cache[key]=evaluate(x)
+                    return _eval_cache[key][1]
 
                 # Compute bound, accounted for: a fit stopped here is unconverged and its covariance
                 # keeps the unresolved Newton step and trust-region drift (below).
@@ -922,7 +921,7 @@ class JointPose:
                 if support is not None:
                     area.append(cv2.contourArea(cv2.convexHull(support[1].astype("f"))))
             log_volume=.5*np.linalg.slogdet(B.T@(inv@inv.T)@B)[1]
-            return dict(pose=T.tolist(),covariance=(C+G@calibration_covariance@G.T).tolist(),
-                        shared_covariance=(G@calibration_covariance@G.T).tolist(),
-                        shared_jacobian=G.tolist(),log_mass=float(-fit.cost+log_volume),
-                        converged=bool(converged),area_px=float(np.mean(area)) if area else 0.)
+            return {"pose": T.tolist(),"covariance": (C+G@calibration_covariance@G.T).tolist(),
+                        "shared_covariance": (G@calibration_covariance@G.T).tolist(),
+                        "shared_jacobian": G.tolist(),"log_mass": float(-fit.cost+log_volume),
+                        "converged": bool(converged),"area_px": float(np.mean(area)) if area else 0.}

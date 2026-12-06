@@ -35,7 +35,7 @@ from __future__ import annotations
 import math
 import pickle
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -165,10 +165,10 @@ class ClassModel:
         return np.array([par, r * math.cos(phi), r * math.sin(phi)])
 
 
-@lru_cache(maxsize=None)
+@cache
 def class_model(mesh_id: str) -> ClassModel:
-    from brain.symskill.cell import contact_mesh_path, load_mesh  # noqa: PLC0415
-    from brain.symskill.symmetry import analyze_mesh  # noqa: PLC0415
+    from brain.symskill.cell import contact_mesh_path, load_mesh
+    from brain.symskill.symmetry import analyze_mesh
 
     sym = analyze_mesh(contact_mesh_path(mesh_id))
     verts = np.asarray(load_mesh(mesh_id).vertices)
@@ -308,7 +308,7 @@ def _het_gmm(X, S, k: int, seed: int = 0):
     covariance of the physical relation; the measured spread C_k + S_i is what the data show.
     This is the same convolution used at classification time, so uncertain (real) tracks widen
     their component instead of becoming spuriously precise evidence."""
-    from sklearn.mixture import GaussianMixture  # noqa: PLC0415
+    from sklearn.mixture import GaussianMixture
 
     X = np.asarray(X, dtype=np.float64)
     n, d = X.shape
@@ -362,7 +362,7 @@ def mixture_clusters(X: np.ndarray, meas_covs: np.ndarray | None = None, seed: i
     best, best_bic, rises, prev = None, np.inf, 0, np.inf
     for k in range(1, min(BIC_MAX_K, len(X)) + 1):
         if noiseless:
-            from sklearn.mixture import GaussianMixture  # noqa: PLC0415
+            from sklearn.mixture import GaussianMixture
 
             g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(X)
             lab, b = g.predict(X), g.bic(X)
@@ -383,7 +383,7 @@ def mixture_clusters(X: np.ndarray, meas_covs: np.ndarray | None = None, seed: i
 
 def nn_spacings(X: np.ndarray) -> np.ndarray:
     """Positive nearest-neighbour distances within one feature group."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
+    from scipy.spatial import cKDTree
 
     if len(X) < 2:
         return np.zeros(0)
@@ -413,34 +413,6 @@ class Sample:
     meas_cov: np.ndarray
     T_ref: np.ndarray | None
     T_obj: np.ndarray
-
-
-def invent_relations(samples: list[Sample]) -> list[RelPredicate]:
-    preds: list[RelPredicate] = []
-    groups: dict[tuple, list[Sample]] = {}
-    for s in samples:
-        groups.setdefault((s.family, s.ref_class), []).append(s)
-    for (family, ref_class), group in sorted(groups.items()):
-        X = np.array([s.feature for s in group])
-        floor = _resolution_floor(X)
-        gmm = _bic_gmm(X)
-        lab = gmm.predict(X)
-        R0 = getattr(group[0], "_R0", None)
-        for k in range(gmm.n_components):
-            idx = np.flatnonzero(lab == k)
-            if len(idx) == 0:
-                continue
-            cov = gmm.covariances_[k] + floor * np.eye(X.shape[1])
-            srcs: dict[str, int] = {}
-            for i in idx:
-                srcs[group[i].source] = srcs.get(group[i].source, 0) + 1
-            preds.append(RelPredicate(
-                name="", family=family, ref_class=ref_class,
-                classes=frozenset(group[i].mesh_id for i in idx), mean=gmm.means_[k], cov=cov,
-                R0=R0, n=len(idx), sources=srcs))
-    for i, p in enumerate(sorted(preds, key=lambda p: (p.family, p.ref_class, -p.n))):
-        p.name = f"R{i}"
-    return sorted(preds, key=lambda p: p.name)
 
 
 # ---------------------------------------------------------------- library
@@ -480,7 +452,7 @@ class Library:
         return path
 
     @staticmethod
-    def load(path: str | Path) -> "Library":
+    def load(path: str | Path) -> Library:
         with open(path, "rb") as f:
             return pickle.load(f)
 

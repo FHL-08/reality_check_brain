@@ -29,7 +29,7 @@ def fuse_pose(previous, network):
     T = np.eye(4)
     T[:3, :3] = Rf
     T[:3, 3] = trans
-    return dict(T_hand_object=T, rotation=Rf, translation=trans, sigma=sigma)
+    return {"T_hand_object": T, "rotation": Rf, "translation": trans, "sigma": sigma}
 
 
 class HeldTracker:
@@ -54,7 +54,7 @@ class HeldTracker:
             robot_depth, _ = self.ref.render("wrist", {})
         maps = self.kp.maps(rgb) if keypoint_maps is None else keypoint_maps
         evidence = make_evidence(rgb, K, T, q, float(opening), "wrist", maps, robot_depth)
-        H, pad_centre, aperture = hand_state(self.ref)
+        H, _pad_centre, _aperture = hand_state(self.ref)
         endpoints = None
         endpoint_score = 0.0
         if self.shape == "bolt" and self.endpoint_offsets is not None:
@@ -77,11 +77,11 @@ class HeldTracker:
         # The LM step changes the mean. Its covariance is not treated as independent evidence:
         # calibration of the complete recursive runtime happens once, on disjoint sequences.
         sigma = prior["sigma"].copy()
-        self.state = dict(T_hand_object=fit["T_hand_object"], rotation=R, translation=trans, sigma=sigma,
-                          direction=network["direction"], direction_prob=network["direction_prob"],
-                          flip=network["flip"], flip_prob=network["flip_prob"],
-                          network_T=network["T_hand_object"], network_sigma=network["sigma"],
-                          lm=fit, endpoint_score=endpoint_score)
+        self.state = {"T_hand_object": fit["T_hand_object"], "rotation": R, "translation": trans, "sigma": sigma,
+                          "direction": network["direction"], "direction_prob": network["direction_prob"],
+                          "flip": network["flip"], "flip_prob": network["flip_prob"],
+                          "network_T": network["T_hand_object"], "network_sigma": network["sigma"],
+                          "lm": fit, "endpoint_score": endpoint_score}
         return self.state
 
     def reset(self):

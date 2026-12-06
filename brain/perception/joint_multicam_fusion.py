@@ -8,24 +8,32 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import cv2
+import numpy as np
 from safetensors.torch import load_file
 from scipy.optimize import least_squares
 from scipy.optimize._numdiff import approx_derivative
-from scipy.special import expit, logsumexp
 from scipy.spatial.transform import Rotation
+from scipy.special import expit, logsumexp
 
+from brain.perception import scene_contract as contract
 from brain.perception.arm_landmarks import ArmLandmarks, fk_points
 from brain.perception.arm_reference import ArmReference
 from brain.perception.contours import arm_outline, gradients, peaks
-from brain.perception.keypoint_observations import PARTS, Keypoints, fixture_points
 from brain.perception.joint_pose import JointPose, image_modes
+from brain.perception.keypoint_observations import PARTS, Keypoints, fixture_points
 from brain.perception.landmark_likelihood import LandmarkNoise
-from brain.perception.online_calibration import RGBObservation, contact_pose, fixture_factor, project_points, retract, solve_rgb
-from brain.perception.pose_distribution import axis_components, calibrate_object, calibration as calibration_model
+from brain.perception.online_calibration import (
+    RGBObservation,
+    contact_pose,
+    fixture_factor,
+    project_points,
+    retract,
+    solve_rgb,
+)
+from brain.perception.pose_distribution import axis_components, calibrate_object
+from brain.perception.pose_distribution import calibration as calibration_model
 from brain.perception.visibility import features, part_occupancy, surface_evidence, table_field, table_grid
-from brain.perception import scene_contract as contract
 from brain.types import PoseSE3
 
 
@@ -40,8 +48,8 @@ def held_class_index(heat, allowed, class_prior=None):
     The network never sees pixels outside that crop. Static clutter elsewhere in the wrist image
     must therefore not choose the held part's class or CAD geometry.
     """
-    from brain.perception.held_keypoint_observations import STRIDE  # noqa: PLC0415
-    from brain.perception.held_pose import CROP_XYWH  # noqa: PLC0415
+    from brain.perception.held_keypoint_observations import STRIDE
+    from brain.perception.held_pose import CROP_XYWH
 
     x0, y0, w0, h0 = CROP_XYWH
     xa = max(0, int(np.floor(x0 / STRIDE)))
@@ -191,8 +199,8 @@ class MultiCamPerception:
         """Legacy helper: held-net is a measurement of an existing carried track, never spawning alone."""
         if (frame is None or maps is None or self._held_net is None or self._held_kp is None
                 or self.held_class_prior is None):
-            return None
-        return None
+            return
+        return
 
     def measure_held_pose(self, part_class: str, kind: str, T_hand_prior=None, C_hand_prior=None):
         """Run the held-pose network + local CAD contour LM refinement as a measurement for one track.
@@ -221,15 +229,18 @@ class MultiCamPerception:
             network = self._held_net.infer(frame.rgb, float(frame.opening), kind)
             net_cache[net_key] = network
 
-        from brain.perception.grasp_manifold import (  # noqa: PLC0415
+        from brain.perception.grasp_manifold import (
             hand_state as gm_hand_state,
+        )
+        from brain.perception.grasp_manifold import (
             make_evidence,
             refine_held_pose,
             view_score,
         )
-        from brain.perception.held_keypoint_observations import ENDPOINTS, PARTS as H_PARTS, STRIDE  # noqa: PLC0415
-        from brain.perception.pose_distribution import quotient_error  # noqa: PLC0415
-        from brain.perception.tracker_model import (  # noqa: PLC0415
+        from brain.perception.held_keypoint_observations import ENDPOINTS, STRIDE
+        from brain.perception.held_keypoint_observations import PARTS as H_PARTS
+        from brain.perception.pose_distribution import quotient_error
+        from brain.perception.tracker_model import (
             jaw_width_llr,
             load_tracker_model,
             pad_contact_geometry,
@@ -358,20 +369,20 @@ class MultiCamPerception:
             else:
                 cov_out = np.diag(sigma_net_1s ** 2)
                 sigma_out = sigma_net.copy()
-        return dict(
-            T_hand_object=fit["T_hand_object"],
-            rotation=fit["T_hand_object"][:3, :3],
-            translation=fit["T_hand_object"][:3, 3].copy(),
-            sigma=np.asarray(sigma_out, dtype=float).copy(),
-            covariance=cov_out,
-            from_prior=from_prior,
-            direction=network["direction"],
-            direction_prob=network["direction_prob"],
-            flip=network["flip"],
-            flip_prob=network["flip_prob"],
-            network_T=network["T_hand_object"],
-            network_sigma=network["sigma"],
-        )
+        return {
+            "T_hand_object": fit["T_hand_object"],
+            "rotation": fit["T_hand_object"][:3, :3],
+            "translation": fit["T_hand_object"][:3, 3].copy(),
+            "sigma": np.asarray(sigma_out, dtype=float).copy(),
+            "covariance": cov_out,
+            "from_prior": from_prior,
+            "direction": network["direction"],
+            "direction_prob": network["direction_prob"],
+            "flip": network["flip"],
+            "flip_prob": network["flip_prob"],
+            "network_T": network["T_hand_object"],
+            "network_sigma": network["sigma"],
+        }
 
     def measurement_factors(self,frame,maps,calibration,occluder=None):
         self.ref.set_joints(frame.q, frame.opening)
@@ -390,8 +401,8 @@ class MultiCamPerception:
         pads=[self.ref.data.geom(f"gripper/{side}_pad1") for side in ("left","right")]
         site=self.ref.data.site("gripperframe")
         H=np.eye(4); H[:3,:3]=site.xmat.reshape(3,3); H[:3,3]=site.xpos
-        return dict(H=H,pad_centre=(pads[0].xpos+pads[1].xpos)/2,
-                    pad_size=self.ref.model.geom("gripper/left_pad1").size.copy(),aperture=float(self.ref.aperture))
+        return {"H": H,"pad_centre": (pads[0].xpos+pads[1].xpos)/2,
+                    "pad_size": self.ref.model.geom("gripper/left_pad1").size.copy(),"aperture": float(self.ref.aperture)}
 
     def raw_scene(self, bundle, calibration, episode, occluders=None):
         """All image-dependent work, returned as a serialisable record plus arrays. Nothing here
@@ -427,14 +438,14 @@ class MultiCamPerception:
         self._last_occluders = occluders
         grid=table_grid(self.objects,calibration.plane)
         evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
-        record=dict(timestamps={f.view:f.timestamp for f in bundle},reference=reference,
-                    hands={v:{k:np.asarray(x).tolist() for k,x in h.items()} for v,h in hands.items()},
-                    objects=objects,held=held,fixture=dict(T=F,covariance=Fcov,jacobian=Fjac),
-                    plane=np.asarray(calibration.plane).tolist(),calibration_covariance=calibration.covariance,
-                    grid={k:grid[k] for k in ("step","size","shape","yaw")},
-                    cameras={v:dict(K=m.K,T=m.T,threshold=m.threshold if np.isfinite(m.threshold) else None)
-                             for v,m in modes.items()})
-        arrays=dict(xyz=grid["xyz"],E=evidence["E"],heat=evidence["heat"],miss=evidence["miss"])
+        record={"timestamps": {f.view:f.timestamp for f in bundle},"reference": reference,
+                    "hands": {v:{k:np.asarray(x).tolist() for k,x in h.items()} for v,h in hands.items()},
+                    "objects": objects,"held": held,"fixture": {"T": F,"covariance": Fcov,"jacobian": Fjac},
+                    "plane": np.asarray(calibration.plane).tolist(),"calibration_covariance": calibration.covariance,
+                    "grid": {k:grid[k] for k in ("step","size","shape","yaw")},
+                    "cameras": {v:{"K": m.K,"T": m.T,"threshold": m.threshold if np.isfinite(m.threshold) else None}
+                             for v,m in modes.items()}}
+        arrays={"xyz": grid["xyz"],"E": evidence["E"],"heat": evidence["heat"],"miss": evidence["miss"]}
         return contract._serializable(record),arrays
 
     def measure(self, bundle, calibration, episode) -> contract.ViabilityScene:
@@ -509,8 +520,8 @@ def published_objects(estimator, record, model):
         log_volume=np.log(estimator.table_size.prod()*estimator.scene_height)
         static={o["assignment"]["wrist"]:o for o in objs if "wrist" in o["assignment"]}
         candidates=[]
-        for h in record["held"]:
-            h=calibrate_object(h,model,held=True)
+        for h_raw in record["held"]:
+            h=calibrate_object(h_raw,model,held=True)
             conditioned=[]
             for m in h["pose_modes"]:
                 # Condition every pose mode on the measured pad volume, not only the leading one.
@@ -548,7 +559,7 @@ def published_objects(estimator, record, model):
             obj["existence_probability"]=float(exist)
             obj["held_probability"]=p_held
             for task in obj["axis_sets"].values():
-                task["components"]=[dict(axis=a.tolist(),sigma=s,weight=w) for a,s,w in axis_components(obj)]
+                task["components"]=[{"axis": a.tolist(),"sigma": s,"weight": w} for a,s,w in axis_components(obj)]
             top=obj["pose_modes"][0]
             obj["T_world_object"]=top["pose"]; obj["pose_covariance"]=np.asarray(top["covariance"])
             axes=np.kron(np.eye(2),R.T)
@@ -571,7 +582,7 @@ def field_features(estimator, record, arrays, objs, prior):
         if total>0:
             table_parts.append(dict(o,existence_probability=o["existence_probability"]-o.get("held_probability",0.),
                                     pose_modes=[dict(m,weight=m["weight"]/total) for m in modes]))
-    evidence=dict(E=np.asarray(arrays["E"]),heat=np.asarray(arrays["heat"]),miss=np.asarray(arrays["miss"]))
+    evidence={"E": np.asarray(arrays["E"]),"heat": np.asarray(arrays["heat"]),"miss": np.asarray(arrays["miss"])}
     return features(evidence,part_occupancy(estimator,grid,table_parts),prior,tuple(grid["shape"]))
 
 

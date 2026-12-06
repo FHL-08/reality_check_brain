@@ -57,7 +57,6 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
     meta = json.loads((ep_dir / "meta.json").read_text())
     frames = json.loads((ep_dir / "frames.json").read_text())
     truth_frames = json.loads((ep_dir / "truth.json").read_text()) if (ep_dir / "truth.json").exists() else []
-    events = json.loads((ep_dir / "events.json").read_text()) if (ep_dir / "events.json").exists() else []
 
     n_frames = min(len(frames), len(truth_frames))
     # Initial truth positions (pick spots / original resting locations of parts)
@@ -143,7 +142,7 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
             # 2. Ghost left behind at pick spot: exist >= 0.3, > 5 cm from any current truth part,
             #    within 5 cm of an initial truth part position (where a part used to be)
             if nearest_d > 0.05:
-                for orig_id, (orig_cls, orig_pos) in initial_part_positions.items():
+                for orig_id, (_orig_cls, orig_pos) in initial_part_positions.items():
                     if float(np.linalg.norm(bp_pos - orig_pos)) <= 0.05:
                         frame_has_ghost = True
                         if len(ghost_examples) < 5:
@@ -427,9 +426,9 @@ def write_run_index(episodes_dir: Path) -> tuple[Path, Path]:
     md_lines = [
         f"# Episode Debug Health Index (`{episodes_dir.name}`)",
         "",
-        f"Total recorded episodes: **{len(healths)}** · "
+        (f"Total recorded episodes: **{len(healths)}** · "
         f"Failed: **{sum(1 for h in healths if not h['success'])}** · "
-        f"False accepts: **{sum(1 for h in healths if h['false_accept'])}**",
+        f"False accepts: **{sum(1 for h in healths if h['false_accept'])}**"),
         "",
         "| Episode | Outcome | Held Tracked | Ghosts | Air Dups | Conf. Wrong | First Divergence | Failure | Keyframes |",
         "|---|---|---:|---:|---:|---:|---|---|---|",

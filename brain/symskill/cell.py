@@ -133,7 +133,7 @@ def load_task_spec(path: Path):
             path = matches[0]
     check_task_spec_allowed(path)
     import_engine()
-    from rc_engine.tasks.tabletop import load_task_file  # noqa: PLC0415
+    from rc_engine.tasks.tabletop import load_task_file
 
     return load_task_file(Path(path), default_visibility="hidden")
 
@@ -143,7 +143,7 @@ def import_engine():
     eng = pack_dir() / "engine"
     if str(eng) not in sys.path:
         sys.path.insert(0, str(eng))
-    import rc_engine  # noqa: PLC0415
+    import rc_engine
 
     return rc_engine
 
@@ -168,7 +168,7 @@ def mesh_path(mesh_id: str) -> Path:
 
 def kit_mesh_ids() -> list[str]:
     """Every kit part id in the fasteners manifest (data, not a vocabulary)."""
-    import json  # noqa: PLC0415
+    import json
 
     doc = json.loads((assets_dir() / "fasteners" / "manifest.json").read_text())
     return sorted(Path(e["file"]).stem for e in doc["parts"])
@@ -176,7 +176,7 @@ def kit_mesh_ids() -> list[str]:
 
 def cell_spec() -> dict:
     """The calibrated cell layout (cell.json): measured data."""
-    import json  # noqa: PLC0415
+    import json
 
     return json.loads((assets_dir() / "cell" / "cell.json").read_text())
 
@@ -189,7 +189,7 @@ def table_top_z_base() -> float:
 def base_z() -> float:
     """Height of the robot base plane above the table top; world = base frame + (0, 0, BASE_Z)."""
     import_engine()
-    from rc_engine.cell import BASE_Z  # noqa: PLC0415
+    from rc_engine.cell import BASE_Z
 
     return float(BASE_Z)
 
@@ -205,7 +205,7 @@ def contact_mesh_path(mesh_id: str) -> Path:
     convex pieces, not a mesh — its visual mesh is the only mesh fact available."""
     if mesh_id == "fixture":
         return mesh_path(mesh_id)
-    import json  # noqa: PLC0415
+    import json
 
     doc = json.loads((assets_dir() / "fasteners" / "manifest.json").read_text())
     for e in doc["parts"]:
@@ -230,14 +230,14 @@ def load_mesh(mesh_id: str):
     return _load_mesh_cached(mesh_id)
 
 
-from functools import lru_cache  # noqa: E402
+from functools import cache
 
 
-@lru_cache(maxsize=None)
+@cache
 def _load_mesh_cached(mesh_id: str):
-    import mujoco  # noqa: PLC0415
-    import numpy as np  # noqa: PLC0415
-    import trimesh  # noqa: PLC0415
+    import mujoco
+    import numpy as np
+    import trimesh
 
     path = mesh_path(mesh_id)
     scale = [_MM, _MM, _MM] if mesh_id == "fixture" else [1.0, 1.0, 1.0]

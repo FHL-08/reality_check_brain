@@ -78,7 +78,7 @@ def scene_cross_covariance(scene, first: str, second: str) -> np.ndarray | None:
 
 def sim_scene(env) -> Scene:
     """Sim stand-in for perception (see module docstring): true mean poses, measured covariance."""
-    from rc_engine.cell import BASE_Z  # noqa: PLC0415
+    from rc_engine.cell import BASE_Z
 
     objs = []
     names = [tp.name for tp in env.task.parts] + list(env.active_clutter)
@@ -91,12 +91,12 @@ def sim_scene(env) -> Scene:
                                 {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order, "flip": cm.flip}))
     fid = env.model.body("fixture").id
     Tf = _T(np.array(env.data.xmat[fid]).reshape(3, 3), np.array(env.data.xpos[fid]) - [0, 0, BASE_Z])
-    from brain.symskill.real_tracks import fixture_prior  # noqa: PLC0415
+    from brain.symskill.real_tracks import fixture_prior
 
     _Tfix_prior, fixture_cov = fixture_prior()
     objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), fixture_cov, {FIXTURE: 1.0},
                             {"family": "C1"}))
-    from brain.symskill.cell import table_top_z_base  # noqa: PLC0415
+    from brain.symskill.cell import table_top_z_base
 
     table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
     return Scene(tuple(objs), table, {"step": int(env.step_count)})

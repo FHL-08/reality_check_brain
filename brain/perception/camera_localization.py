@@ -557,7 +557,7 @@ class SideCameraLocalizer:
         # Re-associate edges at the updated pose, then solve again from the same prior. The second
         # association replaces the first; it does not count the image twice.
         scans = 2 if frame.view != "wrist" else 1
-        for iteration in range(scans):
+        for _iteration in range(scans):
             if frame.view != "wrist":
                 side, fixture_pose = self._unpack(prior_mean if fit is None else fit.x)
                 scan = self._scan_arm(frame, detection, side[frame.view])
@@ -684,7 +684,7 @@ class SideCameraLocalizer:
     def poses(self):
         """Current posterior. ``None`` means unconstrained; no nominal substitute exists."""
         if not self.initialized:
-            return {v: None for v in VIEWS}
+            return dict.fromkeys(VIEWS)
         side, _ = self._unpack(self._x)
         out = {}
         for i, view in enumerate(VIEWS):

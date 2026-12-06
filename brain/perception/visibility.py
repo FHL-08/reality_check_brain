@@ -32,8 +32,8 @@ def table_grid(estimator, plane):
     xy = local@axes + estimator.table_xy
     sub = (local[:, None, :] + SUBSAMPLE*step)@axes + estimator.table_xy
     lift = lambda p: np.concatenate([p, (p@plane[:2] + plane[2])[..., None]], axis=-1)
-    return dict(xyz=lift(xy), points=lift(sub), step=step, size=float(size), shape=(int(ny), int(nx)),
-                yaw=float(yaw), axes=axes)
+    return {"xyz": lift(xy), "points": lift(sub), "step": step, "size": float(size), "shape": (int(ny), int(nx)),
+                "yaw": float(yaw), "axes": axes}
 
 
 def column(estimator, grid):
@@ -71,7 +71,7 @@ def surface_evidence(estimator, frames, modes, grid):
         h = map_coordinates(m.heat, [hv, hu], order=1, mode="constant", cval=0.).reshape(n, k)[:, :plane]
         heat = np.maximum(heat, np.where(visible[:, :plane], h, 0.).max(1))
         miss *= 1 - estimator.detected_probability(grid["xyz"], m, grid["size"])
-    return dict(E=E, heat=heat, miss=miss)
+    return {"E": E, "heat": heat, "miss": miss}
 
 
 def samples(mode):
@@ -123,8 +123,8 @@ def features(evidence, occupied, prior, shape):
     unseen = convolve((~seen).reshape(shape).astype(float), ring.astype(float), mode="nearest").ravel()
     heat = np.asarray(evidence["heat"])
     heat_nbr = maximum_filter(heat.reshape(shape), footprint=ring, mode="nearest").ravel()
-    return dict(occupied=occupied, undetected=undetected, heat=heat, emptiness=best,
-                emptiness_neighbours=nbr, heat_neighbours=heat_nbr, unseen_neighbours=unseen)
+    return {"occupied": occupied, "undetected": undetected, "heat": heat, "emptiness": best,
+                "emptiness_neighbours": nbr, "heat_neighbours": heat_nbr, "unseen_neighbours": unseen}
 
 
 def hinges(x, knots):
@@ -156,7 +156,7 @@ def design(f, knot):
     free = np.c_[one, hinges(e, knot), hinges(np.log1p(f["emptiness_neighbours"]), knot), heat,
                  logit(np.clip(f["heat_neighbours"], 1e-6, 1-1e-6)), occ, f["unseen_neighbours"]]
     occupied = np.c_[one, occ, np.log(f["undetected"]), heat, e, (~seen).astype(float)]
-    signs = dict(free=[0] + [-1]*(free.shape[1] - 1), occupied=[0, 1, 1, 1, 1, 0])
+    signs = {"free": [0] + [-1]*(free.shape[1] - 1), "occupied": [0, 1, 1, 1, 1, 0]}
     return occupied, free, seen, signs
 
 
@@ -168,4 +168,4 @@ def table_field(f, model):
     occupied, free, seen, _ = design(f, field["knots"])
     q = np.where(seen, expit(free@field["free"]), 0.)
     r = expit(occupied@field["occupied"])
-    return dict(p_occupied=(1 - q)*r, p_free=q, p_unknown=(1 - q)*(1 - r), p_undetected=f["undetected"])
+    return {"p_occupied": (1 - q)*r, "p_free": q, "p_unknown": (1 - q)*(1 - r), "p_undetected": f["undetected"]}

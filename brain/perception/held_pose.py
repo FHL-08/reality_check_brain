@@ -12,10 +12,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file
 from scipy.spatial.transform import Rotation
+from torch import nn
 
 from brain.perception.held_keypoint_observations import MEAN, STD
 
@@ -151,7 +151,7 @@ class HeldHead(nn.Module):
         mean = torch.as_tensor(TRANS_MEAN, device=image.device, dtype=image.dtype)
         scale = torch.as_tensor(TRANS_SCALE, device=image.device, dtype=image.dtype)
         trans = mean + raw[:, 6:9] * scale
-        return dict(R=R, trans=trans, dir_logits=raw[:, 9:11], flip_logits=raw[:, 11:13], log_sigma=raw[:, 13:19])
+        return {"R": R, "trans": trans, "dir_logits": raw[:, 9:11], "flip_logits": raw[:, 11:13], "log_sigma": raw[:, 13:19]}
 
 
 class HeldPosePrior:
@@ -193,9 +193,9 @@ class HeldPosePrior:
         T = np.eye(4)
         T[:3, :3] = R
         T[:3, 3] = trans
-        return dict(T_hand_object=T, rotation=R, translation=trans, sigma=sigma,
-                    direction=direction, direction_prob=float(direction_p[direction]),
-                    flip=flip, flip_prob=float(flip_p[flip]), canonical_rotation=Rcanon)
+        return {"T_hand_object": T, "rotation": R, "translation": trans, "sigma": sigma,
+                    "direction": direction, "direction_prob": float(direction_p[direction]),
+                    "flip": flip, "flip_prob": float(flip_p[flip]), "canonical_rotation": Rcanon}
 
 
 def canonicalise_label(T, shape):

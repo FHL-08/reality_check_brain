@@ -57,7 +57,7 @@ image = (
     .add_local_dir(REPO / "evals", f"{W}/evals", ignore=IGNORE)
     .add_local_dir(REPO / "brain", f"{W}/brain", ignore=IGNORE)
     .add_local_dir(REPO / "scripts", f"{W}/scripts", ignore=IGNORE)
-    .add_local_dir(REPO / "tools", f"{W}/tools", ignore=IGNORE + ["**/node_modules"])
+    .add_local_dir(REPO / "tools", f"{W}/tools", ignore=[*IGNORE, "**/node_modules"])
 )
 app = modal.App("trackc-table", image=image)
 
@@ -78,7 +78,7 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     chk = subprocess.run(
         [
             py, "-c",
-            "import sys\n"
+            ("import sys\n"
             "from pathlib import Path\n"
             "import numpy as np\n"
             "import torch\n"
@@ -111,11 +111,11 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             "  assert float(obs3.images['wrist'].std()) > 2.0, 'Env RGB corrupted after CUDA+EGL'\n"
             "finally:\n"
             "  r.close()\n"
-            "  env.close()\n",
+            "  env.close()\n"),
             spec,
             str(seed),
         ],
-        cwd=W, capture_output=True, text=True, timeout=120,
+        cwd=W, capture_output=True, text=True, timeout=120, check=False,
     )
     if chk.returncode != 0:
         raise RuntimeError(f"Modal host failed EGL depth preflight (retrying on fresh H100): {chk.stderr[-400:]}")
@@ -126,7 +126,7 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
     else:
         cmd = [py, "scripts/symskill_hybrid_eval.py", "--spec", spec, "--seed", str(seed),
                "--episode-seconds", str(episode_seconds)]
-    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=900)
+    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=900, check=False)
     if mode == "camera_perturbed":
         rp = out / ep_id / "result.json"
         data = json.loads(rp.read_text()) if rp.exists() else {"success": False, "failure": f"record rc {p.returncode}"}
@@ -177,7 +177,7 @@ def main(out: str, cases: str = "", seeds: str = "1000-1002", modes: str = "came
                  if not (outdir / mode / f"{n}_{sd}.json").exists()]
     print(f"{len(jobs)} episodes -> {outdir} (all in parallel)", flush=True)
     t0 = time.time()
-    for i, (job, r) in enumerate(zip(jobs, episode.starmap(jobs, order_outputs=True, return_exceptions=True))):
+    for i, (job, r) in enumerate(zip(jobs, episode.starmap(jobs, order_outputs=True, return_exceptions=True), strict=False)):
         if isinstance(r, Exception):
             mode_j, name_j, _spec_j, seed_j, _ep_sec_j = job
             stem = outdir / mode_j / f"{name_j}_{seed_j}"

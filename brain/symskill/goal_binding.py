@@ -320,9 +320,7 @@ def _parse_seat_text(dest_text: str) -> tuple[str, str]:
 
 def _is_exclusion_clause(clause: str) -> bool:
     """True if clause tells the robot NOT to move a part (e.g. 'leave X on the table', 'X stays')."""
-    if _EXCLUSION_CLAUSE_RE.search(clause):
-        return True
-    return False
+    return bool(_EXCLUSION_CLAUSE_RE.search(clause))
 
 
 def _is_start_state_clause(clause: str, *, has_prior_goal: bool = False) -> bool:
@@ -335,9 +333,7 @@ def _is_start_state_clause(clause: str, *, has_prior_goal: bool = False) -> bool
     if has_prior_goal and _kind_mentions(clause):
         return False
     # Pure header without a destination verb or preposition, e.g. "two nuts, two hex pockets"
-    if not re.search(r"\b(?:in|into|onto|on|over|around|to|inside|through|tray|pocket|recess|hole|bore|socket)\b", clause):
-        return True
-    return False
+    return bool(not re.search(r"\b(?:in|into|onto|on|over|around|to|inside|through|tray|pocket|recess|hole|bore|socket)\b", clause))
 
 
 def _split_top_level_clauses(text: str) -> list[str]:
@@ -357,7 +353,7 @@ def _split_top_level_clauses(text: str) -> list[str]:
             colon_chunks.append(chunk)
             continue
         left, right = [p.strip() for p in chunk.split(":", 1)]
-        ll, rl = left.lower(), right.lower()
+        ll = left.lower()
         # Start-state description, exclusion, or summary header before colon -> keep left for context/exclusion
         if (_is_exclusion_clause(ll)
                 or re.search(r"\b(?:is\s+standing|stands?\s+on|is\s+resting|resting\s+on)\b", ll)
@@ -402,9 +398,7 @@ def _has_destination(text: str) -> bool:
         return True
     if re.search(r"\b(?:over|around|onto|on)\s+(?:the\s+)?(?:standing\s+|upright\s+)?(?:shank\s+of\s+the\s+)?(?:bolts?|screws?)\b", s):
         return True
-    if re.search(r"\bthrough\s+(?:the\s+)?(?:washer|ring|it)\b", s):
-        return True
-    return False
+    return bool(re.search(r"\bthrough\s+(?:the\s+)?(?:washer|ring|it)\b", s))
 
 
 def _split_coordinated_clause(clause: str) -> list[str]:
@@ -685,13 +679,11 @@ def parse_instruction_specification(text: str) -> dict:
         subj_text, dest_text, is_standing = _split_subject_and_destination(cl)
         seat, on_kind = _parse_seat_text(dest_text)
         # Inherit specific bore seat when a bolt goes "through the washer [into the/that hole]"
-        if on_kind == "washer":
-            if seat in ("", "matching_bore"):
-                seat = last_bore_seat if last_bore_seat else "matching_bore"
+        if on_kind == "washer" and seat in ("", "matching_bore"):
+            seat = last_bore_seat if last_bore_seat else "matching_bore"
         # Elliptical second clause like "then the nut" or "then the washer" inherits previous seat
-        if not seat and not on_kind:
-            if last_seat == "tray":
-                seat = "tray"
+        if not seat and not on_kind and last_seat == "tray":
+            seat = "tray"
         refs = _parse_subject_refs(
             subj_text,
             inherited_kind=last_kind,

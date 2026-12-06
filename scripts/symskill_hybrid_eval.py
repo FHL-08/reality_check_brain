@@ -26,25 +26,25 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
     os.environ["RC_SAFETY_STOP"] = safety
     env = None
     try:
-        from brain.symskill import cell  # noqa: PLC0415
+        from brain.symskill import cell
 
         cell.import_engine()
-        from rc_engine.tasks.tabletop import TabletopEnv  # noqa: PLC0415
+        from rc_engine.tasks.tabletop import TabletopEnv
 
-        from brain.symskill.goal_binding import (  # noqa: PLC0415
+        from brain.symskill.goal_binding import (
             InstructionSpec,
             expand_quantified_goals,
             parse_goal_specification,
             parse_instruction_specification,
         )
-        from brain.symskill.perception_scoring import (  # noqa: PLC0415
+        from brain.symskill.hybrid import HybridSymbolicExecutor
+        from brain.symskill.perception_scoring import (
             perturb_cameras_and_table,
             score_binding_correctness,
             score_camera_localization,
             score_initial_discovery,
         )
-        from brain.symskill.hybrid import HybridSymbolicExecutor  # noqa: PLC0415
-        from brain.symskill.sim_interface import EngineAdapter, NoisyPoseEngineAdapter  # noqa: PLC0415
+        from brain.symskill.sim_interface import EngineAdapter, NoisyPoseEngineAdapter
 
         task = cell.load_task_spec(Path(spec))
         out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
@@ -57,7 +57,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             env = TabletopEnv(task)
             env.render = bool(perception_fed)
             if episode_seconds is not None:
-                env.max_steps = int(round(float(episode_seconds) * 20.0))
+                env.max_steps = round(float(episode_seconds) * 20.0)
             initial_obs = env.reset(seed, {"profile": "public"})
             perturbation = None
             if perturb_cameras:
@@ -76,7 +76,7 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             discovery_metrics = None
             initial_truth_scene = None
             if perception_fed:
-                from brain.symskill.sim_interface import ObservedEngineAdapter  # noqa: PLC0415
+                from brain.symskill.sim_interface import ObservedEngineAdapter
                 sim = ObservedEngineAdapter(env, initial_obs=initial_obs, seed=seed)
                 out["camera_localization"] = score_camera_localization(
                     sim, env, None if perturbation is None else perturbation["true_plane"])
