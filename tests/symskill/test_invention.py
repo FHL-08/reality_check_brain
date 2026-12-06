@@ -1,4 +1,5 @@
 """Symmetry-canonical features and predicate invention on synthetic relations."""
+
 import math
 
 import numpy as np
@@ -20,8 +21,10 @@ def test_features_invariant_under_body_symmetry():
     rng = np.random.default_rng(0)
     R = rot_axis(rng.normal(size=3), 0.7)
     T_obj = _T(R, [0.1, 0.2, 0.05])
-    for cm, sym in ((_cm(None, False), rot_axis([0, 0, 1], 1.234)),
-                    (_cm(6, True), rot_axis([0, 0, 1], math.pi / 3) @ rot_axis([1, 0, 0], math.pi))):
+    for cm, sym in (
+        (_cm(None, False), rot_axis([0, 0, 1], 1.234)),
+        (_cm(6, True), rot_axis([0, 0, 1], math.pi / 3) @ rot_axis([1, 0, 0], math.pi)),
+    ):
         f0 = rel_feature(cm, np.eye(4), T_obj, np.eye(3))
         f1 = rel_feature(cm, np.eye(4), T_obj @ _T(sym, [0, 0, 0]), np.eye(3))
         np.testing.assert_allclose(f0, f1, atol=1e-9)
@@ -62,6 +65,6 @@ def test_mixture_uses_measurement_covariance():
     tight = np.zeros((24, 1, 1))
     lab = mixture_clusters(x, tight)
     assert len(set(lab) - {-1}) == 2
-    huge = np.repeat(np.array([[[0.1 ** 2]]]), 24, axis=0)
+    huge = np.repeat(np.array([[[0.1**2]]]), 24, axis=0)
     lab2 = mixture_clusters(x, huge)
     assert len(set(lab2) - {-1}) == 1

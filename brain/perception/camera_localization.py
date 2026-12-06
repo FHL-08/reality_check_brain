@@ -14,6 +14,7 @@ Interface contract for Track C:
 
 The class is not thread-safe because MuJoCo rendering mutates the reference model.
 """
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -141,7 +142,9 @@ def _interp(image, xy, cval=20.0):
 def _cyan_fixture_mask(rgb):
     """Printed-cyan fixture segmentation; the cell fixture colour is intentional visual evidence."""
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    mask = ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 108) & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 45)).astype(np.uint8)
+    mask = ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 108) & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 45)).astype(
+        np.uint8
+    )
     kernel = np.ones((3, 3), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel).astype(bool)
@@ -296,7 +299,9 @@ class SideCameraLocalizer:
         self._fixture_guess = None
         self._side_guess = {}
         self._wrist_features = None
-        self._sift = cv2.SIFT_create(nfeatures=1600, contrastThreshold=0.015) if hasattr(cv2, "SIFT_create") else None
+        self._sift = (
+            cv2.SIFT_create(nfeatures=1600, contrastThreshold=0.015) if hasattr(cv2, "SIFT_create") else None
+        )
         self.frames_seen = 0
 
     @property
@@ -484,7 +489,11 @@ class SideCameraLocalizer:
         mask = cv2.erode(mask, np.ones((3, 3), np.uint8))
         gray = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2GRAY)
         keypoints, descriptors = self._sift.detectAndCompute(gray, mask)
-        uv = np.asarray([p.pt for p in keypoints], dtype=np.float32) if keypoints else np.empty((0, 2), np.float32)
+        uv = (
+            np.asarray([p.pt for p in keypoints], dtype=np.float32)
+            if keypoints
+            else np.empty((0, 2), np.float32)
+        )
         current = {"K": frame.K.copy(), "pose": pose.copy(), "uv": uv, "descriptors": descriptors}
         result = None
         previous = self._wrist_features
@@ -535,7 +544,9 @@ class SideCameraLocalizer:
                 root_weights = np.sqrt(weights)
 
                 def residual(x, root_weights=root_weights):
-                    return np.r_[prior_residual(x), root_weights * self._measurement_residual(x, measurements)]
+                    return np.r_[
+                        prior_residual(x), root_weights * self._measurement_residual(x, measurements)
+                    ]
 
                 fit = least_squares(residual, prior_mean, x_scale="jac", loss="linear", max_nfev=60)
                 if not fit.success:
@@ -598,7 +609,9 @@ class SideCameraLocalizer:
                     camera = self._wrist_pose(frame) if frame.view == "wrist" else side[frame.view]
                     prediction, _front = project_points(world[visible], camera, frame.K)
                     confidence = 0.7 + 0.3 * np.clip(detection.fixture_score[visible] / 0.8, 0.0, 1.0)
-                    residuals.append(((prediction - detection.fixture_uv[visible]) * (confidence / 0.65)[:, None]).ravel())
+                    residuals.append(
+                        ((prediction - detection.fixture_uv[visible]) * (confidence / 0.65)[:, None]).ravel()
+                    )
             if "plane_stereo" in item:
                 plane = self._anchor_plane + x[12:15] if self._anchor_plane is not None else x[12:15]
                 stereo_item = item["plane_stereo"]
@@ -641,7 +654,9 @@ class SideCameraLocalizer:
         # otherwise internal block/tray joins become false silhouette constraints deep inside the
         # observed cyan region. Nearest-neighbour depth inpainting only affects closed seam pixels.
         raw = depth > 0
-        closed = cv2.morphologyEx(raw.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)).astype(bool)
+        closed = cv2.morphologyEx(raw.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)).astype(
+            bool
+        )
         filled = binary_fill_holes(closed)
         _distances, indices = distance_transform_edt(~raw, return_indices=True)
         inpainted = depth[tuple(indices)]
@@ -693,7 +708,9 @@ class SideCameraLocalizer:
             information_block = _invert_information(covariance)
             trace = np.trace(covariance)
             converged = bool(trace < (0.003**2 * 3 + np.deg2rad(0.3) ** 2 * 3))
-            out[view] = CameraPoseEstimate(side[view].copy(), covariance, information_block, converged, float(self._time))
+            out[view] = CameraPoseEstimate(
+                side[view].copy(), covariance, information_block, converged, float(self._time)
+            )
         return out
 
     def camera_covariance(self):

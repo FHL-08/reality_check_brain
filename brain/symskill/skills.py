@@ -9,6 +9,7 @@ transport (place): object pose in the reference object's frame (canonical up to 
                   start of transport, yawed with the object (the plane is translation and yaw
                   invariant, so its frame is anchored where the motion starts).
 """
+
 from __future__ import annotations
 
 import math

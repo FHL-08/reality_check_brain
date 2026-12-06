@@ -1,4 +1,5 @@
 """Fit the gripper model on the real episodes, segment all of them, write stats."""
+
 import json
 import sys
 from pathlib import Path
@@ -14,7 +15,6 @@ OUT = Path(__file__).resolve().parents[1] / "out" / "symskill_stats"
 
 
 def summarize(group_eps, model):
-    rows = []
     n_grasp_eps = 0
     grasps = []
     mot_dur, pre_dur, residuals = [], [], []
@@ -31,7 +31,7 @@ def summarize(group_eps, model):
         else:
             audit = ep.meta.get("audit", {})
             reasons = []
-            for fname, entry in (audit.get("curation") or {}).items():
+            for _fname, entry in (audit.get("curation") or {}).items():
                 reasons.extend(entry.get("review_reasons") or [])
                 reasons.extend(entry.get("reject_reasons") or [])
             span = float(ep.gripper_cmd.max() - ep.gripper_cmd.min())
@@ -49,7 +49,11 @@ def summarize(group_eps, model):
     return {
         "episodes": len(group_eps),
         "episodes_with_grasp": n_grasp_eps,
-        "grasps_per_episode": {"mean": float(grasps.mean()), "min": int(grasps.min()), "max": int(grasps.max())},
+        "grasps_per_episode": {
+            "mean": float(grasps.mean()),
+            "min": int(grasps.min()),
+            "max": int(grasps.max()),
+        },
         "motion_duration_s": _iqr(mot_dur),
         "premotion_duration_s": _iqr(pre_dur),
         "holding_residual": _iqr(residuals),
@@ -61,7 +65,12 @@ def _iqr(vals):
     if not vals:
         return {"median": None, "q25": None, "q75": None, "n": 0}
     v = np.array(vals)
-    return {"median": float(np.median(v)), "q25": float(np.percentile(v, 25)), "q75": float(np.percentile(v, 75)), "n": len(v)}
+    return {
+        "median": float(np.median(v)),
+        "q25": float(np.percentile(v, 25)),
+        "q75": float(np.percentile(v, 75)),
+        "n": len(v),
+    }
 
 
 def main():
@@ -77,14 +86,18 @@ def main():
         by_task.setdefault(ep.task_id, []).append(ep)
         by_kind.setdefault(ep.meta.get("source_kind_meaning", "?"), []).append(ep)
 
-    report = {"gripper_model": {
-        "noise_floor": model.noise_floor,
-        "settle_frames": model.settle_frames,
-        "means": model.means.tolist(),
-        "sds": np.sqrt(model.covs).tolist(),
-        "weights": model.weights.tolist(),
-        "blocked": model.blocked.tolist(),
-    }, "per_task": {}, "per_source_kind": {}}
+    report = {
+        "gripper_model": {
+            "noise_floor": model.noise_floor,
+            "settle_frames": model.settle_frames,
+            "means": model.means.tolist(),
+            "sds": np.sqrt(model.covs).tolist(),
+            "weights": model.weights.tolist(),
+            "blocked": model.blocked.tolist(),
+        },
+        "per_task": {},
+        "per_source_kind": {},
+    }
 
     print("\n=== per task_id ===")
     for task, eps in sorted(by_task.items()):
@@ -93,8 +106,8 @@ def main():
         print(
             f"{task:<18} eps={s['episodes']:>3} with_grasp={s['episodes_with_grasp']:>3} "
             f"grasps/ep mean={s['grasps_per_episode']['mean']:.2f} min={s['grasps_per_episode']['min']} max={s['grasps_per_episode']['max']} "
-            f"motion_med={s['motion_duration_s']['median'] and round(s['motion_duration_s']['median'],2)}s "
-            f"premotion_med={s['premotion_duration_s']['median'] and round(s['premotion_duration_s']['median'],2)}s"
+            f"motion_med={s['motion_duration_s']['median'] and round(s['motion_duration_s']['median'], 2)}s "
+            f"premotion_med={s['premotion_duration_s']['median'] and round(s['premotion_duration_s']['median'], 2)}s"
         )
     print("\n=== per source kind ===")
     for kind, eps in sorted(by_kind.items()):
@@ -103,15 +116,17 @@ def main():
         print(
             f"{kind:<15} eps={s['episodes']:>3} with_grasp={s['episodes_with_grasp']:>3} "
             f"grasps/ep mean={s['grasps_per_episode']['mean']:.2f} min={s['grasps_per_episode']['min']} max={s['grasps_per_episode']['max']} "
-            f"motion_med={s['motion_duration_s']['median'] and round(s['motion_duration_s']['median'],2)}s "
-            f"premotion_med={s['premotion_duration_s']['median'] and round(s['premotion_duration_s']['median'],2)}s "
-            f"resid_med={s['holding_residual']['median'] and round(s['holding_residual']['median'],3)}"
+            f"motion_med={s['motion_duration_s']['median'] and round(s['motion_duration_s']['median'], 2)}s "
+            f"premotion_med={s['premotion_duration_s']['median'] and round(s['premotion_duration_s']['median'], 2)}s "
+            f"resid_med={s['holding_residual']['median'] and round(s['holding_residual']['median'], 3)}"
         )
 
     print("\n=== unsegmentable episodes (no motion segment) ===")
     for task in sorted(report["per_task"]):
         for u in report["per_task"][task]["unsegmentable"]:
-            print(f"  {u['episode_id']}: cmd_span={u['cmd_span']} max_resid={u['max_resid']} audit={u['audit_reasons']}")
+            print(
+                f"  {u['episode_id']}: cmd_span={u['cmd_span']} max_resid={u['max_resid']} audit={u['audit_reasons']}"
+            )
 
     OUT.mkdir(parents=True, exist_ok=True)
     out_path = OUT / "real_segments.json"

@@ -47,10 +47,10 @@ def quotient_error(pose, truth, kind):
     t = pose[:3, 3] - truth[:3, 3]
     if kind == "washer":
         a, b = truth[:3, 2], pose[:3, 2]
-        b = b if a@b >= 0 else -b  # the washer's axis has no sign
+        b = b if a @ b >= 0 else -b  # the washer's axis has no sign
         n = np.cross(a, b)
         s = np.linalg.norm(n)
-        r = n * (np.arctan2(s, a@b) / s) if s > 1e-12 else np.zeros(3)
+        r = n * (np.arctan2(s, a @ b) / s) if s > 1e-12 else np.zeros(3)
     else:
         R_sym = truth[:3, :3] @ symmetry(kind)
         R_rel = np.einsum("ij,nkj->nik", pose[:3, :3], R_sym)
@@ -79,8 +79,8 @@ def cell(table, keys):
     raise KeyError(f"no calibrated cell among {keys}")
 
 
-def reliability_features(p, n, object_type=None, z=0.):
-    base=[1., logit(np.clip(p, 1e-9, 1-1e-9)), np.log(n)]
+def reliability_features(p, n, object_type=None, z=0.0):
+    base = [1.0, logit(np.clip(p, 1e-9, 1 - 1e-9)), np.log(n)]
     if object_type is None:
         return np.array(base)
     return np.array([*base, np.tanh(z / 0.02), float(object_type == "bolt"), float(object_type == "washer")])
@@ -108,37 +108,43 @@ def directed(kind):
 def mode_logpdf(mode, kind, poses):
     """Log density of poses (N,4,4) under one Gaussian mode in translation and Cayley rotation
     coordinates, summed over symmetry aliases, on SO(3)/C6 or S2 for the washer."""
-    P = np.asarray(mode["pose"]); poses = np.asarray(poses)
+    P = np.asarray(mode["pose"])
+    poses = np.asarray(poses)
     B = tangent_basis(P, kind)
     raw = positive_local_covariance(np.asarray(mode["covariance"]), np.zeros_like(mode["covariance"]))
     C = B.T @ raw @ B
-    C = (C + C.T)/2
+    C = (C + C.T) / 2
     w, V = np.linalg.eigh(C)
-    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    tol = 100 * np.finfo(float).eps * max(float(w[-1]), 1.0)
     if w[0] < -tol:
         raise ValueError(f"quotient covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
-    C = (V*np.maximum(w, tol))@V.T
+    C = (V * np.maximum(w, tol)) @ V.T
     L = np.linalg.cholesky(C)
     dt = poses[:, :3, 3] - P[:3, 3]
     if kind == "washer":
         a = P[:3, 2]
         r = []
         for b in (poses[:, :3, 2], -poses[:, :3, 2]):  # both signs of the axis are one state (RP2)
-            cross = np.cross(a, b); s = np.linalg.norm(cross, axis=1)
+            cross = np.cross(a, b)
+            s = np.linalg.norm(cross, axis=1)
             # Exactly antiparallel axes have no cross product: the turn is pi about any perpendicular.
-            cross = np.where((s > 1e-12)[:, None], cross, P[:3, 0]); s = np.maximum(s, 1e-12)
+            cross = np.where((s > 1e-12)[:, None], cross, P[:3, 0])
+            s = np.maximum(s, 1e-12)
             r.append(cross * (np.arctan2(s, b @ a) / s)[:, None])
         r = np.stack(r, axis=1)
     else:
         R = poses[:, None, :3, :3] @ symmetry(kind) @ P[:3, :3].T
         r = Rotation.from_matrix(R.reshape(-1, 3, 3)).as_rotvec().reshape(len(poses), -1, 3)
     angle = np.linalg.norm(r, axis=-1)
-    u = r * (np.tan(angle/2) / np.maximum(angle/2, 1e-30))[..., None]
+    u = r * (np.tan(angle / 2) / np.maximum(angle / 2, 1e-30))[..., None]
     d = np.concatenate([np.broadcast_to(dt[:, None, :], u.shape), u], axis=-1) @ B
     q = np.square(np.linalg.solve(L, d.reshape(-1, len(L)).T).T).sum(1).reshape(d.shape[:2])
     # Haar volume (SO(3)) and area (S2) give the inverse Cayley Jacobian sec^4(theta/2).
-    return (logsumexp(-q/2 - 4*np.log(np.maximum(np.cos(angle/2), 1e-16)), axis=1)
-            - np.log(np.diag(L)).sum() - len(L)*np.log(2*np.pi)/2)
+    return (
+        logsumexp(-q / 2 - 4 * np.log(np.maximum(np.cos(angle / 2), 1e-16)), axis=1)
+        - np.log(np.diag(L)).sum()
+        - len(L) * np.log(2 * np.pi) / 2
+    )
 
 
 def mixture_logpdf(modes, kind, poses):
@@ -159,12 +165,12 @@ def positive_local_covariance(C, S):
     the valid covariance cone. A materially negative difference is a modelling error and raises.
     """
     local = np.asarray(C) - np.asarray(S)
-    local = (local + local.T)/2
+    local = (local + local.T) / 2
     w, V = np.linalg.eigh(local)
-    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    tol = 100 * np.finfo(float).eps * max(float(w[-1]), 1.0)
     if w[0] < -tol:
         raise ValueError(f"local covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
-    return (V*np.maximum(w, tol))@V.T
+    return (V * np.maximum(w, tol)) @ V.T
 
 
 def scaled_covariance(C, S, scale, local=None):
@@ -174,16 +180,16 @@ def scaled_covariance(C, S, scale, local=None):
     if local is None:
         local = positive_local_covariance(C, S)
     d = block_scale(scale)
-    out = np.asarray(S) + np.asarray(local)*np.outer(d, d)
-    out = (out + out.T)/2
+    out = np.asarray(S) + np.asarray(local) * np.outer(d, d)
+    out = (out + out.T) / 2
     w, V = np.linalg.eigh(out)
-    tol = 100*np.finfo(float).eps*max(float(w[-1]), 1.)
+    tol = 100 * np.finfo(float).eps * max(float(w[-1]), 1.0)
     if w[0] < -tol:
         raise ValueError(f"scaled covariance is not roundoff-positive semidefinite: min eigenvalue {w[0]}")
-    return (V*np.maximum(w, tol))@V.T
+    return (V * np.maximum(w, tol)) @ V.T
 
 
-def mixture_sample(modes, kind, normals, uniforms, scale=1.):
+def mixture_sample(modes, kind, normals, uniforms, scale=1.0):
     """Reparameterised draws: fixed standard normals (N,6) and uniforms (N,) choose mode and offset.
     `scale` multiplies every local (non-shared) covariance block, as the tail calibration does."""
     weights = np.array([m["weight"] for m in modes])
@@ -191,22 +197,38 @@ def mixture_sample(modes, kind, normals, uniforms, scale=1.):
     out = np.empty((len(uniforms), 4, 4))
     for i, m in enumerate(modes):
         idx = choice == i
-        P = np.asarray(m["pose"]); B = tangent_basis(P, kind)
-        C = np.asarray(m["covariance"]); S = np.asarray(m["shared_covariance"])
+        P = np.asarray(m["pose"])
+        B = tangent_basis(P, kind)
+        C = np.asarray(m["covariance"])
+        S = np.asarray(m["shared_covariance"])
         L = np.linalg.cholesky(B.T @ scaled_covariance(C, S, scale, m.get("local_covariance")) @ B)
-        delta = normals[idx, :B.shape[1]] @ L.T @ B.T
+        delta = normals[idx, : B.shape[1]] @ L.T @ B.T
         k = np.linalg.norm(delta[:, 3:], axis=1)
         out[idx] = P
         out[idx, :3, 3] += delta[:, :3]
-        out[idx, :3, :3] = Rotation.from_rotvec(delta[:, 3:] * (2*np.arctan(k/2) / np.maximum(k, 1e-30))[:, None]
-                                                ).as_matrix() @ P[:3, :3]
+        out[idx, :3, :3] = (
+            Rotation.from_rotvec(
+                delta[:, 3:] * (2 * np.arctan(k / 2) / np.maximum(k, 1e-30))[:, None]
+            ).as_matrix()
+            @ P[:3, :3]
+        )
     return out
 
 
 def scaled(modes, scale):
     """Modes with every local (non-shared) covariance block multiplied by `scale`."""
-    return [dict(m, covariance=scaled_covariance(np.asarray(m["covariance"]), np.asarray(m["shared_covariance"]),
-                                                 scale, m.get("local_covariance")).tolist()) for m in modes]
+    return [
+        dict(
+            m,
+            covariance=scaled_covariance(
+                np.asarray(m["covariance"]),
+                np.asarray(m["shared_covariance"]),
+                scale,
+                m.get("local_covariance"),
+            ).tolist(),
+        )
+        for m in modes
+    ]
 
 
 def axis_components(o):
@@ -228,7 +250,9 @@ def axis_score(components, axis, directed):
     for a, sigma, w in components:
         c = np.clip(axis @ a, -1, 1)
         theta = np.arccos(np.abs(c) if not directed else c)
-        terms.append(np.log(max(w, 1e-300)) - theta**2/(2*sigma**2) - 2*np.log(sigma) - np.log(2*np.pi))
+        terms.append(
+            np.log(max(w, 1e-300)) - theta**2 / (2 * sigma**2) - 2 * np.log(sigma) - np.log(2 * np.pi)
+        )
     return -logsumexp(terms, axis=0)
 
 
@@ -284,15 +308,18 @@ def calibrate_object(o, model=None, held=False):
         # Keep the calibrated local covariance explicit: repeated subtraction of the shared part
         # loses precision once detections are sub-pixel precise.
         shared = np.asarray(m["shared_covariance"])
-        local_raw = (np.asarray(m["local_covariance"]) if "local_covariance" in m
-                     else positive_local_covariance(base, shared))
+        local_raw = (
+            np.asarray(m["local_covariance"])
+            if "local_covariance" in m
+            else positive_local_covariance(base, shared)
+        )
         local_gauss = local_raw * np.outer(d_gauss, d_gauss)
         C_gauss = local_gauss + shared
         local = local_raw * np.outer(d, d)
         C = local + shared
-        m["local_covariance"] = ((local+local.T)*.5).tolist()
-        m["covariance"] = ((C+C.T)*.5).tolist()
-        m["gaussian_covariance"] = ((C_gauss+C_gauss.T)*.5).tolist()
+        m["local_covariance"] = ((local + local.T) * 0.5).tolist()
+        m["covariance"] = ((C + C.T) * 0.5).tolist()
+        m["gaussian_covariance"] = ((C_gauss + C_gauss.T) * 0.5).tolist()
     # Law of Total Variance across all pose modes: always marginalise the full mixture so both
     # unimodal fits (reduces algebraically to C_0) and multimodal fits share one equation.
     modes_list = o["pose_modes"]
@@ -315,16 +342,23 @@ def calibrate_object(o, model=None, held=False):
         o["gaussian_covariance"] = 0.5 * (C_gauss_mix + C_gauss_mix.T)
     else:
         o["pose_covariance"] = np.asarray(modes_list[0]["covariance"], dtype=np.float64)
-        o["gaussian_covariance"] = np.asarray(modes_list[0].get("gaussian_covariance", modes_list[0]["covariance"]), dtype=np.float64)
-    z=float(np.asarray(o["pose_modes"][0]["pose"])[2, 3])
-    x=reliability_features(o["raw_existence"], n, kind, z)
-    if len(existence)==3:
-        x=x[:3]
-    if len(existence)!=len(x):
+        o["gaussian_covariance"] = np.asarray(
+            modes_list[0].get("gaussian_covariance", modes_list[0]["covariance"]), dtype=np.float64
+        )
+    z = float(np.asarray(o["pose_modes"][0]["pose"])[2, 3])
+    x = reliability_features(o["raw_existence"], n, kind, z)
+    if len(existence) == 3:
+        x = x[:3]
+    if len(existence) != len(x):
         raise ValueError(f"existence model has {len(existence)} coefficients for {len(x)} features")
     o["existence_probability"] = float(expit(x @ existence))
     keys = hierarchy(kind, n, "")[:3]
-    o["axis_sets"] = {task: {"threshold": sets[task][cell(sets[task], keys)], "directed": task == "insertion" and directed(kind),
-                                 "components": [{"axis": a.tolist(), "sigma": s, "weight": w} for a, s, w in axis_components(o)]}
-                      for task in ("grasp", "insertion")}
+    o["axis_sets"] = {
+        task: {
+            "threshold": sets[task][cell(sets[task], keys)],
+            "directed": task == "insertion" and directed(kind),
+            "components": [{"axis": a.tolist(), "sigma": s, "weight": w} for a, s, w in axis_components(o)],
+        }
+        for task in ("grasp", "insertion")
+    }
     return o

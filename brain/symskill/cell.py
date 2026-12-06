@@ -9,6 +9,7 @@ mounting plane). The engine's MuJoCo world is the base frame raised by BASE_Z so
 is world z = 0. Object tracks, TCP poses and everything downstream of this module live in the
 robot base frame.
 """
+
 from __future__ import annotations
 
 import os
@@ -46,9 +47,14 @@ def pack_dir() -> Path:
 
 def engine_build(pack: Path | None = None) -> str:
     """PUBLISHED_FROM commit of the resolved pack; episodes record this in meta."""
-    pack = Path(pack) if pack is not None else (
-        Path(os.environ["RC_PACK_DIR"]) if os.environ.get("RC_PACK_DIR")
-        else _REPO / "out" / "contestant_pack_latest" / "reality-check-practice"
+    pack = (
+        Path(pack)
+        if pack is not None
+        else (
+            Path(os.environ["RC_PACK_DIR"])
+            if os.environ.get("RC_PACK_DIR")
+            else _REPO / "out" / "contestant_pack_latest" / "reality-check-practice"
+        )
     )
     f = pack / "PUBLISHED_FROM"
     if not f.is_file():
@@ -82,7 +88,18 @@ def task_packs_dir() -> Path:
 # Task spec provenance filter. Third-party copied suites (red_team_evals) and the tier families
 # derived from them are off-limits: learning must only ever see the engine's own tasks and the
 # team's own packs. Anything else is rejected by name, wherever it sits.
-ALLOWED_TIER_PREFIXES = ("tier_a", "tier_b", "tier_c", "tier_d", "tier_g", "tier_n", "tier_o", "tier_s", "tier_v", "tier_w")
+ALLOWED_TIER_PREFIXES = (
+    "tier_a",
+    "tier_b",
+    "tier_c",
+    "tier_d",
+    "tier_g",
+    "tier_n",
+    "tier_o",
+    "tier_s",
+    "tier_v",
+    "tier_w",
+)
 _REJECTED_NAME_PREFIXES = ("rt_", "hx_", "x_")
 
 

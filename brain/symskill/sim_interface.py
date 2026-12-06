@@ -14,6 +14,7 @@ contain no control period or per-step limit. This module is the only place that 
 `EngineAdapter` drives the a4979fc competition engine (20 Hz joint deltas). Track B's 2 ms UR servo
 driver replaces it by implementing the same small interface; nothing above this module changes.
 """
+
 from __future__ import annotations
 
 import math
@@ -83,7 +84,9 @@ def robot_limits_ok(q) -> bool:
         _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
     frames, _, _ = _KIN.fk_chain(q_arr)
     pts = np.array([frames[b][0] for b in BOX_BODIES])
-    return all(np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values())
+    return all(
+        np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values()
+    )
 
 
 def _pose_err(T_from, T_to) -> np.ndarray:
@@ -140,12 +143,23 @@ class ServoAdapter:
         for frac in (1.0, 0.5, 0.25):
             if robot_limits_ok(self.q_meas + dq * s * frac):
                 step = dq * s * frac
-                self.step_diag = {"input_max_rad": m, "output_max_rad": float(np.abs(step).max()),
-                                  "joint_clamped": joint_clamped, "flange_scaled": flange_scaled,
-                                  "safety_fraction": float(frac), "safety_veto": False}
+                self.step_diag = {
+                    "input_max_rad": m,
+                    "output_max_rad": float(np.abs(step).max()),
+                    "joint_clamped": joint_clamped,
+                    "flange_scaled": flange_scaled,
+                    "safety_fraction": float(frac),
+                    "safety_veto": False,
+                }
                 return step
-        self.step_diag = {"input_max_rad": m, "output_max_rad": 0.0, "joint_clamped": joint_clamped,
-                          "flange_scaled": flange_scaled, "safety_fraction": 0.0, "safety_veto": True}
+        self.step_diag = {
+            "input_max_rad": m,
+            "output_max_rad": 0.0,
+            "joint_clamped": joint_clamped,
+            "flange_scaled": flange_scaled,
+            "safety_fraction": 0.0,
+            "safety_veto": True,
+        }
         return np.zeros(6)
 
     def advance(self, tick: SkillTick) -> bool:
@@ -159,7 +173,7 @@ class ServoAdapter:
         T_now = ur_ik.fk_tcp(self.q_meas)
         J = ur_ik.jacobian_tcp(self.q_meas)
         err = _pose_err(T_now, T_goal)
-        dq = J.T @ np.linalg.solve(J @ J.T + DLS_DAMPING ** 2 * np.eye(6), err)
+        dq = J.T @ np.linalg.solve(J @ J.T + DLS_DAMPING**2 * np.eye(6), err)
         step = self._admissible_step(dq)
         self._send(self.q_meas + step - self.target(), tick.gripper)
         return bool(np.any(step))
@@ -270,8 +284,9 @@ class EngineAdapter(ServoAdapter):
         noise that the oracle explicitly does not have.
         """
         scene = self.truth()
-        return replace(scene, objects=tuple(replace(obj, pose_covariance=np.zeros((6, 6)))
-                                            for obj in scene.objects))
+        return replace(
+            scene, objects=tuple(replace(obj, pose_covariance=np.zeros((6, 6))) for obj in scene.objects)
+        )
 
 
 class ObservedEngineAdapter(EngineAdapter):
@@ -311,7 +326,9 @@ class ObservedEngineAdapter(EngineAdapter):
             loc = getattr(self.provider, "localizer", None)
             diag = ""
             if loc is not None:
-                n_stereo = sum(1 for _f, _d, st in getattr(loc, "_pending", {}).get("wrist", []) if st is not None)
+                n_stereo = sum(
+                    1 for _f, _d, st in getattr(loc, "_pending", {}).get("wrist", []) if st is not None
+                )
                 diag = (
                     f" (frames={getattr(loc, 'frames_seen', 0)}, "
                     f"fixture_guess={getattr(loc, '_fixture_guess', None) is not None}, "
@@ -336,6 +353,7 @@ class ObservedEngineAdapter(EngineAdapter):
         synchronous RGB/encoder bundles into Track E's SideCameraLocalizer at the calibrated
         10-step (0.5 s) stride. No nominal or true camera pose is read.
         """
+
         def _validate_rgb(obs) -> None:
             for v in ("wrist", "left", "right"):
                 im = obs.images.get(v)
@@ -367,7 +385,7 @@ class ObservedEngineAdapter(EngineAdapter):
                 if not np.any(step):
                     break
                 step_counter += 1
-                capture = (step_counter % stride == 0)
+                capture = step_counter % stride == 0
                 self.env.render = capture
                 try:
                     super()._send(self.q_meas + step - self.target(), 1.0)
@@ -407,8 +425,9 @@ class ObservedEngineAdapter(EngineAdapter):
                 # threads, and gated on open jaws so a carried part never distorts arm contours).
                 q_now = np.asarray(res.obs.joint_pos, dtype=float)
                 last_loc_q = getattr(self, "_last_loc_q", None)
-                if (float(res.obs.gripper) >= 0.8
-                        and (last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15)):
+                if float(res.obs.gripper) >= 0.8 and (
+                    last_loc_q is None or float(np.linalg.norm(q_now - last_loc_q)) >= 0.15
+                ):
                     self.provider.localize_cameras(res.obs, self.episode_seed, self.time())
                     self._last_loc_q = q_now.copy()
                 self.provider.update(
@@ -465,6 +484,7 @@ class ObservedEngineAdapter(EngineAdapter):
     def close(self):
         self.provider.close()
 
+
 STATIC_POSTERIOR_SIGMA = np.array([0.002, 0.002, 0.002] + [math.radians(2.0)] * 3)
 HELD_POSTERIOR_SIGMA = np.array([0.005, 0.005, 0.005] + [math.radians(45.0)] * 3)
 STATIC_POSTERIOR_COVARIANCE = np.diag(STATIC_POSTERIOR_SIGMA**2)
@@ -502,12 +522,14 @@ class NoisyPoseEngineAdapter(EngineAdapter):
             held = obj.id != "fixture" and z - self._initial_z[obj.id] > HELD_LIFT_Z_M
             if obj.id not in self._pose_errors:
                 self._pose_errors[obj.id] = self.noise_rng.multivariate_normal(
-                    np.zeros(6), STATIC_POSTERIOR_COVARIANCE)
+                    np.zeros(6), STATIC_POSTERIOR_COVARIANCE
+                )
             err = np.array(self._pose_errors[obj.id], dtype=np.float64, copy=True)
             if held:
                 if obj.id not in self._held_errors:
                     self._held_errors[obj.id] = self.noise_rng.multivariate_normal(
-                        np.zeros(6), HELD_POSTERIOR_COVARIANCE)
+                        np.zeros(6), HELD_POSTERIOR_COVARIANCE
+                    )
                 err = err + self._held_errors[obj.id]
             cov = HELD_POSTERIOR_COVARIANCE if held else STATIC_POSTERIOR_COVARIANCE
             Tn = np.asarray(T, dtype=np.float64).copy()
@@ -516,4 +538,3 @@ class NoisyPoseEngineAdapter(EngineAdapter):
             Tn[:3, 3] = Tn[:3, 3] + err[:3]
             objs.append(replace(obj, pose=PoseSE3.from_matrix(Tn), pose_covariance=cov))
         return replace(scene, objects=tuple(objs))
-

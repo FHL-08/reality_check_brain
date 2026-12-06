@@ -79,9 +79,8 @@ def test_official_cell_frames_and_jacobian(monkeypatch):
     if not pack:
         pytest.skip("Set RC_PACK_DIR to run the measured official-cell FK regression")
     monkeypatch.syspath_prepend(str(Path(pack) / "engine"))
-    from rc_engine.tasks.tabletop import TabletopEnv
-
     from brain.control.frame_audit import frame_audit
+    from rc_engine.tasks.tabletop import TabletopEnv
 
     env = TabletopEnv("bolt_to_tray")
     try:

@@ -96,12 +96,12 @@ def contact_pose(plane, xy_yaw):
     """Fixture origin is the centre of its CAD contact face, not the top of the block."""
     a, b, h = plane
     x, y, yaw = xy_yaw
-    normal = np.array([-a, -b, 1]) / np.sqrt(1 + a*a + b*b)
-    axis = np.array([np.cos(yaw), np.sin(yaw), a*np.cos(yaw) + b*np.sin(yaw)])
+    normal = np.array([-a, -b, 1]) / np.sqrt(1 + a * a + b * b)
+    axis = np.array([np.cos(yaw), np.sin(yaw), a * np.cos(yaw) + b * np.sin(yaw)])
     axis /= np.linalg.norm(axis)
     T = np.eye(4)
     T[:3, :3] = np.column_stack((axis, np.cross(normal, axis), normal))
-    T[:3, 3] = [x, y, a*x + b*y + h]
+    T[:3, 3] = [x, y, a * x + b * y + h]
     return T
 
 
@@ -146,12 +146,12 @@ def solve_rgb(observations, nominal, plane, fixture_local, fixture0, arm_noise):
     if set(nominal) != set(VIEWS[:2]) or {o.view for o in observations} != set(VIEWS):
         raise ValueError("RGB calibration requires all three views")
     episodes = sorted({o.episode for o in observations})
-    repeats = Counter((o.episode,o.view) for o in observations if o.view != "wrist")
+    repeats = Counter((o.episode, o.view) for o in observations if o.view != "wrist")
     x0 = np.r_[np.zeros(12), plane, np.tile(fixture0, len(episodes))]
 
     def unpack(x):
-        sides = {v: retract(nominal[v], x[6*i:6*i+6]) for i,v in enumerate(VIEWS[:2])}
-        fixtures = {ep: contact_pose(x[12:15], x[15+3*i:18+3*i]) for i,ep in enumerate(episodes)}
+        sides = {v: retract(nominal[v], x[6 * i : 6 * i + 6]) for i, v in enumerate(VIEWS[:2])}
+        fixtures = {ep: contact_pose(x[12:15], x[15 + 3 * i : 18 + 3 * i]) for i, ep in enumerate(episodes)}
         return sides, fixtures
 
     def factors(x):
@@ -159,18 +159,29 @@ def solve_rgb(observations, nominal, plane, fixture_local, fixture0, arm_noise):
         for o in observations:
             T = o.wrist if o.view == "wrist" else sides[o.view]
             F = fixtures[o.episode]
-            r, p = fixture_factor(fixture_local @ F[:3, :3].T + F[:3, 3], T, o.K,
-                                  o.fixture_uv, o.fixture_score, o.shape, o.fixture_noise)
+            r, p = fixture_factor(
+                fixture_local @ F[:3, :3].T + F[:3, 3],
+                T,
+                o.K,
+                o.fixture_uv,
+                o.fixture_score,
+                o.shape,
+                o.fixture_noise,
+            )
             # Composite likelihood: one static side image worth of information per placement.
             yield r / np.sqrt(repeats.get((o.episode, o.view), 1)), p
-            yield landmark_factor(o.arm_world, T, o.K, o.arm_uv, o.arm_score, o.arm_noise or arm_noise, o.shape)
+            yield landmark_factor(
+                o.arm_world, T, o.K, o.arm_uv, o.arm_score, o.arm_noise or arm_noise, o.shape
+            )
         for o in observations:
             if o.contour is not None:
                 pts, observed, normals, scores, model, radius, rho = o.contour
                 T = o.wrist if o.view == "wrist" else sides[o.view]
                 uv, front = project_points(pts, T, o.K)
-                r, p = model.residual(((uv-observed)*normals).sum(1)[:,None], scores, front, 2*radius+1)
-                yield r / np.sqrt(1+max(0,len(r)-1)*rho), p
+                r, p = model.residual(
+                    ((uv - observed) * normals).sum(1)[:, None], scores, front, 2 * radius + 1
+                )
+                yield r / np.sqrt(1 + max(0, len(r) - 1) * rho), p
 
     def residual(x):
         return np.concatenate([r.ravel() for r, _ in factors(x)])
@@ -188,12 +199,20 @@ def solve_rgb(observations, nominal, plane, fixture_local, fixture0, arm_noise):
     fixture_covariances = {}
     for i, ep in enumerate(episodes):
         T0 = fixtures[ep]
+
         def pose_tangent(z, _T0=T0):
-            pose = contact_pose(z[:3],z[3:])
-            return np.r_[pose[:3,3]-_T0[:3,3],
-                         log_so3(pose[:3,:3]@_T0[:3,:3].T)]
-        cols = np.r_[12:15,15+3*i:18+3*i]
-        D = approx_derivative(pose_tangent,x_final[cols])
-        fixture_covariances[ep] = D @ covariance[np.ix_(cols,cols)] @ D.T
-    return RGBFit(side, fit.x[12:15], fixtures, covariance[:15, :15], s,
-                  [p for _, p in factors(x_final)], fixture_covariances)
+            pose = contact_pose(z[:3], z[3:])
+            return np.r_[pose[:3, 3] - _T0[:3, 3], log_so3(pose[:3, :3] @ _T0[:3, :3].T)]
+
+        cols = np.r_[12:15, 15 + 3 * i : 18 + 3 * i]
+        D = approx_derivative(pose_tangent, x_final[cols])
+        fixture_covariances[ep] = D @ covariance[np.ix_(cols, cols)] @ D.T
+    return RGBFit(
+        side,
+        fit.x[12:15],
+        fixtures,
+        covariance[:15, :15],
+        s,
+        [p for _, p in factors(x_final)],
+        fixture_covariances,
+    )

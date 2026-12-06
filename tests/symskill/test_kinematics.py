@@ -1,22 +1,24 @@
 """Kinematics verification against the compiled MuJoCo engine model."""
+
 from __future__ import annotations
 
-import numpy as np
-import pytest
 import sys
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill import cell  # noqa: E402
+from brain.symskill import cell
 
 cell.import_engine()
-import mujoco  # noqa: E402
-from rc_engine.cell import BASE_Z  # noqa: E402
-from rc_engine.tasks.tabletop import TabletopEnv  # noqa: E402
+import mujoco
+from rc_engine.cell import BASE_Z
+from rc_engine.tasks.tabletop import TabletopEnv
 
-from brain.control.dq_kinematics import UR12eDQKinematics  # noqa: E402
-from brain.symskill.kinematics import (  # noqa: E402
+from brain.control.dq_kinematics import UR12eDQKinematics
+from brain.symskill.kinematics import (
     T_TOOL_POS,
     T_TOOL_QUAT_XYZW,
     quat_xyzw_to_mat,

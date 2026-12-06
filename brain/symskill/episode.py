@@ -22,6 +22,7 @@ next to real episodes; sim ground truth is written through the same `write_track
 cov = zeros (a noiseless estimate). `load_episode` merges the tracks file when it exists;
 episodes without one simply have objects == {} — downstream code never branches on source.
 """
+
 from __future__ import annotations
 
 import json
@@ -40,7 +41,9 @@ class ObjectTrack:
     mesh_id: str  # key into cell.mesh_path (the physical model this track is of)
     pos: np.ndarray  # (T,3) m
     quat_xyzw: np.ndarray  # (T,4)
-    cov: np.ndarray  # (T,6,6) covariance of [dp (base frame, m), dtheta (rotvec, base frame, left perturbation, rad)]
+    cov: (
+        np.ndarray
+    )  # (T,6,6) covariance of [dp (base frame, m), dtheta (rotvec, base frame, left perturbation, rad)]
     valid: np.ndarray  # (T,) bool, frames where an estimate exists
 
 

@@ -8,6 +8,7 @@ perceived objects (part kind, size/spatial comparison selectors, seat relations,
 and step ordering). `bind_goal_instances` performs joint probabilistic inference over perceived
 scene objects using their existence probabilities, class posteriors, and pose posteriors.
 """
+
 from __future__ import annotations
 
 import itertools
@@ -96,12 +97,14 @@ def matching_seat_for_class(seat_relation: str, cls: str) -> str | None:
 @dataclass(frozen=True)
 class InstructionSpec:
     """Strict public instruction boundary: one natural-language sentence only."""
+
     instruction: str
 
 
 @dataclass(frozen=True)
 class GoalSpecification:
     """Relational goal specification over perceived objects (never truth part IDs)."""
+
     target_class: str | None = None
     seat: str = ""
     pose: str = ""
@@ -219,7 +222,9 @@ def _extract_explicit_classes(text: str) -> tuple[str, ...]:
     lower = text.lower()
     explicit = []
     matches = [(m.start(), m.groups()) for m in _EXPLICIT_CLASS_RE_1.finditer(lower)]
-    matches += [(m.start(), (m.group(3), m.group(1), m.group(2))) for m in _EXPLICIT_CLASS_RE_2.finditer(lower)]
+    matches += [
+        (m.start(), (m.group(3), m.group(1), m.group(2))) for m in _EXPLICIT_CLASS_RE_2.finditer(lower)
+    ]
     for _start, (shape, size, length) in sorted(matches):
         prefix = {"bolt": "bolt_m", "nut": "nut_m", "washer": "washer_m"}[shape]
         cls = prefix + size + (("x" + length) if shape == "bolt" and length else "")
@@ -254,11 +259,23 @@ def _extract_size_selector(text: str) -> tuple[str | None, str]:
         return "smallest", _COMPARATIVE_ALL_SMALL_RE.sub(" ", s)
     if _COMPARATIVE_ALL_LARGE_RE.search(s):
         return "largest", _COMPARATIVE_ALL_LARGE_RE.sub(" ", s)
-    if re.search(r"\b(?:second-largest|second-smallest|mid-sized|middle-sized|medium-sized|medium|middle|intermediate)\b", s):
-        s2 = re.sub(r"\b(?:second-largest|second-smallest|mid-sized|middle-sized|medium-sized|medium|middle|intermediate)\b", " ", s)
+    if re.search(
+        r"\b(?:second-largest|second-smallest|mid-sized|middle-sized|medium-sized|medium|middle|intermediate)\b",
+        s,
+    ):
+        s2 = re.sub(
+            r"\b(?:second-largest|second-smallest|mid-sized|middle-sized|medium-sized|medium|middle|intermediate)\b",
+            " ",
+            s,
+        )
         return "middle", s2
-    small = re.search(r"\b(?:smallest|smaller|small|shortest|shorter|short|little|narrowest|narrower|thinnest|thinner)\b", s)
-    large = re.search(r"\b(?:largest|larger|large|biggest|bigger|big|longest|longer|long|widest|wider|wide|tallest|taller|thickest|thicker)\b", s)
+    small = re.search(
+        r"\b(?:smallest|smaller|small|shortest|shorter|short|little|narrowest|narrower|thinnest|thinner)\b", s
+    )
+    large = re.search(
+        r"\b(?:largest|larger|large|biggest|bigger|big|longest|longer|long|widest|wider|wide|tallest|taller|thickest|thicker)\b",
+        s,
+    )
     if small and not large:
         return "smallest", s
     if large and not small:
@@ -276,7 +293,7 @@ def _extract_spatial_selector(text: str) -> tuple[tuple[str, str] | None, str]:
     rel_word = m.group("rel")
     rel = "nearest" if rel_word in ("nearest", "nearer", "closest", "closer") else "farthest"
     anchor = "tray" if m.group("anchor").startswith("tray") else "robot"
-    cleaned = text[:m.start()] + " " + text[m.end():]
+    cleaned = text[: m.start()] + " " + text[m.end() :]
     return (rel, anchor), cleaned
 
 
@@ -333,7 +350,12 @@ def _is_start_state_clause(clause: str, *, has_prior_goal: bool = False) -> bool
     if has_prior_goal and _kind_mentions(clause):
         return False
     # Pure header without a destination verb or preposition, e.g. "two nuts, two hex pockets"
-    return bool(not re.search(r"\b(?:in|into|onto|on|over|around|to|inside|through|tray|pocket|recess|hole|bore|socket)\b", clause))
+    return bool(
+        not re.search(
+            r"\b(?:in|into|onto|on|over|around|to|inside|through|tray|pocket|recess|hole|bore|socket)\b",
+            clause,
+        )
+    )
 
 
 def _split_top_level_clauses(text: str) -> list[str]:
@@ -355,9 +377,11 @@ def _split_top_level_clauses(text: str) -> list[str]:
         left, right = [p.strip() for p in chunk.split(":", 1)]
         ll = left.lower()
         # Start-state description, exclusion, or summary header before colon -> keep left for context/exclusion
-        if (_is_exclusion_clause(ll)
-                or re.search(r"\b(?:is\s+standing|stands?\s+on|is\s+resting|resting\s+on)\b", ll)
-                or (re.search(r"\b(?:two|three)\b", ll) and not _ACTION_VERB_RE.search(ll))):
+        if (
+            _is_exclusion_clause(ll)
+            or re.search(r"\b(?:is\s+standing|stands?\s+on|is\s+resting|resting\s+on)\b", ll)
+            or (re.search(r"\b(?:two|three)\b", ll) and not _ACTION_VERB_RE.search(ll))
+        ):
             if left:
                 colon_chunks.append(left)
             if right:
@@ -396,7 +420,10 @@ def _has_destination(text: str) -> bool:
     s = re.sub(r"\boff\s+the\s+table\b", " ", s)
     if re.search(r"\b(?:tray|pockets?|recess(?:es)?|holes?|bores?|sockets?)\b", s):
         return True
-    if re.search(r"\b(?:over|around|onto|on)\s+(?:the\s+)?(?:standing\s+|upright\s+)?(?:shank\s+of\s+the\s+)?(?:bolts?|screws?)\b", s):
+    if re.search(
+        r"\b(?:over|around|onto|on)\s+(?:the\s+)?(?:standing\s+|upright\s+)?(?:shank\s+of\s+the\s+)?(?:bolts?|screws?)\b",
+        s,
+    ):
         return True
     return bool(re.search(r"\bthrough\s+(?:the\s+)?(?:washer|ring|it)\b", s))
 
@@ -406,14 +433,17 @@ def _split_coordinated_clause(clause: str) -> list[str]:
     # Split trailing ", but not ..." into an exclusion clause
     m_but = re.search(r"(?i),?\s*\b(but\s+not\b.*)$", clause)
     if m_but:
-        left = clause[:m_but.start()].strip(" ,")
+        left = clause[: m_but.start()].strip(" ,")
         right = m_but.group(1).strip(" ,")
         return ([left] if left else []) + [right]
 
     # Split "X and leave Y on the table / alone"
-    m_leave = re.search(r"(?i),?\s*\band\s+(leave\b.*\b(?:on\s+the\s+table|alone|where\s+it\s+is|the\s+rest|everything\s+else|the\s+other)\b.*)$", clause)
+    m_leave = re.search(
+        r"(?i),?\s*\band\s+(leave\b.*\b(?:on\s+the\s+table|alone|where\s+it\s+is|the\s+rest|everything\s+else|the\s+other)\b.*)$",
+        clause,
+    )
     if m_leave:
-        left = clause[:m_leave.start()].strip(" ,")
+        left = clause[: m_leave.start()].strip(" ,")
         right = m_leave.group(1).strip(" ,")
         out = []
         if left:
@@ -423,8 +453,8 @@ def _split_coordinated_clause(clause: str) -> list[str]:
 
     # Split on ", and " or " and " when BOTH sides have a destination (two full goal clauses)
     for m in re.finditer(r"(?i)(?:,\s*and\s+|\s+and\s+)", clause):
-        left = clause[:m.start()].strip(" ,")
-        right = clause[m.end():].strip(" ,")
+        left = clause[: m.start()].strip(" ,")
+        right = clause[m.end() :].strip(" ,")
         if not left or not right:
             continue
         # Do not split same-object pronoun chains like "move the bolt to the tray and stand it on its head"
@@ -437,12 +467,15 @@ def _split_coordinated_clause(clause: str) -> list[str]:
     # Split compact comma-separated clauses like "Washer over the smallest hole, bolt in the tray"
     # or "Smaller washer over the smallest hole, larger washer in the tray"
     for m in re.finditer(r",\s+", clause):
-        left = clause[:m.start()].strip(" ,")
-        right = clause[m.end():].strip(" ,")
+        left = clause[: m.start()].strip(" ,")
+        right = clause[m.end() :].strip(" ,")
         if not left or not right:
             continue
         # Protect "head down, shank up", "standing on its head, ...", "in the tray, standing on its head"
-        if re.match(r"(?i)^(?:shank|threads?|head|standing|flat|upright|the\s+smallest\s+and\s+the\s+largest|the\s+smaller\s+one|which|so\s+it|please)\b", right):
+        if re.match(
+            r"(?i)^(?:shank|threads?|head|standing|flat|upright|the\s+smallest\s+and\s+the\s+largest|the\s+smaller\s+one|which|so\s+it|please)\b",
+            right,
+        ):
             continue
         if _has_destination(left) and _has_destination(right):
             return _split_coordinated_clause(left) + _split_coordinated_clause(right)
@@ -465,7 +498,9 @@ def _split_subject_and_destination(clause: str) -> tuple[str, str, bool]:
         return m_cov.group(2).strip(), m_cov.group(1).strip(), is_standing
 
     # Reverse-order pattern: "the tray is where the washer should end up"
-    m_where = re.search(r"^(?:the\s+)?(tray)\s+is\s+where\s+(.+?)(?:\s+should\s+end\s+up|\s+goes|\s+belongs)?$", low)
+    m_where = re.search(
+        r"^(?:the\s+)?(tray)\s+is\s+where\s+(.+?)(?:\s+should\s+end\s+up|\s+goes|\s+belongs)?$", low
+    )
     if m_where:
         return m_where.group(2).strip(), m_where.group(1).strip(), is_standing
 
@@ -474,7 +509,7 @@ def _split_subject_and_destination(clause: str) -> tuple[str, str, bool]:
     spatial_spans: list[tuple[int, int, str]] = []
     for m in _SPATIAL_RE.finditer(low):
         spatial_spans.append((m.start(), m.end(), m.group(0)))
-        masked = masked[:m.start()] + (" " * (m.end() - m.start())) + masked[m.end():]
+        masked = masked[: m.start()] + (" " * (m.end() - m.start())) + masked[m.end() :]
 
     # Mask posture and source phrases ('on its head', 'on its edge', 'off the table')
     for pat in (
@@ -486,7 +521,7 @@ def _split_subject_and_destination(clause: str) -> tuple[str, str, bool]:
         r"\b(?:shank|threads?)\s+first\b",
     ):
         for m in re.finditer(pat, masked):
-            masked = masked[:m.start()] + (" " * (m.end() - m.start())) + masked[m.end():]
+            masked = masked[: m.start()] + (" " * (m.end() - m.start())) + masked[m.end() :]
 
     # Find the earliest destination preposition leading to a seat / target object
     dest_preps = re.compile(
@@ -514,8 +549,9 @@ def _split_subject_and_destination(clause: str) -> tuple[str, str, bool]:
     return low, "", is_standing
 
 
-def _parse_subject_refs(subject_text: str, *, inherited_kind: str = "",
-                        excluded_kinds: tuple[str, ...] = ()) -> list[dict]:
+def _parse_subject_refs(
+    subject_text: str, *, inherited_kind: str = "", excluded_kinds: tuple[str, ...] = ()
+) -> list[dict]:
     """Parse a subject phrase into one or more part-reference dicts."""
     s = subject_text.strip()
     if not s:
@@ -528,24 +564,36 @@ def _parse_subject_refs(subject_text: str, *, inherited_kind: str = "",
         km = _kind_mentions(m_of.group(1))
         if km:
             context_kind = km[0][1]
-        s = s[m_of.end():].strip()
+        s = s[m_of.end() :].strip()
 
     # Check "everything except the <kind>"
     m_exc = re.search(r"\beverything\s+except\s+(?:the\s+)?(bolts?|screws?|nuts?|washers?|rings?)\b", s)
     if m_exc:
         km = _kind_mentions(m_exc.group(1))
         exc = tuple(sorted(set(excluded_kinds) | ({km[0][1]} if km else set())))
-        return [{
-            "kind": "any", "explicit_class": None, "size_selector": None,
-            "spatial_selector": None, "quantifier": "all", "excluded_kinds": exc,
-        }]
+        return [
+            {
+                "kind": "any",
+                "explicit_class": None,
+                "size_selector": None,
+                "spatial_selector": None,
+                "quantifier": "all",
+                "excluded_kinds": exc,
+            }
+        ]
 
     # Check "the other two parts" / "the other parts"
     if re.search(r"\bthe\s+other\s+(?:two\s+)?parts?\b", s) and not _kind_mentions(s):
-        return [{
-            "kind": "any", "explicit_class": None, "size_selector": None,
-            "spatial_selector": None, "quantifier": "all", "excluded_kinds": excluded_kinds,
-        }]
+        return [
+            {
+                "kind": "any",
+                "explicit_class": None,
+                "size_selector": None,
+                "spatial_selector": None,
+                "quantifier": "all",
+                "excluded_kinds": excluded_kinds,
+            }
+        ]
 
     # Strip "of the two/three <kind>" suffix inside NP (e.g. "the larger of the two nuts")
     # while preserving the kind!
@@ -554,13 +602,14 @@ def _parse_subject_refs(subject_text: str, *, inherited_kind: str = "",
         km = _kind_mentions(m_of_mid.group(1))
         if km:
             context_kind = km[0][1]
-        s = s[:m_of_mid.start()] + " " + s[m_of_mid.end():]
+        s = s[: m_of_mid.start()] + " " + s[m_of_mid.end() :]
 
     # Check compound size pair on one kind: "the smallest and largest hex nuts", "the two outer-size nuts, the smallest and the largest"
-    if (re.search(r"\bouter-size\b", s)
-            or (re.search(r"\b(?:smallest|smaller|shortest|shorter)\b", s)
-                and re.search(r"\b(?:largest|larger|biggest|bigger|longest|longer)\b", s)
-                and not _NEITHER_MIDDLE_RE.search(s))):
+    if re.search(r"\bouter-size\b", s) or (
+        re.search(r"\b(?:smallest|smaller|shortest|shorter)\b", s)
+        and re.search(r"\b(?:largest|larger|biggest|bigger|longest|longer)\b", s)
+        and not _NEITHER_MIDDLE_RE.search(s)
+    ):
         # Check if there are two distinct part phrases joined by "and" (e.g. "the smaller bolt and the larger bolt")
         # or a single plural noun ("the smallest and largest hex nuts")
         km = _kind_mentions(s)
@@ -570,15 +619,26 @@ def _parse_subject_refs(subject_text: str, *, inherited_kind: str = "",
         order_pair = ["smallest", "largest"]
         if small_pos and large_pos and large_pos.start() < small_pos.start():
             order_pair = ["largest", "smallest"]
-        return [{
-            "kind": kind, "explicit_class": None, "size_selector": sel,
-            "spatial_selector": None, "quantifier": "one", "excluded_kinds": (),
-        } for sel in order_pair]
+        return [
+            {
+                "kind": kind,
+                "explicit_class": None,
+                "size_selector": sel,
+                "spatial_selector": None,
+                "quantifier": "one",
+                "excluded_kinds": (),
+            }
+            for sel in order_pair
+        ]
 
     # Check compound subjects joined by "and": e.g. "both the bolt and the nut", "the washer and the bolt"
     # (only if NOT a verb chain like "pick up the bolt and put it")
     cleaned_pick = re.sub(r"\b(?:pick\s+up|find|take|grab)\s+", "", s)
-    cleaned_pick = re.sub(r"\band\s+(?:put|drop|place|set|insert|seat|move|leave|stand|push)\s+(?:it|them)(?:\s+both)?\b", "", cleaned_pick)
+    cleaned_pick = re.sub(
+        r"\band\s+(?:put|drop|place|set|insert|seat|move|leave|stand|push)\s+(?:it|them)(?:\s+both)?\b",
+        "",
+        cleaned_pick,
+    )
     km_all = _kind_mentions(cleaned_pick)
     if len(km_all) >= 2 and re.search(r"\band\b", cleaned_pick):
         # Strip correlative "both X and Y" before splitting so "both" doesn't duplicate X
@@ -615,25 +675,38 @@ def _parse_single_subject_ref(s: str, *, context_kind: str = "") -> list[dict]:
 
     # Determine quantifier ("one" | "both" | "all")
     has_both = bool(re.search(r"\b(?:both|two)\b", s_nosize)) and size_sel is None and spatial_sel is None
-    has_all = (
-        bool(re.search(r"\b(?:all|every|each)\b", s_nosize))
-        or (is_plural and size_sel is None and spatial_sel is None and not has_both)
+    has_all = bool(re.search(r"\b(?:all|every|each)\b", s_nosize)) or (
+        is_plural and size_sel is None and spatial_sel is None and not has_both
     )
     if has_both:
         return [
-            {"kind": kind, "explicit_class": explicit_cls, "size_selector": None,
-             "spatial_selector": None, "quantifier": "one", "excluded_kinds": ()},
-            {"kind": kind, "explicit_class": explicit_cls, "size_selector": None,
-             "spatial_selector": None, "quantifier": "one", "excluded_kinds": ()},
+            {
+                "kind": kind,
+                "explicit_class": explicit_cls,
+                "size_selector": None,
+                "spatial_selector": None,
+                "quantifier": "one",
+                "excluded_kinds": (),
+            },
+            {
+                "kind": kind,
+                "explicit_class": explicit_cls,
+                "size_selector": None,
+                "spatial_selector": None,
+                "quantifier": "one",
+                "excluded_kinds": (),
+            },
         ]
-    return [{
-        "kind": kind,
-        "explicit_class": explicit_cls,
-        "size_selector": size_sel,
-        "spatial_selector": spatial_sel,
-        "quantifier": "all" if has_all else "one",
-        "excluded_kinds": (),
-    }]
+    return [
+        {
+            "kind": kind,
+            "explicit_class": explicit_cls,
+            "size_selector": size_sel,
+            "spatial_selector": spatial_sel,
+            "quantifier": "all" if has_all else "one",
+            "excluded_kinds": (),
+        }
+    ]
 
 
 def parse_instruction_specification(text: str) -> dict:
@@ -645,11 +718,38 @@ def parse_instruction_specification(text: str) -> dict:
     lower = raw.lower()
     shapes = tuple(dict.fromkeys(k for _, k, _ in _kind_mentions(lower)))
     explicit_classes = _extract_explicit_classes(lower)
-    selectors = tuple(word for word in (
-        "smallest", "smaller", "small", "largest", "larger", "bigger", "big", "short", "shorter",
-        "shortest", "long", "longer", "longest", "widest", "mid-sized", "medium-sized", "middle-sized",
-        "medium", "middle", "second-largest", "nearest", "nearer", "closest", "farthest", "farther",
-        "furthest") if re.search(rf"\b{re.escape(word)}\b", lower))
+    selectors = tuple(
+        word
+        for word in (
+            "smallest",
+            "smaller",
+            "small",
+            "largest",
+            "larger",
+            "bigger",
+            "big",
+            "short",
+            "shorter",
+            "shortest",
+            "long",
+            "longer",
+            "longest",
+            "widest",
+            "mid-sized",
+            "medium-sized",
+            "middle-sized",
+            "medium",
+            "middle",
+            "second-largest",
+            "nearest",
+            "nearer",
+            "closest",
+            "farthest",
+            "farther",
+            "furthest",
+        )
+        if re.search(rf"\b{re.escape(word)}\b", lower)
+    )
 
     clauses = _split_top_level_clauses(raw)
     # First pass: collect any globally excluded kinds from exclusion clauses
@@ -701,24 +801,32 @@ def parse_instruction_specification(text: str) -> dict:
                 elif last_seat:
                     ref_seat = last_seat
             pose = "standing" if (ref_kind == "bolt" and ref_seat == "tray" and is_standing) else ""
-            evidence = tuple(x for x in (
-                ref["size_selector"],
-                f"{ref['spatial_selector'][0]}_{ref['spatial_selector'][1]}" if ref["spatial_selector"] else None,
-                ref["quantifier"] if ref["quantifier"] != "one" else None,
-            ) if x)
-            goals.append(GoalSpecification(
-                target_class=ref["explicit_class"],
-                seat=ref_seat,
-                pose=pose,
-                order=len(goals),
-                instruction_evidence=evidence,
-                part_kind=ref_kind,
-                size_selector=ref["size_selector"],
-                spatial_selector=ref["spatial_selector"],
-                quantifier=ref["quantifier"],
-                excluded_kinds=ref["excluded_kinds"],
-                on_kind=on_kind,
-            ))
+            evidence = tuple(
+                x
+                for x in (
+                    ref["size_selector"],
+                    f"{ref['spatial_selector'][0]}_{ref['spatial_selector'][1]}"
+                    if ref["spatial_selector"]
+                    else None,
+                    ref["quantifier"] if ref["quantifier"] != "one" else None,
+                )
+                if x
+            )
+            goals.append(
+                GoalSpecification(
+                    target_class=ref["explicit_class"],
+                    seat=ref_seat,
+                    pose=pose,
+                    order=len(goals),
+                    instruction_evidence=evidence,
+                    part_kind=ref_kind,
+                    size_selector=ref["size_selector"],
+                    spatial_selector=ref["spatial_selector"],
+                    quantifier=ref["quantifier"],
+                    excluded_kinds=ref["excluded_kinds"],
+                    on_kind=on_kind,
+                )
+            )
             if ref_kind != "any":
                 last_kind = ref_kind
             if ref_seat:
@@ -755,9 +863,12 @@ def parse_goal_specification(spec: InstructionSpec) -> list[GoalSpecification]:
 # Probabilistic scene-grounded goal binding
 # ---------------------------------------------------------------------------
 
+
 def _normalized_distribution(obj) -> dict[str, float]:
     raw = dict(getattr(obj, "class_distribution", {}) or {})
-    cleaned = {str(k): max(float(v), 0.0) for k, v in raw.items() if str(k) in PART_CLASSES and float(v) > 0.0}
+    cleaned = {
+        str(k): max(float(v), 0.0) for k, v in raw.items() if str(k) in PART_CLASSES and float(v) > 0.0
+    }
     total = float(sum(cleaned.values()))
     if total <= 0.0:
         return {}
@@ -832,7 +943,11 @@ def _anchor_xy_and_cov(scene, anchor: str) -> tuple[np.ndarray, np.ndarray] | No
         fixture = next((o for o in scene.objects if o.id == "fixture"), None)
         if fixture is None:
             return None
-        Tf = fixture.pose.to_matrix() if hasattr(fixture.pose, "to_matrix") else np.asarray(fixture.pose, dtype=np.float64)
+        Tf = (
+            fixture.pose.to_matrix()
+            if hasattr(fixture.pose, "to_matrix")
+            else np.asarray(fixture.pose, dtype=np.float64)
+        )
         local = np.array([TRAY_LOCAL_XY[0], TRAY_LOCAL_XY[1], 0.0], dtype=np.float64)
         xy = (Tf[:3, :3] @ local + Tf[:3, 3])[:2]
         cov_f = np.asarray(getattr(fixture, "pose_covariance", np.zeros((6, 6))), dtype=np.float64)
@@ -971,8 +1086,11 @@ def _goal_candidates(
             if part_kind(cls) in goal.excluded_kinds:
                 continue
             if bolt_bore_dist is not None:
-                seat_options = [(b_seat, b_prob) for b_seat, b_prob in bolt_bore_dist.items()
-                                if matching_seat_for_class(b_seat, cls) is not None]
+                seat_options = [
+                    (b_seat, b_prob)
+                    for b_seat, b_prob in bolt_bore_dist.items()
+                    if matching_seat_for_class(b_seat, cls) is not None
+                ]
             else:
                 resolved = matching_seat_for_class(goal.seat, cls)
                 seat_options = [(resolved, 1.0)] if resolved is not None else []
@@ -986,10 +1104,17 @@ def _goal_candidates(
                 if posterior <= 0.0:
                     continue
                 expected_cost = float(cost_of(obj, seat)) if (cost_of is not None and seat) else 0.0
-                per_obj.append(CandidateEvidence(
-                    obj.id, posterior, class_prob, existence, expected_cost,
-                    target_class=cls, seat=seat,
-                ))
+                per_obj.append(
+                    CandidateEvidence(
+                        obj.id,
+                        posterior,
+                        class_prob,
+                        existence,
+                        expected_cost,
+                        target_class=cls,
+                        seat=seat,
+                    )
+                )
         per_obj.sort(key=lambda c: (-c.posterior, c.expected_cost, c.target_class))
         candidates.extend(per_obj[:4])
     candidates.sort(key=lambda c: (-c.posterior, c.expected_cost, c.object_id, c.target_class))
@@ -1013,7 +1138,9 @@ def bind_goal_instances(
     goals = expand_quantified_goals(list(goal_specifications), scene)
     objects = [o for o in scene.objects if o.id != "fixture"]
     occupied = {str(s) for s in (occupied_seats or ()) if s and str(s) != "tray"}
-    per_goal = [_goal_candidates(goal, scene, objects, cost_of=cost_of, occupied_seats=occupied) for goal in goals]
+    per_goal = [
+        _goal_candidates(goal, scene, objects, cost_of=cost_of, occupied_seats=occupied) for goal in goals
+    ]
 
     assignments = []
     if per_goal and all(per_goal):
@@ -1023,7 +1150,8 @@ def bind_goal_instances(
                 continue
             # Two non-stacking goals cannot share one hex pocket or bore hole.
             claimed_seats = [
-                c.seat for g, c in zip(goals, combo, strict=True)
+                c.seat
+                for g, c in zip(goals, combo, strict=True)
                 if c.seat and c.seat != "tray" and not g.on_kind
             ]
             if len(set(claimed_seats)) != len(claimed_seats):
@@ -1067,11 +1195,23 @@ def bind_goal_instances(
         mass = sum(c.posterior for c in candidates)
         if selected is None:
             fallback_cls = goal.target_class or goal.effective_kind()
-            out.append(GoalBinding(index, fallback_cls, goal.seat, None, 0.0, 0.0, 0.0,
-                                   0.0, 0.0, tuple(candidates)))
+            out.append(
+                GoalBinding(index, fallback_cls, goal.seat, None, 0.0, 0.0, 0.0, 0.0, 0.0, tuple(candidates))
+            )
             continue
         confidence = selected.posterior / mass if mass > 0.0 else 0.0
-        out.append(GoalBinding(index, selected.target_class, selected.seat, selected.object_id,
-                               selected.posterior, selected.class_probability, selected.existence,
-                               confidence, selected.expected_cost, tuple(candidates)))
+        out.append(
+            GoalBinding(
+                index,
+                selected.target_class,
+                selected.seat,
+                selected.object_id,
+                selected.posterior,
+                selected.class_probability,
+                selected.existence,
+                confidence,
+                selected.expected_cost,
+                tuple(candidates),
+            )
+        )
     return out

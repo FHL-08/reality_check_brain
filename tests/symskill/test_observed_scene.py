@@ -120,7 +120,9 @@ def test_lifted_part_keeps_its_id():
 
     # Tick 1: jaws close to CAD width (55 mm, minus ~3 mm silicone compression = 52 mm) and lift +8 cm
     p1 = [0.65, -0.40, 0.095]
-    out1 = tracker.update([_det(p1, "nut_m36")], hand_state=_hand_at(p1, 0.052), modes=modes, cad_by_class=cad)
+    out1 = tracker.update(
+        [_det(p1, "nut_m36")], hand_state=_hand_at(p1, 0.052), modes=modes, cad_by_class=cad
+    )
     assert len(out1) == 1
     assert out1[0]["id"] == orig_id
     assert out1[0]["held_probability"] > 0.8
@@ -128,7 +130,9 @@ def test_lifted_part_keeps_its_id():
 
     # Tick 2: arm translates > 20 cm horizontally AND +15 cm vertically (past the old 8 cm bug!)
     p2 = [0.55, -0.15, 0.245]
-    out2 = tracker.update([_det(p2, "nut_m36")], hand_state=_hand_at(p2, 0.052), modes=modes, cad_by_class=cad)
+    out2 = tracker.update(
+        [_det(p2, "nut_m36")], hand_state=_hand_at(p2, 0.052), modes=modes, cad_by_class=cad
+    )
     assert len(out2) == 1
     assert out2[0]["id"] == orig_id
     assert out2[0]["held_probability"] > 0.9
@@ -199,14 +203,29 @@ def test_empty_jaws_spawn_nothing():
 
     # Now with a real bolt sitting on the table far below empty pre-open jaws (the exact hv_09 s1001 f=1 bug!)
     table_bolt = _det([0.66, -0.42, 0.005], "bolt_m30x100", existence=0.99)
-    out0 = tracker.update([table_bolt], hand_state=_hand_at([0.55, -0.14, 0.42], 0.128), cad_by_class=cad, held_measurer=fake_measurer)
+    out0 = tracker.update(
+        [table_bolt],
+        hand_state=_hand_at([0.55, -0.14, 0.42], 0.128),
+        cad_by_class=cad,
+        held_measurer=fake_measurer,
+    )
     assert len(out0) == 1
     # Gripper pre-opens to 0.58 (73 mm aperture) high above the table
-    out1 = tracker.update([table_bolt], hand_state=_hand_at([0.55, -0.14, 0.42], 0.073), cad_by_class=cad, held_measurer=fake_measurer)
+    out1 = tracker.update(
+        [table_bolt],
+        hand_state=_hand_at([0.55, -0.14, 0.42], 0.073),
+        cad_by_class=cad,
+        held_measurer=fake_measurer,
+    )
     assert len(out1) == 1
     assert out1[0]["held_probability"] < 0.05
     # Gripper closes completely empty (0 mm aperture) high above the table
-    out2 = tracker.update([table_bolt], hand_state=_hand_at([0.55, -0.14, 0.42], 0.0), cad_by_class=cad, held_measurer=fake_measurer)
+    out2 = tracker.update(
+        [table_bolt],
+        hand_state=_hand_at([0.55, -0.14, 0.42], 0.0),
+        cad_by_class=cad,
+        held_measurer=fake_measurer,
+    )
     assert len(out2) == 1
     assert out2[0]["held_probability"] < 0.05
 
@@ -276,7 +295,9 @@ def test_observed_scene_conversion_raises_without_table_plane():
     )
     provider = object.__new__(ObservationSceneProvider)
     with pytest.raises(ValueError, match="table plane"):
-        provider._convert(SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={}))
+        provider._convert(
+            SimpleNamespace(objects=(fixture,), held_parts=(), cross_covariance={}, timestamps={})
+        )
     with pytest.raises(ValueError, match="table plane"):
         provider._convert(
             SimpleNamespace(objects=(fixture,), table=None, held_parts=(), cross_covariance={}, timestamps={})
@@ -348,7 +369,14 @@ def test_clutter_detection_cannot_overwrite_established_table_track():
     good_pos = [0.636, -0.285, 0.019]
     out0 = tracker.update([_det(good_pos, "nut_m24", existence=0.99, local_scale=1e-6, shared_scale=0.0)])
     tid = out0[0]["id"]
-    clutter = _det([0.613, -0.263, 0.028], "nut_m24", existence=0.001, local_scale=100.0, shared_scale=0.0, source_id="nut_m24:9")
+    clutter = _det(
+        [0.613, -0.263, 0.028],
+        "nut_m24",
+        existence=0.001,
+        local_scale=100.0,
+        shared_scale=0.0,
+        source_id="nut_m24:9",
+    )
     tracker.update([clutter])
     assert np.allclose(tracker.tracks[tid].static_pose[:3, 3], good_pos)
 
@@ -366,7 +394,9 @@ def test_observed_engine_adapter_feeds_open_arm_manipulation_frames_to_localizer
     adapter.time = lambda: 0.5
     adapter.provider = SimpleNamespace(
         localize_cameras=lambda obs, seed, t: calls.__setitem__("loc", calls["loc"] + 1),
-        update=lambda obs, seed, t, block=True, commanded_opening=None: calls.__setitem__("upd", calls["upd"] + 1),
+        update=lambda obs, seed, t, block=True, commanded_opening=None: calls.__setitem__(
+            "upd", calls["upd"] + 1
+        ),
     )
 
     def step_obs(q, g):

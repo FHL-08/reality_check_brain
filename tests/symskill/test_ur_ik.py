@@ -1,4 +1,5 @@
 """Closed-form UR12e kinematics: FK equals the engine-verified tcp_pose, IK round-trips."""
+
 import numpy as np
 
 from brain.symskill import ur_ik

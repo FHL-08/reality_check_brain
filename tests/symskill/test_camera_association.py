@@ -16,9 +16,9 @@ def test_held_class_uses_network_crop_not_wrist_clutter():
     assert held_class_index(heat, allowed) == m24
 
 
-
 def test_held_tracker_reuses_supplied_keypoint_maps(monkeypatch):
     from types import SimpleNamespace
+
     from brain.perception.held_tracking import HeldTracker
 
     class KP:
@@ -59,14 +59,28 @@ def test_held_tracker_reuses_supplied_keypoint_maps(monkeypatch):
     class Net:
         def infer(self, rgb, opening, shape):
             T = np.eye(4)
-            return {"T_hand_object": T, "rotation": T[:3, :3], "translation": T[:3, 3],
-                    "sigma": np.array([0.02, 0.02, 0.02, 0.002, 0.002, 0.002]),
-                    "direction": 1, "direction_prob": 0.9, "flip": 1, "flip_prob": 0.9}
+            return {
+                "T_hand_object": T,
+                "rotation": T[:3, :3],
+                "translation": T[:3, 3],
+                "sigma": np.array([0.02, 0.02, 0.02, 0.002, 0.002, 0.002]),
+                "direction": 1,
+                "direction_prob": 0.9,
+                "flip": 1,
+                "flip_prob": 0.9,
+            }
 
-    def fake_refine(vertices, prior, evidences, hand_poses, sigma, endpoint_observations=None,
-                    endpoint_offsets=None, max_nfev=8):
-        return {"T_hand_object": prior, "correction": np.zeros(6), "nfev": 0,
-                "cost": 0.0, "covariance": None}
+    def fake_refine(
+        vertices,
+        prior,
+        evidences,
+        hand_poses,
+        sigma,
+        endpoint_observations=None,
+        endpoint_offsets=None,
+        max_nfev=8,
+    ):
+        return {"T_hand_object": prior, "correction": np.zeros(6), "nfev": 0, "cost": 0.0, "covariance": None}
 
     monkeypatch.setattr("brain.perception.held_tracking.refine_held_pose", fake_refine)
     kp = KP()
@@ -80,10 +94,11 @@ def test_held_tracker_reuses_supplied_keypoint_maps(monkeypatch):
     tracker.endpoint_offsets = None
     tracker.lm_nfev = 8
     tracker.state = None
-    maps = SimpleNamespace(surface=np.zeros((6, 90, 160), dtype=np.float32),
-                           heat=np.zeros((29, 90, 160), dtype=np.float32),
-                           reg=np.zeros((8, 90, 160), dtype=np.float32))
+    maps = SimpleNamespace(
+        surface=np.zeros((6, 90, 160), dtype=np.float32),
+        heat=np.zeros((29, 90, 160), dtype=np.float32),
+        reg=np.zeros((8, 90, 160), dtype=np.float32),
+    )
     rgb = np.zeros((360, 640, 3), dtype=np.uint8)
-    tracker.update(rgb, np.zeros(6), 0.5, np.zeros((360, 640), dtype=np.float32),
-                   keypoint_maps=maps)
+    tracker.update(rgb, np.zeros(6), 0.5, np.zeros((360, 640), dtype=np.float32), keypoint_maps=maps)
     assert kp.calls == 0

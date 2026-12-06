@@ -1,4 +1,5 @@
 """Reality Check Brain — Text-to-SymSkill + Multi-Camera Perception + VPP-TC Safety Stack."""
+
 from __future__ import annotations
 
 from brain.types import (

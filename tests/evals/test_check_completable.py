@@ -1,4 +1,5 @@
 """Tests for evals/tools/check_completable.py (goal-pose completability of the variant suite)."""
+
 from __future__ import annotations
 
 import os
@@ -10,7 +11,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "evals" / "tools"))
-import check_completable as cc  # noqa: E402
+import check_completable as cc
 
 sys.path.pop(0)
 
@@ -30,12 +31,21 @@ def test_classify_is_strict_about_known_engine_limits() -> None:
 )
 def test_one_task_goal_pose_succeeds() -> None:
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "evals" / "tools" / "check_completable.py"),
-         "--tasks", "hv_01_bolt_m16_tray", "--seeds", "0", "--profiles", "public"],
+        [
+            sys.executable,
+            str(REPO_ROOT / "evals" / "tools" / "check_completable.py"),
+            "--tasks",
+            "hv_01_bolt_m16_tray",
+            "--seeds",
+            "0",
+            "--profiles",
+            "public",
+        ],
         cwd=str(REPO_ROOT),
         env={**os.environ, "MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl")},
         capture_output=True,
         text=True,
+        check=False,
         timeout=300,
     )
     if proc.returncode != 0 and "No module named" in proc.stderr:

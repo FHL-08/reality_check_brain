@@ -52,17 +52,25 @@ class MultiCamPerception:
         survey = json.loads((assets / "cell/cell.json").read_text())["fixture"]["nominal"]
         self.fixture0 = np.r_[survey["xy"], np.deg2rad(survey["yaw_deg"])]
         self._fixture = None
-        self._profiles = (json.loads(Path(__file__).with_name("calibration_sensor.json").read_text())
-                          if sensor_profiles is None else sensor_profiles)
-        self._systematic = (np.array(json.loads(Path(__file__).with_name("calibration_systematic.json").read_text())["covariance"])
-                            if calibration_systematic is None else calibration_systematic)
+        self._profiles = (
+            json.loads(Path(__file__).with_name("calibration_sensor.json").read_text())
+            if sensor_profiles is None
+            else sensor_profiles
+        )
+        self._systematic = (
+            np.array(
+                json.loads(Path(__file__).with_name("calibration_systematic.json").read_text())["covariance"]
+            )
+            if calibration_systematic is None
+            else calibration_systematic
+        )
 
     def sensor_noise(self, frame):
         """Noise measured for this camera: real sensors from episode fits, simulator cameras from the
         simulator fits, each listed explicitly. A camera without a profile is refused."""
         for p in self._profiles["profiles"]:
-            if p["view"]==frame.view and np.allclose(p["K"],frame.K,atol=1e-3):
-                return {k:LandmarkNoise(**m) for k,m in p["noise"].items()}
+            if p["view"] == frame.view and np.allclose(p["K"], frame.K, atol=1e-3):
+                return {k: LandmarkNoise(**m) for k, m in p["noise"].items()}
         raise KeyError(f"no measured noise profile for the {frame.view} camera with K={frame.K.tolist()}")
 
     def observe(self, ep, frame):
@@ -71,10 +79,22 @@ class MultiCamPerception:
         uv, score = self.kp.decode(*maps)
         arm_uv, arm_score = self.arm.detect(frame.rgb)
         arm_uv = arm_uv - self.observation_model["arm_bias"][frame.view]
-        noise=self.sensor_noise(frame)
-        obs = RGBObservation(ep, frame.view, frame.K, self.ref.camera("wrist")[1], uv[15:], score[15:],
-                             fk_points(self.ref), arm_uv, arm_score, frame.rgb.shape[:2], frame,
-                             fixture_noise=noise.get("fixture"),arm_noise=noise.get("arm"))
+        noise = self.sensor_noise(frame)
+        obs = RGBObservation(
+            ep,
+            frame.view,
+            frame.K,
+            self.ref.camera("wrist")[1],
+            uv[15:],
+            score[15:],
+            fk_points(self.ref),
+            arm_uv,
+            arm_score,
+            frame.rgb.shape[:2],
+            frame,
+            fixture_noise=noise.get("fixture"),
+            arm_noise=noise.get("arm"),
+        )
         return obs, maps
 
     def calibrate(self, observations, nominal, plane):
@@ -88,257 +108,381 @@ class MultiCamPerception:
             # CAD raster uses the reference camera's K. Project to actual sensor pixels for matching.
             ref_K = self.ref.camera(o.view)[0]
             pts, uv, normals = arm_outline(z, ref_K, T)
-            homogeneous = np.column_stack((uv,np.ones(len(uv)))) @ np.linalg.solve(ref_K.T,o.K.T)
-            uv = homogeneous[:,:2] / homogeneous[:,2:]
+            homogeneous = np.column_stack((uv, np.ones(len(uv)))) @ np.linalg.solve(ref_K.T, o.K.T)
+            uv = homogeneous[:, :2] / homogeneous[:, 2:]
             radius = self.observation_model["radius"]
             hits, scores = peaks(gradients(f.rgb), uv, normals, radius)
-            updated.append(replace(o, contour=(pts,hits,normals,scores,self.edge_noise,radius,
-                                               self.observation_model["arm_rho"])))
-        result=solve_rgb(updated, keypoints.side, keypoints.plane, self.local, self.fixture0, self.arm_noise)
+            updated.append(
+                replace(
+                    o,
+                    contour=(
+                        pts,
+                        hits,
+                        normals,
+                        scores,
+                        self.edge_noise,
+                        radius,
+                        self.observation_model["arm_rho"],
+                    ),
+                )
+            )
+        result = solve_rgb(
+            updated, keypoints.side, keypoints.plane, self.local, self.fixture0, self.arm_noise
+        )
         result.covariance += self._systematic
         return result
 
     def close(self):
         self.ref.close()
 
-    def measurement_factors(self,frame,maps,calibration):
+    def measurement_factors(self, frame, maps, calibration):
         self.ref.set_joints(frame.q, frame.opening)
-        T=self.ref.camera("wrist")[1] if frame.view=="wrist" else calibration.side[frame.view]
-        z,_=self.ref.render(frame.view,calibration.side)
-        refK=self.ref.camera(frame.view)[0]
-        z=cv2.warpPerspective(z,frame.K@np.linalg.inv(refK),(640,360),flags=cv2.INTER_NEAREST)
-        uv,score=self.kp.decode(*maps)
-        return image_modes(frame,maps,T,z),(uv[15:],score[15:],self.sensor_noise(frame).get("fixture"))
+        T = self.ref.camera("wrist")[1] if frame.view == "wrist" else calibration.side[frame.view]
+        z, _ = self.ref.render(frame.view, calibration.side)
+        refK = self.ref.camera(frame.view)[0]
+        z = cv2.warpPerspective(z, frame.K @ np.linalg.inv(refK), (640, 360), flags=cv2.INTER_NEAREST)
+        uv, score = self.kp.decode(*maps)
+        return image_modes(frame, maps, T, z), (uv[15:], score[15:], self.sensor_noise(frame).get("fixture"))
 
     def hand_state(self):
         """Hand frame, pad centre, pad half-sizes and aperture at the current encoder reading."""
-        pads=[self.ref.data.geom(f"gripper/{side}_pad1") for side in ("left","right")]
-        site=self.ref.data.site("gripperframe")
-        H=np.eye(4); H[:3,:3]=site.xmat.reshape(3,3); H[:3,3]=site.xpos
-        return {"H": H,"pad_centre": (pads[0].xpos+pads[1].xpos)/2,
-                    "pad_size": self.ref.model.geom("gripper/left_pad1").size.copy(),"aperture": float(self.ref.aperture)}
+        pads = [self.ref.data.geom(f"gripper/{side}_pad1") for side in ("left", "right")]
+        site = self.ref.data.site("gripperframe")
+        H = np.eye(4)
+        H[:3, :3] = site.xmat.reshape(3, 3)
+        H[:3, 3] = site.xpos
+        return {
+            "H": H,
+            "pad_centre": (pads[0].xpos + pads[1].xpos) / 2,
+            "pad_size": self.ref.model.geom("gripper/left_pad1").size.copy(),
+            "aperture": float(self.ref.aperture),
+        }
 
     def raw_scene(self, bundle, calibration, episode):
         """All image-dependent work, returned as a serialisable record plus arrays. Nothing here
         depends on the fitted pose, existence or field calibration; publish() applies those."""
-        bundle=tuple(bundle)
+        bundle = tuple(bundle)
         if len({f.view for f in bundle}) != len(bundle):
             raise ValueError("duplicate exposure for one camera")
-        modes={}; pixels={}; hands={}
+        modes = {}
+        pixels = {}
+        hands = {}
         for frame in bundle:
-            modes[frame.view],pixels[frame.view]=self.measurement_factors(frame,self.kp.maps(frame.rgb),calibration)
-            hands[frame.view]=self.hand_state()
-        F,Fcov,Fjac=self.track_fixture(episode,calibration,modes,pixels)
+            modes[frame.view], pixels[frame.view] = self.measurement_factors(
+                frame, self.kp.maps(frame.rgb), calibration
+            )
+            hands[frame.view] = self.hand_state()
+        F, Fcov, Fjac = self.track_fixture(episode, calibration, modes, pixels)
         for m in modes.values():
-            raster_occluder(m,self.local,F)
-        objects=self.objects.estimate(modes,calibration.plane,calibration.covariance)
-        reference=max(bundle,key=lambda f:f.timestamp).view if bundle else None
-        held=[]
+            raster_occluder(m, self.local, F)
+        objects = self.objects.estimate(modes, calibration.plane, calibration.covariance)
+        reference = max(bundle, key=lambda f: f.timestamp).view if bundle else None
+        held = []
         if reference is not None and "wrist" in modes:
             # Held hypothesis: each exposure is propagated into the reference hand frame by encoder
             # FK, H_ref inv(H_i). A static hand gives the identity; there is one flow.
-            Href=hands[reference]["H"]
-            held_modes={}
-            for v,m in modes.items():
-                D=Href@np.linalg.inv(hands[v]["H"])
-                held_modes[v]=replace(m,T=D@m.T,ray=m.ray@D[:3,:3].T,shared_rotation=D[:3,:3])
-            held=self.objects.estimate(held_modes,calibration.plane,calibration.covariance,
-                                       held_centre=hands[reference]["pad_centre"])
-        grid=table_grid(self.objects,calibration.plane)
-        evidence=surface_evidence(self.objects,{f.view:f.rgb for f in bundle},modes,grid)
-        record={"timestamps": {f.view:f.timestamp for f in bundle},"reference": reference,
-                    "hands": {v:{k:np.asarray(x).tolist() for k,x in h.items()} for v,h in hands.items()},
-                    "objects": objects,"held": held,"fixture": {"T": F,"covariance": Fcov,"jacobian": Fjac},
-                    "plane": np.asarray(calibration.plane).tolist(),"calibration_covariance": calibration.covariance,
-                    "grid": {k:grid[k] for k in ("step","size","shape","yaw")},
-                    "cameras": {v:{"K": m.K,"T": m.T,"threshold": m.threshold if np.isfinite(m.threshold) else None}
-                             for v,m in modes.items()}}
-        arrays={"xyz": grid["xyz"],"E": evidence["E"],"heat": evidence["heat"],"miss": evidence["miss"]}
-        return contract._serializable(record),arrays
+            Href = hands[reference]["H"]
+            held_modes = {}
+            for v, m in modes.items():
+                D = Href @ np.linalg.inv(hands[v]["H"])
+                held_modes[v] = replace(m, T=D @ m.T, ray=m.ray @ D[:3, :3].T, shared_rotation=D[:3, :3])
+            held = self.objects.estimate(
+                held_modes,
+                calibration.plane,
+                calibration.covariance,
+                held_centre=hands[reference]["pad_centre"],
+            )
+        grid = table_grid(self.objects, calibration.plane)
+        evidence = surface_evidence(self.objects, {f.view: f.rgb for f in bundle}, modes, grid)
+        record = {
+            "timestamps": {f.view: f.timestamp for f in bundle},
+            "reference": reference,
+            "hands": {v: {k: np.asarray(x).tolist() for k, x in h.items()} for v, h in hands.items()},
+            "objects": objects,
+            "held": held,
+            "fixture": {"T": F, "covariance": Fcov, "jacobian": Fjac},
+            "plane": np.asarray(calibration.plane).tolist(),
+            "calibration_covariance": calibration.covariance,
+            "grid": {k: grid[k] for k in ("step", "size", "shape", "yaw")},
+            "cameras": {
+                v: {"K": m.K, "T": m.T, "threshold": m.threshold if np.isfinite(m.threshold) else None}
+                for v, m in modes.items()
+            },
+        }
+        arrays = {"xyz": grid["xyz"], "E": evidence["E"], "heat": evidence["heat"], "miss": evidence["miss"]}
+        return contract._serializable(record), arrays
 
     def measure(self, bundle, calibration, episode) -> contract.ViabilityScene:
         """Measure the Track B scene in survey world coordinates. Plane is n.x + offset = 0."""
-        return self.publish(*self.raw_scene(bundle,calibration,episode))
+        return self.publish(*self.raw_scene(bundle, calibration, episode))
 
     def publish(self, record, arrays, model=None):
         """Apply the validated measurement model to one raw record. Scoring uses this same path."""
-        return publish(self.objects,record,arrays,model)
+        return publish(self.objects, record, arrays, model)
 
-    def track_fixture(self,episode,cal,modes,pixels):
-        prior=self.fixture0
-        if self._fixture is not None and self._fixture[0]==episode:
-            prior=self._fixture[1]
+    def track_fixture(self, episode, cal, modes, pixels):
+        prior = self.fixture0
+        if self._fixture is not None and self._fixture[0] == episode:
+            prior = self._fixture[1]
         elif episode in cal.fixtures:
-            F=cal.fixtures[episode]
-            prior=np.r_[F[:2,3],np.arctan2(F[1,0],F[0,0])]
-        scale=np.r_[self.objects.table_size.max()/np.sqrt(12)*np.ones(2),np.pi/np.sqrt(3)]
-        def residual(z,shared):
-            F=contact_pose(cal.plane+shared[12:],z)
-            xyz=self.local@F[:3,:3].T+F[:3,3]
+            F = cal.fixtures[episode]
+            prior = np.r_[F[:2, 3], np.arctan2(F[1, 0], F[0, 0])]
+        scale = np.r_[self.objects.table_size.max() / np.sqrt(12) * np.ones(2), np.pi / np.sqrt(3)]
+
+        def residual(z, shared):
+            F = contact_pose(cal.plane + shared[12:], z)
+            xyz = self.local @ F[:3, :3].T + F[:3, 3]
             # The previous pose is an initializer only. Retrying a bundle cannot count it twice.
-            out=[(z-(self.fixture0 if modes else prior))/scale]
-            for v,m in modes.items():
-                T=m.T if v=="wrist" else retract(m.T,shared[:6] if v=="left" else shared[6:12])
-                uv,s,n=pixels[v]
-                out.append(fixture_factor(xyz,T,m.K,uv,s,(360,640),n)[0].ravel())
+            out = [(z - (self.fixture0 if modes else prior)) / scale]
+            for v, m in modes.items():
+                T = m.T if v == "wrist" else retract(m.T, shared[:6] if v == "left" else shared[6:12])
+                uv, s, n = pixels[v]
+                out.append(fixture_factor(xyz, T, m.K, uv, s, (360, 640), n)[0].ravel())
             return np.concatenate(out)
-        zero=np.zeros(15)
+
+        zero = np.zeros(15)
         # A prior pose is an initializer, not another exposure. Restart from survey too after a move.
-        fits=[least_squares(residual,z,args=(zero,),x_scale="jac") for z in (prior,self.fixture0)]
-        fit=min(fits,key=lambda f:f.cost)
-        z=fit.x; F=contact_pose(cal.plane,z); self._fixture=(episode,z.copy())
-        def tangent(z,dc):
-            T=contact_pose(cal.plane+dc[12:],z)
-            return np.r_[T[:3,3]-F[:3,3],Rotation.from_matrix(T[:3,:3]@F[:3,:3].T).as_rotvec()]
-        A=approx_derivative(lambda x:tangent(x,zero),z)@np.linalg.pinv(fit.jac)
-        G=approx_derivative(lambda x:tangent(z,x),zero)-A@approx_derivative(lambda x:residual(z,x),zero)
-        return F,A@A.T+G@cal.covariance@G.T,G
+        fits = [least_squares(residual, z, args=(zero,), x_scale="jac") for z in (prior, self.fixture0)]
+        fit = min(fits, key=lambda f: f.cost)
+        z = fit.x
+        F = contact_pose(cal.plane, z)
+        self._fixture = (episode, z.copy())
+
+        def tangent(z, dc):
+            T = contact_pose(cal.plane + dc[12:], z)
+            return np.r_[T[:3, 3] - F[:3, 3], Rotation.from_matrix(T[:3, :3] @ F[:3, :3].T).as_rotvec()]
+
+        A = approx_derivative(lambda x: tangent(x, zero), z) @ np.linalg.pinv(fit.jac)
+        G = approx_derivative(lambda x: tangent(z, x), zero) - A @ approx_derivative(
+            lambda x: residual(z, x), zero
+        )
+        return F, A @ A.T + G @ cal.covariance @ G.T, G
+
 
 def published_objects(estimator, record, model):
     """Calibrated objects with the joint held/static/empty-hand posterior."""
-    record=deepcopy(record)
-    objs=[calibrate_object(o,model) for o in record["objects"]]
+    record = deepcopy(record)
+    objs = [calibrate_object(o, model) for o in record["objects"]]
     for o in objs:
         for m in o["pose_modes"]:
-            m["support"]="table"
-    serial={}
+            m["support"] = "table"
+    serial = {}
     for o in objs:
-        serial[o["class"]]=serial.get(o["class"],0)+1
-        o.update(id=f"{o['class']}:{serial[o['class']]}",type_id=o["object_type"])
-    held=[]; empty_hand=None
-    reference=record["reference"]
+        serial[o["class"]] = serial.get(o["class"], 0) + 1
+        o.update(id=f"{o['class']}:{serial[o['class']]}", type_id=o["object_type"])
+    held = []
+    empty_hand = None
+    reference = record["reference"]
     if reference is not None and "wrist" in record["cameras"]:
-        hand=record["hands"][reference]
-        Href=np.asarray(hand["H"]); centre=np.asarray(hand["pad_centre"]); R=Href[:3,:3]
-        size=np.asarray(hand["pad_size"])
-        box=R@np.diag(np.square([2*size[0],hand["aperture"]+2*size[2],2*size[1]])/12)@R.T
-        log_volume=np.log(estimator.table_size.prod()*estimator.scene_height)
-        static={o["assignment"]["wrist"]:o for o in objs if "wrist" in o["assignment"]}
-        candidates=[]
+        hand = record["hands"][reference]
+        Href = np.asarray(hand["H"])
+        centre = np.asarray(hand["pad_centre"])
+        R = Href[:3, :3]
+        size = np.asarray(hand["pad_size"])
+        box = R @ np.diag(np.square([2 * size[0], hand["aperture"] + 2 * size[2], 2 * size[1]]) / 12) @ R.T
+        log_volume = np.log(estimator.table_size.prod() * estimator.scene_height)
+        static = {o["assignment"]["wrist"]: o for o in objs if "wrist" in o["assignment"]}
+        candidates = []
         for h_raw in record["held"]:
-            h=calibrate_object(h_raw,model)
-            conditioned=[]
+            h = calibrate_object(h_raw, model)
+            conditioned = []
             for m in h["pose_modes"]:
                 # Condition every pose mode on the measured pad volume, not only the leading one.
-                P=np.asarray(m["pose"]); C=np.asarray(m["covariance"]); G=np.asarray(m["shared_jacobian"])
-                S=C[:3,:3]+box; d=P[:3,3]-centre; inv=np.linalg.pinv(S)
-                log_ratio=log_volume-.5*(d@inv@d+np.linalg.slogdet(2*np.pi*S)[1])
-                gain=C[:,:3]@inv
-                shared=np.asarray(m["shared_covariance"])
-                conditioned.append((np.log(max(m["weight"],1e-300))+log_ratio,
-                                    dict(m,pose=retract(P,-gain@d).tolist(),covariance=(C-gain@C[:3]).tolist(),
-                                         shared_covariance=(shared-gain@shared[:3]).tolist(),
-                                         shared_jacobian=(G-gain@G[:3]).tolist(),support="hand")))
-            scores=np.array([c for c,_ in conditioned])
-            weights=np.exp(scores-logsumexp(scores))
-            modes=[dict(m,weight=float(w)) for (_,m),w in zip(conditioned,weights,strict=True)]
-            p=float(h["existence_probability"]*expit(logsumexp(scores)))
-            candidates.append((h,modes,p))
+                P = np.asarray(m["pose"])
+                C = np.asarray(m["covariance"])
+                G = np.asarray(m["shared_jacobian"])
+                S = C[:3, :3] + box
+                d = P[:3, 3] - centre
+                inv = np.linalg.pinv(S)
+                log_ratio = log_volume - 0.5 * (d @ inv @ d + np.linalg.slogdet(2 * np.pi * S)[1])
+                gain = C[:, :3] @ inv
+                shared = np.asarray(m["shared_covariance"])
+                conditioned.append(
+                    (
+                        np.log(max(m["weight"], 1e-300)) + log_ratio,
+                        dict(
+                            m,
+                            pose=retract(P, -gain @ d).tolist(),
+                            covariance=(C - gain @ C[:3]).tolist(),
+                            shared_covariance=(shared - gain @ shared[:3]).tolist(),
+                            shared_jacobian=(G - gain @ G[:3]).tolist(),
+                            support="hand",
+                        ),
+                    )
+                )
+            scores = np.array([c for c, _ in conditioned])
+            weights = np.exp(scores - logsumexp(scores))
+            modes = [dict(m, weight=float(w)) for (_, m), w in zip(conditioned, weights, strict=True)]
+            p = float(h["existence_probability"] * expit(logsumexp(scores)))
+            candidates.append((h, modes, p))
         # One joint posterior over the hand: empty, or exactly one candidate held.
-        odds=np.array([p/max(1-p,np.finfo(float).eps) for _,_,p in candidates])
-        empty_hand=float(1/(1+odds.sum()))
-        for (h,modes,_),o in zip(candidates,odds,strict=True):
-            p_held=float(o*empty_hand)
-            obj=static.get(h["assignment"].get("wrist"))
+        odds = np.array([p / max(1 - p, np.finfo(float).eps) for _, _, p in candidates])
+        empty_hand = float(1 / (1 + odds.sum()))
+        for (h, modes, _), o in zip(candidates, odds, strict=True):
+            p_held = float(o * empty_hand)
+            obj = static.get(h["assignment"].get("wrist"))
             if obj is None:
-                serial[h["class"]]=serial.get(h["class"],0)+1
-                obj=dict(h,id=f"{h['class']}:{serial[h['class']]}",type_id=h["object_type"],pose_modes=[],
-                         existence_probability=0.)
+                serial[h["class"]] = serial.get(h["class"], 0) + 1
+                obj = dict(
+                    h,
+                    id=f"{h['class']}:{serial[h['class']]}",
+                    type_id=h["object_type"],
+                    pose_modes=[],
+                    existence_probability=0.0,
+                )
                 objs.append(obj)
             # Table and hand alternatives of one physical object in one mixture.
-            e_static=(1-p_held)*obj["existence_probability"]
-            exist=p_held+e_static
-            obj["pose_modes"]=([dict(m,weight=m["weight"]*e_static/exist) for m in obj["pose_modes"]]+
-                               [dict(m,weight=m["weight"]*p_held/exist) for m in modes])
-            obj["pose_modes"].sort(key=lambda m:-m["weight"])
-            obj["existence_probability"]=float(exist)
-            obj["held_probability"]=p_held
+            e_static = (1 - p_held) * obj["existence_probability"]
+            exist = p_held + e_static
+            obj["pose_modes"] = [
+                dict(m, weight=m["weight"] * e_static / exist) for m in obj["pose_modes"]
+            ] + [dict(m, weight=m["weight"] * p_held / exist) for m in modes]
+            obj["pose_modes"].sort(key=lambda m: -m["weight"])
+            obj["existence_probability"] = float(exist)
+            obj["held_probability"] = p_held
             for task in obj["axis_sets"].values():
-                task["components"]=[{"axis": a.tolist(),"sigma": s,"weight": w} for a,s,w in axis_components(obj)]
-            top=obj["pose_modes"][0]
-            obj["T_world_object"]=top["pose"]; obj["pose_covariance"]=np.asarray(top["covariance"])
-            axes=np.kron(np.eye(2),R.T)
-            hand_modes=[dict(m,pose=np.linalg.solve(Href,np.asarray(m["pose"])).tolist(),
-                             covariance=(axes@np.asarray(m["covariance"])@axes.T).tolist()) for m in modes]
-            held.append(contract.HeldPart(obj["id"],np.asarray(hand_modes[0]["pose"]),
-                                          np.asarray(hand_modes[0]["covariance"]),p_held,tuple(hand_modes)))
-    return objs,held,empty_hand
+                task["components"] = [
+                    {"axis": a.tolist(), "sigma": s, "weight": w} for a, s, w in axis_components(obj)
+                ]
+            top = obj["pose_modes"][0]
+            obj["T_world_object"] = top["pose"]
+            obj["pose_covariance"] = np.asarray(top["covariance"])
+            axes = np.kron(np.eye(2), R.T)
+            hand_modes = [
+                dict(
+                    m,
+                    pose=np.linalg.solve(Href, np.asarray(m["pose"])).tolist(),
+                    covariance=(axes @ np.asarray(m["covariance"]) @ axes.T).tolist(),
+                )
+                for m in modes
+            ]
+            held.append(
+                contract.HeldPart(
+                    obj["id"],
+                    np.asarray(hand_modes[0]["pose"]),
+                    np.asarray(hand_modes[0]["covariance"]),
+                    p_held,
+                    tuple(hand_modes),
+                )
+            )
+    return objs, held, empty_hand
 
 
 def field_features(estimator, record, arrays, objs, prior):
     """Per-cell occupancy and empty-surface features from published objects and raw pixel evidence."""
-    grid=dict(record["grid"],xyz=np.asarray(arrays["xyz"]),step=np.asarray(record["grid"]["step"]))
-    yaw=grid["yaw"]
-    grid["axes"]=np.array([[np.cos(yaw),np.sin(yaw)],[-np.sin(yaw),np.cos(yaw)]])
-    table_parts=[]
+    grid = dict(record["grid"], xyz=np.asarray(arrays["xyz"]), step=np.asarray(record["grid"]["step"]))
+    yaw = grid["yaw"]
+    grid["axes"] = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+    table_parts = []
     for o in objs:
-        modes=[m for m in o["pose_modes"] if m["support"]=="table"]
-        total=sum(m["weight"] for m in modes)
-        if total>0:
-            table_parts.append(dict(o,existence_probability=o["existence_probability"]-o.get("held_probability",0.),
-                                    pose_modes=[dict(m,weight=m["weight"]/total) for m in modes]))
-    evidence={"E": np.asarray(arrays["E"]),"heat": np.asarray(arrays["heat"]),"miss": np.asarray(arrays["miss"])}
-    return features(evidence,part_occupancy(estimator,grid,table_parts),prior,tuple(grid["shape"]))
+        modes = [m for m in o["pose_modes"] if m["support"] == "table"]
+        total = sum(m["weight"] for m in modes)
+        if total > 0:
+            table_parts.append(
+                dict(
+                    o,
+                    existence_probability=o["existence_probability"] - o.get("held_probability", 0.0),
+                    pose_modes=[dict(m, weight=m["weight"] / total) for m in modes],
+                )
+            )
+    evidence = {
+        "E": np.asarray(arrays["E"]),
+        "heat": np.asarray(arrays["heat"]),
+        "miss": np.asarray(arrays["miss"]),
+    }
+    return features(evidence, part_occupancy(estimator, grid, table_parts), prior, tuple(grid["shape"]))
 
 
 def publish(estimator, record, arrays, model=None):
     """Apply the validated measurement model to one raw record. Scoring uses this same path."""
-    model=calibration_model() if model is None else model
-    objs,held,empty_hand=published_objects(estimator,record,model)
-    reference=record["reference"]
-    ny,nx=record["grid"]["shape"]; yaw=record["grid"]["yaw"]
-    field=table_field(field_features(estimator,record,arrays,objs,model["field"]["prior"]),model)
-    field={"frame":"survey_world_z_up_nominal_table","centre_xy":estimator.table_xy.tolist(),
-           "yaw_rad":float(yaw),"cell_size_m":list(record["grid"]["step"]),"outside":"unknown","off_plane":"unknown",
-           **{k:v.reshape(ny,nx).tolist() for k,v in field.items()}}
-    fixture=record["fixture"]
-    objs.append({"id":"fixture","type_id":"fixture","T_world_object":fixture["T"],"pose_covariance":fixture["covariance"],
-                 "existence_probability":1.,"class_distribution":{"fixture":1.0},"symmetry_modes":{"group":"C1"}})
+    model = calibration_model() if model is None else model
+    objs, held, empty_hand = published_objects(estimator, record, model)
+    reference = record["reference"]
+    ny, nx = record["grid"]["shape"]
+    yaw = record["grid"]["yaw"]
+    field = table_field(field_features(estimator, record, arrays, objs, model["field"]["prior"]), model)
+    field = {
+        "frame": "survey_world_z_up_nominal_table",
+        "centre_xy": estimator.table_xy.tolist(),
+        "yaw_rad": float(yaw),
+        "cell_size_m": list(record["grid"]["step"]),
+        "outside": "unknown",
+        "off_plane": "unknown",
+        **{k: v.reshape(ny, nx).tolist() for k, v in field.items()},
+    }
+    fixture = record["fixture"]
+    objs.append(
+        {
+            "id": "fixture",
+            "type_id": "fixture",
+            "T_world_object": fixture["T"],
+            "pose_covariance": fixture["covariance"],
+            "existence_probability": 1.0,
+            "class_distribution": {"fixture": 1.0},
+            "symmetry_modes": {"group": "C1"},
+        }
+    )
     # Cross-object covariance of the mixtures: mode choices are independent given the shared
     # calibration, so it is the mean calibration Jacobian of each mixture, sandwiched.
-    jac={o["id"]:sum(m["weight"]*np.asarray(m["shared_jacobian"]) for m in o["pose_modes"])
-         for o in objs if o["id"]!="fixture"}
-    jac["fixture"]=np.asarray(fixture["jacobian"])
-    coeff,J=plane_coefficients(record["plane"])
-    cov=np.asarray(record["calibration_covariance"])
-    jac["table"]=np.column_stack([np.zeros((4,12)),J])
-    keys=list(jac)
-    objects=tuple(
+    jac = {
+        o["id"]: sum(m["weight"] * np.asarray(m["shared_jacobian"]) for m in o["pose_modes"])
+        for o in objs
+        if o["id"] != "fixture"
+    }
+    jac["fixture"] = np.asarray(fixture["jacobian"])
+    coeff, J = plane_coefficients(record["plane"])
+    cov = np.asarray(record["calibration_covariance"])
+    jac["table"] = np.column_stack([np.zeros((4, 12)), J])
+    keys = list(jac)
+    objects = tuple(
         contract.SceneObject(
-            id=o["id"],type_id=o["type_id"],pose=PoseSE3.from_matrix(np.asarray(o["T_world_object"])),
-            pose_covariance=np.asarray(o["pose_covariance"],dtype=float),class_distribution=o["class_distribution"],
-            symmetry_modes=contract.Symmetry(o["symmetry_modes"]["group"],tuple(o["symmetry_modes"]["axis"])
-                                             if "axis" in o["symmetry_modes"] else None),
-            existence_probability=o["existence_probability"],pose_modes=tuple(o.get("pose_modes",())),
-            axis_sets=o.get("axis_sets",{}))
-        for o in objs)
+            id=o["id"],
+            type_id=o["type_id"],
+            pose=PoseSE3.from_matrix(np.asarray(o["T_world_object"])),
+            pose_covariance=np.asarray(o["pose_covariance"], dtype=float),
+            class_distribution=o["class_distribution"],
+            symmetry_modes=contract.Symmetry(
+                o["symmetry_modes"]["group"],
+                tuple(o["symmetry_modes"]["axis"]) if "axis" in o["symmetry_modes"] else None,
+            ),
+            existence_probability=o["existence_probability"],
+            pose_modes=tuple(o.get("pose_modes", ())),
+            axis_sets=o.get("axis_sets", {}),
+        )
+        for o in objs
+    )
     return contract.ViabilityScene(
         objects=objects,
-        table=contract.TablePlane(normal=coeff[:3],offset=float(coeff[3]),covariance=J@cov[12:15,12:15]@J.T),
+        table=contract.TablePlane(
+            normal=coeff[:3], offset=float(coeff[3]), covariance=J @ cov[12:15, 12:15] @ J.T
+        ),
         timestamps=dict(record["timestamps"]),
         gripper_aperture_m=record["hands"][reference]["aperture"] if reference is not None else None,
-        held_parts=tuple(held),empty_hand_probability=empty_hand,unobserved_region=field,
+        held_parts=tuple(held),
+        empty_hand_probability=empty_hand,
+        unobserved_region=field,
         calibration_covariance=cov,
-        cross_covariance={(k,l):jac[k]@cov@jac[l].T for i,k in enumerate(keys) for l in keys[i+1:]},
+        cross_covariance={(k, l): jac[k] @ cov @ jac[l].T for i, k in enumerate(keys) for l in keys[i + 1 :]},
     )
 
 
-def raster_occluder(m,vertices,pose):
-    world=vertices@pose[:3,:3].T+pose[:3,3]
-    uv,front=project_points(world,m.T,m.K)
+def raster_occluder(m, vertices, pose):
+    world = vertices @ pose[:3, :3].T + pose[:3, 3]
+    uv, front = project_points(world, m.T, m.K)
     if front.all():
-        z=((world-m.T[:3,3])@m.T[:3,:3])[:,2].min()
-        mask=np.zeros(m.grad.shape[1:],np.uint8)
-        cv2.fillConvexPoly(mask,cv2.convexHull(np.rint(uv).astype(np.int32)),1)
-        inside=(mask!=0)&((m.occluder==0)|(m.occluder>z))
-        m.occluder[inside]=z
+        z = ((world - m.T[:3, 3]) @ m.T[:3, :3])[:, 2].min()
+        mask = np.zeros(m.grad.shape[1:], np.uint8)
+        cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(uv).astype(np.int32)), 1)
+        inside = (mask != 0) & ((m.occluder == 0) | (m.occluder > z))
+        m.occluder[inside] = z
 
 
 def plane_coefficients(plane):
-    a,b,h=plane
-    vec=np.array([-a,-b,1.])
-    length=np.linalg.norm(vec); normal=vec/length
-    J=np.zeros((4,3))
-    J[:3,:2]=-(np.eye(3)-np.outer(normal,normal))[:,:2]/length
-    J[3]=[h*a/length**3,h*b/length**3,-1/length]
-    return np.r_[normal,-h/length],J
+    a, b, h = plane
+    vec = np.array([-a, -b, 1.0])
+    length = np.linalg.norm(vec)
+    normal = vec / length
+    J = np.zeros((4, 3))
+    J[:3, :2] = -(np.eye(3) - np.outer(normal, normal))[:, :2] / length
+    J[3] = [h * a / length**3, h * b / length**3, -1 / length]
+    return np.r_[normal, -h / length], J

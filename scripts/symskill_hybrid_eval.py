@@ -4,6 +4,7 @@ Unlike scripts/symskill_eval.py (pure co-invention evidence path), the runtime r
 natural-language instruction string per episode (selected deterministically by the environment
 from the task's `instructions` pool) and binds goals probabilistically over perceived objects.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -18,9 +19,15 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 
-def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool = False,
-               perception_fed: bool = False, episode_seconds: float | None = None,
-               perturb_cameras: bool = False) -> dict:
+def run_hybrid(
+    spec: str,
+    seed: int,
+    safety: str = "enforce",
+    noisy_pose: bool = False,
+    perception_fed: bool = False,
+    episode_seconds: float | None = None,
+    perturb_cameras: bool = False,
+) -> dict:
     t0 = time.time()
     old_safety = os.environ.get("RC_SAFETY_STOP")
     os.environ["RC_SAFETY_STOP"] = safety
@@ -47,12 +54,22 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
         from brain.symskill.sim_interface import EngineAdapter, NoisyPoseEngineAdapter
 
         task = cell.load_task_spec(Path(spec))
-        out = {"spec": spec, "task_id": task.task_id, "seed": seed, "architecture": "hybrid_geometry_first",
-               "safety_stop_mode": safety,
-               "episode_cap_s": episode_seconds,
-               "perturbed_cameras": bool(perturb_cameras),
-               "pose_mean_mode": ("camera_posterior" if perception_fed else
-                                  "sampled_mode_aware_posterior_oracle" if noisy_pose else "oracle_truth_mean")}
+        out = {
+            "spec": spec,
+            "task_id": task.task_id,
+            "seed": seed,
+            "architecture": "hybrid_geometry_first",
+            "safety_stop_mode": safety,
+            "episode_cap_s": episode_seconds,
+            "perturbed_cameras": bool(perturb_cameras),
+            "pose_mean_mode": (
+                "camera_posterior"
+                if perception_fed
+                else "sampled_mode_aware_posterior_oracle"
+                if noisy_pose
+                else "oracle_truth_mean"
+            ),
+        }
         try:
             env = TabletopEnv(task)
             env.render = bool(perception_fed)
@@ -70,16 +87,22 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
             parsed_instruction = parse_instruction_specification(instruction_spec.instruction)
             ordered_goals = bool(parsed_instruction["ordered"])
             goal_specifications = parse_goal_specification(instruction_spec)
-            standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
+            standing_goal_specs = [
+                g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"
+            ]
             if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
-                raise ValueError("hybrid vertical slice supports uniform hex-pocket nut goals or tray-standing bolt goals only")
+                raise ValueError(
+                    "hybrid vertical slice supports uniform hex-pocket nut goals or tray-standing bolt goals only"
+                )
             discovery_metrics = None
             initial_truth_scene = None
             if perception_fed:
                 from brain.symskill.sim_interface import ObservedEngineAdapter
+
                 sim = ObservedEngineAdapter(env, initial_obs=initial_obs, seed=seed)
                 out["camera_localization"] = score_camera_localization(
-                    sim, env, None if perturbation is None else perturbation["true_plane"])
+                    sim, env, None if perturbation is None else perturbation["true_plane"]
+                )
                 if perturbation is not None:
                     out["camera_localization"]["perturbation"] = {
                         "cameras": perturbation["camera_deltas"],
@@ -88,27 +111,40 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                 discovery_metrics, initial_truth_scene = score_initial_discovery(sim)
                 out["discovery"] = discovery_metrics
             else:
-                sim = NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17) if noisy_pose else EngineAdapter(env)
+                sim = (
+                    NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17)
+                    if noisy_pose
+                    else EngineAdapter(env)
+                )
             goal_specifications = expand_quantified_goals(goal_specifications, sim.scene())
-            standing_goal_specs = [g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"]
+            standing_goal_specs = [
+                g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"
+            ]
             if standing_goal_specs:
                 if len(standing_goal_specs) != 1:
                     raise ValueError("standing vertical slice currently supports one bolt goal")
-                ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(
+                    sim, ordered=ordered_goals, goal_specifications=goal_specifications
+                )
                 result = ex.run_standing_bolt()
                 if result.get("success") and not sim.done():
                     ex.driver.hold_gripper(1.0, 1.0)
             else:
-                ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
+                ex = HybridSymbolicExecutor(
+                    sim, ordered=ordered_goals, goal_specifications=goal_specifications
+                )
                 result = ex.run()
                 if result["success"] and not sim.done():
                     # let the engine's own geometric success verdict settle; never use it as a control input
                     ex.driver.hold_gripper(1.0, 1.0)
             if perception_fed and initial_truth_scene is not None:
                 out["discovery"] = discovery_metrics
-                out["binding_score"] = score_binding_correctness(result.get("bindings", []), initial_truth_scene, task)
+                out["binding_score"] = score_binding_correctness(
+                    result.get("bindings", []), initial_truth_scene, task
+                )
                 out["camera_localization_final"] = score_camera_localization(
-                    sim, env, None if perturbation is None else perturbation["true_plane"])
+                    sim, env, None if perturbation is None else perturbation["true_plane"]
+                )
             if perception_fed:
                 recent = [float(x) for x in getattr(sim.provider, "recent_update_wall_s", [])]
                 out["perception_timing"] = {
@@ -118,20 +154,32 @@ def run_hybrid(spec: str, seed: int, safety: str = "enforce", noisy_pose: bool =
                     "max_recent_update_wall_s": max(recent, default=0.0),
                     "mean_recent_update_wall_s": (sum(recent) / len(recent)) if recent else 0.0,
                 }
-            out.update(success=bool(sim.success), symbolic_success=bool(result["success"]),
-                       seconds=round(sim.time() - ex.driver.t0, 2), protective_stop=sim.stop,
-                       safety_peaks=sim.peaks, failure=result["failure"], actions=ex.actions,
-                       events=result["events"], bindings=result.get("bindings", getattr(ex, "binding_history", [])),
-                       final_atoms=sorted(map(str, result["atoms"])))
+            out.update(
+                success=bool(sim.success),
+                symbolic_success=bool(result["success"]),
+                seconds=round(sim.time() - ex.driver.t0, 2),
+                protective_stop=sim.stop,
+                safety_peaks=sim.peaks,
+                failure=result["failure"],
+                actions=ex.actions,
+                events=result["events"],
+                bindings=result.get("bindings", getattr(ex, "binding_history", [])),
+                final_atoms=sorted(map(str, result["atoms"])),
+            )
         except Exception as exc:
-            out.update(success=False, failure=f"crash: {type(exc).__name__}: {exc}",
-                           traceback=traceback.format_exc(limit=8))
+            out.update(
+                success=False,
+                failure=f"crash: {type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(limit=8),
+            )
             if "ex" in locals():
                 out["actions"] = getattr(ex, "actions", [])
                 out["events"] = getattr(getattr(ex, "driver", None), "events", [])
                 out["bindings"] = getattr(ex, "binding_history", [])
                 if perception_fed and initial_truth_scene is not None:
-                    out["binding_score"] = score_binding_correctness(out["bindings"], initial_truth_scene, task)
+                    out["binding_score"] = score_binding_correctness(
+                        out["bindings"], initial_truth_scene, task
+                    )
     finally:
         try:
             if env is not None:
@@ -156,5 +204,17 @@ if __name__ == "__main__":
     ap.add_argument("--perturb-cameras", action="store_true")
     ap.add_argument("--episode-seconds", type=float, default=None)
     a = ap.parse_args()
-    print(json.dumps(run_hybrid(a.spec, a.seed, noisy_pose=a.noisy_pose, perception_fed=a.perception_fed,
-               episode_seconds=a.episode_seconds, perturb_cameras=a.perturb_cameras), indent=1, default=str))
+    print(
+        json.dumps(
+            run_hybrid(
+                a.spec,
+                a.seed,
+                noisy_pose=a.noisy_pose,
+                perception_fed=a.perception_fed,
+                episode_seconds=a.episode_seconds,
+                perturb_cameras=a.perturb_cameras,
+            ),
+            indent=1,
+            default=str,
+        )
+    )

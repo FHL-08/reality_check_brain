@@ -1,4 +1,5 @@
 """Mesh symmetry table for every kit part + fixture, with chamfer margins."""
+
 import sys
 from pathlib import Path
 
@@ -26,8 +27,10 @@ def main():
             margins.append(("flip", fm["chamfer"]))
         rows.append((mesh_id, sym, tol, margins, d))
 
-    print(f"{'mesh_id':<16} {'order':>6} {'flip':>5}  {'axis':<28} {'tol(mm)':>8}  chamfer margins (mm, kind=value/tol)")
-    for mesh_id, sym, tol, margins, d in rows:
+    print(
+        f"{'mesh_id':<16} {'order':>6} {'flip':>5}  {'axis':<28} {'tol(mm)':>8}  chamfer margins (mm, kind=value/tol)"
+    )
+    for mesh_id, sym, tol, _margins, d in rows:
         order = "SO2" if sym.order is None else str(sym.order)
         axis = np.array2string(sym.axis, precision=3, suppress_small=True)
         best_axis = d.get("axes", [])
@@ -40,9 +43,14 @@ def main():
         win = win or (best_axis[0] if best_axis else {"margins": []})
         parts = []
         for m in win.get("margins", []):
-            parts.append(f"{m['kind']}={m['chamfer']*1000:.3f}{'+' if m['pass'] else '-'}")
-        flips = " ".join(f"flip={fm['chamfer']*1000:.3f}{'+' if fm['pass'] else '-'}" for fm in d.get("flip_margins", [])[:2])
-        print(f"{mesh_id:<16} {order:>6} {str(sym.flip):>5}  {axis:<28} {tol*1000:>8.3f}  {' '.join(parts)}  {flips}")
+            parts.append(f"{m['kind']}={m['chamfer'] * 1000:.3f}{'+' if m['pass'] else '-'}")
+        flips = " ".join(
+            f"flip={fm['chamfer'] * 1000:.3f}{'+' if fm['pass'] else '-'}"
+            for fm in d.get("flip_margins", [])[:2]
+        )
+        print(
+            f"{mesh_id:<16} {order:>6} {sym.flip!s:>5}  {axis:<28} {tol * 1000:>8.3f}  {' '.join(parts)}  {flips}"
+        )
     print("\nlegend: value in mm, '+' = passes as symmetry at tol, '-' = fails; tol = 1% bbox diagonal")
 
 

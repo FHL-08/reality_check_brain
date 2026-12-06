@@ -8,6 +8,7 @@ PNGs (`keyframes/<t>_<event>.png`), and writes run-level `summary.txt` and `inde
 Usage:
     uv run python scripts/episode_health.py <episodes_dir> [--episode <id>] [--keyframes] [--overwrite-keyframes]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -39,7 +40,9 @@ def _table_signed_height(pos: np.ndarray, table_true: dict | None) -> float:
 def _sigma_pos_m(b: dict) -> float:
     cov = b.get("cov_6x6")
     if cov and len(cov) >= 3:
-        var_mean = (max(0.0, float(cov[0][0])) + max(0.0, float(cov[1][1])) + max(0.0, float(cov[2][2]))) / 3.0
+        var_mean = (
+            max(0.0, float(cov[0][0])) + max(0.0, float(cov[1][1])) + max(0.0, float(cov[2][2]))
+        ) / 3.0
         return math.sqrt(var_mean)
     sd_mm = b.get("sd_mm")
     if sd_mm and len(sd_mm) >= 3:
@@ -146,19 +149,30 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
                     if float(np.linalg.norm(bp_pos - orig_pos)) <= 0.05:
                         frame_has_ghost = True
                         if len(ghost_examples) < 5:
-                            ghost_examples.append({
-                                "frame_idx": i, "k": k, "t": round(t, 3),
-                                "belief_id": bp["id"], "type_id": bp["type_id"],
-                                "existence": round(ex, 3), "orig_truth_id": orig_id,
-                                "nearest_truth_dist_mm": round(err_mm, 1),
-                            })
+                            ghost_examples.append(
+                                {
+                                    "frame_idx": i,
+                                    "k": k,
+                                    "t": round(t, 3),
+                                    "belief_id": bp["id"],
+                                    "type_id": bp["type_id"],
+                                    "existence": round(ex, 3),
+                                    "orig_truth_id": orig_id,
+                                    "nearest_truth_dist_mm": round(err_mm, 1),
+                                }
+                            )
                         if first_divergence is None:
                             first_divergence = {
-                                "frame_idx": i, "k": k, "t": round(t, 3),
-                                "object_id": bp["id"], "truth_id": orig_id, "type_id": bp["type_id"],
+                                "frame_idx": i,
+                                "k": k,
+                                "t": round(t, 3),
+                                "object_id": bp["id"],
+                                "truth_id": orig_id,
+                                "type_id": bp["type_id"],
                                 "reason": "ghost_left_at_pick_spot",
                                 "pos_err_mm": round(err_mm, 1),
-                                "existence": round(ex, 3), "sd_pos_mm": round(sd_mm, 1),
+                                "existence": round(ex, 3),
+                                "sd_pos_mm": round(sd_mm, 1),
                             }
                         break
 
@@ -167,21 +181,30 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
                 if h_bp > 0.04:
                     frame_has_air_dup = True
                     if len(airborne_dup_examples) < 5:
-                        airborne_dup_examples.append({
-                            "frame_idx": i, "k": k, "t": round(t, 3),
-                            "belief_id": bp["id"], "type_id": bp["type_id"],
-                            "existence": round(ex, 3), "height_above_table_mm": round(h_bp * 1000.0, 1),
-                            "nearest_truth_dist_mm": round(err_mm, 1),
-                        })
+                        airborne_dup_examples.append(
+                            {
+                                "frame_idx": i,
+                                "k": k,
+                                "t": round(t, 3),
+                                "belief_id": bp["id"],
+                                "type_id": bp["type_id"],
+                                "existence": round(ex, 3),
+                                "height_above_table_mm": round(h_bp * 1000.0, 1),
+                                "nearest_truth_dist_mm": round(err_mm, 1),
+                            }
+                        )
                     if first_divergence is None:
                         first_divergence = {
-                            "frame_idx": i, "k": k, "t": round(t, 3),
+                            "frame_idx": i,
+                            "k": k,
+                            "t": round(t, 3),
                             "object_id": bp["id"],
                             "truth_id": (nearest_t["id"] if nearest_t else None),
                             "type_id": bp["type_id"],
                             "reason": "airborne_duplicate",
                             "pos_err_mm": round(err_mm, 1),
-                            "existence": round(ex, 3), "sd_pos_mm": round(sd_mm, 1),
+                            "existence": round(ex, 3),
+                            "sd_pos_mm": round(sd_mm, 1),
                         }
 
             # 4. Confidently wrong: exist >= 0.7 and pos_err > max(15 mm, 3 * sigma_pos)
@@ -191,13 +214,16 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
                 confidently_wrong_frames_set.add(i)
                 if first_divergence is None:
                     first_divergence = {
-                        "frame_idx": i, "k": k, "t": round(t, 3),
+                        "frame_idx": i,
+                        "k": k,
+                        "t": round(t, 3),
                         "object_id": bp["id"],
                         "truth_id": (nearest_t["id"] if nearest_t else None),
                         "type_id": bp["type_id"],
                         "reason": "confidently_wrong",
                         "pos_err_mm": round(err_mm, 1),
-                        "existence": round(ex, 3), "sd_pos_mm": round(sd_mm, 1),
+                        "existence": round(ex, 3),
+                        "sd_pos_mm": round(sd_mm, 1),
                     }
 
         if frame_has_ghost:
@@ -211,15 +237,27 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
             fr = frames[i]
             tf = truth_frames[i]
             t_parts = [o for o in tf.get("objects", []) if o["id"] != "fixture"]
-            b_parts = [b for b in fr.get("belief", []) if b["id"] != "fixture" and float(b.get("existence", 0.0)) >= 0.3]
+            b_parts = [
+                b
+                for b in fr.get("belief", [])
+                if b["id"] != "fixture" and float(b.get("existence", 0.0)) >= 0.3
+            ]
             for tp in t_parts:
                 tp_pos = np.asarray(tp["pos_world"], dtype=np.float64)
-                if not any(float(np.linalg.norm(np.asarray(bp["pos_world"]) - tp_pos)) <= 0.05 for bp in b_parts):
+                if not any(
+                    float(np.linalg.norm(np.asarray(bp["pos_world"]) - tp_pos)) <= 0.05 for bp in b_parts
+                ):
                     first_divergence = {
-                        "frame_idx": i, "k": int(fr["k"]), "t": round(float(fr["t"]), 3),
-                        "object_id": None, "truth_id": tp["id"], "type_id": tp["type_id"],
+                        "frame_idx": i,
+                        "k": int(fr["k"]),
+                        "t": round(float(fr["t"]), 3),
+                        "object_id": None,
+                        "truth_id": tp["id"],
+                        "type_id": tp["type_id"],
                         "reason": "truth_part_missing_from_belief",
-                        "pos_err_mm": None, "existence": 0.0, "sd_pos_mm": None,
+                        "pos_err_mm": None,
+                        "existence": 0.0,
+                        "sd_pos_mm": None,
                     }
                     break
             if first_divergence is not None:
@@ -252,11 +290,16 @@ def compute_episode_health(ep_dir: Path) -> dict[str, Any]:
 
 
 def format_health_line(h: dict) -> str:
-    held = f"{h['held_part_tracked_frames']}/{h['held_part_total_frames']}" if h["held_part_total_frames"] > 0 else "n/a"
+    held = (
+        f"{h['held_part_tracked_frames']}/{h['held_part_total_frames']}"
+        if h["held_part_total_frames"] > 0
+        else "n/a"
+    )
     div = h.get("first_divergence")
     div_s = (
         f"t={div['t']:.2f}s f={div['frame_idx']} {div['reason']} ({div.get('object_id') or div.get('truth_id')})"
-        if div else "none"
+        if div
+        else "none"
     )
     status = "FALSE_ACCEPT" if h["false_accept"] else ("PASS" if h["success"] else "FAIL")
     return (
@@ -286,14 +329,16 @@ def select_keyframe_specs(ep_dir: Path, health: dict) -> list[dict]:
             return
         seen_keys.add(key)
         t_val = float(frames[idx]["t"])
-        chosen.append({
-            "frame_idx": idx,
-            "t": round(t_val, 2),
-            "label": label,
-            "filename": f"{t_val:06.2f}s_{_slug(label)}.png",
-            "cam_mode": cam_mode,
-            "tab": tab,
-        })
+        chosen.append(
+            {
+                "frame_idx": idx,
+                "t": round(t_val, 2),
+                "label": label,
+                "filename": f"{t_val:06.2f}s_{_slug(label)}.png",
+                "cam_mode": cam_mode,
+                "tab": tab,
+            }
+        )
 
     # 1. First divergence
     div = health.get("first_divergence")
@@ -334,7 +379,9 @@ def select_keyframe_specs(ep_dir: Path, health: dict) -> list[dict]:
     return chosen
 
 
-def render_keyframes_playwright(episodes_dir: Path, ep_ids: list[str], *, overwrite: bool = False, port: int = 18779) -> dict[str, list[str]]:
+def render_keyframes_playwright(
+    episodes_dir: Path, ep_ids: list[str], *, overwrite: bool = False, port: int = 18779
+) -> dict[str, list[str]]:
     """Render 1600x900 full-dashboard key-frame PNGs for the requested episodes via Playwright."""
     from playwright.sync_api import sync_playwright
 
@@ -360,7 +407,13 @@ def render_keyframes_playwright(episodes_dir: Path, ep_ids: list[str], *, overwr
     env = os.environ.copy()
     env["TMPDIR"] = "/tmp"
     srv = subprocess.Popen(
-        [sys.executable, str(REPO / "tools" / "dashboard" / "serve.py"), str(episodes_dir), "--port", str(port)],
+        [
+            sys.executable,
+            str(REPO / "tools" / "dashboard" / "serve.py"),
+            str(episodes_dir),
+            "--port",
+            str(port),
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -381,8 +434,12 @@ def render_keyframes_playwright(episodes_dir: Path, ep_ids: list[str], *, overwr
             page = browser.new_page(viewport={"width": 1600, "height": 900})
             for ep_id, specs in work:
                 kf_dir = episodes_dir / ep_id / "keyframes"
-                page.goto(f"http://127.0.0.1:{port}/?episode={ep_id}", wait_until="networkidle", timeout=30000)
-                page.wait_for_function("window.__dashboard && window.__dashboard.state.frames.length > 0", timeout=20000)
+                page.goto(
+                    f"http://127.0.0.1:{port}/?episode={ep_id}", wait_until="networkidle", timeout=30000
+                )
+                page.wait_for_function(
+                    "window.__dashboard && window.__dashboard.state.frames.length > 0", timeout=20000
+                )
                 page.wait_for_timeout(700)
                 for spec in specs:
                     idx = spec["frame_idx"]
@@ -426,9 +483,11 @@ def write_run_index(episodes_dir: Path) -> tuple[Path, Path]:
     md_lines = [
         f"# Episode Debug Health Index (`{episodes_dir.name}`)",
         "",
-        (f"Total recorded episodes: **{len(healths)}** · "
-        f"Failed: **{sum(1 for h in healths if not h['success'])}** · "
-        f"False accepts: **{sum(1 for h in healths if h['false_accept'])}**"),
+        (
+            f"Total recorded episodes: **{len(healths)}** · "
+            f"Failed: **{sum(1 for h in healths if not h['success'])}** · "
+            f"False accepts: **{sum(1 for h in healths if h['false_accept'])}**"
+        ),
         "",
         "| Episode | Outcome | Held Tracked | Ghosts | Air Dups | Conf. Wrong | First Divergence | Failure | Keyframes |",
         "|---|---|---:|---:|---:|---:|---|---|---|",
@@ -436,9 +495,17 @@ def write_run_index(episodes_dir: Path) -> tuple[Path, Path]:
     for h in healths:
         ep_id = h["episode_id"]
         status = "**FALSE ACCEPT**" if h["false_accept"] else ("PASS" if h["success"] else "FAIL")
-        held = f"{h['held_part_tracked_frames']}/{h['held_part_total_frames']}" if h["held_part_total_frames"] > 0 else "—"
+        held = (
+            f"{h['held_part_tracked_frames']}/{h['held_part_total_frames']}"
+            if h["held_part_total_frames"] > 0
+            else "—"
+        )
         div = h.get("first_divergence")
-        div_s = f"`t={div['t']:.2f}s` f{div['frame_idx']} {div['reason']} ({div.get('object_id') or div.get('truth_id')})" if div else "—"
+        div_s = (
+            f"`t={div['t']:.2f}s` f{div['frame_idx']} {div['reason']} ({div.get('object_id') or div.get('truth_id')})"
+            if div
+            else "—"
+        )
         kf_dir = episodes_dir / ep_id / "keyframes"
         kfs = sorted(kf_dir.glob("*.png")) if kf_dir.is_dir() else []
         kf_links = " · ".join(f"[{p.stem}]({ep_id}/keyframes/{p.name})" for p in kfs) if kfs else "—"
@@ -456,7 +523,11 @@ def main() -> None:
     ap.add_argument("episodes_dir", type=str)
     ap.add_argument("--episode", action="append", default=[], help="Specific episode id(s) to process")
     ap.add_argument("--keyframes", action="store_true", help="Also render Playwright key-frame PNGs")
-    ap.add_argument("--failed-only", action="store_true", help="Render key-frame PNGs only for failed or false-accept episodes")
+    ap.add_argument(
+        "--failed-only",
+        action="store_true",
+        help="Render key-frame PNGs only for failed or false-accept episodes",
+    )
     ap.add_argument("--overwrite-keyframes", action="store_true")
     ap.add_argument("--port", type=int, default=18779)
     args = ap.parse_args()
@@ -466,7 +537,8 @@ def main() -> None:
         ep_ids = list(args.episode)
     else:
         ep_ids = sorted(
-            sub.name for sub in ep_root.iterdir()
+            sub.name
+            for sub in ep_root.iterdir()
             if sub.is_dir() and not sub.name.startswith("_") and (sub / "meta.json").exists()
         )
     health_by_ep = {}
@@ -477,7 +549,8 @@ def main() -> None:
     if args.keyframes:
         kf_ids = (
             [eid for eid in ep_ids if not health_by_ep[eid]["success"] or health_by_ep[eid]["false_accept"]]
-            if args.failed_only else ep_ids
+            if args.failed_only
+            else ep_ids
         )
         if kf_ids:
             render_keyframes_playwright(ep_root, kf_ids, overwrite=args.overwrite_keyframes, port=args.port)

@@ -3,6 +3,7 @@
 Synthetic instances (lifted atoms only; no simulator): consensus preconditions, delete/add lists,
 skill-frame parameters for places whose effect names no reference, and that every induced
 operator grounds and exposes its skill frame's arguments to the executor."""
+
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,13 +14,17 @@ from brain.symskill.skills import FRAME_ARGS
 
 
 def _inst(kind, before, after, cls):
-    return L.Instance(kind, "ep", "sim", {}, cls, frozenset(before), frozenset(after), SimpleNamespace(), None)
+    return L.Instance(
+        kind, "ep", "sim", {}, cls, frozenset(before), frozenset(after), SimpleNamespace(), None
+    )
 
 
 def _instances():
     cls = {"?o": "fixture", "?r": "fixture", "?s": "table"}  # a part resting on a part on the table
     picks = []
-    for k in range(5):  # R9(?r, ?s) holds in every pick's before-state and is unchanged: a consensus precondition
+    for k in range(
+        5
+    ):  # R9(?r, ?s) holds in every pick's before-state and is unchanged: a consensus precondition
         before = {("F0", ()), ("R1", ("?o", "?r")), ("R9", ("?r", "?s"))}
         if k == 0:
             before.add(("R7", ("?r", "?s")))  # a minority atom (1 of 5): not a precondition
@@ -27,7 +32,9 @@ def _instances():
         picks.append(_inst("pick", before, after, cls))
     # a place whose after-state names no relation of the part (released onto an unclassified rest):
     # its only effect is the free hand, yet its skill still runs in the reference frame ?r
-    places = [_inst("place", {("H0", ("?o",))}, {("F0", ())}, {"?o": "fixture", "?r": "table"}) for _ in range(3)]
+    places = [
+        _inst("place", {("H0", ("?o",))}, {("F0", ())}, {"?o": "fixture", "?r": "table"}) for _ in range(3)
+    ]
     return picks + places
 
 
@@ -57,7 +64,10 @@ def test_validation_rejects_an_operator_without_its_frame():
     ops = L.induce_operators(_instances())
     place = next(o for o in ops if o.kind == "place")
     place.params = ("?o",)  # the pre-fix induction: parameters from atoms only
-    place.skill, place.gripper = SimpleNamespace(P=np.eye(3), A=[-np.eye(3)], B=[-np.eye(3)]), {"release": 1.0}
+    place.skill, place.gripper = (
+        SimpleNamespace(P=np.eye(3), A=[-np.eye(3)], B=[-np.eye(3)]),
+        {"release": 1.0},
+    )
     assert any("?r" in p for p in L.validate_operators([place]))
 
 

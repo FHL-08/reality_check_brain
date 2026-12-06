@@ -1,4 +1,5 @@
 """Synthetic pick-place episodes -> segmentation structure."""
+
 import sys
 from pathlib import Path
 
@@ -6,8 +7,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill.episode import Episode, ObjectTrack  # noqa: E402
-from brain.symskill.segmentation import GripperModel, segment  # noqa: E402
+from brain.symskill.episode import Episode, ObjectTrack
+from brain.symskill.segmentation import GripperModel, segment
 
 
 def _ep(cmd, open_, fps=20.0, eid="synth"):
@@ -39,6 +40,7 @@ def _two_pick_place(fps=20.0, width=0.3, empty=False):
     When empty=True the second close is on nothing: opening reaches 0.
     """
     seg = []
+
     # [duration_frames, cmd, open] blocks, with tracking instant for simplicity
     def block(n, cmd, op):
         seg.append((np.full(n, cmd), np.full(n, op)))
@@ -109,8 +111,6 @@ def _track_const(mesh_id, poses):
 def test_carried_object_and_support():
     """Synthetic pick-place with tracks: the carried object is identified by TCP-frame rigidity;
     support after release is the object directly below."""
-    from brain.symskill.episode import ObjectTrack
-    from brain.symskill.segmentation import support
 
     ep = _two_pick_place()
     T = ep.T
@@ -140,7 +140,6 @@ def test_carried_object_and_support():
 
 
 def test_support_table_when_alone():
-    from brain.symskill.episode import ObjectTrack
     from brain.symskill.segmentation import support
 
     ep = _two_pick_place()
@@ -154,6 +153,7 @@ def test_support_table_when_alone():
 
 def test_settle_time_pooling_is_fps_independent():
     """The same 0.2 s physical settle at 20 Hz and 100 Hz must pool as time, not frame counts."""
+
     class E:
         def __init__(self, fps, frames):
             self.fps = fps
@@ -161,6 +161,7 @@ def test_settle_time_pooling_is_fps_independent():
             self.gripper_cmd = (t >= 0.1).astype(float)
             # first-order opening, stationary after about 0.3 s; enough frames for the estimator
             self.gripper_open = 1.0 - np.exp(-np.maximum(t - 0.1, 0.0) / 0.06) * (t >= 0.1)
+
     m20 = GripperModel.fit([E(20.0, 100)], fps=20.0)
     mmix = GripperModel.fit([E(20.0, 100), E(100.0, 500)], fps=20.0)
     assert abs(mmix.settle_frames - m20.settle_frames) <= 2

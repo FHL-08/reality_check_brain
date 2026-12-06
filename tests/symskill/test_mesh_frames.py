@@ -1,5 +1,6 @@
 """load_mesh vertices, transformed by the body pose, must land exactly on MuJoCo's own
 world-frame mesh geometry of that body."""
+
 import sys
 from pathlib import Path
 
@@ -8,11 +9,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill import cell  # noqa: E402
+from brain.symskill import cell
 
 cell.import_engine()
-import mujoco  # noqa: E402
-from rc_engine.tasks.tabletop import TabletopEnv  # noqa: E402
+import mujoco
+from rc_engine.tasks.tabletop import TabletopEnv
 
 
 @pytest.fixture(scope="module")

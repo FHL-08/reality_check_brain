@@ -1,4 +1,5 @@
 """Tests for evals/tools/check_reachable.py (reach inside the UR12e safety box, J1/J3 limits)."""
+
 from __future__ import annotations
 
 import os
@@ -11,7 +12,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "evals" / "tools"))
-import check_reachable as cr  # noqa: E402
+import check_reachable as cr
 
 sys.path.pop(0)
 
@@ -43,6 +44,7 @@ def test_self_check_probes_agree_with_the_engine() -> None:
         capture_output=True,
         text=True,
         timeout=300,
+        check=False,
     )
     if proc.returncode != 0 and "No module named" in proc.stderr:
         pytest.skip("pytest env lacks the engine's deps (mujoco/numpy); run the script via uv")

@@ -7,13 +7,14 @@ peaks, and commanded-vs-measured gripper openings for scenarios from isaac_scena
     PYTHONPATH=. uv run python scripts/symskill_probe_mujoco.py --tasks b3_two_nuts_to_pockets \
         --out out/symskill_stats/mujoco_probe_b3.json
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 os.environ["RC_SAFETY_STOP"] = "enforce"
@@ -21,24 +22,24 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-import mujoco  # noqa: E402
-import numpy as np  # noqa: E402
-from scipy.spatial import cKDTree  # noqa: E402
+import mujoco
+import numpy as np
+from scipy.spatial import cKDTree
 
-from brain.symskill import cell, ur_ik  # noqa: E402
+from brain.symskill import cell, ur_ik
 
 cell.import_engine()
-from rc_engine.tasks.tabletop import TabletopEnv  # noqa: E402
-from symskill_eval_scenarios import local_spec  # noqa: E402
+from brain.symskill.executor import Executor
+from rc_engine.tasks.tabletop import TabletopEnv
+from symskill_eval_scenarios import local_spec
 
-from brain.symskill.cell import table_top_z_base  # noqa: E402
-from brain.symskill.executor import Executor  # noqa: E402
-from brain.symskill.invention import Library, log_so3  # noqa: E402
-from brain.symskill.segmentation import _mesh_samples  # noqa: E402
-from brain.symskill.sim_interface import EngineAdapter  # noqa: E402
+from brain.symskill.cell import table_top_z_base
+from brain.symskill.invention import Library, log_so3
+from brain.symskill.segmentation import _mesh_samples
+from brain.symskill.sim_interface import EngineAdapter
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mesh_tree(mesh_id: str) -> cKDTree:
     return cKDTree(_mesh_samples(mesh_id))
 
@@ -52,7 +53,7 @@ def _surface_gap(mesh_id: str, T_obj: np.ndarray, point: np.ndarray) -> float:
 def tcp_clearances(sim) -> dict:
     tcp = ur_ik.fk_tcp(sim.q())[:3, 3]
     out = {"table_vertical": float(tcp[2] - table_top_z_base())}
-    from brain.symskill.scene import object_poses  # noqa: PLC0415
+    from brain.symskill.scene import object_poses
 
     for name, (mid, T, _cov) in object_poses(sim.scene()).items():
         out[name] = _surface_gap(mid if mid != "fixture" else "fixture", T, tcp)
@@ -135,27 +136,48 @@ def probe_one(scenario: dict, lib, budget_s: float) -> dict:
         phase = "main" if op is not None else "retreat"
         if op is None:
             op = by_retreat.get(id(tick.skill))
-        records.append({
-            "t": round(t0, 3), "op": active["op"], "action": active["action"],
-            "skill_op": None if op is None else op.name, "phase": phase,
-            "x_skill": np.round(X0[:3, 3], 6).tolist(), "lyapunov": tick.skill.lyapunov(X0[:3, 3]),
-            "field_v": np.round(v, 6).tolist(), "field_w": np.round(w, 6).tolist(),
-            "cmd_lin_m": cmd_lin, "cmd_ang_rad": cmd_ang,
-            "actual_tcp_m": float(np.linalg.norm(tcp1[:3, 3] - tcp0[:3, 3])),
-            "actual_tcp_rad": float(np.linalg.norm(log_so3(tcp1[:3, :3] @ tcp0[:3, :3].T))),
-            "clearance": tcp_clearances(sim), "contacts": pairs, "contact_forces": forces,
-            "step_diag": dict(sim.step_diag), "advance_moved": bool(moved),
-            "gripper_cmd_tick": float(tick.gripper), "gripper_cmd_sent": float(sim.g_cmd),
-            "gripper_measured": float(sim.gripper()), "protective_peaks": dict(sim.peaks),
-        })
+        records.append(
+            {
+                "t": round(t0, 3),
+                "op": active["op"],
+                "action": active["action"],
+                "skill_op": None if op is None else op.name,
+                "phase": phase,
+                "x_skill": np.round(X0[:3, 3], 6).tolist(),
+                "lyapunov": tick.skill.lyapunov(X0[:3, 3]),
+                "field_v": np.round(v, 6).tolist(),
+                "field_w": np.round(w, 6).tolist(),
+                "cmd_lin_m": cmd_lin,
+                "cmd_ang_rad": cmd_ang,
+                "actual_tcp_m": float(np.linalg.norm(tcp1[:3, 3] - tcp0[:3, 3])),
+                "actual_tcp_rad": float(np.linalg.norm(log_so3(tcp1[:3, :3] @ tcp0[:3, :3].T))),
+                "clearance": tcp_clearances(sim),
+                "contacts": pairs,
+                "contact_forces": forces,
+                "step_diag": dict(sim.step_diag),
+                "advance_moved": bool(moved),
+                "gripper_cmd_tick": float(tick.gripper),
+                "gripper_cmd_sent": float(sim.g_cmd),
+                "gripper_measured": float(sim.gripper()),
+                "protective_peaks": dict(sim.peaks),
+            }
+        )
         return moved
 
     sim.advance = advance
     goal = frozenset((x[0], tuple(x[1])) for x in scenario["goal"])
     log = ex.run(goal)
-    out = {"task_id": scenario["task_id"], "seed": scenario["seed"], "goal_reached": log.goal_reached,
-           "success": log.success, "failure": log.failure, "protective_stop": log.protective_stop,
-           "actions": log.actions, "ticks": records, "seconds": log.seconds}
+    out = {
+        "task_id": scenario["task_id"],
+        "seed": scenario["seed"],
+        "goal_reached": log.goal_reached,
+        "success": log.success,
+        "failure": log.failure,
+        "protective_stop": log.protective_stop,
+        "actions": log.actions,
+        "ticks": records,
+        "seconds": log.seconds,
+    }
     env.close()
     return out
 
@@ -167,11 +189,15 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--budget-s", type=float, default=15.0)
     ap.add_argument("--lib", default=str(REPO / "out/symskill_library/library.pkl"))
-    ap.add_argument("--no-support-prior", action="store_true", help="counterfactual: score predicates without the support-count prior")
+    ap.add_argument(
+        "--no-support-prior",
+        action="store_true",
+        help="counterfactual: score predicates without the support-count prior",
+    )
     a = ap.parse_args()
     lib = Library.load(a.lib)
     if a.no_support_prior:
-        import brain.symskill.learn as learn_mod  # noqa: PLC0415
+        import brain.symskill.learn as learn_mod
 
         def noprior(cands, f, meas_cov):
             if not cands:
@@ -192,8 +218,14 @@ def main():
     for tid in a.tasks.split(","):
         r = probe_one(scenarios[tid], lib, a.budget_s)
         out[tid] = r
-        print(tid, r["success"], r["goal_reached"], r["failure"],
-              [(x["op"], x.get("result"), x.get("effects_ok")) for x in r["actions"]], flush=True)
+        print(
+            tid,
+            r["success"],
+            r["goal_reached"],
+            r["failure"],
+            [(x["op"], x.get("result"), x.get("effects_ok")) for x in r["actions"]],
+            flush=True,
+        )
     Path(a.out).write_text(json.dumps(out, indent=1, default=str))
 
 

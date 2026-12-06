@@ -15,6 +15,7 @@ Examples:
     # Full A/B benchmark (NO_VLM vs live Qwen3-VL-4B):
     .venv/bin/python scripts/eval_rc_engine.py --mode ab --seeds 0,1,2,3,4,5
 """
+
 from __future__ import annotations
 
 import argparse
@@ -171,7 +172,9 @@ def _print_summary(label: str, suite: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Local rc_engine benchmark & A/B evaluator for Reality Check Brain")
+    ap = argparse.ArgumentParser(
+        description="Local rc_engine benchmark & A/B evaluator for Reality Check Brain"
+    )
     ap.add_argument("--mode", choices=("no-vlm", "vlm", "ab"), default="no-vlm")
     ap.add_argument("--tasks", default="bolt_to_tray,bolt_and_nut_to_fixture")
     ap.add_argument("--seeds", default="0,1,2,3,4,5")
@@ -185,7 +188,9 @@ def main() -> None:
     pack_dir = _resolve_pack_dir(args.pack_dir)
     weights_dir = Path(args.weights_dir).expanduser().resolve()
     if not weights_dir.is_dir():
-        raise SystemExit(f"Weights directory not found: {weights_dir}. Run `./scripts/setup_teammate.sh` first.")
+        raise SystemExit(
+            f"Weights directory not found: {weights_dir}. Run `./scripts/setup_teammate.sh` first."
+        )
     _setup_env_and_paths(pack_dir, weights_dir)
 
     if args.check:
@@ -208,12 +213,19 @@ def main() -> None:
 
     out: dict[str, Any] = {"pack_dir": str(pack_dir), "weights_dir": str(weights_dir)}
     if args.mode in ("no-vlm", "ab"):
-        print("=== SUITE A: WITHOUT Qwen3-VL-4B (Geometric + DepthAnythingV2 + V_sca + V_eca + V_box) ===", flush=True)
+        print(
+            "=== SUITE A: WITHOUT Qwen3-VL-4B (Geometric + DepthAnythingV2 + V_sca + V_eca + V_box) ===",
+            flush=True,
+        )
         out["no_vlm"] = _run_suite(mgr, disable_vlm=True, tasks=tasks, seeds=seeds, max_steps=args.max_steps)
         _print_summary("NO_VLM", out["no_vlm"])
     if args.mode in ("vlm", "ab"):
-        print("=== SUITE B: WITH LIVE Qwen3-VL-4B (+ DepthAnythingV2 + V_sca + V_eca + V_box) ===", flush=True)
-        out["with_vlm"] = _run_suite(mgr, disable_vlm=False, tasks=tasks, seeds=seeds, max_steps=args.max_steps)
+        print(
+            "=== SUITE B: WITH LIVE Qwen3-VL-4B (+ DepthAnythingV2 + V_sca + V_eca + V_box) ===", flush=True
+        )
+        out["with_vlm"] = _run_suite(
+            mgr, disable_vlm=False, tasks=tasks, seeds=seeds, max_steps=args.max_steps
+        )
         _print_summary("QWEN3_VL", out["with_vlm"])
 
     out_path = Path(args.out_json)

@@ -30,6 +30,7 @@ data (part meshes). Everything symbolic is invented:
 Numerical constants of the method (not task tuning): CHI2_GATE (membership quantile),
 BIC_MAX_K (search bound), CONSENSUS (strict majority).
 """
+
 from __future__ import annotations
 
 import math
@@ -51,6 +52,7 @@ TABLE = "table"
 
 
 # ---------------------------------------------------------------- SE(3) helpers
+
 
 def T_of(pos, quat_xyzw) -> np.ndarray:
     T = np.eye(4)
@@ -103,6 +105,7 @@ def chordal_mean(Rs: list[np.ndarray]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- object classes (mesh data)
+
 
 @dataclass(frozen=True)
 class ClassModel:
@@ -177,13 +180,21 @@ def class_model(mesh_id: str) -> ClassModel:
     if sym.flip:
         fam += "+flip"
     axis = np.asarray(sym.axis, dtype=np.float64) / np.linalg.norm(sym.axis)
-    return ClassModel(mesh_id, fam, np.asarray(sym.center, dtype=np.float64), axis, sym.order, bool(sym.flip), L)
+    return ClassModel(
+        mesh_id, fam, np.asarray(sym.center, dtype=np.float64), axis, sym.order, bool(sym.flip), L
+    )
 
 
 # ---------------------------------------------------------------- relative-pose features
 
-def rel_feature(cm: ClassModel, T_ref: np.ndarray | None, T_obj: np.ndarray, R0: np.ndarray | None,
-                plane_z: float | None = None) -> np.ndarray:
+
+def rel_feature(
+    cm: ClassModel,
+    T_ref: np.ndarray | None,
+    T_obj: np.ndarray,
+    R0: np.ndarray | None,
+    plane_z: float | None = None,
+) -> np.ndarray:
     """Symmetry-canonical feature of an object pose relative to a reference (metres).
 
     Object reference: [centre position in the reference frame (3), L * log(R0^T R_canonical) (3)].
@@ -217,6 +228,7 @@ def feature_jacobian_cov(cov6: np.ndarray, feat_dim: int, length_scale: float = 
 
 
 # ---------------------------------------------------------------- predicates
+
 
 def _sub(p, meas_cov):
     i = p.dims
@@ -364,7 +376,9 @@ def mixture_clusters(X: np.ndarray, meas_covs: np.ndarray | None = None, seed: i
         if noiseless:
             from sklearn.mixture import GaussianMixture
 
-            g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(X)
+            g = GaussianMixture(k, covariance_type="full", reg_covar=1e-10, n_init=3, random_state=seed).fit(
+                X
+            )
             lab, b = g.predict(X), g.bic(X)
         else:
             lab, b, _model = _het_gmm(X, meas_covs, k, seed)
@@ -416,6 +430,7 @@ class Sample:
 
 
 # ---------------------------------------------------------------- library
+
 
 @dataclass
 class Operator:

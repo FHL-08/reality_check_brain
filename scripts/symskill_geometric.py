@@ -3,6 +3,7 @@
 
     PYTHONPATH=. uv run python scripts/symskill_geometric.py out/symskill_stats/<records>.jsonl [...]
 """
+
 from __future__ import annotations
 
 import json
@@ -13,9 +14,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from symskill_eval_scenarios import local_spec  # noqa: E402
-
-from brain.symskill.evaluation import geometric_success  # noqa: E402
+from brain.symskill.evaluation import geometric_success
+from symskill_eval_scenarios import local_spec
 
 for path in sys.argv[1:]:
     rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]

@@ -10,6 +10,7 @@ estimated-camera CAD reprojections, 3D reconstruction points), MuJoCo visual geo
 robot belief, estimated cameras/table, planner events, grasp candidates, and (in a separate
 display-only file) simulator ground truth.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -37,12 +38,12 @@ VIEWS = ("wrist", "left", "right")
 SURFACE_NAMES = ("table", "part", "fixture", "robot", "hand", "other")
 SURFACE_COLORS_BGR = np.array(
     [
-        [80, 68, 56],     # table: muted slate
-        [30, 170, 255],   # part: bright amber/orange
-        [230, 210, 30],   # fixture: cyan
-        [241, 102, 99],   # robot: indigo
-        [153, 72, 236],   # hand: magenta
-        [90, 90, 90],     # other: grey
+        [80, 68, 56],  # table: muted slate
+        [30, 170, 255],  # part: bright amber/orange
+        [230, 210, 30],  # fixture: cyan
+        [241, 102, 99],  # robot: indigo
+        [153, 72, 236],  # hand: magenta
+        [90, 90, 90],  # other: grey
     ],
     dtype=np.float32,
 )
@@ -132,7 +133,7 @@ def _export_mujoco_and_cad_meshes(env, meshes_dir: Path) -> tuple[list[dict], di
             # Part meshes are task-specific (e.g. mesh_bolt may be M16 or M30 depending on task!),
             # so disambiguate them by the part_id when available.
             if bname.startswith("part_"):
-                part_key = bname[len("part_"):]
+                part_key = bname[len("part_") :]
                 part_obj = getattr(env, "_parts", {}).get(part_key)
                 part_id = getattr(getattr(part_obj, "part", None), "part_id", None)
                 if part_id:
@@ -194,7 +195,9 @@ def _save_jpeg(path: Path, rgb: np.ndarray, quality: int = 86) -> None:
     cv2.imwrite(str(path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
 
 
-def _compute_dinov3_maps(held_kp, rgbs_by_view: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
+def _compute_dinov3_maps(
+    held_kp, rgbs_by_view: dict[str, np.ndarray]
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Run DINOv3 backbone + heads on all views for PCA feature RGB, surface masks, and part heat."""
     import torch
 
@@ -272,9 +275,13 @@ def _render_det_overlay(
             best_p = float(probs[best_c])
             cls_name = part_names[best_c] if best_c < len(part_names) else f"cls{best_c}"
             u, v = float(mode.uv[i, 0]), float(mode.uv[i, 1])
-            ep = mode.endpoints[i].tolist() if mode.endpoints is not None and i < len(mode.endpoints) else None
+            ep = (
+                mode.endpoints[i].tolist() if mode.endpoints is not None and i < len(mode.endpoints) else None
+            )
             if best_p >= 0.05 or i < 5:
-                dets_json.append({"u": round(u, 1), "v": round(v, 1), "cls": cls_name, "prob": round(best_p, 3)})
+                dets_json.append(
+                    {"u": round(u, 1), "v": round(v, 1), "cls": cls_name, "prob": round(best_p, 3)}
+                )
             if best_p < 0.08:
                 continue
             color = (40, 220, 120) if best_p >= 0.5 else (40, 185, 255) if best_p >= 0.2 else (120, 140, 255)
@@ -308,7 +315,9 @@ def _render_det_overlay(
     x0 = 8
     for lname, lcol in legend_items:
         cv2.rectangle(canvas, (x0, 342), (x0 + 10, 352), lcol, -1)
-        cv2.putText(canvas, lname, (x0 + 14, 351), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (230, 236, 245), 1, cv2.LINE_AA)
+        cv2.putText(
+            canvas, lname, (x0 + 14, 351), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (230, 236, 245), 1, cv2.LINE_AA
+        )
         x0 += 62
     return cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB), dets_json
 
@@ -367,7 +376,7 @@ def _render_reproj_overlay(
     # Filter ultra-low existence clutter (<0.05) and draw low->high existence so important objects stay crisp on top
     ordered_objs = sorted(
         [o for o in belief_objs if o["id"] == "fixture" or float(o["existence"]) >= 0.05],
-        key=lambda o: (-1.0 if o["id"] == "fixture" else float(o["existence"])),
+        key=lambda o: -1.0 if o["id"] == "fixture" else float(o["existence"]),
     )
     for obj in ordered_objs:
         oid = obj["id"]
@@ -384,7 +393,7 @@ def _render_reproj_overlay(
             elif ex >= 0.3:
                 color = (40, 185, 255)  # amber
             else:
-                color = (95, 95, 248)   # red-coral
+                color = (95, 95, 248)  # red-coral
         if verts is None or len(verts) < 3:
             continue
         pts_w = verts @ T[:3, :3].T + T[:3, 3]
@@ -392,9 +401,7 @@ def _render_reproj_overlay(
         uv_f = uv[front]
         if len(uv_f) < 3:
             continue
-        in_view = (
-            (uv_f[:, 0] >= -80) & (uv_f[:, 0] <= 720) & (uv_f[:, 1] >= -80) & (uv_f[:, 1] <= 440)
-        )
+        in_view = (uv_f[:, 0] >= -80) & (uv_f[:, 0] <= 720) & (uv_f[:, 1] >= -80) & (uv_f[:, 1] <= 440)
         uv_f = uv_f[in_view]
         if len(uv_f) < 3:
             continue
@@ -436,7 +443,9 @@ def _extract_3d_points(last_perception: dict, base_z: float) -> list[list[float]
         F = np.asarray(record["fixture"]["T"], dtype=np.float64)
         kps = fixture_local @ F[:3, :3].T + F[:3, 3]
         for p in kps:
-            pts.append([round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4), 0.12, 0.86, 0.92, 0])
+            pts.append(
+                [round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4), 0.12, 0.86, 0.92, 0]
+            )
 
     # 2. Multi-view ray triangulations & single-view table-plane ray intersections (gold/amber)
     plane_est = record.get("plane") if record is not None else None
@@ -469,8 +478,17 @@ def _extract_3d_points(last_perception: dict, base_z: float) -> list[list[float]
                     depth = -(float(np.dot(plane_n, orig)) + plane_d) / denom
                     if 0.05 < depth < 2.0:
                         X = orig + depth * ray
-                        pts.append([round(float(X[0]), 4), round(float(X[1]), 4), round(float(X[2]), 4),
-                                    1.0, 0.72, 0.20, 1])
+                        pts.append(
+                            [
+                                round(float(X[0]), 4),
+                                round(float(X[1]), 4),
+                                round(float(X[2]), 4),
+                                1.0,
+                                0.72,
+                                0.20,
+                                1,
+                            ]
+                        )
         view_rays[vname] = items
 
     # Pairwise cross-view triangulations of same-class or top peaks with small ray residual
@@ -486,8 +504,17 @@ def _extract_3d_points(last_perception: dict, base_z: float) -> list[list[float]
                     d1 = float(np.linalg.norm((X - o1) - np.dot(X - o1, r1) * r1))
                     d2 = float(np.linalg.norm((X - o2) - np.dot(X - o2, r2) * r2))
                     if max(d1, d2) < 0.025 and -0.1 < float(X[2]) < 0.8:
-                        pts.append([round(float(X[0]), 4), round(float(X[1]), 4), round(float(X[2]), 4),
-                                    0.22, 0.96, 0.55, 2])
+                        pts.append(
+                            [
+                                round(float(X[0]), 4),
+                                round(float(X[1]), 4),
+                                round(float(X[2]), 4),
+                                0.22,
+                                0.96,
+                                0.55,
+                                2,
+                            ]
+                        )
 
     # 3. Tabletop surface evidence grid points with foreground part heat > 0.15 (coral/purple)
     if arrays is not None and "xyz" in arrays and "heat" in arrays:
@@ -501,8 +528,17 @@ def _extract_3d_points(last_perception: dict, base_z: float) -> list[list[float]
         for k_i in top_idx:
             p = xyz[k_i]
             hval = float(np.clip(heat[k_i], 0.0, 1.0))
-            pts.append([round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4),
-                        round(0.45 + 0.55 * hval, 2), round(0.25 + 0.4 * (1.0 - hval), 2), 0.95, 3])
+            pts.append(
+                [
+                    round(float(p[0]), 4),
+                    round(float(p[1]), 4),
+                    round(float(p[2]), 4),
+                    round(0.45 + 0.55 * hval, 2),
+                    round(0.25 + 0.4 * (1.0 - hval), 2),
+                    0.95,
+                    3,
+                ]
+            )
     return pts
 
 
@@ -525,28 +561,35 @@ def _scene_object_rows(scene, base_z: float) -> list[dict]:
                 top_support = sup
             if sup == "hand":
                 held_prob += w
-            modes_summary.append({
-                "support": sup,
-                "weight": round(w, 4),
-                "label": str(m.get("label", "")),
-                "tracked_prediction": bool(m.get("tracked_prediction", False)),
-                "pos_world": [round(float(x), 5) for x in mp[:3, 3]],
-            })
-        rows.append({
-            "id": str(o.id),
-            "type_id": str(o.type_id),
-            "existence": float(getattr(o, "existence_probability", 1.0)),
-            "held_probability": round(float(held_prob), 4),
-            "support": top_support,
-            "class_distribution": {str(k): round(float(v), 4) for k, v in (getattr(o, "class_distribution", {}) or {}).items()},
-            "pos_world": [float(x) for x in T[:3, 3]],
-            "quat_xyzw": _mat_to_quat_xyzw(T[:3, :3]),
-            "T_world": T.tolist(),
-            "cov_6x6": cov.tolist() if cov.shape == (6, 6) else np.zeros((6, 6)).tolist(),
-            "sd_mm": [round(float(x), 3) for x in np.sqrt(diag[:3]) * 1000.0],
-            "sd_deg": [round(float(x), 3) for x in np.degrees(np.sqrt(diag[3:6]))],
-            "modes": modes_summary,
-        })
+            modes_summary.append(
+                {
+                    "support": sup,
+                    "weight": round(w, 4),
+                    "label": str(m.get("label", "")),
+                    "tracked_prediction": bool(m.get("tracked_prediction", False)),
+                    "pos_world": [round(float(x), 5) for x in mp[:3, 3]],
+                }
+            )
+        rows.append(
+            {
+                "id": str(o.id),
+                "type_id": str(o.type_id),
+                "existence": float(getattr(o, "existence_probability", 1.0)),
+                "held_probability": round(float(held_prob), 4),
+                "support": top_support,
+                "class_distribution": {
+                    str(k): round(float(v), 4)
+                    for k, v in (getattr(o, "class_distribution", {}) or {}).items()
+                },
+                "pos_world": [float(x) for x in T[:3, 3]],
+                "quat_xyzw": _mat_to_quat_xyzw(T[:3, :3]),
+                "T_world": T.tolist(),
+                "cov_6x6": cov.tolist() if cov.shape == (6, 6) else np.zeros((6, 6)).tolist(),
+                "sd_mm": [round(float(x), 3) for x in np.sqrt(diag[:3]) * 1000.0],
+                "sd_deg": [round(float(x), 3) for x in np.degrees(np.sqrt(diag[3:6]))],
+                "modes": modes_summary,
+            }
+        )
     return rows
 
 
@@ -583,7 +626,14 @@ def _classify_event(raw: dict) -> dict:
             "data": d,
         }
     if not isinstance(d, dict):
-        return {"t": t, "kind": "stage", "primitive": src, "part": "", "summary": str(d), "data": {"raw": str(d)}}
+        return {
+            "t": t,
+            "kind": "stage",
+            "primitive": src,
+            "part": "",
+            "summary": str(d),
+            "data": {"raw": str(d)},
+        }
     prim = str(d.get("primitive", d.get("action", src)))
     part = str(d.get("part", ""))
     failure = d.get("failure")
@@ -698,8 +748,7 @@ def record_single_episode(
                 state["geoms_static"] = geoms_static
                 state["mesh_files"] = mesh_files
                 state["cameras_K"] = {
-                    v: adapter.provider.occlusion_ref.camera(v)[0].astype(float).tolist()
-                    for v in VIEWS
+                    v: adapter.provider.occlusion_ref.camera(v)[0].astype(float).tolist() for v in VIEWS
                 }
 
             k = state["k"]
@@ -714,8 +763,13 @@ def record_single_episode(
                 R = env.data.geom_xmat[gid].reshape(3, 3)
                 q_xyzw = _mat_to_quat_xyzw(R)
                 geom_poses[str(gid)] = [
-                    round(float(pos[0]), 5), round(float(pos[1]), 5), round(float(pos[2]), 5),
-                    round(q_xyzw[0], 5), round(q_xyzw[1], 5), round(q_xyzw[2], 5), round(q_xyzw[3], 5),
+                    round(float(pos[0]), 5),
+                    round(float(pos[1]), 5),
+                    round(float(pos[2]), 5),
+                    round(q_xyzw[0], 5),
+                    round(q_xyzw[1], 5),
+                    round(q_xyzw[2], 5),
+                    round(q_xyzw[3], 5),
                 ]
 
             # Belief scene + table plane + estimated camera poses
@@ -774,12 +828,14 @@ def record_single_episode(
             for o in truth_scene.objects:
                 T_tr = o.pose.to_matrix().copy()
                 T_tr[2, 3] += base_z
-                truth_objs.append({
-                    "id": str(o.id),
-                    "type_id": str(o.type_id),
-                    "pos_world": [float(x) for x in T_tr[:3, 3]],
-                    "quat_xyzw": _mat_to_quat_xyzw(T_tr[:3, :3]),
-                })
+                truth_objs.append(
+                    {
+                        "id": str(o.id),
+                        "type_id": str(o.type_id),
+                        "pos_world": [float(x) for x in T_tr[:3, 3]],
+                        "quat_xyzw": _mat_to_quat_xyzw(T_tr[:3, :3]),
+                    }
+                )
             cams_true: dict[str, dict] = {}
             for v in VIEWS:
                 T_ct = perception_scoring._env_camera_pose(env, v)
@@ -797,13 +853,15 @@ def record_single_episode(
             else:
                 table_true = {"normal": [0.0, 0.0, 1.0], "offset_world": 0.0}
 
-            state["truth_frames"].append({
-                "k": k,
-                "t": round(t_sim, 3),
-                "objects": truth_objs,
-                "cameras_true": cams_true,
-                "table_true": table_true,
-            })
+            state["truth_frames"].append(
+                {
+                    "k": k,
+                    "t": round(t_sim, 3),
+                    "objects": truth_objs,
+                    "cameras_true": cams_true,
+                    "table_true": table_true,
+                }
+            )
 
             # Render and save per-camera images + perception internals
             raw_imgs = obs.images if isinstance(obs.images, dict) else {}
@@ -811,7 +869,9 @@ def record_single_episode(
 
             held_kp = getattr(adapter.provider.perception, "_held_kp", None)
             pca_imgs, surf_maps, dino_heats = _compute_dinov3_maps(held_kp, rgbs_by_view)
-            cad_verts = {cls: verts for cls, (verts, _meta) in adapter.provider.perception.objects.cad.items()}
+            cad_verts = {
+                cls: verts for cls, (verts, _meta) in adapter.provider.perception.objects.cad.items()
+            }
 
             dets_by_view: dict[str, list[dict]] = {}
             for v in VIEWS:
@@ -822,7 +882,11 @@ def record_single_episode(
                 pca = pca_imgs.get(v)
                 _save_jpeg(frames_dir / f"f{k:04d}_{v}_pca.jpg", pca if pca is not None else rgb, quality=85)
                 det_img, dets_v = _render_det_overlay(
-                    rgb, surf_maps.get(v), state["last_modes"].get(v), state["last_conv_maps"].get(v), CONV_PARTS
+                    rgb,
+                    surf_maps.get(v),
+                    state["last_modes"].get(v),
+                    state["last_conv_maps"].get(v),
+                    CONV_PARTS,
                 )
                 dets_by_view[v] = dets_v
                 _save_jpeg(frames_dir / f"f{k:04d}_{v}_det.jpg", det_img, quality=86)
@@ -848,21 +912,23 @@ def record_single_episode(
             # Strip 4x4 T_world from belief_objs before saving JSON (pos_world + quat_xyzw are already stored)
             belief_compact = [{kk: vv for kk, vv in b.items() if kk != "T_world"} for b in belief_objs]
 
-            state["frames"].append({
-                "k": k,
-                "t": round(t_sim, 3),
-                "step": int(env.step_count),
-                "stage": state["stage"],
-                "gripper_meas": round(float(obs.gripper), 4),
-                "gripper_cmd": round(float(g_cmd), 4),
-                "q_meas": [round(float(x), 5) for x in q_meas],
-                "geoms": geom_poses,
-                "belief": belief_compact,
-                "table_est": table_est,
-                "cameras_est": cams_est,
-                "points_3d": pts_3d,
-                "detections": dets_by_view,
-            })
+            state["frames"].append(
+                {
+                    "k": k,
+                    "t": round(t_sim, 3),
+                    "step": int(env.step_count),
+                    "stage": state["stage"],
+                    "gripper_meas": round(float(obs.gripper), 4),
+                    "gripper_cmd": round(float(g_cmd), 4),
+                    "q_meas": [round(float(x), 5) for x in q_meas],
+                    "geoms": geom_poses,
+                    "belief": belief_compact,
+                    "table_est": table_est,
+                    "cameras_est": cams_est,
+                    "points_3d": pts_3d,
+                    "detections": dets_by_view,
+                }
+            )
         finally:
             np.random.set_state(np_rng)
             torch.random.set_rng_state(torch_rng)
@@ -897,12 +963,17 @@ def record_single_episode(
         orig_adapter_init(self, *args, **kwargs)
         state["sim"] = self
         state["stage"] = "initial_discovery"
-        state["timed_events"].append({
-            "t": round(float(self.time()), 3),
-            "source": "stage",
-            "data": {"kind": "stage", "primitive": "localize_cameras",
-                     "summary": f"cameras localized (t={self.time():.2f}s)"},
-        })
+        state["timed_events"].append(
+            {
+                "t": round(float(self.time()), 3),
+                "source": "stage",
+                "data": {
+                    "kind": "stage",
+                    "primitive": "localize_cameras",
+                    "summary": f"cameras localized (t={self.time():.2f}s)",
+                },
+            }
+        )
         if self.latest_obs is not None and self.latest_obs.images:
             _capture_tick(self, self.latest_obs, float(self.g_cmd))
 
@@ -927,11 +998,18 @@ def record_single_episode(
             prev_stage = state["stage"]
             state["stage"] = f"{name}({part})" if part else name
             t_now = float(self.sim.time()) if hasattr(self, "sim") else 0.0
-            state["timed_events"].append({
-                "t": round(t_now, 3),
-                "source": "stage",
-                "data": {"kind": "stage", "primitive": name, "part": part, "summary": f"enter {state['stage']}"},
-            })
+            state["timed_events"].append(
+                {
+                    "t": round(t_now, 3),
+                    "source": "stage",
+                    "data": {
+                        "kind": "stage",
+                        "primitive": name,
+                        "part": part,
+                        "summary": f"enter {state['stage']}",
+                    },
+                }
+            )
             try:
                 return orig_fn(self, *args, **kwargs)
             finally:
@@ -980,14 +1058,16 @@ def record_single_episode(
     events_clean = [_classify_event(e) for e in state["timed_events"]]
     if result.get("failure"):
         t_end = state["frames"][-1]["t"] if state["frames"] else float(result.get("seconds", 0.0) or 0.0)
-        events_clean.append({
-            "t": round(float(t_end), 3),
-            "kind": "failure",
-            "primitive": "episode_end",
-            "part": "",
-            "summary": f"FAIL: {result['failure']}",
-            "data": {"failure": result["failure"]},
-        })
+        events_clean.append(
+            {
+                "t": round(float(t_end), 3),
+                "kind": "failure",
+                "primitive": "episode_end",
+                "part": "",
+                "summary": f"FAIL: {result['failure']}",
+                "data": {"failure": result["failure"]},
+            }
+        )
 
     meta = {
         "episode_id": ep_id,
@@ -1071,15 +1151,19 @@ def _collect_from_run(run_dir: Path, include_false_rejects: bool = False) -> lis
             false_accept = (not ok) and sym
             false_reject = ok and (not sym)
             if (not ok) or false_accept or (include_false_rejects and false_reject):
-                jobs.append({
-                    "spec": str(data["spec"]),
-                    "seed": int(data["seed"]),
-                    "perturb_cameras": bool(data.get("perturbed_cameras", sdir.name == "camera_perturbed")),
-                    "episode_seconds": float(data.get("episode_cap_s") or 180.0),
-                    "episode_id": f"{data.get('task_id') or data.get('case') or jp.stem}_seed{int(data['seed'])}",
-                    "orig_failure": data.get("failure"),
-                    "orig_false_accept": false_accept,
-                })
+                jobs.append(
+                    {
+                        "spec": str(data["spec"]),
+                        "seed": int(data["seed"]),
+                        "perturb_cameras": bool(
+                            data.get("perturbed_cameras", sdir.name == "camera_perturbed")
+                        ),
+                        "episode_seconds": float(data.get("episode_cap_s") or 180.0),
+                        "episode_id": f"{data.get('task_id') or data.get('case') or jp.stem}_seed{int(data['seed'])}",
+                        "orig_failure": data.get("failure"),
+                        "orig_false_accept": false_accept,
+                    }
+                )
     return jobs
 
 
@@ -1093,7 +1177,10 @@ def _run_batch(jobs: list[dict], out_root: Path, workers: int, overwrite: bool) 
             continue
         pending.append(job)
 
-    print(f"Batch recording {len(pending)}/{len(jobs)} episodes with {workers} workers -> {out_root}", flush=True)
+    print(
+        f"Batch recording {len(pending)}/{len(jobs)} episodes with {workers} workers -> {out_root}",
+        flush=True,
+    )
     if not pending:
         return
 
@@ -1106,12 +1193,20 @@ def _run_batch(jobs: list[dict], out_root: Path, workers: int, overwrite: bool) 
 
     def run_one(job: dict) -> tuple[str, int, float]:
         cmd = [
-            "uv", "run", "python", str(Path(__file__).resolve()),
-            "--spec", job["spec"],
-            "--seed", str(job["seed"]),
-            "--episode-seconds", str(job["episode_seconds"]),
-            "--out", str(out_root),
-            "--episode-id", job["episode_id"],
+            "uv",
+            "run",
+            "python",
+            str(Path(__file__).resolve()),
+            "--spec",
+            job["spec"],
+            "--seed",
+            str(job["seed"]),
+            "--episode-seconds",
+            str(job["episode_seconds"]),
+            "--out",
+            str(out_root),
+            "--episode-id",
+            job["episode_id"],
         ]
         if job.get("perturb_cameras", True):
             cmd.append("--perturb-cameras")
@@ -1119,7 +1214,9 @@ def _run_batch(jobs: list[dict], out_root: Path, workers: int, overwrite: bool) 
         log_path = out_root / f"{job['episode_id']}.record.log"
         with log_path.open("w") as lf:
             try:
-                proc = subprocess.run(cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=2400, check=False)
+                proc = subprocess.run(
+                    cmd, cwd=REPO, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=2400, check=False
+                )
                 rc = proc.returncode
             except subprocess.TimeoutExpired:
                 lf.write("\n[record_episode] timed out after 2400s\n")
@@ -1138,12 +1235,20 @@ def main() -> None:
     ap.add_argument("--perturb-cameras", action="store_true", help="Perturb cameras and tabletop")
     ap.add_argument("--episode-seconds", type=float, default=180.0, help="Sim time budget (s)")
     ap.add_argument("--episode-id", type=str, default=None, help="Optional episode folder name")
-    ap.add_argument("--from-run", type=str, default=None, help="Re-record failed/false-accept episodes from a run dir")
-    ap.add_argument("--include-false-rejects", action="store_true", help="Also include phys=True, sym=False episodes")
-    ap.add_argument("--extra", action="append", default=[], help="Extra spec:seed pairs to record alongside --from-run")
+    ap.add_argument(
+        "--from-run", type=str, default=None, help="Re-record failed/false-accept episodes from a run dir"
+    )
+    ap.add_argument(
+        "--include-false-rejects", action="store_true", help="Also include phys=True, sym=False episodes"
+    )
+    ap.add_argument(
+        "--extra", action="append", default=[], help="Extra spec:seed pairs to record alongside --from-run"
+    )
     ap.add_argument("--workers", type=int, default=1, help="Parallel subprocess workers for --from-run")
     ap.add_argument("--overwrite", action="store_true", help="Re-record even if meta.json exists")
-    ap.add_argument("--keyframes", action="store_true", help="Render Playwright dashboard key-frame PNGs and index.md")
+    ap.add_argument(
+        "--keyframes", action="store_true", help="Render Playwright dashboard key-frame PNGs and index.md"
+    )
     ap.add_argument("--out", type=str, required=True, help="Output episodes directory")
     args = ap.parse_args()
 
@@ -1159,13 +1264,15 @@ def main() -> None:
             task = cell.load_task_spec(Path(spec_s))
             ep_id = f"{task.task_id}_seed{int(seed_s)}"
             if ep_id not in seen_ids:
-                jobs.append({
-                    "spec": spec_s,
-                    "seed": int(seed_s),
-                    "perturb_cameras": True,
-                    "episode_seconds": float(args.episode_seconds),
-                    "episode_id": ep_id,
-                })
+                jobs.append(
+                    {
+                        "spec": spec_s,
+                        "seed": int(seed_s),
+                        "perturb_cameras": True,
+                        "episode_seconds": float(args.episode_seconds),
+                        "episode_id": ep_id,
+                    }
+                )
                 seen_ids.add(ep_id)
         _run_batch(jobs, out_root, workers=args.workers, overwrite=args.overwrite)
         recorded_ids = [j["episode_id"] for j in jobs]
@@ -1188,7 +1295,10 @@ def main() -> None:
         try:
             episode_health.render_keyframes_playwright(out_root, recorded_ids)
         except Exception as exc:
-            print(f"[keyframes] warning (run with `uv run --with playwright scripts/episode_health.py {out_root} --keyframes`): {exc}", flush=True)
+            print(
+                f"[keyframes] warning (run with `uv run --with playwright scripts/episode_health.py {out_root} --keyframes`): {exc}",
+                flush=True,
+            )
     episode_health.write_run_index(out_root)
 
 

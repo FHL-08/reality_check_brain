@@ -1,4 +1,5 @@
 """Recursive held-part tracking: network prior, measurement fusion, local LM refinement."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -35,8 +36,17 @@ def fuse_pose(previous, network):
 class HeldTracker:
     """One held object. Truth is never an input; q/opening come from encoders."""
 
-    def __init__(self, prior_net, keypoints: Keypoints, reference: ArmReference, vertices,
-                 part_id: str, shape: str, endpoint_offsets=None, lm_nfev=8):
+    def __init__(
+        self,
+        prior_net,
+        keypoints: Keypoints,
+        reference: ArmReference,
+        vertices,
+        part_id: str,
+        shape: str,
+        endpoint_offsets=None,
+        lm_nfev=8,
+    ):
         self.net = prior_net
         self.kp = keypoints
         self.ref = reference
@@ -70,18 +80,35 @@ class HeldTracker:
         network = self.net.infer(rgb, float(opening), self.shape)
         prior = network if self.state is None else fuse_pose(self.state, network)
         evidence, H, endpoints, endpoint_score = self.observation(rgb, q, opening, robot_depth, keypoint_maps)
-        fit = refine_held_pose(self.vertices[::4], prior["T_hand_object"], [evidence], [H], prior["sigma"],
-                               [endpoints], self.endpoint_offsets, max_nfev=self.lm_nfev)
+        fit = refine_held_pose(
+            self.vertices[::4],
+            prior["T_hand_object"],
+            [evidence],
+            [H],
+            prior["sigma"],
+            [endpoints],
+            self.endpoint_offsets,
+            max_nfev=self.lm_nfev,
+        )
         R = fit["T_hand_object"][:3, :3]
         trans = fit["T_hand_object"][:3, 3].copy()
         # The LM step changes the mean. Its covariance is not treated as independent evidence:
         # calibration of the complete recursive runtime happens once, on disjoint sequences.
         sigma = prior["sigma"].copy()
-        self.state = {"T_hand_object": fit["T_hand_object"], "rotation": R, "translation": trans, "sigma": sigma,
-                          "direction": network["direction"], "direction_prob": network["direction_prob"],
-                          "flip": network["flip"], "flip_prob": network["flip_prob"],
-                          "network_T": network["T_hand_object"], "network_sigma": network["sigma"],
-                          "lm": fit, "endpoint_score": endpoint_score}
+        self.state = {
+            "T_hand_object": fit["T_hand_object"],
+            "rotation": R,
+            "translation": trans,
+            "sigma": sigma,
+            "direction": network["direction"],
+            "direction_prob": network["direction_prob"],
+            "flip": network["flip"],
+            "flip_prob": network["flip_prob"],
+            "network_T": network["T_hand_object"],
+            "network_sigma": network["sigma"],
+            "lm": fit,
+            "endpoint_score": endpoint_score,
+        }
         return self.state
 
     def reset(self):

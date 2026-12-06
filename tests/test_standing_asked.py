@@ -1,10 +1,12 @@
 """Unit tests for STANDING_ASKED matcher and _order_plan (ported from zeus/v3-five-applied + SymSkill upgrades)."""
+
 import sys
 from pathlib import Path
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "submission"))
-from policy.local_vlm import _wants_standing_bolt_goal  # noqa: E402
+from policy.local_vlm import _wants_standing_bolt_goal
 
 ASKED = [
     "Put the shorter bolt upright in the tray.",

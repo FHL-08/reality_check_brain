@@ -4,6 +4,7 @@ The provider consumes only the policy observation boundary (RGB, joint encoders 
 opening). It runs Track A's unified multi-view CAD fit across all cameras and updates one
 two-component Bayesian tracker (static on support vs rigidly carried by the gripper flange).
 """
+
 from __future__ import annotations
 
 import threading
@@ -43,7 +44,9 @@ class ObservationSceneProvider:
         from brain.perception.joint_multicam_fusion import MultiCamPerception
 
         torch.set_num_threads(4)
-        self.perception = MultiCamPerception(weights or default_weights_root(), assets or Path("assets/official"))
+        self.perception = MultiCamPerception(
+            weights or default_weights_root(), assets or Path("assets/official")
+        )
         # Discovery is catalogue-wide. The detector/joint fit decides class, existence and instance
         # count; no task manifest restricts or labels those instances.
         self.perception.held_classes = None
@@ -52,7 +55,9 @@ class ObservationSceneProvider:
         # on the control thread. The worker receives those arrays/poses and never touches GL itself.
         self.occlusion_ref = ArmReference()
         if self.perception._held_kp is None:
-            raise FileNotFoundError("SideCameraLocalizer requires the trained DINOv3 keypoint/surface weights")
+            raise FileNotFoundError(
+                "SideCameraLocalizer requires the trained DINOv3 keypoint/surface weights"
+            )
         self.localizer = SideCameraLocalizer(
             self.perception._held_kp,
             reference=self.occlusion_ref,
@@ -226,7 +231,11 @@ class ObservationSceneProvider:
         frames = []
         for view in ("wrist", "left", "right"):
             K, _ = self.occlusion_ref.camera(view)
-            frames.append(CameraFrame(view, np.array(obs.images[view], copy=True), K, q.copy(), opening, float(timestamp)))
+            frames.append(
+                CameraFrame(
+                    view, np.array(obs.images[view], copy=True), K, q.copy(), opening, float(timestamp)
+                )
+            )
         poses = self.localizer.update_bundle(frames)
         initialized = bool(
             self.localizer.initialized and poses.get("left") is not None and poses.get("right") is not None
@@ -242,7 +251,11 @@ class ObservationSceneProvider:
                 fixtures[int(episode)] = fpose.copy()
             self.calibration = RGBFit(side, plane.copy(), fixtures, cov.copy(), np.ones(15), [], {})
             converged = bool(poses["left"].converged and poses["right"].converged)
-        return {"initialized": initialized, "converged": converged, "frames_seen": int(self.localizer.frames_seen)}
+        return {
+            "initialized": initialized,
+            "converged": converged,
+            "frames_seen": int(self.localizer.frames_seen),
+        }
 
     def _measure(self, packed):
         from brain.perception.scene_contract import Exposure
@@ -312,11 +325,18 @@ class ObservationSceneProvider:
         packed["episode"] = int(episode)
         packed["calibration"] = getattr(self, "calibration", None)
         packed["occluders"] = self._capture_occluders(obs)
-        packed["commanded_opening"] = (None if commanded_opening is None else float(commanded_opening))
+        packed["commanded_opening"] = None if commanded_opening is None else float(commanded_opening)
         return packed
 
-    def update(self, obs, episode: int, timestamp: float, *, block: bool = False,
-               commanded_opening: float | None = None) -> None:
+    def update(
+        self,
+        obs,
+        episode: int,
+        timestamp: float,
+        *,
+        block: bool = False,
+        commanded_opening: float | None = None,
+    ) -> None:
         """Submit one observation. The first measurement blocks; later measurements are asynchronous."""
         if self._closed:
             return

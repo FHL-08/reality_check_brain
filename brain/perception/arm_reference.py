@@ -42,17 +42,22 @@ class ArmReference:
         self.data = mujoco.MjData(self.model)
         self.renderer = mujoco.Renderer(self.model, height=360, width=640)
         self.driver_range = self.model.joint("gripper/right_driver_joint").range.copy()
+
         # The free linkage interpenetrates before the mechanical lower stop. Find first pad contact.
         def separation(d):
             self._set_driver(d)
             return self._pad_gap()
-        self.first_contact = (brentq(separation,*self.driver_range) if separation(self.driver_range[0]) < 0
-                              else self.driver_range[0])
+
+        self.first_contact = (
+            brentq(separation, *self.driver_range)
+            if separation(self.driver_range[0]) < 0
+            else self.driver_range[0]
+        )
         self.fixture_mocap = int(self.model.body_mocapid[self.model.body("reference_fixture").id])
         self.fixture_geom = int(self.model.geom("reference_fixture_visual").id)
         self.fixture_ids = {self.fixture_geom}
         self.set_fixture(np.eye(4))
-        self.set_joints(np.zeros(6), 1.)
+        self.set_joints(np.zeros(6), 1.0)
         self.nominal = {v: self.camera(v)[1] for v in ("left", "right")}
 
     def set_joints(self, joints, opening):
@@ -66,18 +71,20 @@ class ArmReference:
         if not 0.0 <= opening_value <= 1.0:
             raise ValueError("gripper opening outside normalized measured range [0, 1]")
         self.data.qpos[:6] = joints
-        driver = np.interp(opening_value, [0., 1.], self.driver_range)
-        self._set_driver(max(self.first_contact,driver))
+        driver = np.interp(opening_value, [0.0, 1.0], self.driver_range)
+        self._set_driver(max(self.first_contact, driver))
 
     def _pad_gap(self):
-        left,right=(self.data.geom(f"gripper/{s}_pad1") for s in ("left","right"))
-        normal=-left.xmat.reshape(3,3)[:,2]
-        return float(normal@(right.xpos-left.xpos) -
-                     sum(self.model.geom(f"gripper/{s}_pad1").size[2] for s in ("left","right")))
+        left, right = (self.data.geom(f"gripper/{s}_pad1") for s in ("left", "right"))
+        normal = -left.xmat.reshape(3, 3)[:, 2]
+        return float(
+            normal @ (right.xpos - left.xpos)
+            - sum(self.model.geom(f"gripper/{s}_pad1").size[2] for s in ("left", "right"))
+        )
 
     @property
     def aperture(self):
-        return max(0., self._pad_gap())
+        return max(0.0, self._pad_gap())
 
     def _set_driver(self, driver):
         import mujoco
@@ -91,7 +98,9 @@ class ArmReference:
             self.data.qpos[sides[side]["driver"]] = driver
 
         coupled_suffixes = ("spring_link", "coupler", "follower")
-        right_joint_ids = [self.model.joint(f"gripper/right_{suffix}_joint").id for suffix in coupled_suffixes]
+        right_joint_ids = [
+            self.model.joint(f"gripper/right_{suffix}_joint").id for suffix in coupled_suffixes
+        ]
         lower = np.array([self.model.jnt_range[joint_id, 0] for joint_id in right_joint_ids], dtype=float)
         upper = np.array([self.model.jnt_range[joint_id, 1] for joint_id in right_joint_ids], dtype=float)
 

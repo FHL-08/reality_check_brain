@@ -11,6 +11,7 @@ calibrated per-camera miss / false-alarm rates (fitted strictly on seeds 200-202
 The held-pose network is strictly a measurement of an existing carried track, never spawning
 tracks by itself and never clamping confidence.
 """
+
 from __future__ import annotations
 
 import math
@@ -253,7 +254,11 @@ class UnifiedObjectTracker:
             return False
         T_f = np.asarray(T_fix, dtype=np.float64)
         p_loc = T_f[:3, :3].T @ (np.asarray(pos_w, dtype=np.float64) - T_f[:3, 3])
-        return abs(float(p_loc[0])) <= 0.135 and abs(float(p_loc[1])) <= 0.120 and -0.01 <= float(p_loc[2]) <= 0.155
+        return (
+            abs(float(p_loc[0])) <= 0.135
+            and abs(float(p_loc[1])) <= 0.120
+            and -0.01 <= float(p_loc[2]) <= 0.155
+        )
 
     @staticmethod
     def _in_workspace(
@@ -274,7 +279,9 @@ class UnifiedObjectTracker:
         ly = -sy * rel[0] + cy * rel[1]
         margin = 0.15
         near_hand = hand_pos_w is not None and float(np.linalg.norm(pos_w - hand_pos_w)) < 0.18
-        if not near_hand and (abs(lx) > 0.5 * float(size[0]) + margin or abs(ly) > 0.5 * float(size[1]) + margin):
+        if not near_hand and (
+            abs(lx) > 0.5 * float(size[0]) + margin or abs(ly) > 0.5 * float(size[1]) + margin
+        ):
             return False
         plane_n = workspace_bounds.get("plane_normal")
         plane_d = workspace_bounds.get("plane_offset")
@@ -358,11 +365,19 @@ class UnifiedObjectTracker:
             p_val = float(p_cls)
             if p_val < 0.02 or cls_name not in cad:
                 continue
-            pg_c = pg if cls_name == tr.map_class else pad_contact_geometry(cad[cls_name][0], T_hand, pad_centre_h, pad_size)
+            pg_c = (
+                pg
+                if cls_name == tr.map_class
+                else pad_contact_geometry(cad[cls_name][0], T_hand, pad_centre_h, pad_size)
+            )
             if measured_opening is not None and commanded_opening is not None:
                 llr_c, _ = stall_gap_llr(
-                    measured_opening, commanded_opening, pg_c["cad_width_m"], pg_c["min_dim_m"],
-                    model, extra_width_sigma_m=extra_w_sigma,
+                    measured_opening,
+                    commanded_opening,
+                    pg_c["cad_width_m"],
+                    pg_c["min_dim_m"],
+                    model,
+                    extra_width_sigma_m=extra_w_sigma,
                 )
             else:
                 llr_c = jaw_width_llr(aperture_m, pg_c, model, extra_width_sigma_m=extra_w_sigma)
@@ -370,8 +385,12 @@ class UnifiedObjectTracker:
         if not terms:
             if measured_opening is not None and commanded_opening is not None:
                 llr_s, _ = stall_gap_llr(
-                    measured_opening, commanded_opening, pg["cad_width_m"], pg["min_dim_m"],
-                    model, extra_width_sigma_m=extra_w_sigma,
+                    measured_opening,
+                    commanded_opening,
+                    pg["cad_width_m"],
+                    pg["min_dim_m"],
+                    model,
+                    extra_width_sigma_m=extra_w_sigma,
                 )
                 return llr_s, pg
             return jaw_width_llr(aperture_m, pg, model, extra_width_sigma_m=extra_w_sigma), pg
@@ -404,30 +423,49 @@ class UnifiedObjectTracker:
         is_initial_tick = self._tick == 0
         self._tick += 1
 
-        H_t = pad_centre_w = pad_centre_h = pad_size = aperture_t = measured_opening = commanded_opening = None
+        H_t = pad_centre_w = pad_centre_h = pad_size = aperture_t = measured_opening = commanded_opening = (
+            None
+        )
         if hand_state is not None:
             H_t = np.asarray(hand_state["H"], dtype=np.float64)
             pad_centre_w = np.asarray(hand_state["pad_centre"], dtype=np.float64)
             pad_centre_h = np.linalg.solve(H_t, np.r_[pad_centre_w, 1.0])[:3]
             pad_size = np.asarray(hand_state["pad_size"], dtype=np.float64)
             aperture_t = float(hand_state["aperture"])
-            measured_opening = float(hand_state["measured_opening"]) if hand_state.get("measured_opening") is not None else None
-            commanded_opening = float(hand_state["commanded_opening"]) if hand_state.get("commanded_opening") is not None else None
+            measured_opening = (
+                float(hand_state["measured_opening"])
+                if hand_state.get("measured_opening") is not None
+                else None
+            )
+            commanded_opening = (
+                float(hand_state["commanded_opening"])
+                if hand_state.get("commanded_opening") is not None
+                else None
+            )
         H_prev = self._prev_H if self._prev_H is not None else H_t
 
         if workspace_bounds:
             detections = [
-                d for d in detections
+                d
+                for d in detections
                 if self._in_workspace(
-                    np.asarray(d["pose"], dtype=np.float64)[:3, 3], workspace_bounds, hand_pos_w=pad_centre_w,
-                    n_views=int((d.get("modes") or ())[0].get("n_views", len(d.get("views", ())) or 2)) if (d.get("modes") or ()) else int(len(d.get("views", ())) or 2),
+                    np.asarray(d["pose"], dtype=np.float64)[:3, 3],
+                    workspace_bounds,
+                    hand_pos_w=pad_centre_w,
+                    n_views=int((d.get("modes") or ())[0].get("n_views", len(d.get("views", ())) or 2))
+                    if (d.get("modes") or ())
+                    else int(len(d.get("views", ())) or 2),
                     is_initial_tick=is_initial_tick,
                 )
             ]
 
         Q_carry = np.diag([0.0005**2] * 3 + [math.radians(0.5) ** 2] * 3)
         Q_close = np.diag([0.0015**2] * 3 + [math.radians(2.0) ** 2] * 3)
-        if self._prev_aperture is not None and aperture_t is not None and abs(aperture_t - self._prev_aperture) > 0.003:
+        if (
+            self._prev_aperture is not None
+            and aperture_t is not None
+            and abs(aperture_t - self._prev_aperture) > 0.003
+        ):
             da = abs(aperture_t - self._prev_aperture)
             Q_carry = np.diag([max(0.0025, 0.5 * da) ** 2] * 3 + [math.radians(8.0) ** 2] * 3)
 
@@ -446,36 +484,81 @@ class UnifiedObjectTracker:
                     if tr.static_samples > 0
                     else self._cap_pos_cov(_psd(C_stat[:3, :3]), max_std=0.10) + np.eye(3) * (0.004**2)
                 ),
-                "has_carr": False, "T_hand": None, "C_hand_local": None, "C_hand_sys": None,
-                "T_carr": None, "C_carr": None, "C_carr_pos": None, "pad_geom": None,
-                "llr_jaw": -10.0, "p_prior": 0.0, "h_pred": 0.0,
+                "has_carr": False,
+                "T_hand": None,
+                "C_hand_local": None,
+                "C_hand_sys": None,
+                "T_carr": None,
+                "C_carr": None,
+                "C_carr_pos": None,
+                "pad_geom": None,
+                "llr_jaw": -10.0,
+                "p_prior": 0.0,
+                "h_pred": 0.0,
             }
             if H_t is not None and verts is not None:
                 if tr.hand_pose is not None and tr.held_prob > 0.02:
                     T_h = tr.hand_pose.copy()
                     C_hl = _psd((tr.hand_local_cov if tr.hand_local_cov is not None else Q_close) + Q_carry)
-                    C_hs = tr.hand_sys_cov.copy() if tr.hand_sys_cov is not None else np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3)
-                    pred.update(has_carr=True, T_hand=T_h, C_hand_local=C_hl, C_hand_sys=C_hs,
-                                pad_geom=pad_contact_geometry(verts, T_h, pad_centre_h, pad_size))
+                    C_hs = (
+                        tr.hand_sys_cov.copy()
+                        if tr.hand_sys_cov is not None
+                        else np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3)
+                    )
+                    pred.update(
+                        has_carr=True,
+                        T_hand=T_h,
+                        C_hand_local=C_hl,
+                        C_hand_sys=C_hs,
+                        pad_geom=pad_contact_geometry(verts, T_h, pad_centre_h, pad_size),
+                    )
                 else:
                     T_rel_prev, T_rel_curr = np.linalg.solve(H_prev, T_stat), np.linalg.solve(H_t, T_stat)
-                    pg_prev, pg_curr = pad_contact_geometry(verts, T_rel_prev, pad_centre_h, pad_size), pad_contact_geometry(verts, T_rel_curr, pad_centre_h, pad_size)
-                    T_h, pg, R_ref = (T_rel_prev, pg_prev, H_prev[:3, :3]) if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"] else (T_rel_curr, pg_curr, H_t[:3, :3])
+                    pg_prev, pg_curr = (
+                        pad_contact_geometry(verts, T_rel_prev, pad_centre_h, pad_size),
+                        pad_contact_geometry(verts, T_rel_curr, pad_centre_h, pad_size),
+                    )
+                    T_h, pg, R_ref = (
+                        (T_rel_prev, pg_prev, H_prev[:3, :3])
+                        if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"]
+                        else (T_rel_curr, pg_curr, H_t[:3, :3])
+                    )
                     if pg["min_dist_3d_m"] < 0.055:
-                        pred.update(has_carr=True, T_hand=T_h, C_hand_local=_psd(_adjoint_rotate_cov(R_ref.T, C_stat) + Q_close),
-                                    C_hand_sys=np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3), pad_geom=pg)
+                        pred.update(
+                            has_carr=True,
+                            T_hand=T_h,
+                            C_hand_local=_psd(_adjoint_rotate_cov(R_ref.T, C_stat) + Q_close),
+                            C_hand_sys=np.diag([0.001**2] * 3 + [math.radians(1.5) ** 2] * 3),
+                            pad_geom=pg,
+                        )
                 if pred["has_carr"]:
                     C_hand_tot = _psd(pred["C_hand_local"] + pred["C_hand_sys"])
                     C_carr = _adjoint_rotate_cov(H_t[:3, :3], C_hand_tot)
                     sigma_rot = math.sqrt(max(float(np.trace(C_hand_tot[3:, 3:])) / 3.0, 0.0))
                     llr_jaw, pg_map = self._jaw_grasp_llr(
-                        tr, pred["T_hand"], pad_centre_h, pad_size, aperture_t,
-                        min(0.006, 0.5 * float(pred["pad_geom"]["cad_width_m"]) * sigma_rot), cad, model,
-                        measured_opening=measured_opening, commanded_opening=commanded_opening,
+                        tr,
+                        pred["T_hand"],
+                        pad_centre_h,
+                        pad_size,
+                        aperture_t,
+                        min(0.006, 0.5 * float(pred["pad_geom"]["cad_width_m"]) * sigma_rot),
+                        cad,
+                        model,
+                        measured_opening=measured_opening,
+                        commanded_opening=commanded_opening,
                     )
-                    p_prior = float(np.clip(tr.held_prob * 0.94 + (1.0 - tr.held_prob) * 0.10, 1e-4, 1.0 - 1e-4))
-                    pred.update(T_carr=H_t @ pred["T_hand"], C_carr=C_carr, C_carr_pos=_psd(C_carr[:3, :3]) + np.eye(3) * (0.006**2),
-                                pad_geom=pg_map, llr_jaw=llr_jaw, p_prior=p_prior, h_pred=float(expit(logit(p_prior) + llr_jaw)))
+                    p_prior = float(
+                        np.clip(tr.held_prob * 0.94 + (1.0 - tr.held_prob) * 0.10, 1e-4, 1.0 - 1e-4)
+                    )
+                    pred.update(
+                        T_carr=H_t @ pred["T_hand"],
+                        C_carr=C_carr,
+                        C_carr_pos=_psd(C_carr[:3, :3]) + np.eye(3) * (0.006**2),
+                        pad_geom=pg_map,
+                        llr_jaw=llr_jaw,
+                        p_prior=p_prior,
+                        h_pred=float(expit(logit(p_prior) + llr_jaw)),
+                    )
 
             preds[tid] = pred
 
@@ -509,13 +592,17 @@ class UnifiedObjectTracker:
                     llr_carr = -1e9
                     if pr["has_carr"] and pr["T_carr"] is not None:
                         S_carr = pr["C_carr_pos"] + C_det_pos
-                        llr_carr = _log_gaussian_3d(p_det - pr["T_carr"][:3, 3], S_carr) + ll_cls - log_clutter
+                        llr_carr = (
+                            _log_gaussian_3d(p_det - pr["T_carr"][:3, 3], S_carr) + ll_cls - log_clutter
+                        )
 
                     pair_llrs[(i, tid)] = (llr_stat, llr_carr)
 
                     h_p = float(np.clip(pr["h_pred"], 1e-6, 1.0 - 1e-6))
                     if pr["has_carr"]:
-                        llr_mix = float(np.logaddexp(math.log(1.0 - h_p) + llr_stat, math.log(h_p) + llr_carr))
+                        llr_mix = float(
+                            np.logaddexp(math.log(1.0 - h_p) + llr_stat, math.log(h_p) + llr_carr)
+                        )
                     else:
                         llr_mix = llr_stat
 
@@ -541,7 +628,11 @@ class UnifiedObjectTracker:
             pr = preds[tid]
             # Block never-confirmed 1-frame noise tracks from claiming the gripper, while allowing
             # previously confirmed table tracks that were briefly occluded during gripper descent.
-            if not pr["has_carr"] or H_t is None or (not tr.confirmed and tr.existence < 0.30 and tr.held_prob < 0.5):
+            if (
+                not pr["has_carr"]
+                or H_t is None
+                or (not tr.confirmed and tr.existence < 0.30 and tr.held_prob < 0.5)
+            ):
                 held_odds[tid] = 0.0
                 continue
 
@@ -561,11 +652,41 @@ class UnifiedObjectTracker:
                         )
                     net_out = net_cache[cache_key]
 
-                feats = wrist_presence_features(verts, pr["T_hand"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out)
+                feats = wrist_presence_features(
+                    verts,
+                    pr["T_hand"],
+                    H_t,
+                    wrist_mode,
+                    held_maps,
+                    pad_centre_h,
+                    pad_size,
+                    aperture_t,
+                    net_out=net_out,
+                )
                 p_vis_wrist, llr_wrist = wrist_visual_presence_llr(feats, model)
-                if net_out is not None and float(np.linalg.norm(np.asarray(net_out["T_hand_object"], dtype=np.float64)[:3, 3] - pr["T_hand"][:3, 3])) <= 0.030:
+                if (
+                    net_out is not None
+                    and float(
+                        np.linalg.norm(
+                            np.asarray(net_out["T_hand_object"], dtype=np.float64)[:3, 3]
+                            - pr["T_hand"][:3, 3]
+                        )
+                    )
+                    <= 0.030
+                ):
                     p_vis_n, llr_n = wrist_visual_presence_llr(
-                        wrist_presence_features(verts, net_out["T_hand_object"], H_t, wrist_mode, held_maps, pad_centre_h, pad_size, aperture_t, net_out=net_out), model
+                        wrist_presence_features(
+                            verts,
+                            net_out["T_hand_object"],
+                            H_t,
+                            wrist_mode,
+                            held_maps,
+                            pad_centre_h,
+                            pad_size,
+                            aperture_t,
+                            net_out=net_out,
+                        ),
+                        model,
                     )
                     if llr_n > llr_wrist:
                         p_vis_wrist, llr_wrist = p_vis_n, llr_n
@@ -580,7 +701,9 @@ class UnifiedObjectTracker:
             elif sep_m > 0.015 and modes and verts is not None:
                 p_miss_stat, _ = scene_miss_likelihood(verts, pr["T_stat"], modes, model)
                 p_miss_carr, _ = scene_miss_likelihood(verts, pr["T_carr"], modes, model)
-                llr_comotion = float(np.clip(math.log(max(p_miss_carr, 1e-4) / max(p_miss_stat, 1e-4)), -6.0, 6.0))
+                llr_comotion = float(
+                    np.clip(math.log(max(p_miss_carr, 1e-4) / max(p_miss_stat, 1e-4)), -6.0, 6.0)
+                )
 
             # Weight by track existence so a faint 1-frame false alarm cannot outbid an established track.
             ex_prior_term = math.log(max(float(tr.existence), 1e-3))
@@ -588,7 +711,12 @@ class UnifiedObjectTracker:
             pad_dist_term = -0.5 * (float(pr["pad_geom"]["min_dist_3d_m"]) / 0.012) ** 2
 
             total_logit = float(
-                logit(pr["p_prior"]) + pr["llr_jaw"] + llr_comotion + llr_wrist + ex_prior_term + pad_dist_term
+                logit(pr["p_prior"])
+                + pr["llr_jaw"]
+                + llr_comotion
+                + llr_wrist
+                + ex_prior_term
+                + pad_dist_term
             )
             held_odds[tid] = float(math.exp(np.clip(total_logit, -20.0, 20.0)))
             held_evidence[tid] = {
@@ -608,10 +736,18 @@ class UnifiedObjectTracker:
         carried_spheres: list[tuple[np.ndarray, float]] = []
         if H_t is not None:
             for tid in track_ids:
-                if new_held_prob.get(tid, 0.0) >= 0.5 and preds[tid]["has_carr"] and preds[tid]["T_carr"] is not None:
+                if (
+                    new_held_prob.get(tid, 0.0) >= 0.5
+                    and preds[tid]["has_carr"]
+                    and preds[tid]["T_carr"] is not None
+                ):
                     tr_c = self.tracks[tid]
                     v_c = cad[tr_c.map_class][0] if tr_c.map_class in cad else None
-                    r_c = float(np.max(np.linalg.norm(v_c, axis=1))) if (v_c is not None and len(v_c)) else 0.030
+                    r_c = (
+                        float(np.max(np.linalg.norm(v_c, axis=1)))
+                        if (v_c is not None and len(v_c))
+                        else 0.030
+                    )
                     carried_spheres.append((preds[tid]["T_carr"][:3, 3].copy(), r_c))
 
         # ---- Phase 4: Update Track State, Pose, Class Posterior, and Existence ----
@@ -682,12 +818,28 @@ class UnifiedObjectTracker:
                     pos_only = False
                     if verts is not None and aperture_t is not None:
                         llr_w_pr, _ = self._jaw_grasp_llr(
-                            tr, T_h, pad_centre_h, pad_size, aperture_t, 0.003, cad, model,
-                            measured_opening=measured_opening, commanded_opening=commanded_opening,
+                            tr,
+                            T_h,
+                            pad_centre_h,
+                            pad_size,
+                            aperture_t,
+                            0.003,
+                            cad,
+                            model,
+                            measured_opening=measured_opening,
+                            commanded_opening=commanded_opening,
                         )
                         llr_w_net, _ = self._jaw_grasp_llr(
-                            tr, T_net_h, pad_centre_h, pad_size, aperture_t, 0.003, cad, model,
-                            measured_opening=measured_opening, commanded_opening=commanded_opening,
+                            tr,
+                            T_net_h,
+                            pad_centre_h,
+                            pad_size,
+                            aperture_t,
+                            0.003,
+                            cad,
+                            model,
+                            measured_opening=measured_opening,
+                            commanded_opening=commanded_opening,
                         )
                         pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
@@ -708,10 +860,16 @@ class UnifiedObjectTracker:
                 # rigid parallel pads along gripperframe Local Y align X/Z rotation to the pad plane (~2 deg)
                 # and center Y translation (~1.5 mm) while leaving in-plane X/Z translation and Y rotation free.
                 if prev_held < 0.5 and kind == "nut":
-                    I_pad = np.diag([
-                        0.0, 1.0 / (0.0015 ** 2), 0.0,
-                        1.0 / (math.radians(2.0) ** 2), 0.0, 1.0 / (math.radians(2.0) ** 2),
-                    ])
+                    I_pad = np.diag(
+                        [
+                            0.0,
+                            1.0 / (0.0015**2),
+                            0.0,
+                            1.0 / (math.radians(2.0) ** 2),
+                            0.0,
+                            1.0 / (math.radians(2.0) ** 2),
+                        ]
+                    )
                     I_hl = np.linalg.pinv(_psd(C_hl))
                     C_hl = _psd(np.linalg.pinv(I_hl + I_pad))
 
@@ -736,7 +894,9 @@ class UnifiedObjectTracker:
                 obs_ex = float(detections[det_idx]["existence"]) if det_idx is not None else 0.0
                 if measured:
                     ev_ex = float(np.clip(max(obs_ex, p_vis_wrist), 1e-4, 1.0 - 1e-4))
-                    tr.existence_logit = float(np.clip(0.65 * tr.existence_logit + 0.35 * logit(ev_ex), -12.0, 12.0))
+                    tr.existence_logit = float(
+                        np.clip(0.65 * tr.existence_logit + 0.35 * logit(ev_ex), -12.0, 12.0)
+                    )
                 else:
                     tr.existence_logit = float(
                         np.clip(tr.existence_logit + 0.3 * float(hev.get("llr_wrist", 0.0)), -12.0, 12.0)
@@ -766,9 +926,14 @@ class UnifiedObjectTracker:
                 ):
                     n_p = np.asarray(workspace_bounds["plane_normal"], dtype=np.float64)
                     n_p = n_p / max(float(np.linalg.norm(n_p)), 1e-9)
-                    h_above = float(np.dot(n_p, tr.static_pose[:3, 3]) + float(workspace_bounds["plane_offset"]))
+                    h_above = float(
+                        np.dot(n_p, tr.static_pose[:3, 3]) + float(workspace_bounds["plane_offset"])
+                    )
                     z_rest = (
-                        max(0.005, 0.5 * float(min(np.ptp(verts[:, 0]), np.ptp(verts[:, 1]), np.ptp(verts[:, 2]))))
+                        max(
+                            0.005,
+                            0.5 * float(min(np.ptp(verts[:, 0]), np.ptp(verts[:, 1]), np.ptp(verts[:, 2]))),
+                        )
                         if (verts is not None and len(verts))
                         else 0.015
                     )
@@ -784,7 +949,11 @@ class UnifiedObjectTracker:
                         tr.static_samples = 0
                         tr.static_modes = []
 
-                if det_idx is not None and not tr.confirmed and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres):
+                if (
+                    det_idx is not None
+                    and not tr.confirmed
+                    and self._ray_occluded_by_carried(detections[det_idx], modes, carried_spheres)
+                ):
                     matched_track_for_det.pop(det_idx, None)
                     matched_det_for_track.pop(tid, None)
                     det_idx = None
@@ -802,10 +971,14 @@ class UnifiedObjectTracker:
                     # a shadowed low-existence match cannot penalize a confirmed track harder than
                     # the calibrated 3D solver miss floor eps_3d).
                     det_stats = model["detection"].get("stats") or {}
-                    eps_3d = float(np.clip(1.0 - float(det_stats.get("table_3d_det_rate", 0.866)), 0.05, 0.25))
+                    eps_3d = float(
+                        np.clip(1.0 - float(det_stats.get("table_3d_det_rate", 0.866)), 0.05, 0.25)
+                    )
                     obs_ex_eff = max(obs_ex, eps_3d) if tr.confirmed else obs_ex
                     if tr.existence < 0.35 and obs_ex >= 0.5:
-                        tr.existence_logit = float(np.clip(tr.existence_logit + 0.8 * logit(obs_ex), -12.0, 12.0))
+                        tr.existence_logit = float(
+                            np.clip(tr.existence_logit + 0.8 * logit(obs_ex), -12.0, 12.0)
+                        )
                     else:
                         tr.existence_logit = float(
                             np.clip(0.65 * tr.existence_logit + 0.35 * logit(obs_ex_eff), -12.0, 12.0)
@@ -817,7 +990,11 @@ class UnifiedObjectTracker:
                     z_pose = np.asarray(det["pose"], dtype=np.float64)
                     _, meas_local, meas_shared = self._extract_det_covariances(det)
                     det_modes = det.get("modes") or ()
-                    n_views_det = int(det_modes[0].get("n_views", len(det.get("views", ())) or 2)) if det_modes else int(len(det.get("views", ())) or 2)
+                    n_views_det = (
+                        int(det_modes[0].get("n_views", len(det.get("views", ())) or 2))
+                        if det_modes
+                        else int(len(det.get("views", ())) or 2)
+                    )
                     # Stationary camera views carry correlated systematic ray/contour bias that does
                     # not average away across repeated static frames. Keep an honest view-systematic
                     # floor (larger for single-view detections whose depth comes from the table prior).
@@ -832,7 +1009,12 @@ class UnifiedObjectTracker:
                         tr.static_samples = 1
                     else:
                         post_T, post_local, fused = _fuse_se3_quotient(
-                            tr.static_pose, tr.static_local_cov, z_pose, eff_local, kind_now, max_mahalanobis2=30.0
+                            tr.static_pose,
+                            tr.static_local_cov,
+                            z_pose,
+                            eff_local,
+                            kind_now,
+                            max_mahalanobis2=30.0,
                         )
                         if fused:
                             tr.static_pose = post_T
@@ -845,14 +1027,21 @@ class UnifiedObjectTracker:
                                 and float(np.linalg.norm(tr.static_pose[:3, 3] - pad_centre_w)) < 0.12
                             )
                             post_T_p, post_loc_p, pos_fused = _fuse_se3_quotient(
-                                tr.static_pose, tr.static_local_cov, z_pose, eff_local, kind_now,
-                                position_only=True, max_mahalanobis2=30.0,
+                                tr.static_pose,
+                                tr.static_local_cov,
+                                z_pose,
+                                eff_local,
+                                kind_now,
+                                position_only=True,
+                                max_mahalanobis2=30.0,
                             )
                             if pos_fused:
                                 tr.static_pose = post_T_p
                                 tr.static_local_cov = post_loc_p
                                 if not near_hand:
-                                    tr.static_local_cov[3:, 3:] += np.eye(3, dtype=np.float64) * (math.radians(8.0) ** 2)
+                                    tr.static_local_cov[3:, 3:] += np.eye(3, dtype=np.float64) * (
+                                        math.radians(8.0) ** 2
+                                    )
                                 tr.static_shared_cov = eff_shared.copy()
                             elif tr.static_samples < 2 and not near_hand:
                                 tr.static_pose = z_pose.copy()
@@ -903,7 +1092,11 @@ class UnifiedObjectTracker:
             tid = self._new_id()
             _, meas_local, meas_shared = self._extract_det_covariances(det)
             det_modes = det.get("modes") or ()
-            n_views_det = int(det_modes[0].get("n_views", len(det.get("views", ())) or 2)) if det_modes else int(len(det.get("views", ())) or 2)
+            n_views_det = (
+                int(det_modes[0].get("n_views", len(det.get("views", ())) or 2))
+                if det_modes
+                else int(len(det.get("views", ())) or 2)
+            )
             sys_frac = 0.55 if n_views_det == 1 else 0.15
             eff_shared = _psd(meas_shared + sys_frac * meas_local, floor=0.0)
             eff_local = _psd((1.0 - sys_frac) * meas_local)
@@ -974,18 +1167,32 @@ class UnifiedObjectTracker:
 
             if s_w >= 0.01:
                 total_stat_cov = tr.static_total_cov
-                base_meta = {"support": "table", "tracked_prediction": not bool(tr.matched_this_tick),
-                             "source_id": tr.last_source_id or tid, "source_existence": float(tr.existence),
-                             "source_held_probability": h_w}
+                base_meta = {
+                    "support": "table",
+                    "tracked_prediction": not bool(tr.matched_this_tick),
+                    "source_id": tr.last_source_id or tid,
+                    "source_existence": float(tr.existence),
+                    "source_held_probability": h_w,
+                }
                 src_modes = tr.static_modes or [{"weight": 1.0, "label": "static"}]
                 raw_w = [max(float(m.get("weight", 0.0)), 0.0) for m in src_modes]
                 sum_rw = sum(raw_w)
                 for idx_m, raw_m in enumerate(src_modes):
-                    m = {**raw_m, **base_meta, "weight": float(s_w * ((raw_w[idx_m] / sum_rw) if sum_rw > 0.0 else (1.0 / len(src_modes))))}
+                    m = {
+                        **raw_m,
+                        **base_meta,
+                        "weight": float(
+                            s_w * ((raw_w[idx_m] / sum_rw) if sum_rw > 0.0 else (1.0 / len(src_modes)))
+                        ),
+                    }
                     if idx_m == 0:
-                        m.update(pose=tr.static_pose.copy(), covariance=total_stat_cov.copy(),
-                                 local_covariance=tr.static_local_cov.copy(), shared_covariance=tr.static_shared_cov.copy(),
-                                 fusion_samples=int(tr.static_samples))
+                        m.update(
+                            pose=tr.static_pose.copy(),
+                            covariance=total_stat_cov.copy(),
+                            local_covariance=tr.static_local_cov.copy(),
+                            shared_covariance=tr.static_shared_cov.copy(),
+                            fusion_samples=int(tr.static_samples),
+                        )
                     modes_out.append(m)
 
             modes_out.sort(key=lambda m: -float(m.get("weight", 0.0)))

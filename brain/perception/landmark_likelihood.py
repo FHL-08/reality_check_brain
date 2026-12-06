@@ -20,8 +20,11 @@ class LandmarkNoise:
         # The 2-D Student density at zero is independent of the degrees of freedom.
         log_odds = self.intercept + self.logit_gain * logit(np.clip(score, 1e-7, 1 - 1e-7))
         d = self.dimension
-        log_normalization = (gammaln((self.dof+d)/2) - gammaln(self.dof/2)
-                             - d/2*np.log(self.dof*np.pi*self.sigma_px**2))
+        log_normalization = (
+            gammaln((self.dof + d) / 2)
+            - gammaln(self.dof / 2)
+            - d / 2 * np.log(self.dof * np.pi * self.sigma_px**2)
+        )
         peak = log_odds + np.log(area) + log_normalization
         tail = -0.5 * (self.dof + d) * np.log1p(square_px / (self.dof * self.sigma_px**2))
         return log_odds, peak, tail

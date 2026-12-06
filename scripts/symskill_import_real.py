@@ -1,4 +1,5 @@
 """Convert every LeRobot episode in out/real_dataset into SymSkill episodes."""
+
 import sys
 from pathlib import Path
 

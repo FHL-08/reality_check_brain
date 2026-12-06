@@ -4,13 +4,13 @@
 Strictly uses seeds 200, 201, 202 ONLY (never 1000-1002 or 3000-3002). Saves fitted parameters to
 `brain/perception/tracker_model.json`.
 """
+
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import json
 import math
-import os
 import sys
 import time
 from pathlib import Path
@@ -31,7 +31,10 @@ DEFAULT_CAL_SPECS = (
     ("hv_05_nut_m36_pocket", "out/symskill_evals/evals/tasks/packs/tier_v1/hv_05_nut_m36_pocket.json"),
     ("w_07_n36_on_edge_pocket", "out/symskill_evals/evals/tasks/packs/tier_w2/w_07_n36_on_edge_pocket.json"),
     ("a4_bolt_standing_in_tray", "out/symskill_evals/evals/tasks/packs/tier_a/a4_bolt_standing_in_tray.json"),
-    ("hv_09_bolt_m30_stand_tray", "out/symskill_evals/evals/tasks/packs/tier_v2/hv_09_bolt_m30_stand_tray.json"),
+    (
+        "hv_09_bolt_m30_stand_tray",
+        "out/symskill_evals/evals/tasks/packs/tier_v2/hv_09_bolt_m30_stand_tray.json",
+    ),
 )
 
 
@@ -44,7 +47,6 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
     cell.import_engine()
     from rc_engine.tasks.tabletop import TabletopEnv
 
-    from brain.perception.joint_multicam_fusion import MultiCamPerception, raster_occluder
     from brain.perception.pose_distribution import calibrate_object
     from brain.perception.tracker_model import (
         cad_view_visibility,
@@ -64,7 +66,7 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
     task = cell.load_task_spec(REPO / spec_path)
     env = TabletopEnv(task)
     env.render = True
-    env.max_steps = int(round(episode_seconds * 20.0))
+    env.max_steps = round(episode_seconds * 20.0)
 
     view_samples: list[dict] = []
     obj3d_samples: list[dict] = []
@@ -107,7 +109,11 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
             n_ticks += 1
             modes = dict(captured["modes"])
             wrist_frame = next((f for f in bundle if f.view == "wrist"), None)
-            held_maps = perc._held_kp.maps(wrist_frame.rgb) if (wrist_frame is not None and perc._held_kp is not None) else None
+            held_maps = (
+                perc._held_kp.maps(wrist_frame.rgb)
+                if (wrist_frame is not None and perc._held_kp is not None)
+                else None
+            )
 
             cal_objs = [calibrate_object(dict(o)) for o in record["objects"]]
             ref_v = record.get("reference")
@@ -217,7 +223,7 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                         {
                             "seed": seed,
                             "existence": float(o["existence_probability"]),
-                            "n_views": int(len(o.get("views", ()))),
+                            "n_views": len(o.get("views", ())),
                             "kind": o["object_type"],
                         }
                     )
@@ -229,12 +235,26 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                 if tp["kind"] in ("bolt", "nut") and perc._held_net is not None:
                     net_out = perc._held_net.infer(wrist_frame.rgb, opening, tp["kind"])
                     feats = wrist_presence_features(
-                        tp["verts"], tp["T_h"], H_hand, modes["wrist"], held_maps,
-                        pad_centre_h, pad_size, aperture_m, net_out=net_out
+                        tp["verts"],
+                        tp["T_h"],
+                        H_hand,
+                        modes["wrist"],
+                        held_maps,
+                        pad_centre_h,
+                        pad_size,
+                        aperture_m,
+                        net_out=net_out,
                     )
                     feats_net = wrist_presence_features(
-                        tp["verts"], net_out["T_hand_object"], H_hand, modes["wrist"], held_maps,
-                        pad_centre_h, pad_size, aperture_m, net_out=net_out
+                        tp["verts"],
+                        net_out["T_hand_object"],
+                        H_hand,
+                        modes["wrist"],
+                        held_maps,
+                        pad_centre_h,
+                        pad_size,
+                        aperture_m,
+                        net_out=net_out,
                     )
                     jaw_samples.append(
                         {
@@ -252,7 +272,9 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                         }
                     )
                     presence_samples.append({"seed": seed, "label": 1, "regime": "held_truth_pose", **feats})
-                    presence_samples.append({"seed": seed, "label": 1, "regime": "held_net_pose", **feats_net})
+                    presence_samples.append(
+                        {"seed": seed, "label": 1, "regime": "held_net_pose", **feats_net}
+                    )
             else:
                 if cmd_open is not None and float(cmd_open) < 0.8 and opening <= float(cmd_open) + 0.005:
                     jaw_samples.append(
@@ -269,10 +291,21 @@ def collect_episode_samples(spec_path: str, seed: int, episode_seconds: float = 
                     tp = candidates_neg[0]
                     net_out = perc._held_net.infer(wrist_frame.rgb, opening, tp["kind"])
                     feats_neg = wrist_presence_features(
-                        tp["verts"], net_out["T_hand_object"], H_hand, modes["wrist"], held_maps,
-                        pad_centre_h, pad_size, aperture_m, net_out=net_out
+                        tp["verts"],
+                        net_out["T_hand_object"],
+                        H_hand,
+                        modes["wrist"],
+                        held_maps,
+                        pad_centre_h,
+                        pad_size,
+                        aperture_m,
+                        net_out=net_out,
                     )
-                    regime = "empty_closed" if opening <= 0.25 else ("empty_preopen" if opening <= 0.80 else "empty_open")
+                    regime = (
+                        "empty_closed"
+                        if opening <= 0.25
+                        else ("empty_preopen" if opening <= 0.80 else "empty_open")
+                    )
                     near_table_part = any(
                         p["pad_geom"]["min_dist_xz_m"] < 0.025 and p["pad_geom"]["y_center_offset_m"] < 0.045
                         for p in truth_parts
@@ -406,7 +439,9 @@ def fit_models(all_data: dict) -> dict:
         if tr.any() and va.any() and len(set(y_p[tr])) > 1 and len(set(y_p[va])) > 1:
             c_loo = LogisticRegression(C=1.0, max_iter=500, class_weight="balanced")
             c_loo.fit(X_pz[tr], y_p[tr])
-            loo_aucs[str(s_val)] = round(float(roc_auc_score(y_p[va], c_loo.predict_proba(X_pz[va])[:, 1])), 4)
+            loo_aucs[str(s_val)] = round(
+                float(roc_auc_score(y_p[va], c_loo.predict_proba(X_pz[va])[:, 1])), 4
+            )
 
     regime_stats = {}
     for reg in sorted({r["regime"] for r in presence_samples}):
@@ -472,9 +507,11 @@ def fit_models(all_data: dict) -> dict:
     }
 
 
-def _calibrate_stall_gap_from_jaw_samples(jaw_samples: list[dict], bias_m: float, sigma_width_m: float) -> dict:
+def _calibrate_stall_gap_from_jaw_samples(
+    jaw_samples: list[dict], bias_m: float, sigma_width_m: float
+) -> dict:
     """Derive stall-gap model + commanded squeeze from ArmReference aperture curve and held/empty samples."""
-    from brain.perception.arm_reference import ArmReference  # noqa: PLC0415
+    from brain.perception.arm_reference import ArmReference
 
     cmd_grid = [round(0.025 * i, 3) for i in range(41)]
     q0 = np.zeros(6, dtype=np.float64)
@@ -490,11 +527,13 @@ def _calibrate_stall_gap_from_jaw_samples(jaw_samples: list[dict], bias_m: float
     empty_jaw = [r for r in jaw_samples if not r.get("held", True)]
     empty_stalls = [
         float(r["aperture_m"]) - float(np.interp(float(r["commanded_opening"]), cmd_grid, ap_grid))
-        for r in empty_jaw if r.get("commanded_opening") is not None
+        for r in empty_jaw
+        if r.get("commanded_opening") is not None
     ]
     held_stalls = [
         float(r["aperture_m"]) - float(np.interp(float(r["commanded_opening"]), cmd_grid, ap_grid))
-        for r in held_jaw if r.get("commanded_opening") is not None
+        for r in held_jaw
+        if r.get("commanded_opening") is not None
     ]
     if not empty_stalls:
         raise ValueError("no empty-jaw stall samples collected")
@@ -538,10 +577,14 @@ def main() -> None:
 
     for s in args.seeds:
         if s not in ALLOWED_CALIBRATION_SEEDS:
-            raise SystemExit(f"Refusing non-calibration seed {s}; allowed: {sorted(ALLOWED_CALIBRATION_SEEDS)}")
+            raise SystemExit(
+                f"Refusing non-calibration seed {s}; allowed: {sorted(ALLOWED_CALIBRATION_SEEDS)}"
+            )
 
     t0 = time.time()
-    jobs = [(name, spec, seed, args.episode_seconds) for name, spec in DEFAULT_CAL_SPECS for seed in args.seeds]
+    jobs = [
+        (name, spec, seed, args.episode_seconds) for name, spec in DEFAULT_CAL_SPECS for seed in args.seeds
+    ]
     all_data = {
         "n_ticks": 0,
         "view_samples": [],
@@ -580,7 +623,7 @@ def main() -> None:
     model = fit_models(all_data)
     out_path = Path(args.out)
     out_path.write_text(json.dumps(model, indent=2) + "\n")
-    print(f"\nSaved calibrated tracker model to {out_path} in {time.time()-t0:.1f}s")
+    print(f"\nSaved calibrated tracker model to {out_path} in {time.time() - t0:.1f}s")
     print(json.dumps(model, indent=2))
 
 

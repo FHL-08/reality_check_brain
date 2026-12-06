@@ -3,6 +3,7 @@
 Every parameter comes from `brain/perception/tracker_model.json`, fitted strictly on calibration
 seeds (200-202) via `scripts/calibrate_tracker.py`. No simulator truth is ever accessed here.
 """
+
 from __future__ import annotations
 
 import json
@@ -259,9 +260,8 @@ def pad_contact_geometry(
 
     # Vertices inside the pad X-Z slab (plus small 6 mm margin for CAD hull discretization & pose noise)
     slab_margin = 0.006
-    in_slab = (
-        (np.abs(pts_h[:, 0] - pc[0]) <= float(ps[0]) + slab_margin)
-        & (np.abs(pts_h[:, 2] - pc[2]) <= float(ps[1]) + slab_margin)
+    in_slab = (np.abs(pts_h[:, 0] - pc[0]) <= float(ps[0]) + slab_margin) & (
+        np.abs(pts_h[:, 2] - pc[2]) <= float(ps[1]) + slab_margin
     )
     in_slab_count = int(np.count_nonzero(in_slab))
     if in_slab_count >= 2:
@@ -313,17 +313,26 @@ def aperture_to_opening_cmd(aperture_m: float, model: dict | None = None) -> flo
 def close_cmd_for_contact_width(cad_width_m: float, model: dict | None = None) -> float:
     """Commanded closure derived from calibrated pad compliance and stall-gap noise (seeds 200-202)."""
     cfg = (model or load_tracker_model()).get("stall_gap") or {}
-    squeeze = float(cfg["derived_squeeze_m"]) if "derived_squeeze_m" in cfg else (
-        float(cfg["held_compression_mean_m"])
-        + 2.0 * float(cfg["held_compression_sigma_m"])
-        + 6.0 * float(cfg["empty_stall_sigma_m"])
+    squeeze = (
+        float(cfg["derived_squeeze_m"])
+        if "derived_squeeze_m" in cfg
+        else (
+            float(cfg["held_compression_mean_m"])
+            + 2.0 * float(cfg["held_compression_sigma_m"])
+            + 6.0 * float(cfg["empty_stall_sigma_m"])
+        )
     )
     return aperture_to_opening_cmd(max(0.003, float(cad_width_m) - squeeze), model)
 
 
 def stall_gap_llr(
-    measured_opening: float, commanded_opening: float, cad_width_m: float, min_dim_m: float,
-    model: dict | None = None, *, extra_width_sigma_m: float = 0.0,
+    measured_opening: float,
+    commanded_opening: float,
+    cad_width_m: float,
+    min_dim_m: float,
+    model: dict | None = None,
+    *,
+    extra_width_sigma_m: float = 0.0,
 ) -> tuple[float, float]:
     """Calibrated log-likelihood ratio log P(stall_gap | held) / P(stall_gap | empty)."""
     m = model if model is not None else load_tracker_model()

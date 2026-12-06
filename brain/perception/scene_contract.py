@@ -25,14 +25,23 @@ class Exposure:
     def __post_init__(self):
         if self.view not in ("left", "right", "wrist") or not np.isfinite(self.timestamp):
             raise ValueError("unknown camera or invalid exposure time")
-        if (self.rgb.shape != (360, 640, 3) or self.rgb.dtype != np.uint8 or np.shape(self.K) != (3, 3)
-                or not np.isfinite(self.K).all() or min(self.K[0, 0], self.K[1, 1]) <= 0
-                or not np.allclose(self.K[2], [0, 0, 1])):
+        if (
+            self.rgb.shape != (360, 640, 3)
+            or self.rgb.dtype != np.uint8
+            or np.shape(self.K) != (3, 3)
+            or not np.isfinite(self.K).all()
+            or min(self.K[0, 0], self.K[1, 1]) <= 0
+            or not np.allclose(self.K[2], [0, 0, 1])
+        ):
             raise ValueError("expected a rectified 640x360 RGB exposure with valid intrinsics")
         if np.shape(self.q) != (6,) or not np.isfinite(self.q).all():
             raise ValueError("expected finite (6,) measured arm joints")
-        if (self.opening is None or np.ndim(self.opening) != 0 or not np.isfinite(self.opening)
-                or not 0 <= self.opening <= 1):
+        if (
+            self.opening is None
+            or np.ndim(self.opening) != 0
+            or not np.isfinite(self.opening)
+            or not 0 <= self.opening <= 1
+        ):
             raise ValueError("expected scalar normalized measured gripper opening in [0, 1]")
 
 

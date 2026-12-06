@@ -25,6 +25,7 @@ data itself:
 When object tracks exist they only ADD fields (o_int, o_ref, o_support_before); the event
 structure above never changes. No field ever branches on the episode source.
 """
+
 from __future__ import annotations
 
 import math
@@ -59,7 +60,9 @@ class GripperModel:
             if not self.blocked[k]:
                 continue
             var = max(float(self.covs[k]), 1e-12)
-            out += self.weights[k] * np.exp(-0.5 * (r - self.means[k]) ** 2 / var) / math.sqrt(2 * math.pi * var)
+            out += (
+                self.weights[k] * np.exp(-0.5 * (r - self.means[k]) ** 2 / var) / math.sqrt(2 * math.pi * var)
+            )
         return out
 
     def _density(self, r: np.ndarray) -> np.ndarray:
@@ -67,7 +70,9 @@ class GripperModel:
         out = np.zeros_like(r)
         for k in range(len(self.means)):
             var = max(float(self.covs[k]), 1e-12)
-            out += self.weights[k] * np.exp(-0.5 * (r - self.means[k]) ** 2 / var) / math.sqrt(2 * math.pi * var)
+            out += (
+                self.weights[k] * np.exp(-0.5 * (r - self.means[k]) ** 2 / var) / math.sqrt(2 * math.pi * var)
+            )
         return np.maximum(out, 1e-300)
 
     def holding(self, gripper_open: np.ndarray, gripper_cmd: np.ndarray) -> np.ndarray:
@@ -158,8 +163,10 @@ class GripperModel:
 
     def describe(self) -> str:
         lines = [
-            (f"noise_floor={self.noise_floor:.3e}, settle_frames={self.settle_frames} "
-            f"({self.settle_frames / self.fps:.2f}s), components:")
+            (
+                f"noise_floor={self.noise_floor:.3e}, settle_frames={self.settle_frames} "
+                f"({self.settle_frames / self.fps:.2f}s), components:"
+            )
         ]
         for k in range(len(self.means)):
             tag = "blocked" if self.blocked[k] else "free"
@@ -220,7 +227,9 @@ class Segment:
     t0: int
     t1: int  # inclusive end frame
     duration: float  # seconds
-    mean_residual: float  # mean (open - cmd) over the segment: proxy for grasped object width in motion segments
+    mean_residual: (
+        float  # mean (open - cmd) over the segment: proxy for grasped object width in motion segments
+    )
     tcp_path_len: float  # m
     tcp_displacement: float  # m
     tcp_pose_start: tuple  # (pos, quat_xyzw)

@@ -19,6 +19,7 @@ order = the largest n whose generator passes; continuous (order None, SO2) when 
 incommensurate tests pass. flip: a pi-rotation about an axis perpendicular to `axis` through
 center is a symmetry. The axis with the highest order wins; ties prefer continuous.
 """
+
 from __future__ import annotations
 
 import math
@@ -120,7 +121,7 @@ def _analyze_cached(path_str: str, n_samples: int) -> Symmetry:
             passed = [m for m in margins if m["kind"].startswith("C") and m["pass"]]
             if passed:
                 order = max(int(m["kind"][1:]) for m in passed)
-        rank = (1e9 if order is None else float(order))
+        rank = 1e9 if order is None else float(order)
         detail["axes"].append({"axis": axis.tolist(), "order": order, "margins": margins})
         if best is None or rank > best[0]:
             best = (rank, axis, order, margins)

@@ -5,6 +5,7 @@ co-invention library: parameters ?o/?r/?s are bound to scene objects whose class
 with the classes the operator was demonstrated on (same measured symmetry family for parts; the
 exact class for the fixture and the table). No operator or predicate is named here.
 """
+
 from __future__ import annotations
 
 import heapq
@@ -59,8 +60,11 @@ def ground(operators, objects: dict) -> list[GroundedAction]:
             if len(set(combo)) < len(combo):
                 continue
             b = dict(zip(op.params, combo, strict=False))
-            out.append(GroundedAction(op, tuple(sorted(b.items())), _subst(op.pre, b), _subst(op.add, b),
-                                      _subst(op.delete, b)))
+            out.append(
+                GroundedAction(
+                    op, tuple(sorted(b.items())), _subst(op.pre, b), _subst(op.add, b), _subst(op.delete, b)
+                )
+            )
     return out
 
 
@@ -141,8 +145,13 @@ def _ff_delete_relaxation_heuristic_bits(
     return total_cost
 
 
-def plan(state: frozenset, goal: frozenset, actions: list[GroundedAction], max_expansions: int = 20000,
-         cost_of=None):
+def plan(
+    state: frozenset,
+    goal: frozenset,
+    actions: list[GroundedAction],
+    max_expansions: int = 20000,
+    cost_of=None,
+):
     """Cheapest action sequence from state to a superset of goal, or None. `cost_of(action)` is
     measured negative-log reliability when the executor supplies it; absent evidence is uniform."""
     atoms = set(state) | set(goal)

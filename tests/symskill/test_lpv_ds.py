@@ -1,6 +1,6 @@
 """Certified SE(3) LPV-DS: fit, convergence, and an injected-defect check on the certificate."""
+
 import numpy as np
-import pytest
 
 from brain.symskill.invention import exp_so3, log_so3
 from brain.symskill.lpv_ds import SE3LPVDS, certify

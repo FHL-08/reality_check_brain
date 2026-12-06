@@ -13,6 +13,7 @@ translation (0, 0, 0.1314) m along tool0 +z, rotation Rz(67.5 deg) — the tool_
 Re-derived numerically and asserted in the test, so any engine change that alters the bracket
 or site fails loudly here.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -21,7 +22,9 @@ from brain.control.dq_kinematics import UR12eDQKinematics
 
 # tool0 -> gripperframe, derived from the compiled engine model (see module docstring).
 T_TOOL_POS = np.array([0.0, 0.0, 0.1314], dtype=np.float64)
-T_TOOL_QUAT_XYZW = np.array([0.0, 0.0, 0.5555702330196022, 0.8314696123025452], dtype=np.float64)  # Rz(67.5 deg)
+T_TOOL_QUAT_XYZW = np.array(
+    [0.0, 0.0, 0.5555702330196022, 0.8314696123025452], dtype=np.float64
+)  # Rz(67.5 deg)
 
 _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
 

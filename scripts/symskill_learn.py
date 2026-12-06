@@ -7,20 +7,19 @@ the same format for both), writes out/symskill_library/library.pkl and a JSON re
 out/symskill_stats/invention.json. Episodes are streamed: each worker loads one episode, extracts
 what learning needs (events, boundary relation records, trajectories) and drops it.
 """
+
 from __future__ import annotations
 
 import argparse
+import copy
 import json
-import math
 import pickle
 import sys
 import time
-import copy
+import warnings
 from collections import Counter
 from multiprocessing import Pool, get_context
 from pathlib import Path
-
-import warnings
 
 import numpy as np
 
@@ -30,12 +29,18 @@ warnings.filterwarnings("ignore", category=UserWarning)
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from brain.symskill import learn as L  # noqa: E402
-from brain.symskill.cell import table_top_z_base  # noqa: E402
-from brain.symskill.episode import load_episode  # noqa: E402
-from brain.symskill.invention import Library, chordal_mean, class_model, inv, mixture_clusters, rel_feature, rot_axis  # noqa: E402
-from brain.symskill.lpv_ds import SE3LPVDS  # noqa: E402
-from brain.symskill.segmentation import GripperModel  # noqa: E402
+from brain.symskill import learn as L
+from brain.symskill.cell import table_top_z_base
+from brain.symskill.episode import load_episode
+from brain.symskill.invention import (
+    Library,
+    chordal_mean,
+    class_model,
+    inv,
+    mixture_clusters,
+)
+from brain.symskill.lpv_ds import SE3LPVDS
+from brain.symskill.segmentation import GripperModel
 
 EPI = REPO / "out" / "symskill_episodes"
 OUT = REPO / "out" / "symskill_library"
@@ -58,9 +63,17 @@ def _gripper_arrays(path):
 def extract(path) -> dict | None:
     ep = load_episode(path)
     events = L.episode_events(ep, _GM)
-    x = {"episode_id": ep.episode_id, "source": L._source(ep), "fps": float(ep.fps), "events": events,
-         "records": {}, "grasps": [],
-         "classes": {n: t.mesh_id for n, t in ep.objects.items()}, "traj": [], "seg_eval": None}
+    x = {
+        "episode_id": ep.episode_id,
+        "source": L._source(ep),
+        "fps": float(ep.fps),
+        "events": events,
+        "records": {},
+        "grasps": [],
+        "classes": {n: t.mesh_id for n, t in ep.objects.items()},
+        "traj": [],
+        "seg_eval": None,
+    }
     held_at = {ev.t_m: ev.o_int for ev in events}
     for t in sorted({t for ev in events for t in (ev.t_a, ev.t_m, ev.t_s)}):
         x["records"][t] = L.relation_records(ep, t, skip={held_at[t]} if t in held_at else set())
@@ -70,18 +83,24 @@ def extract(path) -> dict | None:
         x["grasps"].append((mesh, T_tcp_obj, cov))
         ts = range(ev.t_a, ev.t_e + 1)
         tr = ep.objects[ev.o_int]
-        x["traj"].append({
-            "tcp": np.array([L.T_of(tcp_p[t], tcp_q[t]) for t in ts]),
-            "obj": np.array([L.T_of(tr.pos[t], tr.quat_xyzw[t]) for t in ts]),
-            "refs": {n: L.T_of(o.pos[ev.t_r], o.quat_xyzw[ev.t_r]) for n, o in ep.objects.items()},
-            "cmd": ep.gripper_cmd[ev.t_a:].copy(),  # to the episode end: the release command follows t_r
-        })
+        x["traj"].append(
+            {
+                "tcp": np.array([L.T_of(tcp_p[t], tcp_q[t]) for t in ts]),
+                "obj": np.array([L.T_of(tr.pos[t], tr.quat_xyzw[t]) for t in ts]),
+                "refs": {n: L.T_of(o.pos[ev.t_r], o.quat_xyzw[ev.t_r]) for n, o in ep.objects.items()},
+                "cmd": ep.gripper_cmd[ev.t_a :].copy(),  # to the episode end: the release command follows t_r
+            }
+        )
     phases = ep.meta.get("teacher_phases")
     if phases:  # evaluation only: detected events vs the teacher's own phase labels
         close = [i for i in range(1, len(phases)) if phases[i] == "close" and phases[i - 1] != "close"]
         rel = [i for i in range(1, len(phases)) if phases[i] == "release" and phases[i - 1] != "release"]
-        x["seg_eval"] = {"teacher_close": close, "teacher_release": rel,
-                         "detected_grasp": [ev.t_g for ev in events], "detected_release": [ev.t_r for ev in events]}
+        x["seg_eval"] = {
+            "teacher_close": close,
+            "teacher_release": rel,
+            "detected_grasp": [ev.t_g for ev in events],
+            "detected_release": [ev.t_r for ev in events],
+        }
     return x
 
 
@@ -105,7 +124,7 @@ def _timed(poses, fps):
 def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
     """Demonstrations of one operator in its reference frame (see brain/symskill/skills.py for
     the identical runtime frames)."""
-    from brain.symskill import skills  # noqa: PLC0415
+    from brain.symskill import skills
 
     main, aux, cmds, axes = [], [], [], []
     for ins in insts:
@@ -115,7 +134,7 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
         ev = ins.ev
         mesh = x["classes"][ev.o_int]
         cm = class_model(mesh)
-        o = lambda t: t - ev.t_a  # noqa: E731
+        o = lambda t, _t_a=ev.t_a: t - _t_a
         if ins.kind == "pick":
             T_obj = tj["obj"][0]
             T_g = tj["tcp"][o(ev.t_g)]
@@ -123,11 +142,17 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
             F = skills.approach_frame(T_obj, cm, S)
             main.append(_timed([inv(F) @ T for T in tj["tcp"][: o(ev.t_g) + 1]], x["fps"]))
             Fl = skills.displacement_frame(T_g)
-            aux.append(_timed([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g): o(ev.t_m) + 1]], x["fps"]))
+            aux.append(
+                _timed([skills.displacement(Fl, T) for T in tj["tcp"][o(ev.t_g) : o(ev.t_m) + 1]], x["fps"])
+            )
             axes.append(T_g[:3, 2])
             n_app = o(ev.t_g)
-            cmds.append({"preshape": float(np.median(tj["cmd"][max(0, n_app - settle): max(n_app, 1)])),
-                         "close": float(np.median(tj["cmd"][o(ev.t_g): o(ev.t_g) + settle + 1]))})
+            cmds.append(
+                {
+                    "preshape": float(np.median(tj["cmd"][max(0, n_app - settle) : max(n_app, 1)])),
+                    "close": float(np.median(tj["cmd"][o(ev.t_g) : o(ev.t_g) + settle + 1])),
+                }
+            )
         else:
             ref = ins.ref_end
             T_obj_end = tj["obj"][o(ev.t_r)]
@@ -137,13 +162,19 @@ def skill_trajectories(op, insts, xs_by_id, lib_R0, R0g, plane_z, settle):
             else:
                 F = tj["refs"][ref]
                 key = (cm.family, x["classes"][ref])
-                S = _canonical_S(cm, (inv(F) @ T_obj_end)[:3, :3], lib_R0[key]) if key in lib_R0 else np.eye(3)
+                S = (
+                    _canonical_S(cm, (inv(F) @ T_obj_end)[:3, :3], lib_R0[key])
+                    if key in lib_R0
+                    else np.eye(3)
+                )
             TS = _sym_T(cm, S)
-            main.append(_timed([inv(F) @ T @ TS for T in tj["obj"][o(ev.t_m): o(ev.t_r) + 1]], x["fps"]))
+            main.append(_timed([inv(F) @ T @ TS for T in tj["obj"][o(ev.t_m) : o(ev.t_r) + 1]], x["fps"]))
             axes.append(tj["tcp"][o(ev.t_r)][:3, 2])
             Fr = skills.displacement_frame(tj["tcp"][o(ev.t_r)])
-            aux.append(_timed([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r): o(ev.t_e) + 1]], x["fps"]))
-            cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1: o(ev.t_r) + settle + 1]))})
+            aux.append(
+                _timed([skills.displacement(Fr, T) for T in tj["tcp"][o(ev.t_r) : o(ev.t_e) + 1]], x["fps"])
+            )
+            cmds.append({"release": float(np.median(tj["cmd"][o(ev.t_r) + 1 : o(ev.t_r) + settle + 1]))})
     return main, aux, cmds, axes
 
 
@@ -154,7 +185,7 @@ def _endpoint_mode_labels(op, group, main_t, xs_by_id):
     if len(group) < 2 * L.MIN_SUPPORT:
         return np.zeros(len(group), dtype=int)
     Z = []
-    for ins, (_ts, poses) in zip(group, main_t):
+    for ins, (_ts, poses) in zip(group, main_t, strict=False):
         x = xs_by_id[ins.episode_id]
         cm = class_model(x["classes"][ins.ev.o_int])
         Z.append(np.r_[poses[-1][:3, 3], cm.L * poses[-1][:3, :3].ravel()])
@@ -256,26 +287,38 @@ def main():
     expanded = []
     for op in ops:
         group = by_key[op.key]
-        main_t, aux_t, cmds, axes = skill_trajectories(op, group, xs_by_id, R0, R0g, plane_z, gm.settle_frames)
+        main_t, aux_t, cmds, axes = skill_trajectories(
+            op, group, xs_by_id, R0, R0g, plane_z, gm.settle_frames
+        )
         modes = _endpoint_mode_labels(op, group, main_t, xs_by_id)
         for mode in sorted(set(modes)):
             idx = np.flatnonzero(modes == mode)
             sub = copy.copy(op)
             sub.n = len(idx)
             sub.sources = dict(Counter(group[i].source for i in idx))
-            expanded.append((sub, [group[i] for i in idx], [main_t[i] for i in idx], [aux_t[i] for i in idx],
-                             [cmds[i] for i in idx], [axes[i] for i in idx]))
+            expanded.append(
+                (
+                    sub,
+                    [group[i] for i in idx],
+                    [main_t[i] for i in idx],
+                    [aux_t[i] for i in idx],
+                    [cmds[i] for i in idx],
+                    [axes[i] for i in idx],
+                )
+            )
     ops = []
     jobs = []
-    for j, (op, group, main_t, aux_t, cmds, axes) in enumerate(expanded):
+    for j, (op, group_in, main_t_in, aux_t_in, cmds_in, axes_in) in enumerate(expanded):
         op.name = f"{'pick' if op.kind == 'pick' else 'place'}{j}"
-        if len(group) > MAX_SKILL_DEMOS:
-            keep = np.linspace(0, len(group) - 1, MAX_SKILL_DEMOS).astype(int)
-            group = [group[i] for i in keep]
-            main_t = [main_t[i] for i in keep]
-            aux_t = [aux_t[i] for i in keep]
-            cmds = [cmds[i] for i in keep]
-            axes = [axes[i] for i in keep]
+        if len(group_in) > MAX_SKILL_DEMOS:
+            keep = np.linspace(0, len(group_in) - 1, MAX_SKILL_DEMOS).astype(int)
+            group = [group_in[i] for i in keep]
+            main_t = [main_t_in[i] for i in keep]
+            aux_t = [aux_t_in[i] for i in keep]
+            cmds = [cmds_in[i] for i in keep]
+            axes = [axes_in[i] for i in keep]
+        else:
+            group, main_t, aux_t, cmds, axes = group_in, main_t_in, aux_t_in, cmds_in, axes_in
         op.gripper = {k: float(np.nanmedian([c[k] for c in cmds])) for k in cmds[0]}
         a = np.mean(axes, axis=0)
         op.approach = a / np.linalg.norm(a)
@@ -288,8 +331,13 @@ def main():
         op.skill, op.retreat, err = fitted[op.name]
         if err:
             print(f"  {op.name} ({op.n} inst): skill fit failed: {err}", flush=True)
-    lib = Library(gripper_model=gm, relations=rels, grasps=grasps, operators=[o for o in ops if o.skill is not None],
-                  R0={**{k: v for k, v in R0.items()}, **{("grasp", f): v for f, v in R0g.items()}})
+    lib = Library(
+        gripper_model=gm,
+        relations=rels,
+        grasps=grasps,
+        operators=[o for o in ops if o.skill is not None],
+        R0={**dict(R0.items()), **{("grasp", f): v for f, v in R0g.items()}},
+    )
     problems = L.validate_operators(lib.operators)
     if problems:  # never publish a library with an operator the planner could choose but not execute
         raise SystemExit("library not published, invalid operators:\n  " + "\n  ".join(problems))
@@ -312,34 +360,82 @@ def summarize(lib, xs, insts, ops) -> dict:
         e = x["seg_eval"]
         if not e:
             continue
-        for key_t, key_d, name in (("teacher_close", "detected_grasp", "grasp_err"),
-                                   ("teacher_release", "detected_release", "release_err")):
+        for key_t, key_d, name in (
+            ("teacher_close", "detected_grasp", "grasp_err"),
+            ("teacher_release", "detected_release", "release_err"),
+        ):
             tt, dd = e[key_t], e[key_d]
             seg["missed"] += max(0, len(tt) - len(dd))
             seg["extra"] += max(0, len(dd) - len(tt))
             for t in tt:
                 if dd:
                     seg[name].append(min(dd, key=lambda d: abs(d - t)) - t)
-    segs = {k: (float(np.median(v)) if v else None, float(np.percentile(np.abs(v), 95)) if v else None)
-            for k, v in seg.items() if isinstance(v, list)}
-    rel = [{"name": p.name, "family": p.family, "ref": p.ref_class, "classes": sorted(p.classes), "n": p.n,
-            "sources": p.sources, "mean": np.round(p.mean, 4).tolist(),
-            "std": np.round(np.sqrt(np.diag(p.cov)), 4).tolist()} for p in lib.relations]
-    gr = [{"name": p.name, "family": p.family, "classes": sorted(p.classes), "n": p.n,
-           "mean": np.round(p.mean, 4).tolist()} for p in lib.grasps]
-    opsj = [{"name": o.name, "params": {v: sorted(c) for v, c in o.param_classes.items()},
-             "pre": sorted(_fmt_atom(a) for a in o.pre), "add": sorted(_fmt_atom(a) for a in o.add),
-             "del": sorted(_fmt_atom(a) for a in o.delete), "n": o.n, "sources": o.sources,
-             "skill": None if o.skill is None else {"certificate": o.skill.certificate, "K": len(o.skill.w),
-                                                     "end_spread": o.skill.end_spread, "fit_rmse": o.skill.fit_rmse},
-             "gripper": o.gripper} for o in lib.operators]
-    return {"summary": {"episodes": len(xs), "events": sum(len(x["events"]) for x in xs),
-                        "relations": len(lib.relations), "grasp_modes": len(lib.grasps),
-                        "operators": len(lib.operators), "operators_unfit": len(ops) - len(lib.operators),
-                        "instances": len(insts),
-                        "segmentation_vs_teacher_frames(median, p95 abs)": segs,
-                        "missed_events": seg["missed"], "extra_events": seg["extra"]},
-            "relations": rel, "grasps": gr, "operators": opsj}
+    segs = {
+        k: (float(np.median(v)) if v else None, float(np.percentile(np.abs(v), 95)) if v else None)
+        for k, v in seg.items()
+        if isinstance(v, list)
+    }
+    rel = [
+        {
+            "name": p.name,
+            "family": p.family,
+            "ref": p.ref_class,
+            "classes": sorted(p.classes),
+            "n": p.n,
+            "sources": p.sources,
+            "mean": np.round(p.mean, 4).tolist(),
+            "std": np.round(np.sqrt(np.diag(p.cov)), 4).tolist(),
+        }
+        for p in lib.relations
+    ]
+    gr = [
+        {
+            "name": p.name,
+            "family": p.family,
+            "classes": sorted(p.classes),
+            "n": p.n,
+            "mean": np.round(p.mean, 4).tolist(),
+        }
+        for p in lib.grasps
+    ]
+    opsj = [
+        {
+            "name": o.name,
+            "params": {v: sorted(c) for v, c in o.param_classes.items()},
+            "pre": sorted(_fmt_atom(a) for a in o.pre),
+            "add": sorted(_fmt_atom(a) for a in o.add),
+            "del": sorted(_fmt_atom(a) for a in o.delete),
+            "n": o.n,
+            "sources": o.sources,
+            "skill": None
+            if o.skill is None
+            else {
+                "certificate": o.skill.certificate,
+                "K": len(o.skill.w),
+                "end_spread": o.skill.end_spread,
+                "fit_rmse": o.skill.fit_rmse,
+            },
+            "gripper": o.gripper,
+        }
+        for o in lib.operators
+    ]
+    return {
+        "summary": {
+            "episodes": len(xs),
+            "events": sum(len(x["events"]) for x in xs),
+            "relations": len(lib.relations),
+            "grasp_modes": len(lib.grasps),
+            "operators": len(lib.operators),
+            "operators_unfit": len(ops) - len(lib.operators),
+            "instances": len(insts),
+            "segmentation_vs_teacher_frames(median, p95 abs)": segs,
+            "missed_events": seg["missed"],
+            "extra_events": seg["extra"],
+        },
+        "relations": rel,
+        "grasps": gr,
+        "operators": opsj,
+    }
 
 
 if __name__ == "__main__":

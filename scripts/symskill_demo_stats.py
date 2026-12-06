@@ -3,6 +3,7 @@ safety peaks and fixture-pose coverage, from out/symskill_stats/sim_demos.jsonl.
 
     python scripts/symskill_demo_stats.py
 """
+
 from __future__ import annotations
 
 import json
@@ -13,7 +14,8 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def main():
-    rs = [json.loads(line) for line in open(REPO / "out/symskill_stats/sim_demos.jsonl")]
+    with open(REPO / "out/symskill_stats/sim_demos.jsonl") as fh:
+        rs = [json.loads(line) for line in fh]
     per_prim = defaultdict(lambda: [0, 0])
     per_part = defaultdict(lambda: [0, 0])
     fails = Counter()
@@ -40,18 +42,31 @@ def main():
     ys = [f["y"] for f in fixture]
     yaws = [f["yaw"] for f in fixture]
     summary = {
-        "jobs": len(rs), "verified": sum(bool(r["outcome"]["verified"]) for r in rs),
+        "jobs": len(rs),
+        "verified": sum(bool(r["outcome"]["verified"]) for r in rs),
         "protective_stops": sum(bool(r["outcome"].get("protective_stop")) for r in rs),
         "specs": len({r["spec_path"] for r in rs}),
-        "per_primitive": {k: {"ok": v[0], "n": v[1], "rate": round(v[0] / v[1], 3)} for k, v in sorted(per_prim.items())},
+        "per_primitive": {
+            k: {"ok": v[0], "n": v[1], "rate": round(v[0] / v[1], 3)} for k, v in sorted(per_prim.items())
+        },
         "per_part": {k: {"ok": v[0], "n": v[1]} for k, v in sorted(per_part.items())},
         "failure_reasons": [{"primitive": k[0], "reason": k[1], "n": n} for k, n in fails.most_common()],
         "max_safety_peaks_all_jobs": dict(peaks),
-        "fixture_pose_range": {"x": [min(xs), max(xs)], "y": [min(ys), max(ys)], "yaw": [min(yaws), max(yaws)]} if xs else None,
+        "fixture_pose_range": {
+            "x": [min(xs), max(xs)],
+            "y": [min(ys), max(ys)],
+            "yaw": [min(yaws), max(yaws)],
+        }
+        if xs
+        else None,
     }
     (REPO / "out/symskill_stats/sim_demos_summary.json").write_text(json.dumps(summary, indent=1))
-    print(json.dumps({k: summary[k] for k in ("jobs", "verified", "protective_stops", "specs", "fixture_pose_range")},
-                     indent=1))
+    print(
+        json.dumps(
+            {k: summary[k] for k in ("jobs", "verified", "protective_stops", "specs", "fixture_pose_range")},
+            indent=1,
+        )
+    )
     for k, v in summary["per_primitive"].items():
         print(f"{v['ok']:5d}/{v['n']:<5d} {k}")
 

@@ -90,7 +90,9 @@ def pixel_cells(uv):
 
 
 def conv(a, b, k=3):
-    return nn.Sequential(nn.Conv2d(a, b, k, padding=k // 2, bias=False), nn.BatchNorm2d(b), nn.ReLU(inplace=True))
+    return nn.Sequential(
+        nn.Conv2d(a, b, k, padding=k // 2, bias=False), nn.BatchNorm2d(b), nn.ReLU(inplace=True)
+    )
 
 
 class Heads(nn.Module):
@@ -129,10 +131,10 @@ def exposure_usability(rgb):
     more. This is a measurement-quality weight, not a brightness gate: ordinary dark skin remains
     usable, while a zero-valued exposure contributes none.
     """
-    y=np.asarray(rgb,dtype=np.float32).mean(-1)
-    dark=-np.expm1(-y/4.)
-    bright=-np.expm1(-(255.-y)/4.)
-    return dark*bright
+    y = np.asarray(rgb, dtype=np.float32).mean(-1)
+    dark = -np.expm1(-y / 4.0)
+    bright = -np.expm1(-(255.0 - y) / 4.0)
+    return dark * bright
 
 
 def normalise(rgb):
@@ -147,13 +149,19 @@ def backbone_tokens(backbone, image, scale):
     """Normed patch tokens of the four quarter layers as (B, C, h, w) maps of the upsampled image.
 
     Padding is applied before upsampling, so the scaled image is exactly scale x 368 rows."""
-    x = F.interpolate(image, scale_factor=scale, mode="bilinear", align_corners=False) if scale != 1 else image
+    x = (
+        F.interpolate(image, scale_factor=scale, mode="bilinear", align_corners=False)
+        if scale != 1
+        else image
+    )
     out = backbone(pixel_values=x, output_hidden_states=True)
     cfg = backbone.config
     skip = 1 + cfg.num_register_tokens
     h, w = x.shape[2] // cfg.patch_size, x.shape[3] // cfg.patch_size
-    return [backbone.norm(out.hidden_states[i])[:, skip:].transpose(1, 2).reshape(len(x), -1, h, w)
-            for i in layer_indices(cfg.num_hidden_layers)]
+    return [
+        backbone.norm(out.hidden_states[i])[:, skip:].transpose(1, 2).reshape(len(x), -1, h, w)
+        for i in layer_indices(cfg.num_hidden_layers)
+    ]
 
 
 @dataclass
@@ -185,8 +193,11 @@ class Keypoints:
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
             heat, reg, surface = self.heads(backbone_tokens(self.backbone, x, self.cfg["scale"]), x)
         rows = HEIGHT // STRIDE
-        return HeadMaps(heat[0, :, :rows].float().sigmoid().cpu().numpy(), reg[0, :, :rows].float().cpu().numpy(),
-                        (surface[0, :, :rows].float() / self.temperature).softmax(0).cpu().numpy())
+        return HeadMaps(
+            heat[0, :, :rows].float().sigmoid().cpu().numpy(),
+            reg[0, :, :rows].float().cpu().numpy(),
+            (surface[0, :, :rows].float() / self.temperature).softmax(0).cpu().numpy(),
+        )
 
     @staticmethod
     def decode(maps: HeadMaps):

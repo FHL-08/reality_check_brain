@@ -33,7 +33,8 @@ def test_camera_correction_projection_jacobian_matches_finite_difference():
 
 
 def test_robust_landmark_residual_and_scale_derivative_match_finite_difference():
-    cfg = json.loads(open("brain/perception/part_noise.json").read())["part"]
+    with open("brain/perception/part_noise.json") as fh:
+        cfg = json.load(fh)["part"]
     noise = LandmarkNoise(**cfg)
     delta = np.array([[3.2, -1.4]])
     score = np.array([0.83])

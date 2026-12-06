@@ -10,6 +10,7 @@ The analytic solution is the standard one for the UR geometry (Hawkins 2013): up
 (shoulder left/right x wrist up/down x elbow up/down), each polished by two Gauss-Newton steps
 so numerical error stays below 1e-9 m.
 """
+
 from __future__ import annotations
 
 import math
@@ -32,7 +33,9 @@ T_TOOL_INV = np.linalg.inv(T_TOOL)
 
 def _dh(theta: float, d: float, a: float, alpha: float) -> np.ndarray:
     ct, st, ca, sa = math.cos(theta), math.sin(theta), math.cos(alpha), math.sin(alpha)
-    return np.array([[ct, -st * ca, st * sa, a * ct], [st, ct * ca, -ct * sa, a * st], [0.0, sa, ca, d], [0, 0, 0, 1.0]])
+    return np.array(
+        [[ct, -st * ca, st * sa, a * ct], [st, ct * ca, -ct * sa, a * st], [0.0, sa, ca, d], [0, 0, 0, 1.0]]
+    )
 
 
 def _fk_dh(q: np.ndarray) -> list[np.ndarray]:

@@ -1,4 +1,5 @@
 """skill_matrix.py groups episode rows into a part x skill matrix per system."""
+
 from __future__ import annotations
 
 import json
@@ -7,20 +8,34 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "evals" / "tools"))
-import skill_matrix as sm  # noqa: E402
+import skill_matrix as sm
 
 
 def test_matrix_from_jsonl_and_run_json(tmp_path, capsys) -> None:
     jsonl = tmp_path / "results.jsonl"
-    jsonl.write_text("\n".join(json.dumps(r) for r in [
-        {"system": "a", "task": "sk_a_bolt_m16_lying", "score": 80, "success": True},
-        {"system": "a", "task": "sk_a_bolt_m16_standing", "score": 0, "success": False},
-        {"system": "a", "task": "sk_b_bolt_m16_hole", "score": 50, "success": True},
-        {"system": "a", "task": "hv_01_bolt_m16_tray", "score": 99, "success": True},  # not a skill task
-    ]) + "\n")
+    jsonl.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {"system": "a", "task": "sk_a_bolt_m16_lying", "score": 80, "success": True},
+                {"system": "a", "task": "sk_a_bolt_m16_standing", "score": 0, "success": False},
+                {"system": "a", "task": "sk_b_bolt_m16_hole", "score": 50, "success": True},
+                {
+                    "system": "a",
+                    "task": "hv_01_bolt_m16_tray",
+                    "score": 99,
+                    "success": True,
+                },  # not a skill task
+            ]
+        )
+        + "\n"
+    )
     run = tmp_path / "run.json"
-    run.write_text(json.dumps({"policy": "b", "episodes": [
-        {"task": "sk_e_bolt_then_nut", "score": 30, "success": False}]}))
+    run.write_text(
+        json.dumps(
+            {"policy": "b", "episodes": [{"task": "sk_e_bolt_then_nut", "score": 30, "success": False}]}
+        )
+    )
 
     rows = sm.load_rows(jsonl) + sm.load_rows(run)
     m = sm.matrix(rows, json.loads(sm.DEFAULT_MAP.read_text()))

@@ -4,6 +4,7 @@ The network observes the fixed wrist crop, the measured jaw opening and the know
 It predicts a canonical object orientation plus discrete bolt-direction / nut-flip bits. Canonicalisation
 keeps regression unimodal; symmetry-aware losses keep physically equivalent hex spins equivalent.
 """
+
 from __future__ import annotations
 
 import json
@@ -27,8 +28,9 @@ BACKBONE_SCALE = 1.5  # legacy default; trained checkpoints record their own sca
 
 
 def conv(a, b, stride=1):
-    return nn.Sequential(nn.Conv2d(a, b, 3, stride=stride, padding=1, bias=False),
-                         nn.BatchNorm2d(b), nn.ReLU(inplace=True))
+    return nn.Sequential(
+        nn.Conv2d(a, b, 3, stride=stride, padding=1, bias=False), nn.BatchNorm2d(b), nn.ReLU(inplace=True)
+    )
 
 
 def rot6d_to_matrix(x):
@@ -48,9 +50,9 @@ def rotvec_torch(R):
     tr = R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2]
     cos = ((tr - 1) * 0.5).clamp(-1 + 1e-7, 1 - 1e-7)
     angle = torch.acos(cos)
-    v = torch.stack((R[..., 2, 1] - R[..., 1, 2],
-                     R[..., 0, 2] - R[..., 2, 0],
-                     R[..., 1, 0] - R[..., 0, 1]), dim=-1)
+    v = torch.stack(
+        (R[..., 2, 1] - R[..., 1, 2], R[..., 0, 2] - R[..., 2, 0], R[..., 1, 0] - R[..., 0, 1]), dim=-1
+    )
     small = angle < 1e-5
     scale = torch.where(small, torch.full_like(angle, 0.5), angle / (2 * torch.sin(angle)).clamp_min(1e-7))
     return v * scale[..., None]
@@ -82,7 +84,7 @@ def decode_wrist_jpegs(z, index=None):
     indices = range(count) if index is None else [index]
     out = []
     for i in indices:
-        raw = z["wrist_jpeg"][i, :int(z["wrist_jpeg_len"][i])]
+        raw = z["wrist_jpeg"][i, : int(z["wrist_jpeg_len"][i])]
         bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError("corrupt stored wrist JPEG")
@@ -96,7 +98,7 @@ def crop_image(rgb):
         return rgb
     if rgb.shape[:2] != (360, 640):
         raise ValueError(f"expected wrist 640x360 or crop {w}x{h}, got {rgb.shape}")
-    return rgb[y:y + h, x:x + w].copy()
+    return rgb[y : y + h, x : x + w].copy()
 
 
 def normalise_crop(rgb):
@@ -113,19 +115,24 @@ def backbone_patch_tokens(backbone, image, scale=BACKBONE_SCALE):
     skip = 1 + getattr(cfg, "num_register_tokens", 0)
     h, w = x.shape[2] // cfg.patch_size, x.shape[3] // cfg.patch_size
     idx = [cfg.num_hidden_layers * k // 4 for k in range(1, 5)]
-    return [backbone.norm(out.hidden_states[i])[:, skip:].transpose(1, 2).reshape(len(image), -1, h, w)
-            for i in idx]
+    return [
+        backbone.norm(out.hidden_states[i])[:, skip:].transpose(1, 2).reshape(len(image), -1, h, w)
+        for i in idx
+    ]
 
 
 class HeldHead(nn.Module):
     def __init__(self, embed_dim, width=96):
         super().__init__()
         self.proj = nn.ModuleList(nn.Conv2d(embed_dim, width, 1) for _ in range(4))
-        self.fuse = nn.Sequential(nn.Conv2d(4 * width, width, 1, bias=False), nn.BatchNorm2d(width), nn.ReLU(inplace=True))
+        self.fuse = nn.Sequential(
+            nn.Conv2d(4 * width, width, 1, bias=False), nn.BatchNorm2d(width), nn.ReLU(inplace=True)
+        )
         self.pixels = nn.Sequential(conv(3, 32, 2), conv(32, 48, 2), conv(48, 64, 2))
         self.neck = nn.Sequential(conv(width + 64 + 2, width), conv(width, width), conv(width, width, 2))
-        self.mlp = nn.Sequential(nn.Linear(2 * width + 2, 256), nn.ReLU(inplace=True),
-                                 nn.Linear(256, 256), nn.ReLU(inplace=True))
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * width + 2, 256), nn.ReLU(inplace=True), nn.Linear(256, 256), nn.ReLU(inplace=True)
+        )
         self.out = nn.Linear(256, OUT_DIM)
         nn.init.zeros_(self.out.weight)
         bias = torch.zeros(OUT_DIM)
@@ -140,8 +147,11 @@ class HeldHead(nn.Module):
         s = self.pixels(image)
         if f.shape[-2:] != s.shape[-2:]:
             f = F.interpolate(f, size=s.shape[-2:], mode="bilinear", align_corners=False)
-        yy, xx = torch.meshgrid(torch.linspace(-1, 1, s.shape[-2], device=image.device, dtype=image.dtype),
-                                torch.linspace(-1, 1, s.shape[-1], device=image.device, dtype=image.dtype), indexing="ij")
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1, 1, s.shape[-2], device=image.device, dtype=image.dtype),
+            torch.linspace(-1, 1, s.shape[-1], device=image.device, dtype=image.dtype),
+            indexing="ij",
+        )
         coords = torch.stack((xx, yy))[None].expand(len(image), -1, -1, -1)
         n = self.neck(torch.cat((f, s, coords), dim=1))
         pooled = torch.cat((n.mean((2, 3)), n.amax((2, 3)), opening[:, None], family[:, None].float()), dim=1)
@@ -151,7 +161,13 @@ class HeldHead(nn.Module):
         mean = torch.as_tensor(TRANS_MEAN, device=image.device, dtype=image.dtype)
         scale = torch.as_tensor(TRANS_SCALE, device=image.device, dtype=image.dtype)
         trans = mean + raw[:, 6:9] * scale
-        return {"R": R, "trans": trans, "dir_logits": raw[:, 9:11], "flip_logits": raw[:, 11:13], "log_sigma": raw[:, 13:19]}
+        return {
+            "R": R,
+            "trans": trans,
+            "dir_logits": raw[:, 9:11],
+            "flip_logits": raw[:, 11:13],
+            "log_sigma": raw[:, 13:19],
+        }
 
 
 class HeldPosePrior:
@@ -159,13 +175,18 @@ class HeldPosePrior:
 
     def __init__(self, root: Path, device: str | None = None):
         from transformers import AutoModel
+
         root = Path(root)
         self.cfg = json.loads((root / "heads.json").read_text())
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.backbone = AutoModel.from_pretrained(root / self.cfg["backbone_dir"]).to(self.device).eval()
         self.head = HeldHead(self.backbone.config.hidden_size, width=self.cfg["width"]).to(self.device).eval()
         self.head.load_state_dict(load_file(str(root / "held_head.safetensors")), strict=True)
-        cal = json.loads((root / "calibration.json").read_text()) if (root / "calibration.json").exists() else {}
+        cal = (
+            json.loads((root / "calibration.json").read_text())
+            if (root / "calibration.json").exists()
+            else {}
+        )
         self.sigma_scale = float(cal.get("sigma_scale", 1.0))
         self.backbone_scale = float(self.cfg.get("backbone_scale", BACKBONE_SCALE))
 
@@ -177,7 +198,9 @@ class HeldPosePrior:
         opening_t = torch.tensor([float(opening)], device=self.device)
         family_t = torch.tensor([0 if family == "bolt" else 1], device=self.device)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-            out = self.head(backbone_patch_tokens(self.backbone, x, self.backbone_scale), x, opening_t, family_t)
+            out = self.head(
+                backbone_patch_tokens(self.backbone, x, self.backbone_scale), x, opening_t, family_t
+            )
         Rcanon = out["R"][0].float().cpu().numpy()
         trans = out["trans"][0].float().cpu().numpy()
         direction_p = out["dir_logits"][0].float().softmax(0).cpu().numpy()
@@ -193,9 +216,17 @@ class HeldPosePrior:
         T = np.eye(4)
         T[:3, :3] = R
         T[:3, 3] = trans
-        return {"T_hand_object": T, "rotation": R, "translation": trans, "sigma": sigma,
-                    "direction": direction, "direction_prob": float(direction_p[direction]),
-                    "flip": flip, "flip_prob": float(flip_p[flip]), "canonical_rotation": Rcanon}
+        return {
+            "T_hand_object": T,
+            "rotation": R,
+            "translation": trans,
+            "sigma": sigma,
+            "direction": direction,
+            "direction_prob": float(direction_p[direction]),
+            "flip": flip,
+            "flip_prob": float(flip_p[flip]),
+            "canonical_rotation": Rcanon,
+        }
 
 
 def canonicalise_label(T, shape):

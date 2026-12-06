@@ -1,12 +1,11 @@
 import sys
 from pathlib import Path
 
-import numpy as np
 import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill.symmetry import analyze_mesh  # noqa: E402
+from brain.symskill.symmetry import analyze_mesh
 
 
 def test_hex_prism(tmp_path):

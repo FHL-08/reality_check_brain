@@ -4,6 +4,7 @@ This module is evaluation infrastructure, not runtime control. It is the only sy
 may join perceived opaque instance IDs to truth instance names. Runtime planner/control code must
 not import it.
 """
+
 from __future__ import annotations
 
 import math
@@ -25,8 +26,11 @@ def score_initial_discovery(sim, position_tolerance: float = 0.05, existence_thr
     perceived_scene = sim.scene()
     truth_scene = sim.truth()
     truth = _parts(truth_scene)
-    perceived = [o for o in _parts(perceived_scene)
-                 if float(getattr(o, "existence_probability", 1.0)) >= existence_threshold]
+    perceived = [
+        o
+        for o in _parts(perceived_scene)
+        if float(getattr(o, "existence_probability", 1.0)) >= existence_threshold
+    ]
     cost = np.full((len(perceived), len(truth)), 1000.0)
     for i, perc in enumerate(perceived):
         Tp = perc.pose.to_matrix()
@@ -38,10 +42,14 @@ def score_initial_discovery(sim, position_tolerance: float = 0.05, existence_thr
     matches = []
     for i, j in zip(rows, cols, strict=True):
         if cost[i, j] <= position_tolerance:
-            matches.append({
-                "truth_id": truth[j].id, "perceived_id": perceived[i].id,
-                "class": truth[j].type_id, "position_error_m": float(cost[i, j]),
-            })
+            matches.append(
+                {
+                    "truth_id": truth[j].id,
+                    "perceived_id": perceived[i].id,
+                    "class": truth[j].type_id,
+                    "position_error_m": float(cost[i, j]),
+                }
+            )
     matched_truth = {m["truth_id"] for m in matches}
     matched_perceived = {m["perceived_id"] for m in matches}
     metrics = {
@@ -55,12 +63,16 @@ def score_initial_discovery(sim, position_tolerance: float = 0.05, existence_thr
         "matches": matches,
         "missed_truth_ids": [o.id for o in truth if o.id not in matched_truth],
         "false_positive_ids": [o.id for o in perceived if o.id not in matched_perceived],
-        "perceived_instances": [{
-            "perceived_id": o.id, "class": o.type_id,
-            "existence": float(getattr(o, "existence_probability", 1.0)),
-            "position": o.pose.to_matrix()[:3, 3].tolist(),
-            "class_distribution": dict(getattr(o, "class_distribution", {}) or {}),
-        } for o in perceived],
+        "perceived_instances": [
+            {
+                "perceived_id": o.id,
+                "class": o.type_id,
+                "existence": float(getattr(o, "existence_probability", 1.0)),
+                "position": o.pose.to_matrix()[:3, 3].tolist(),
+                "class_distribution": dict(getattr(o, "class_distribution", {}) or {}),
+            }
+            for o in perceived
+        ],
     }
     return metrics, truth_scene
 
@@ -78,21 +90,32 @@ def score_binding_correctness(bindings, truth_scene, task, position_tolerance: f
     for index, goal in enumerate(task.goals):
         binding = first.get(index)
         truth = truth_by_id.get(goal.part)
-        row = {"goal_index": index, "truth_part": goal.part, "seat": goal.seat,
-               "bound_object_id": None if binding is None else binding.get("object_id"),
-               "correct": False, "position_error_m": math.inf}
+        row = {
+            "goal_index": index,
+            "truth_part": goal.part,
+            "seat": goal.seat,
+            "bound_object_id": None if binding is None else binding.get("object_id"),
+            "correct": False,
+            "position_error_m": math.inf,
+        }
         if binding is not None and truth is not None and binding.get("object_pose") is not None:
             perceived_pose = np.asarray(binding["object_pose"], dtype=np.float64)
             truth_pose = truth.pose.to_matrix()
             error = float(np.linalg.norm(perceived_pose[:3, 3] - truth_pose[:3, 3]))
             row["position_error_m"] = error
-            row["correct"] = bool(error <= position_tolerance
-                                  and binding.get("target_class") == truth.type_id)
+            row["correct"] = bool(
+                error <= position_tolerance and binding.get("target_class") == truth.type_id
+            )
         correct += int(row["correct"])
         rows.append(row)
     total = len(rows)
-    return {"correct": correct, "total": total, "accuracy": correct / total if total else 1.0,
-            "position_tolerance_m": float(position_tolerance), "goals": rows}
+    return {
+        "correct": correct,
+        "total": total,
+        "accuracy": correct / total if total else 1.0,
+        "position_tolerance_m": float(position_tolerance),
+        "goals": rows,
+    }
 
 
 def _env_camera_pose(env, view: str) -> np.ndarray:
@@ -145,8 +168,10 @@ def perturb_cameras_and_table(env, seed: int) -> dict:
         perturbed = retract(base, np.r_[translation, rotation])
         _set_env_camera_pose(env, view, perturbed)
         true_cameras[view] = perturbed
-        camera_deltas[view] = {"translation_mm": float(np.linalg.norm(translation) * 1000.0),
-                               "rotation_deg": angle_deg}
+        camera_deltas[view] = {
+            "translation_mm": float(np.linalg.norm(translation) * 1000.0),
+            "rotation_deg": angle_deg,
+        }
 
     centre = np.array([0.621, 0.0361, 0.0], dtype=float)
     axis = rng.normal(size=2)
@@ -166,11 +191,13 @@ def perturb_cameras_and_table(env, seed: int) -> dict:
         name = env.model.geom(index).name
         if name == "table" or name.startswith("table_leg"):
             env.model.geom_pos[index], env.model.geom_quat[index] = moved_pose(
-                env.model.geom_pos[index], env.model.geom_quat[index])
+                env.model.geom_pos[index], env.model.geom_quat[index]
+            )
 
     fixture = env.fixture_mocap
     env.data.mocap_pos[fixture], env.data.mocap_quat[fixture] = moved_pose(
-        env.data.mocap_pos[fixture], env.data.mocap_quat[fixture])
+        env.data.mocap_pos[fixture], env.data.mocap_quat[fixture]
+    )
     for part in env.task.parts + tuple(getattr(env, "clutter", ())):
         try:
             body = env.model.body(f"part_{part.name}").id
@@ -180,20 +207,30 @@ def perturb_cameras_and_table(env, seed: int) -> dict:
         if joint >= 0:
             qadr = env.model.jnt_qposadr[joint]
             env.data.qpos[qadr : qadr + 3], env.data.qpos[qadr + 3 : qadr + 7] = moved_pose(
-                env.data.qpos[qadr : qadr + 3], env.data.qpos[qadr + 3 : qadr + 7])
+                env.data.qpos[qadr : qadr + 3], env.data.qpos[qadr + 3 : qadr + 7]
+            )
     mujoco.mj_forward(env.model, env.data)
 
     # Keep the engine's scorer seats synchronized with the rigidly perturbed fixture pose.
     if hasattr(env, "seats") and isinstance(env.seats, dict):
         updated_seats = {}
         for sid, seat in env.seats.items():
-            p_floor = rotation @ (np.array([seat.xy[0], seat.xy[1], seat.floor_z]) - centre) + centre + translation
-            p_top = rotation @ (np.array([seat.xy[0], seat.xy[1], seat.top_z]) - centre) + centre + translation
-            new_pose = replace(seat.pose, x=float(env.data.mocap_pos[fixture][0]),
-                               y=float(env.data.mocap_pos[fixture][1]))
-            updated_seats[sid] = replace(seat, xy=(float(p_floor[0]), float(p_floor[1])),
-                                         floor_z=float(p_floor[2]), top_z=float(p_top[2]),
-                                         pose=new_pose)
+            p_floor = (
+                rotation @ (np.array([seat.xy[0], seat.xy[1], seat.floor_z]) - centre) + centre + translation
+            )
+            p_top = (
+                rotation @ (np.array([seat.xy[0], seat.xy[1], seat.top_z]) - centre) + centre + translation
+            )
+            new_pose = replace(
+                seat.pose, x=float(env.data.mocap_pos[fixture][0]), y=float(env.data.mocap_pos[fixture][1])
+            )
+            updated_seats[sid] = replace(
+                seat,
+                xy=(float(p_floor[0]), float(p_floor[1])),
+                floor_z=float(p_floor[2]),
+                top_z=float(p_top[2]),
+                pose=new_pose,
+            )
         env.seats = updated_seats
 
     normal = rotation @ np.array([0.0, 0.0, 1.0])

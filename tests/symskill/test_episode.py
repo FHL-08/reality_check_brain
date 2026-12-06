@@ -5,7 +5,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill.episode import (  # noqa: E402
+from brain.symskill.episode import (
     Episode,
     ObjectTrack,
     iter_episodes,

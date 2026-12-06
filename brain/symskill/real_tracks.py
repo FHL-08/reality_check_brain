@@ -15,6 +15,7 @@ object tracks from proprioception alone, written through the SAME perception con
 
 Everything here is an estimate with covariance; nothing is a label. Provenance goes to meta.
 """
+
 from __future__ import annotations
 
 import math
@@ -39,7 +40,7 @@ def fixture_prior():
     T[:3, 3] = [nom["xy"][0], nom["xy"][1], table_top_z_base()]
     dxy = np.subtract(scan["xy"], nom["xy"])
     dyaw = math.radians(scan["yaw_deg"] - nom["yaw_deg"])
-    cov = np.diag([dxy[0] ** 2, dxy[1] ** 2, 0.0, 0.0, 0.0, dyaw ** 2])
+    cov = np.diag([dxy[0] ** 2, dxy[1] ** 2, 0.0, 0.0, 0.0, dyaw**2])
     return T, cov
 
 
@@ -52,7 +53,7 @@ def grasp_mode_pose(gp, cm) -> tuple[np.ndarray, np.ndarray]:
     T[:3, 3] = f[:3] - R @ cm.center
     cov = np.zeros((6, 6))
     cov[:3, :3] = gp.cov[:3, :3]
-    cov[3:, 3:] = gp.cov[3:, 3:] / cm.L ** 2
+    cov[3:, 3:] = gp.cov[3:, 3:] / cm.L**2
     return T, cov
 
 
@@ -60,7 +61,7 @@ def class_distribution(opening: float, open_stats: dict, noise: float) -> dict:
     """p(class | holding opening) under per-class Gaussian holding openings (uniform prior)."""
     ll = {}
     for c, (mu, sd) in open_stats.items():
-        s2 = sd ** 2 + noise ** 2
+        s2 = sd**2 + noise**2
         ll[c] = -0.5 * ((opening - mu) ** 2 / s2 + math.log(2 * math.pi * s2))
     m = max(ll.values())
     w = {c: math.exp(v - m) for c, v in ll.items()}
@@ -75,20 +76,25 @@ def estimate(ep, gm, lib, open_stats: dict) -> tuple[dict, dict]:
     T_fix, cov_fix = fixture_prior()
     n = ep.T
     tcp_p, tcp_q = ep.tcp
-    fix = ObjectTrack("fixture", np.repeat(T_fix[None, :3, 3], n, 0),
-                      np.repeat(mat_to_quat_xyzw(T_fix[:3, :3])[None], n, 0), np.repeat(cov_fix[None], n, 0),
-                      np.ones(n, dtype=bool))
+    fix = ObjectTrack(
+        "fixture",
+        np.repeat(T_fix[None, :3, 3], n, 0),
+        np.repeat(mat_to_quat_xyzw(T_fix[:3, :3])[None], n, 0),
+        np.repeat(cov_fix[None], n, 0),
+        np.ones(n, dtype=bool),
+    )
     if not intervals:
         return {"fixture": fix}, {"estimator": "proprioceptive", "events": 0}
     g, he = intervals[0]
     r = _release_frame(ep, g, he)
-    hold = ep.gripper_open[g + gm.settle_frames: max(r, g + gm.settle_frames + 1)]
+    hold = ep.gripper_open[g + gm.settle_frames : max(r, g + gm.settle_frames + 1)]
     opening = float(np.median(hold)) if len(hold) else float(ep.gripper_open[g])
     dist = class_distribution(opening, open_stats, gm.noise_floor)
     mesh = max(dist, key=dist.get)
     cm = class_model(mesh)
-    modes = [p for p in lib.grasps if p.family == cm.family and mesh in p.classes] or \
-            [p for p in lib.grasps if p.family == cm.family]
+    modes = [p for p in lib.grasps if p.family == cm.family and mesh in p.classes] or [
+        p for p in lib.grasps if p.family == cm.family
+    ]
     gp = max(modes, key=lambda p: p.n)
     T_go, cov_go = grasp_mode_pose(gp, cm)
     pos, quat, cov = np.zeros((n, 3)), np.zeros((n, 4)), np.zeros((n, 6, 6))
@@ -105,6 +111,13 @@ def estimate(ep, gm, lib, open_stats: dict) -> tuple[dict, dict]:
         c[:3, :3] = Rt @ cov_go[:3, :3] @ Rt.T
         c[3:, 3:] = Rt @ cov_go[3:, 3:] @ Rt.T
         cov[t] = c
-    return ({"part": ObjectTrack(mesh, pos, quat, cov, np.ones(n, dtype=bool)), "fixture": fix},
-            {"estimator": "proprioceptive (grasp-mode composition; not Track A)", "holding_opening": opening,
-             "class_distribution": dist, "grasp_mode": gp.name, "events": len(intervals)})
+    return (
+        {"part": ObjectTrack(mesh, pos, quat, cov, np.ones(n, dtype=bool)), "fixture": fix},
+        {
+            "estimator": "proprioceptive (grasp-mode composition; not Track A)",
+            "holding_opening": opening,
+            "class_distribution": dist,
+            "grasp_mode": gp.name,
+            "events": len(intervals),
+        },
+    )

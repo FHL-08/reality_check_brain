@@ -18,6 +18,7 @@ Coordinate & kinematic conventions (matching `sim/config.py` and `sim/dashboard/
   `TCP_OFFSET_IN_TOOL0` (or read midpoint of `left_inner_finger_pad` & `right_inner_finger_pad`)
   when converting between `tool0` and `ee_pose`.
 """
+
 from __future__ import annotations
 
 import math
@@ -197,7 +198,9 @@ class PoseSE3:
         return cls.from_pos_rot(T[:3, 3], T[:3, :3])
 
     @classmethod
-    def from_quat_wxyz(cls, pos: Sequence[float] | np.ndarray, quat_wxyz: Sequence[float] | np.ndarray) -> PoseSE3:
+    def from_quat_wxyz(
+        cls, pos: Sequence[float] | np.ndarray, quat_wxyz: Sequence[float] | np.ndarray
+    ) -> PoseSE3:
         qw = _as_vec(quat_wxyz, 4, "quat_wxyz")
         return cls(pos=pos, quat_xyzw=np.array([qw[1], qw[2], qw[3], qw[0]], dtype=np.float64))
 
@@ -377,7 +380,9 @@ class FixtureSlot:
             "local_yaw": round(float(self.local_yaw), 5),
             "radius_m": round(float(self.radius_m), 5),
             "depth_m": round(float(self.depth_m), 5),
-            "extents_xy": [round(float(v), 5) for v in self.extents_xy] if self.extents_xy is not None else None,
+            "extents_xy": [round(float(v), 5) for v in self.extents_xy]
+            if self.extents_xy is not None
+            else None,
         }
 
 
@@ -460,8 +465,8 @@ def compute_competition_score(
     time_cap_s: float = 60.0,
 ) -> float:
     """Official competition scoring formula per repetition (60 s cap):
-      - Finished (t <= 60 s): `70 + precision * (5 + 10 * log2(60 / t))`
-      - Not finished:         `< 15` (`14.9 * partial_progress`)
+    - Finished (t <= 60 s): `70 + precision * (5 + 10 * log2(60 / t))`
+    - Not finished:         `< 15` (`14.9 * partial_progress`)
     """
     if finished and elapsed_s <= time_cap_s:
         prec = float(np.clip(precision, 0.0, 1.0))
@@ -608,14 +613,16 @@ class SafetyStatus:
             "qp_ms": round(float(self.qp_ms), 3),
             "min_sca_score": round(float(self.min_sca_score), 4),
             "min_eca_dist_m": round(float(self.min_eca_dist_m), 4)
-            if math.isfinite(self.min_eca_dist_m) else None,
+            if math.isfinite(self.min_eca_dist_m)
+            else None,
             "jnt_active": bool(self.jnt_active),
             "sca_active": bool(self.sca_active),
             "eca_active": bool(self.eca_active),
             "safe": bool(self.safe),
             "slack": round(float(self.slack), 5) if self.slack is not None else None,
             "min_env_margin": round(float(self.min_env_margin), 4)
-            if self.min_env_margin is not None else None,
+            if self.min_env_margin is not None
+            else None,
             "solver_status": self.solver_status,
         }
 

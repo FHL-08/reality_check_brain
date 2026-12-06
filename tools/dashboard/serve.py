@@ -4,6 +4,7 @@
 Usage:
     uv run python tools/dashboard/serve.py <episodes_dir> [--port 8765] [--host 127.0.0.1]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -48,23 +49,25 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
                 }
             except Exception:
                 health = None
-        items.append({
-            "episode_id": meta.get("episode_id", sub.name),
-            "dir": sub.name,
-            "task_id": meta.get("task_id", sub.name),
-            "seed": meta.get("seed"),
-            "instruction": meta.get("instruction", ""),
-            "success": bool(meta.get("success")),
-            "symbolic_success": bool(meta.get("symbolic_success")),
-            "false_accept": bool(meta.get("false_accept")),
-            "false_reject": bool(meta.get("false_reject")),
-            "failure": meta.get("failure"),
-            "seconds": meta.get("seconds"),
-            "n_frames": meta.get("n_frames", 0),
-            "perturb_cameras": bool(meta.get("perturb_cameras")),
-            "commit_sha": meta.get("commit_sha", ""),
-            "health": health,
-        })
+        items.append(
+            {
+                "episode_id": meta.get("episode_id", sub.name),
+                "dir": sub.name,
+                "task_id": meta.get("task_id", sub.name),
+                "seed": meta.get("seed"),
+                "instruction": meta.get("instruction", ""),
+                "success": bool(meta.get("success")),
+                "symbolic_success": bool(meta.get("symbolic_success")),
+                "false_accept": bool(meta.get("false_accept")),
+                "false_reject": bool(meta.get("false_reject")),
+                "failure": meta.get("failure"),
+                "seconds": meta.get("seconds"),
+                "n_frames": meta.get("n_frames", 0),
+                "perturb_cameras": bool(meta.get("perturb_cameras")),
+                "commit_sha": meta.get("commit_sha", ""),
+                "health": health,
+            }
+        )
     return items
 
 
@@ -123,16 +126,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         req_path = unquote(parsed.path)
 
         if req_path == "/api/episodes":
-            self._send_json({"episodes_dir": str(self.episodes_dir), "episodes": _scan_episodes(self.episodes_dir)})
+            self._send_json(
+                {"episodes_dir": str(self.episodes_dir), "episodes": _scan_episodes(self.episodes_dir)}
+            )
             return
 
         if req_path.startswith("/episodes/"):
-            rel = req_path[len("/episodes/"):].lstrip("/")
+            rel = req_path[len("/episodes/") :].lstrip("/")
             self._send_file(self.episodes_dir / rel)
             return
 
         if req_path.startswith("/meshes/"):
-            rel = req_path[len("/meshes/"):].lstrip("/")
+            rel = req_path[len("/meshes/") :].lstrip("/")
             self._send_file(self.episodes_dir / "_meshes" / rel)
             return
 

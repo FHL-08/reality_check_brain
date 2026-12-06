@@ -13,6 +13,7 @@ poses (part bodies, fixture mocap) and a one-hot class distribution. The covaria
 fit). This exercises planning and execution under the uncertainty Track F's world-model filter
 will publish through the same contract; it does not perturb the mean or claim real perception.
 """
+
 from __future__ import annotations
 
 import json
@@ -86,16 +87,24 @@ def sim_scene(env) -> Scene:
         pos, R = env.part_pose(name)
         mid = env._parts[name].part.part_id
         cm = class_model(mid)
-        objs.append(SceneObject(name, mid, PoseSE3.from_matrix(_T(R, np.asarray(pos) - [0, 0, BASE_Z])),
-                                perception_covariance(), {mid: 1.0},
-                                {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order, "flip": cm.flip}))
+        objs.append(
+            SceneObject(
+                name,
+                mid,
+                PoseSE3.from_matrix(_T(R, np.asarray(pos) - [0, 0, BASE_Z])),
+                perception_covariance(),
+                {mid: 1.0},
+                {"family": cm.family, "axis": cm.axis.tolist(), "order": cm.order, "flip": cm.flip},
+            )
+        )
     fid = env.model.body("fixture").id
     Tf = _T(np.array(env.data.xmat[fid]).reshape(3, 3), np.array(env.data.xpos[fid]) - [0, 0, BASE_Z])
     from brain.symskill.real_tracks import fixture_prior
 
     _Tfix_prior, fixture_cov = fixture_prior()
-    objs.append(SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), fixture_cov, {FIXTURE: 1.0},
-                            {"family": "C1"}))
+    objs.append(
+        SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), fixture_cov, {FIXTURE: 1.0}, {"family": "C1"})
+    )
     from brain.symskill.cell import table_top_z_base
 
     table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
@@ -114,7 +123,11 @@ def object_poses(scene) -> dict:
     out = {}
     for o in scene.objects:
         T = o.pose.to_matrix() if hasattr(o.pose, "to_matrix") else np.asarray(o.pose)
-        out[o.id] = (o.type_id, np.asarray(T, dtype=np.float64), np.asarray(o.pose_covariance, dtype=np.float64))
+        out[o.id] = (
+            o.type_id,
+            np.asarray(T, dtype=np.float64),
+            np.asarray(o.pose_covariance, dtype=np.float64),
+        )
     return out
 
 
@@ -149,8 +162,11 @@ def held_object(scene, lib, T_tcp: np.ndarray) -> tuple[str | None, str | None]:
         if mid == FIXTURE:
             continue
         g = classify_grasp(lib.grasps, mid, inv(T_tcp) @ T, cov)
-        if g is not None and (best[0] is None or np.linalg.norm(T[:3, 3] - T_tcp[:3, 3]) <
-                              np.linalg.norm(object_poses(scene)[best[0]][1][:3, 3] - T_tcp[:3, 3])):
+        if g is not None and (
+            best[0] is None
+            or np.linalg.norm(T[:3, 3] - T_tcp[:3, 3])
+            < np.linalg.norm(object_poses(scene)[best[0]][1][:3, 3] - T_tcp[:3, 3])
+        ):
             best = (name, g)
     return best
 
@@ -160,8 +176,7 @@ def abstract_state(scene, lib, holding: bool, T_tcp: np.ndarray):
     held, grasp = held_object(scene, lib, T_tcp) if holding else (None, None)
     recs = relation_records_scene(scene, skip={held} if held else set())
     R0 = {k: v for k, v in lib.R0.items() if k[0] != "grasp"}
-    atoms, sup = state_from_records(recs, lib.relations, R0, plane_height(scene), held=held,
-                                    held_grasp=grasp)
+    atoms, sup = state_from_records(recs, lib.relations, R0, plane_height(scene), held=held, held_grasp=grasp)
     if holding and held is None:
         atoms = atoms - {("F0", ())}  # something blocks the fingers but no grasp mode explains it
     return atoms, sup, held

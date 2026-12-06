@@ -1,97 +1,148 @@
-import cv2
 from copy import deepcopy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from types import SimpleNamespace
 from scipy.spatial.transform import Rotation
 
+from brain.perception import pose_distribution
 from brain.perception.association import partition
 from brain.perception.joint_pose import JointPose
-from brain.perception.keypoint_observations import PARTS
-from brain.perception import pose_distribution
-from brain.perception.keypoint_observations import heatmap_pixels
-from brain.perception.pose_distribution import calibrate_object, mode_logpdf
+from brain.perception.keypoint_observations import PARTS, heatmap_pixels
 from brain.perception.online_calibration import project_points
+from brain.perception.pose_distribution import calibrate_object, mode_logpdf
 from brain.perception.visibility import table_field
 
 # Field slopes follow visibility.design: free = [1, 6 own-emptiness hinges, 6 neighbour hinges, heat,
 # neighbour heat, footprint, unseen neighbours]; occupied = [1, footprint, undetected, heat, emptiness, unseen].
-MODEL={"scales":{"all":[1.,1.],"nut/1/direct":[2.,3.]},"tail":{"all":[1.5,1.5]},"existence":[.2,1.,-.5],
-       "axis_sets":{"grasp":{"all":1.},"insertion":{"all":1.}},
-       "field":{"prior":.01,"knots":[1.,2.,3.,4.,5.],"free":[8.,-3.,*[0.]*5,*[0.]*6,0.,0.,0.,0.],
-                "occupied":[-4.,1.,1.,.5,.1,0.]}}
+MODEL = {
+    "scales": {"all": [1.0, 1.0], "nut/1/direct": [2.0, 3.0]},
+    "tail": {"all": [1.5, 1.5]},
+    "existence": [0.2, 1.0, -0.5],
+    "axis_sets": {"grasp": {"all": 1.0}, "insertion": {"all": 1.0}},
+    "field": {
+        "prior": 0.01,
+        "knots": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "free": [8.0, -3.0, *[0.0] * 5, *[0.0] * 6, 0.0, 0.0, 0.0, 0.0],
+        "occupied": [-4.0, 1.0, 1.0, 0.5, 0.1, 0.0],
+    },
+}
 
 
 def test_competing_associations_preserve_clutter_and_fractional_existence():
     # Unnormalized partitions: clutter=1, L=2, R=3, L+R=6, stereo=7.
-    l,r=("left",0),("right",0)
-    p,path=partition({(l,):np.log(2.),(r,):np.log(3.),(l,r):np.log(7.)},[l,r])
-    np.testing.assert_allclose([p[(l,)],p[(r,)],p[(l,r)]],[8/19,9/19,7/19])
-    assert path==((l,r),)
+    l, r = ("left", 0), ("right", 0)
+    p, path = partition({(l,): np.log(2.0), (r,): np.log(3.0), (l, r): np.log(7.0)}, [l, r])
+    np.testing.assert_allclose([p[(l,)], p[(r,)], p[(l, r)]], [8 / 19, 9 / 19, 7 / 19])
+    assert path == ((l, r),)
 
 
 def test_quotient_density_ignores_spin_alias_and_preserves_shared_covariance():
-    P=np.eye(4); V=np.diag([1e-6]*3+[.05]*3); shared=V*.5
-    m=dict(pose=P.tolist(),covariance=V.tolist(),shared_covariance=shared.tolist(),weight=1.,label="direct")
-    obj=dict(views=["left"],object_type="nut",pose_modes=[m],raw_existence=.3,existence_probability=.3)
-    calibrate_object(obj,MODEL)
+    P = np.eye(4)
+    V = np.diag([1e-6] * 3 + [0.05] * 3)
+    shared = V * 0.5
+    m = {
+        "pose": P.tolist(),
+        "covariance": V.tolist(),
+        "shared_covariance": shared.tolist(),
+        "weight": 1.0,
+        "label": "direct",
+    }
+    obj = {
+        "views": ["left"],
+        "object_type": "nut",
+        "pose_modes": [m],
+        "raw_existence": 0.3,
+        "existence_probability": 0.3,
+    }
+    calibrate_object(obj, MODEL)
     # Scale and tail act on local error only; the shared calibration part is not inflated twice.
-    np.testing.assert_allclose(obj["pose_covariance"],shared+(V-shared)*np.repeat([2.,3.],3)*1.5)
-    truth=P.copy();truth[:3,:3]=Rotation.from_euler("z",60,degrees=True).as_matrix()
-    assert mode_logpdf(m,"nut",P[None])[0]==pytest.approx(mode_logpdf(m,"nut",truth[None])[0],abs=1e-10)
-    truth[:3,:3]=Rotation.from_euler("y",90,degrees=True).as_matrix()   # 90 deg from every D6 element
-    assert mode_logpdf(m,"nut",truth[None])[0]<mode_logpdf(m,"nut",P[None])[0]-5
+    np.testing.assert_allclose(obj["pose_covariance"], shared + (V - shared) * np.repeat([2.0, 3.0], 3) * 1.5)
+    truth = P.copy()
+    truth[:3, :3] = Rotation.from_euler("z", 60, degrees=True).as_matrix()
+    assert mode_logpdf(m, "nut", P[None])[0] == pytest.approx(
+        mode_logpdf(m, "nut", truth[None])[0], abs=1e-10
+    )
+    truth[:3, :3] = Rotation.from_euler("y", 90, degrees=True).as_matrix()  # 90 deg from every D6 element
+    assert mode_logpdf(m, "nut", truth[None])[0] < mode_logpdf(m, "nut", P[None])[0] - 5
     # A half turn about a hex mirror axis is the same nut (D6), and a washer's axis has no sign.
-    truth[:3,:3]=Rotation.from_euler("y",180,degrees=True).as_matrix()
-    assert mode_logpdf(m,"nut",truth[None])[0]==pytest.approx(mode_logpdf(m,"nut",P[None])[0],abs=1e-10)
-    assert mode_logpdf(m,"washer",truth[None])[0]==pytest.approx(mode_logpdf(m,"washer",P[None])[0],abs=1e-10)
+    truth[:3, :3] = Rotation.from_euler("y", 180, degrees=True).as_matrix()
+    assert mode_logpdf(m, "nut", truth[None])[0] == pytest.approx(
+        mode_logpdf(m, "nut", P[None])[0], abs=1e-10
+    )
+    assert mode_logpdf(m, "washer", truth[None])[0] == pytest.approx(
+        mode_logpdf(m, "washer", P[None])[0], abs=1e-10
+    )
 
 
 def test_missing_calibration_raises_instead_of_defaulting(monkeypatch, tmp_path):
-    m=dict(pose=np.eye(4).tolist(),covariance=np.eye(6).tolist(),shared_covariance=np.zeros((6,6)).tolist(),
-           weight=1.,label="direct")
-    obj=dict(views=["left"],object_type="bolt",pose_modes=[m],raw_existence=.3)
+    m = {
+        "pose": np.eye(4).tolist(),
+        "covariance": np.eye(6).tolist(),
+        "shared_covariance": np.zeros((6, 6)).tolist(),
+        "weight": 1.0,
+        "label": "direct",
+    }
+    obj = {"views": ["left"], "object_type": "bolt", "pose_modes": [m], "raw_existence": 0.3}
     with pytest.raises(KeyError):
-        calibrate_object(deepcopy(obj),{k:v for k,v in MODEL.items() if k!="tail"})
+        calibrate_object(deepcopy(obj), {k: v for k, v in MODEL.items() if k != "tail"})
     with pytest.raises(KeyError):
-        calibrate_object(deepcopy(obj),dict(MODEL,scales={"nut":[1.,1.]}))  # no pooled cell to fall back on
-    monkeypatch.setattr(pose_distribution,"MODEL",tmp_path/"absent.json")
-    monkeypatch.setattr(pose_distribution,"_installed",None)
+        calibrate_object(
+            deepcopy(obj), dict(MODEL, scales={"nut": [1.0, 1.0]})
+        )  # no pooled cell to fall back on
+    monkeypatch.setattr(pose_distribution, "MODEL", tmp_path / "absent.json")
+    monkeypatch.setattr(pose_distribution, "_installed", None)
     with pytest.raises(FileNotFoundError):
         pose_distribution.calibration()
 
 
 def test_calibrated_existence_stays_a_probability():
-    m=dict(pose=np.eye(4).tolist(),covariance=np.eye(6).tolist(),shared_covariance=np.zeros((6,6)).tolist(),
-           weight=1.,label="direct")
-    obj=dict(views=["left","right"],object_type="bolt",pose_modes=[m],raw_existence=.3,existence_probability=.3)
-    calibrate_object(obj,MODEL)
-    expected=1/(1+np.exp(-(.2+np.log(.3/.7)-.5*np.log(2))))
-    assert obj["existence_probability"]==pytest.approx(expected)
-    assert 0<obj["existence_probability"]<1
+    m = {
+        "pose": np.eye(4).tolist(),
+        "covariance": np.eye(6).tolist(),
+        "shared_covariance": np.zeros((6, 6)).tolist(),
+        "weight": 1.0,
+        "label": "direct",
+    }
+    obj = {
+        "views": ["left", "right"],
+        "object_type": "bolt",
+        "pose_modes": [m],
+        "raw_existence": 0.3,
+        "existence_probability": 0.3,
+    }
+    calibrate_object(obj, MODEL)
+    expected = 1 / (1 + np.exp(-(0.2 + np.log(0.3 / 0.7) - 0.5 * np.log(2))))
+    assert obj["existence_probability"] == pytest.approx(expected)
+    assert 0 < obj["existence_probability"] < 1
 
 
 def test_pixel_conventions_at_ingestion():
     # Stride-4 cell 0 covers OpenCV pixels 0..3, centred at 1.5.
-    np.testing.assert_allclose(heatmap_pixels(np.array([0]),np.array([0]),np.zeros((1,2))),[[1.5,1.5]])
+    np.testing.assert_allclose(heatmap_pixels(np.array([0]), np.array([0]), np.zeros((1, 2))), [[1.5, 1.5]])
 
 
 def test_missed_obstacle_is_never_called_free():
     # Two cells, both with a catalogue part that no detector retained (miss likelihood high).
-    base=dict(occupied=np.zeros(2),undetected=np.full(2,.01),heat=np.zeros(2),heat_neighbours=np.zeros(2),
-              emptiness_neighbours=np.zeros(2),unseen_neighbours=np.zeros(2))
-    hidden=table_field(dict(base,emptiness=np.array([np.inf,np.inf])),MODEL)
-    assert np.all(hidden["p_free"]==0)                           # no view sees the cell whole
-    seen=table_field(dict(base,emptiness=np.array([400.,3.])),MODEL)
-    assert seen["p_free"][0]<.01                                 # pixels are not bare table
-    assert seen["p_free"][1]>.5                                  # pixels are bare table
+    base = {
+        "occupied": np.zeros(2),
+        "undetected": np.full(2, 0.01),
+        "heat": np.zeros(2),
+        "heat_neighbours": np.zeros(2),
+        "emptiness_neighbours": np.zeros(2),
+        "unseen_neighbours": np.zeros(2),
+    }
+    hidden = table_field(dict(base, emptiness=np.array([np.inf, np.inf])), MODEL)
+    assert np.all(hidden["p_free"] == 0)  # no view sees the cell whole
+    seen = table_field(dict(base, emptiness=np.array([400.0, 3.0])), MODEL)
+    assert seen["p_free"][0] < 0.01  # pixels are not bare table
+    assert seen["p_free"][1] > 0.5  # pixels are bare table
     # The detector's miss likelihood is not a feature of the free stage: it only splits the rest
     # between occupied and unknown, and never creates or removes free mass.
-    lower=table_field(dict(base,undetected=np.full(2,1e-6),emptiness=np.array([400.,3.])),MODEL)
-    np.testing.assert_array_equal(lower["p_free"],seen["p_free"])
-    assert np.all(lower["p_occupied"]<seen["p_occupied"])
-    np.testing.assert_allclose(seen["p_occupied"]+seen["p_free"]+seen["p_unknown"],1.)
+    lower = table_field(dict(base, undetected=np.full(2, 1e-6), emptiness=np.array([400.0, 3.0])), MODEL)
+    np.testing.assert_array_equal(lower["p_free"], seen["p_free"])
+    assert np.all(lower["p_occupied"] < seen["p_occupied"])
+    np.testing.assert_allclose(seen["p_occupied"] + seen["p_free"] + seen["p_unknown"], 1.0)
 
 
 def test_joint_pose_publishes_fractional_existence_before_recalibration(monkeypatch):
@@ -131,27 +182,36 @@ def test_joint_pose_publishes_fractional_existence_before_recalibration(monkeypa
     assert sum(m["weight"] for m in o["pose_modes"]) == pytest.approx(1.0)
 
 
-
 def test_free_evidence_certifies_the_column_not_just_the_plane_point():
     """An oblique view can see the table under a lying bolt. A cell counts as seen empty only if its
     plane points and the points above it up to the tallest part all look like table."""
     from brain.perception.visibility import surface_evidence, table_grid
-    est=SimpleNamespace(table_size=np.array([.2,.2]),table_xy=np.zeros(2),table_yaw=0.,scene_height=.1,
-                        cad={"x":(np.array([[0,0,0],[.02,.02,.02]]),None)},
-                        detected_probability=lambda X,m,size:np.zeros(len(X)))
-    grid=table_grid(est,np.zeros(3))
-    T=np.eye(4); T[:3,:3]=Rotation.from_euler("x",145,degrees=True).as_matrix(); T[:3,3]=[0,.45,.6]
-    K=np.array([[900.,0,319.5],[0,900.,179.5],[0,0,1]])
-    rgb=np.full((360,640,3),60,np.uint8)+np.random.default_rng(0).integers(0,5,(360,640,3)).astype(np.uint8)
-    cell=len(grid["xyz"])//2+grid["shape"][1]//2              # a cell near the middle
-    top=grid["points"][cell]+[0,0,est.scene_height]
-    uv,_=project_points(top,T,K)
-    for u,v in np.rint(uv).astype(int):
-        rgb[max(v-2,0):v+3,max(u-2,0):u+3]=220                  # a bright part where the column top projects
-    m=SimpleNamespace(K=K,T=T,occluder=np.zeros((360,640)),heat=np.zeros((90,160)),threshold=-np.inf)
-    E=surface_evidence(est,{"left":rgb},{"left":m},grid)["E"][:,0]
-    assert np.isfinite(E[cell]) and E[cell]>100                 # the plane points alone look like table
-    assert np.median(E[np.isfinite(E)])<30
+
+    est = SimpleNamespace(
+        table_size=np.array([0.2, 0.2]),
+        table_xy=np.zeros(2),
+        table_yaw=0.0,
+        scene_height=0.1,
+        cad={"x": (np.array([[0, 0, 0], [0.02, 0.02, 0.02]]), None)},
+        detected_probability=lambda X, m, size: np.zeros(len(X)),
+    )
+    grid = table_grid(est, np.zeros(3))
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_euler("x", 145, degrees=True).as_matrix()
+    T[:3, 3] = [0, 0.45, 0.6]
+    K = np.array([[900.0, 0, 319.5], [0, 900.0, 179.5], [0, 0, 1]])
+    rgb = np.full((360, 640, 3), 60, np.uint8) + np.random.default_rng(0).integers(
+        0, 5, (360, 640, 3)
+    ).astype(np.uint8)
+    cell = len(grid["xyz"]) // 2 + grid["shape"][1] // 2  # a cell near the middle
+    top = grid["points"][cell] + [0, 0, est.scene_height]
+    uv, _ = project_points(top, T, K)
+    for u, v in np.rint(uv).astype(int):
+        rgb[max(v - 2, 0) : v + 3, max(u - 2, 0) : u + 3] = 220  # a bright part where the column top projects
+    m = SimpleNamespace(K=K, T=T, occluder=np.zeros((360, 640)), heat=np.zeros((90, 160)), threshold=-np.inf)
+    E = surface_evidence(est, {"left": rgb}, {"left": m}, grid)["E"][:, 0]
+    assert np.isfinite(E[cell]) and E[cell] > 100  # the plane points alone look like table
+    assert np.median(E[np.isfinite(E)]) < 30
 
 
 def test_rodrigues_and_log_so3_match_scipy():
@@ -173,12 +233,14 @@ def test_rodrigues_and_log_so3_match_scipy():
 
 def test_tracker_release_only_gravity_projection(monkeypatch):
     """Static gravity projection runs only on just_released, never on stationary missed frames."""
-    from brain.perception.tracker import Track, UnifiedObjectTracker
     import brain.perception.tracker as trk_mod
+    from brain.perception.tracker import Track, UnifiedObjectTracker
 
     monkeypatch.setattr(trk_mod, "scene_miss_likelihood", lambda *a, **kw: (0.9, 1))
     monkeypatch.setattr(trk_mod, "jaw_width_llr", lambda *a, **kw: -5.0)
-    monkeypatch.setattr(trk_mod, "pad_contact_geometry", lambda *a, **kw: {"min_dist_3d_m": 0.25, "cad_width_m": 0.024})
+    monkeypatch.setattr(
+        trk_mod, "pad_contact_geometry", lambda *a, **kw: {"min_dist_3d_m": 0.25, "cad_width_m": 0.024}
+    )
     monkeypatch.setattr(trk_mod, "stall_gap_llr", lambda *a, **kw: (-5.0, 0.0))
 
     tracker = UnifiedObjectTracker()
@@ -186,14 +248,26 @@ def test_tracker_release_only_gravity_projection(monkeypatch):
     T_air[:3, 3] = [0.50, 0.0, 0.20]
     verts = np.array([[x, y, z] for x in (-0.018, 0.018) for y in (-0.018, 0.018) for z in (-0.011, 0.011)])
     cad = {"nut_m24": (verts, {"kind": "nut"})}
-    ws = {"plane_normal": np.array([0.0, 0.0, 1.0]), "plane_offset": 0.0, "x": (0.2, 0.9), "y": (-0.6, 0.6), "z": (-0.1, 0.6)}
+    ws = {
+        "plane_normal": np.array([0.0, 0.0, 1.0]),
+        "plane_offset": 0.0,
+        "x": (0.2, 0.9),
+        "y": (-0.6, 0.6),
+        "z": (-0.1, 0.6),
+    }
 
     # 1. Stationary missed frame with prev_held=0.0 must NOT snap static_pose down to z_rest.
     tracker.tracks["t1"] = Track(
-        id="t1", class_distribution={"nut_m24": 1.0}, map_class="nut_m24",
-        existence=0.95, existence_logit=3.0, held_prob=0.1,
-        static_pose=T_air.copy(), static_local_cov=np.eye(6) * 1e-4,
-        static_shared_cov=np.zeros((6, 6)), confirmed=True,
+        id="t1",
+        class_distribution={"nut_m24": 1.0},
+        map_class="nut_m24",
+        existence=0.95,
+        existence_logit=3.0,
+        held_prob=0.1,
+        static_pose=T_air.copy(),
+        static_local_cov=np.eye(6) * 1e-4,
+        static_shared_cov=np.zeros((6, 6)),
+        confirmed=True,
     )
     tracker.update(detections=[], hand_state=None, cad_by_class=cad, modes={}, workspace_bounds=ws)
     assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.20, abs=1e-6)
@@ -203,7 +277,12 @@ def test_tracker_release_only_gravity_projection(monkeypatch):
     tracker.tracks["t1"].hand_pose = np.eye(4)
     H_rel = np.eye(4)
     H_rel[:3, 3] = [0.50, 0.0, 0.20]
-    hs = {"H": H_rel, "pad_centre": np.array([0.50, 0.0, 0.20]), "pad_size": np.array([0.02, 0.02, 0.02]), "aperture": 0.08}
+    hs = {
+        "H": H_rel,
+        "pad_centre": np.array([0.50, 0.0, 0.20]),
+        "pad_size": np.array([0.02, 0.02, 0.02]),
+        "aperture": 0.08,
+    }
     tracker.update(detections=[], hand_state=hs, cad_by_class=cad, modes={}, workspace_bounds=ws)
     assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.011, abs=1e-5)
     assert tracker.tracks["t1"].static_local_cov[0, 0] > 0.001
@@ -211,9 +290,9 @@ def test_tracker_release_only_gravity_projection(monkeypatch):
 
 def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatch):
     """Multi-start held refinement scales sigma_net by 1/1.96 and scores the transition prior."""
-    from brain.perception.joint_multicam_fusion import MultiCamPerception
     import brain.perception.grasp_manifold as gm
     import brain.perception.tracker_model as tm
+    from brain.perception.joint_multicam_fusion import MultiCamPerception
 
     perc = object.__new__(MultiCamPerception)
     T_pr = np.eye(4)
@@ -225,18 +304,22 @@ def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatc
     sigma_net = np.array([0.098, 0.098, 0.098, 0.0098, 0.0098, 0.0098], dtype=float)
     verts = np.array([[x, y, z] for x in (-0.02, 0.02) for y in (-0.02, 0.02) for z in (-0.012, 0.012)])
     perc.objects = SimpleNamespace(cad={"nut_m30": (verts, {"kind": "nut"})})
-    perc._last_wrist_frame = SimpleNamespace(rgb=np.zeros((360, 640, 3), dtype=np.uint8), q=np.zeros(6), opening=0.35, view="wrist")
+    perc._last_wrist_frame = SimpleNamespace(
+        rgb=np.zeros((360, 640, 3), dtype=np.uint8), q=np.zeros(6), opening=0.35, view="wrist"
+    )
     perc._last_held_maps = object()
     perc._last_occluders = {"wrist": np.zeros((360, 640), dtype=np.float32)}
     perc._held_kp = object()
-    perc._held_net = SimpleNamespace(infer=lambda rgb, opening, kind: {
-        "T_hand_object": T_net.copy(),
-        "sigma": sigma_net.copy(),
-        "direction": 1,
-        "direction_prob": 0.9,
-        "flip": 1,
-        "flip_prob": 0.9,
-    })
+    perc._held_net = SimpleNamespace(
+        infer=lambda rgb, opening, kind: {
+            "T_hand_object": T_net.copy(),
+            "sigma": sigma_net.copy(),
+            "direction": 1,
+            "direction_prob": 0.9,
+            "flip": 1,
+            "flip_prob": 0.9,
+        }
+    )
     perc.ref = SimpleNamespace(
         set_joints=lambda q, op: None,
         camera=lambda v: (np.eye(3), np.eye(4)),
@@ -258,10 +341,14 @@ def test_measure_held_pose_prior_regularizer_rejects_flipped_net_mode(monkeypatc
     monkeypatch.setattr(gm, "refine_held_pose", fake_refine)
     monkeypatch.setattr(gm, "view_score", lambda *a, **kw: -2.0)
     monkeypatch.setattr(tm, "load_tracker_model", lambda *a, **kw: {})
-    monkeypatch.setattr(tm, "pad_contact_geometry", lambda *a, **kw: {"cad_width_m": 0.046, "min_dim_m": 0.025})
+    monkeypatch.setattr(
+        tm, "pad_contact_geometry", lambda *a, **kw: {"cad_width_m": 0.046, "min_dim_m": 0.025}
+    )
     monkeypatch.setattr(tm, "jaw_width_llr", lambda *a, **kw: 5.0)
 
-    out = perc.measure_held_pose("nut_m30", "nut", T_hand_prior=T_pr, C_hand_prior=np.diag([0.02**2] * 3 + [0.03**2] * 3))
+    out = perc.measure_held_pose(
+        "nut_m30", "nut", T_hand_prior=T_pr, C_hand_prior=np.diag([0.02**2] * 3 + [0.03**2] * 3)
+    )
     assert out is not None
     # First refine receives 1-sigma sigma_net / 1.96 (95% -> 1-sigma)
     np.testing.assert_allclose(refine_sigmas[0], sigma_net / 1.96, atol=1e-9)

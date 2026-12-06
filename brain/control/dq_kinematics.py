@@ -250,10 +250,12 @@ class UR12eDQKinematics:
         """Matrix forward pass returning tool0 pose, joint origins and joint axes."""
         sample = np.asarray(q, dtype=np.float64)
         transform = np.array(
-            [[-1.0, 0.0, 0.0, self.base_pos[0]],
-             [0.0, -1.0, 0.0, self.base_pos[1]],
-             [0.0, 0.0, 1.0, self.base_pos[2]],
-             [0.0, 0.0, 0.0, 1.0]],
+            [
+                [-1.0, 0.0, 0.0, self.base_pos[0]],
+                [0.0, -1.0, 0.0, self.base_pos[1]],
+                [0.0, 0.0, 1.0, self.base_pos[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             dtype=np.float64,
         )
         origins = np.empty((6, 3))
@@ -264,10 +266,12 @@ class UR12eDQKinematics:
             ct, st = math.cos(angle), math.sin(angle)
             ca, sa = math.cos(alpha), math.sin(alpha)
             local = np.array(
-                [[ct, -st * ca, st * sa, a * ct],
-                 [st, ct * ca, -ct * sa, a * st],
-                 [0.0, sa, ca, d],
-                 [0.0, 0.0, 0.0, 1.0]],
+                [
+                    [ct, -st * ca, st * sa, a * ct],
+                    [st, ct * ca, -ct * sa, a * st],
+                    [0.0, sa, ca, d],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
                 dtype=np.float64,
             )
             transform = transform @ local

@@ -5,7 +5,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from brain.symskill import cell  # noqa: E402
+from brain.symskill import cell
 
 
 def test_engine_build_enforced():
@@ -14,7 +14,6 @@ def test_engine_build_enforced():
 
 
 def test_allowed_specs_exclude_red_team_names():
-    root = cell.task_packs_dir()
     specs = cell.allowed_task_specs()
     assert specs, "no specs found"
     for p in specs:
@@ -25,7 +24,6 @@ def test_allowed_specs_exclude_red_team_names():
 
 def test_rejected_names_raise(tmp_path):
     root = cell.task_packs_dir()
-    bad_dir = root / "tier_rt1"
     # do not create anything in the real tree; test the pure predicate instead
     from brain.symskill.cell import _spec_allowed
 

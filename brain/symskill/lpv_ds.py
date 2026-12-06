@@ -23,6 +23,7 @@ shaping here: clearance comes from what the demonstrations did, speed limits bel
 controller. Numerical constants: EPS (strictness of the matrix inequalities), MAX_FIT_POINTS
 (subsample size for the convex programs).
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -89,8 +90,12 @@ def certify(ds) -> dict:
     pos = max(np.linalg.eigvalsh(0.5 * (a.T @ ds.P + ds.P @ a)).max() for a in ds.A)
     rot = max(np.linalg.eigvalsh(0.5 * (b + b.T)).max() for b in ds.B)
     pmin = np.linalg.eigvalsh(ds.P).min()
-    return {"ok": bool(pos < 0 and rot < 0 and pmin > 0), "pos_max_eig": float(pos), "rot_max_eig": float(rot),
-            "P_min_eig": float(pmin)}
+    return {
+        "ok": bool(pos < 0 and rot < 0 and pmin > 0),
+        "pos_max_eig": float(pos),
+        "rot_max_eig": float(rot),
+        "P_min_eig": float(pmin),
+    }
 
 
 def estimate_P(dX: np.ndarray, V: np.ndarray) -> np.ndarray:
@@ -185,6 +190,7 @@ class SE3LPVDS:
             v, w = self.velocity(x, R)
             Wx = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
             return scale * np.concatenate([v, (Wx @ R).ravel()])
+
         return f
 
     def flow(self, x, R, duration: float, scale: float | None = None):
@@ -193,8 +199,14 @@ class SE3LPVDS:
         from scipy.integrate import solve_ivp
 
         s = self.time_scale if scale is None else scale
-        sol = solve_ivp(self._ode(s), (0.0, float(duration)), np.concatenate([x, np.asarray(R).ravel()]),
-                        method="LSODA", rtol=1e-6, atol=1e-9)
+        sol = solve_ivp(
+            self._ode(s),
+            (0.0, float(duration)),
+            np.concatenate([x, np.asarray(R).ravel()]),
+            method="LSODA",
+            rtol=1e-6,
+            atol=1e-9,
+        )
         y = sol.y[:, -1]
         U, _, Vt = np.linalg.svd(y[3:].reshape(3, 3))
         return y[:3], U @ Vt
@@ -216,8 +228,10 @@ class SE3LPVDS:
         for ts, t in zip(times, trajs, strict=False):
             p = t[:, :3, 3]
             v = np.gradient(p, ts, axis=0)
-            om = np.array([log_so3(t[i + 1][:3, :3] @ t[i][:3, :3].T) / (ts[i + 1] - ts[i])
-                           for i in range(len(t) - 1)] + [np.zeros(3)])
+            om = np.array(
+                [log_so3(t[i + 1][:3, :3] @ t[i][:3, :3].T) / (ts[i + 1] - ts[i]) for i in range(len(t) - 1)]
+                + [np.zeros(3)]
+            )
             e = np.array([log_so3(Ri[:3, :3] @ R_att.T) for Ri in t])
             Xs.append(p)
             Vs.append(v)
@@ -225,8 +239,9 @@ class SE3LPVDS:
             Ws.append(om)
         X, V, E, W = (np.concatenate(a) for a in (Xs, Vs, Es, Ws))
         # moving samples only: linear or angular speed above its own robust noise floor
-        mov = (np.linalg.norm(V, axis=1) > _noise_floor(np.linalg.norm(V, axis=1))) | \
-              (np.linalg.norm(W, axis=1) > _noise_floor(np.linalg.norm(W, axis=1)))
+        mov = (np.linalg.norm(V, axis=1) > _noise_floor(np.linalg.norm(V, axis=1))) | (
+            np.linalg.norm(W, axis=1) > _noise_floor(np.linalg.norm(W, axis=1))
+        )
         X, V, E, W = X[mov], V[mov], E[mov], W[mov]
         if len(X) > MAX_FIT_POINTS:
             idx = np.linspace(0, len(X) - 1, MAX_FIT_POINTS).astype(int)
@@ -261,12 +276,24 @@ class SE3LPVDS:
         Wh = np.einsum("nk,kij,nj->ni", G, B, E)
         ang_end = [np.linalg.norm(log_so3(t[-1][:3, :3] @ R_att.T)) for t in trajs]
         ds = SE3LPVDS(
-            x_att=x_att, R_att=R_att, w=w, mu=mu, cov=cov, A=A, B=B, P=P, certificate=cert,
-            end_spread={"pos": float(np.sqrt(np.mean(np.sum((ends - x_att) ** 2, axis=1)))),
-                        "ang": float(np.sqrt(np.mean(np.square(ang_end))))},
+            x_att=x_att,
+            R_att=R_att,
+            w=w,
+            mu=mu,
+            cov=cov,
+            A=A,
+            B=B,
+            P=P,
+            certificate=cert,
+            end_spread={
+                "pos": float(np.sqrt(np.mean(np.sum((ends - x_att) ** 2, axis=1)))),
+                "ang": float(np.sqrt(np.mean(np.square(ang_end)))),
+            },
             n_demos=len(trajs),
-            fit_rmse={"lin": float(np.sqrt(np.mean(np.sum((Vh - V) ** 2, axis=1)))),
-                      "ang": float(np.sqrt(np.mean(np.sum((Wh - W) ** 2, axis=1))))},
+            fit_rmse={
+                "lin": float(np.sqrt(np.mean(np.sum((Vh - V) ** 2, axis=1)))),
+                "ang": float(np.sqrt(np.mean(np.sum((Wh - W) ** 2, axis=1)))),
+            },
         )
         ds.orientation = orientation
         ev = np.array([log_so3(t[-1][:3, :3] @ R_att.T) for t in trajs])
@@ -304,8 +331,15 @@ class SE3LPVDS:
             if inside(0.0, y0) < 0:
                 ratios.append(1.0)
                 continue
-            sol = solve_ivp(self._ode(1.0), (0.0, ROLLOUT_HORIZON * dur), y0, method="LSODA",
-                            events=inside, rtol=1e-5, atol=1e-8)
+            sol = solve_ivp(
+                self._ode(1.0),
+                (0.0, ROLLOUT_HORIZON * dur),
+                y0,
+                method="LSODA",
+                events=inside,
+                rtol=1e-5,
+                atol=1e-8,
+            )
             t_ds = float(sol.t_events[0][0]) if len(sol.t_events[0]) else ROLLOUT_HORIZON * dur
             ratios.append(t_ds / max(dur, 1e-9))
         return max(float(np.median(ratios)), 1.0)

@@ -4,6 +4,7 @@ Reads only Episode arrays and perception-contract tracks (sim ground truth and r
 through the same contract and the same code; `source` is carried for reporting only).
 See invention.py for the method and its constants.
 """
+
 from __future__ import annotations
 
 import math
@@ -49,7 +50,7 @@ class Event:
 
 def _apex(z: np.ndarray, a: int, b: int) -> int:
     b = max(a, min(b, len(z) - 1))
-    return int(a + np.argmax(z[a:b + 1]))
+    return int(a + np.argmax(z[a : b + 1]))
 
 
 def _gap(ep, o_int: str, ref: str, t: int) -> float:
@@ -93,7 +94,9 @@ def episode_events(ep, gm: GripperModel) -> list[Event]:
         t_a = 0 if prev_r is None else _apex(z, prev_r, s.t0)
         t_e = _apex(z, s.t1, nxt)
         t_s = max(t_e, min(s.t1 + 2 * gm.settle_frames, nxt))
-        out.append(Event(ep.episode_id, s.o_int, t_a, s.t0, _lift_off(ep, s.o_int, s.t0, s.t1), s.t1, t_e, t_s))
+        out.append(
+            Event(ep.episode_id, s.o_int, t_a, s.t0, _lift_off(ep, s.o_int, s.t0, s.t1), s.t1, t_e, t_s)
+        )
         prev_r = s.t1
     return out
 
@@ -142,8 +145,21 @@ def relation_records(ep, t: int, skip: set) -> list[RelRecord]:
         else:
             T_ref, ref_class = _pose(ep, ref, t), ep.objects[ref].mesh_id
             cov = tr.cov[t] + ep.objects[ref].cov[t]
-        out.append(RelRecord(ep.episode_id, _source(ep), t, name, tr.mesh_id, cm.family, ref, ref_class,
-                             T_ref, _pose(ep, name, t), cov))
+        out.append(
+            RelRecord(
+                ep.episode_id,
+                _source(ep),
+                t,
+                name,
+                tr.mesh_id,
+                cm.family,
+                ref,
+                ref_class,
+                T_ref,
+                _pose(ep, name, t),
+                cov,
+            )
+        )
     return out
 
 
@@ -208,14 +224,28 @@ def invent_relations(records, R0, plane_z) -> list[RelPredicate]:
     groups: dict[tuple, list] = {}
     for r in records:
         groups.setdefault((r.family, r.ref_class), []).append(r)
-    feats = {k: (np.array([featurize(r, R0, plane_z)[0] for r in g]),
-                 np.array([featurize(r, R0, plane_z)[1] for r in g])) for k, g in groups.items()}
+    feats = {
+        k: (
+            np.array([featurize(r, R0, plane_z)[0] for r in g]),
+            np.array([featurize(r, R0, plane_z)[1] for r in g]),
+        )
+        for k, g in groups.items()
+    }
 
     def make(key, idx, mean, cov, dims):
         g = groups[key]
-        return RelPredicate(name="", family=key[0], ref_class=key[1], classes=frozenset(g[i].mesh_id for i in idx),
-                            mean=mean, cov=cov, R0=R0.get(key), n=len(idx),
-                            sources=dict(Counter(g[i].source for i in idx)), dims=dims)
+        return RelPredicate(
+            name="",
+            family=key[0],
+            ref_class=key[1],
+            classes=frozenset(g[i].mesh_id for i in idx),
+            mean=mean,
+            cov=cov,
+            R0=R0.get(key),
+            n=len(idx),
+            sources=dict(Counter(g[i].source for i in idx)),
+            dims=dims,
+        )
 
     preds = _clusters_to_predicates(feats, make)
     preds.sort(key=lambda p: (p.family, p.ref_class, -p.n))
@@ -246,10 +276,13 @@ def _nearest_unambiguous(cands: list, f: np.ndarray, meas_cov) -> str | None:
 def classify_relation(lib_rel: list[RelPredicate], family, ref_class, mesh_id, f, meas_cov) -> str | None:
     """The invented relation of a feature (see _nearest_unambiguous). A relation applies to every
     class of the symmetry family it was invented for: geometry, not the class label, decides."""
-    return _nearest_unambiguous([p for p in lib_rel if p.family == family and p.ref_class == ref_class], f, meas_cov)
+    return _nearest_unambiguous(
+        [p for p in lib_rel if p.family == family and p.ref_class == ref_class], f, meas_cov
+    )
 
 
 # ---------------------------------------------------------------- grasps
+
 
 def grasp_record(ep, ev: Event):
     tr = ep.objects[ev.o_int]
@@ -260,14 +293,32 @@ def invent_grasps(grecs: list, R0g: dict) -> list[GraspPredicate]:
     groups: dict[str, list] = {}
     for g in grecs:
         groups.setdefault(class_model(g[1]).family, []).append(g)
-    feats = {f: (np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp]),
-                 np.array([feature_jacobian_cov(g[3], 6, class_model(g[1]).L) if len(g) > 3 else np.zeros((6, 6)) for g in grp]))
-             for f, grp in groups.items()}
+    feats = {
+        f: (
+            np.array([rel_feature(class_model(g[1]), np.eye(4), g[2], R0g[f]) for g in grp]),
+            np.array(
+                [
+                    feature_jacobian_cov(g[3], 6, class_model(g[1]).L) if len(g) > 3 else np.zeros((6, 6))
+                    for g in grp
+                ]
+            ),
+        )
+        for f, grp in groups.items()
+    }
 
     def make(fam, idx, mean, cov, dims):
         g = groups[fam]
-        return GraspPredicate(name="", family=fam, classes=frozenset(g[i][1] for i in idx), mean=mean, cov=cov,
-                              R0=R0g[fam], n=len(idx), sources=dict(Counter(g[i][0] for i in idx)), dims=dims)
+        return GraspPredicate(
+            name="",
+            family=fam,
+            classes=frozenset(g[i][1] for i in idx),
+            mean=mean,
+            cov=cov,
+            R0=R0g[fam],
+            n=len(idx),
+            sources=dict(Counter(g[i][0] for i in idx)),
+            dims=dims,
+        )
 
     out = _clusters_to_predicates(feats, make)
     out.sort(key=lambda p: (p.family, -p.n))
@@ -287,6 +338,7 @@ def classify_grasp(grasps, mesh_id, T_tcp_obj, meas_cov=None) -> str | None:
 
 
 # ---------------------------------------------------------------- abstract states
+
 
 def state_from_records(records, rels, R0, plane_z, held: str | None = None, held_grasp: str | None = None):
     """Atoms from one frame's relation records: one support relation per resting part, the grasp
@@ -361,12 +413,16 @@ def instances_of(x: dict, rels, grasps, R0, plane_z) -> list[Instance]:
         r_start, r_end = sup_a.get(ev.o_int), sup_e.get(ev.o_int)
         if r_start is not None:  # no identified reference: the event cannot ground an operator
             b, cls = _binding(x["classes"], ev.o_int, r_start, sup_a)
-            out.append(Instance("pick", x["episode_id"], x["source"], b, cls, lift(S_a, b), lift(S_m, b), ev,
-                                r_start))
+            out.append(
+                Instance(
+                    "pick", x["episode_id"], x["source"], b, cls, lift(S_a, b), lift(S_m, b), ev, r_start
+                )
+            )
         if r_end is not None:
             b, cls = _binding(x["classes"], ev.o_int, r_end, sup_e)
-            out.append(Instance("place", x["episode_id"], x["source"], b, cls, lift(S_m, b), lift(S_e, b), ev,
-                                r_end))
+            out.append(
+                Instance("place", x["episode_id"], x["source"], b, cls, lift(S_m, b), lift(S_e, b), ev, r_end)
+            )
     return out
 
 
@@ -394,9 +450,20 @@ def induce_operators(instances: list[Instance]) -> list[Operator]:
         # parameters: every variable of the atoms, plus the skill frame's arguments (skills.FRAME_ARGS)
         params = tuple(sorted({v for a in pre | add | dele for v in a[1]} | set(FRAME_ARGS[kind])))
         pclasses = {v: frozenset(g.classes[v] for g in group if v in g.classes) for v in params}
-        ops.append(Operator(name="", kind=kind, params=params, param_classes=pclasses, pre=pre, add=add,
-                            delete=dele, n=n, sources=dict(Counter(g.source for g in group)),
-                            key=(kind, add, _core)))
+        ops.append(
+            Operator(
+                name="",
+                kind=kind,
+                params=params,
+                param_classes=pclasses,
+                pre=pre,
+                add=add,
+                delete=dele,
+                n=n,
+                sources=dict(Counter(g.source for g in group)),
+                key=(kind, add, _core),
+            )
+        )
     for i, op in enumerate(ops):
         op.name = f"{'pick' if op.kind == 'pick' else 'place'}{i}"
     return ops
@@ -428,6 +495,8 @@ def validate_operators(ops: list[Operator]) -> list[str]:
             out.append(f"{op.name}: grounded action lacks skill frame arguments")
         if op.skill is None or not certify(op.skill)["ok"]:
             out.append(f"{op.name}: no certified skill")
-        if (op.kind == "pick" and "close" not in op.gripper) or (op.kind == "place" and "release" not in op.gripper):
+        if (op.kind == "pick" and "close" not in op.gripper) or (
+            op.kind == "place" and "release" not in op.gripper
+        ):
             out.append(f"{op.name}: no learned gripper command")
     return out

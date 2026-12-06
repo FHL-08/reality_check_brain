@@ -8,6 +8,7 @@ Tests 6 genuinely unseen novel task compositions directly on official MuJoCo 4.0
   5. `u5_two_parts_tray_packing`    (Primitive #11: pack BOTH bolt and nut cleanly into the 95x222 mm tray)
   6. `u6_nearest_tray_referent`     (Primitive #2: two same-size M16 bolts -> put the bolt nearest to the tray in bore_m16)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,10 +22,10 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LEARN_SCRIPTS = REPO_ROOT / "evals"
 sys.path.insert(0, str(LEARN_SCRIPTS))
-import generalization_suite as e  # noqa: E402
+import generalization_suite as e
 
 sys.path.insert(0, str(REPO_ROOT / "submission"))
-from rc_engine.tasks.tabletop import TableTask, TabletopEnv  # noqa: E402
+from rc_engine.tasks.tabletop import TableTask, TabletopEnv
 
 UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
     {
@@ -40,7 +41,13 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             {
                 "id": "bolt",
                 "part": "bolt_m24x70",
-                "spawn": {"xy": [0.70, -0.26], "jitter": [0.04, 0.04], "yaw_deg": 0, "yaw_jitter_deg": 180, "pose": {"standing": 1}},
+                "spawn": {
+                    "xy": [0.70, -0.26],
+                    "jitter": [0.04, 0.04],
+                    "yaw_deg": 0,
+                    "yaw_jitter_deg": 180,
+                    "pose": {"standing": 1},
+                },
             },
         ],
         "goals": [{"part": "bolt", "seat": "bore_m24"}],
@@ -56,8 +63,16 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             "Center the washer on top of the M30 hole.",
         ],
         "parts": [
-            {"id": "washer", "part": "washer_m33", "spawn": {"xy": [0.64, -0.22], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 30}},
-            {"id": "decoy_nut", "part": "nut_m30", "spawn": {"xy": [0.80, -0.34], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 60}},
+            {
+                "id": "washer",
+                "part": "washer_m33",
+                "spawn": {"xy": [0.64, -0.22], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 30},
+            },
+            {
+                "id": "decoy_nut",
+                "part": "nut_m30",
+                "spawn": {"xy": [0.80, -0.34], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 60},
+            },
         ],
         "goals": [{"part": "washer", "seat": "bore_m30"}],
         "ordered": False,
@@ -72,8 +87,16 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             "Before inserting the larger bolt into its hole, seat the smaller bolt in its hole.",
         ],
         "parts": [
-            {"id": "small_bolt", "part": "bolt_m16x50", "spawn": {"xy": [0.64, -0.22], "jitter": [0.025, 0.025], "yaw_deg": 0, "yaw_jitter_deg": 180}},
-            {"id": "med_bolt", "part": "bolt_m24x70", "spawn": {"xy": [0.74, -0.34], "jitter": [0.025, 0.025], "yaw_deg": 0, "yaw_jitter_deg": 180}},
+            {
+                "id": "small_bolt",
+                "part": "bolt_m16x50",
+                "spawn": {"xy": [0.64, -0.22], "jitter": [0.025, 0.025], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
+            {
+                "id": "med_bolt",
+                "part": "bolt_m24x70",
+                "spawn": {"xy": [0.74, -0.34], "jitter": [0.025, 0.025], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
         ],
         "goals": [
             {"part": "small_bolt", "seat": "bore_m16"},
@@ -91,8 +114,16 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             "Put the M16 bolt in its hole; keep the M30 hole empty.",
         ],
         "parts": [
-            {"id": "small_bolt", "part": "bolt_m16x50", "spawn": {"xy": [0.64, -0.24], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180}},
-            {"id": "decoy_bolt", "part": "bolt_m30x100", "spawn": {"xy": [0.76, -0.38], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180}},
+            {
+                "id": "small_bolt",
+                "part": "bolt_m16x50",
+                "spawn": {"xy": [0.64, -0.24], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
+            {
+                "id": "decoy_bolt",
+                "part": "bolt_m30x100",
+                "spawn": {"xy": [0.76, -0.38], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
         ],
         "goals": [{"part": "small_bolt", "seat": "bore_m16"}],
         "ordered": False,
@@ -107,8 +138,16 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             "Put the bolt and the nut inside the tray.",
         ],
         "parts": [
-            {"id": "bolt", "part": "bolt_m16x50", "spawn": {"xy": [0.64, -0.26], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180}},
-            {"id": "nut", "part": "nut_m30", "spawn": {"xy": [0.80, -0.24], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 60}},
+            {
+                "id": "bolt",
+                "part": "bolt_m16x50",
+                "spawn": {"xy": [0.64, -0.26], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
+            {
+                "id": "nut",
+                "part": "nut_m30",
+                "spawn": {"xy": [0.80, -0.24], "jitter": [0.03, 0.03], "yaw_deg": 0, "yaw_jitter_deg": 60},
+            },
         ],
         "goals": [
             {"part": "bolt", "seat": "tray"},
@@ -126,8 +165,16 @@ UNSEEN_STRESS_SPECS: list[dict[str, Any]] = [
             "Seat the bolt closest to the tray in the M16 hole.",
         ],
         "parts": [
-            {"id": "bolt_a", "part": "bolt_m16x50", "spawn": {"xy": [0.54, -0.22], "jitter": [0.02, 0.02], "yaw_deg": 0, "yaw_jitter_deg": 180}},
-            {"id": "bolt_b", "part": "bolt_m16x50", "spawn": {"xy": [0.80, -0.36], "jitter": [0.02, 0.02], "yaw_deg": 0, "yaw_jitter_deg": 180}},
+            {
+                "id": "bolt_a",
+                "part": "bolt_m16x50",
+                "spawn": {"xy": [0.54, -0.22], "jitter": [0.02, 0.02], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
+            {
+                "id": "bolt_b",
+                "part": "bolt_m16x50",
+                "spawn": {"xy": [0.80, -0.36], "jitter": [0.02, 0.02], "yaw_deg": 0, "yaw_jitter_deg": 180},
+            },
         ],
         "goals": [{"part": "bolt_a", "seat": "bore_m16"}],
         "ordered": False,
@@ -165,7 +212,9 @@ def main() -> None:
     summary = {
         "policy": args.policy,
         "seeds": seeds,
-        "overall_success_rate": round(float(np.mean([1.0 if r["success"] else 0.0 for r in rows])), 3) if rows else 0.0,
+        "overall_success_rate": round(float(np.mean([1.0 if r["success"] else 0.0 for r in rows])), 3)
+        if rows
+        else 0.0,
         "mean_score": round(float(np.mean([r["score"] for r in rows])), 2) if rows else 0.0,
         "per_task": {
             tid: {

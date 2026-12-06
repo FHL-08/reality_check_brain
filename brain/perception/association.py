@@ -16,7 +16,7 @@ def partition(groups, peaks):
     @cache
     def solve(mask):
         if not mask:
-            return 0., 0., ()
+            return 0.0, 0.0, ()
         b = mask & -mask
         total, best, choice = solve(mask ^ b)
         weights = [total]
@@ -34,6 +34,5 @@ def partition(groups, peaks):
 
     full = (1 << len(peaks)) - 1
     z, _, choice = solve(full)
-    marginal = {g: float(np.exp(min(0., w + solve(full ^ masks[g])[0] - z)))
-                for g, w in groups.items()}
+    marginal = {g: float(np.exp(min(0.0, w + solve(full ^ masks[g])[0] - z))) for g, w in groups.items()}
     return marginal, choice
