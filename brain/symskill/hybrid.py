@@ -2394,7 +2394,7 @@ class HybridExecutor:
 
         view_ev = self.observe_bolt_axis_with_wrist(
             f"verify_{seat}", seat_p + np.array([0.0, 0.0, 0.015], dtype=np.float64), mid,
-            elev_range=(math.radians(60.0), math.radians(80.0)), az_range=(0.0, 2.0 * math.pi),
+            elev_range=(math.radians(35.0), math.radians(55.0)), az_range=(0.0, 2.0 * math.pi),
         )
         if not view_ev.get("ok"):
             view_ev = self.observe_bolt_axis_with_wrist(f"verify_{seat}", seat_p, mid)
@@ -2503,7 +2503,7 @@ class HybridExecutor:
         for v_s in ("left", "right"):
             if v_s in evs:
                 d_s = max(float(np.linalg.norm(evs[v_s].T[:3, 3] - T_seated[:3, 3])), 0.1)
-                view_weights[v_s] = min(1.0, ((float(evs[v_s].K[0, 0]) / d_s) / scale_w) ** 2)
+                view_weights[v_s] = min(1.0, (float(evs[v_s].K[0, 0]) / d_s) / scale_w)
 
         best_sc, best_tag, best_T = float("-inf"), "empty", None
         best_seated_sc, best_other_sc = float("-inf"), float("-inf")
