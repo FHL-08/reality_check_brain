@@ -6903,7 +6903,9 @@ class HybridExecutor:
 
         tray_spec = FIXTURE_SEATS_LOCAL["tray"]
         spec = PARTS[mid]
-        radial_margin = 0.5 * float(spec["across_flats"]) + 0.004
+        # Use hex circumradius (across_flats / sqrt(3)) plus clearance so bolt head corners
+        # stay strictly inside the tray floor and never catch the beveled tray rim on release.
+        radial_margin = float(spec["across_flats"]) / math.sqrt(3.0) + 0.006
         xlo = float(tray_spec["xy"][0]) - 0.0475 + radial_margin
         xhi = float(tray_spec["xy"][0]) + 0.0475 - radial_margin
         ylo = float(tray_spec["xy"][1]) - 0.111 + radial_margin
