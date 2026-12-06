@@ -6989,7 +6989,7 @@ class HybridExecutor:
                         continue
                     ch_desc = self._joint_path_chance_clearance(
                         qh, qd, close, fx, fyaw, part_class=mid, part_rel=part_rel_c,
-                        covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=6)
+                        covariance=rel_cov, fixture_pose=fpose_tray, table_plane=tplane_tray, n_segments=8)
                     if ch_desc["feasible"]:
                         q_dest_match = qd
                         break
@@ -7197,12 +7197,12 @@ class HybridExecutor:
             both_ok = bool(c["feasible"] and c["open_feasible"])
             max_p = max(float(c["probability"]), float(c["open_probability"]))
             min_c = min(float(c["clearance"]), float(c["open_clearance"]))
-            safe_margin = min(min_c, 0.003) if both_ok else min_c
+            safe_margin = min(min_c, 0.006) if both_ok else min_c
             height_candidates.append((
                 bool(c["robot_endpoint_free"]),
                 both_ok,
+                round(safe_margin, 4),
                 (-float(height) if both_ok else -max_p),
-                safe_margin,
                 -max_p,
                 float(height),
                 c,
@@ -7266,6 +7266,27 @@ class HybridExecutor:
         else:
             descend = self.move_pinch_checked(pdest, Rdest, close, 0.0025, 0.035, 0.08, 0.6,
                                               part_class=mid, part_name=part)
+        if not descend.ok and descend.reason == "candidate path collision":
+            # Perception/tracking can shift by 1-4 mm during transport; retry higher checked release heights
+            # from the live pose before aborting. Every retry runs full chance-constrained move_to_q_checked.
+            q_live = self.sim.q()
+            for dz_retry in (0.005, 0.010, 0.015):
+                if release_offset + dz_retry > release_hi + 1e-6:
+                    break
+                p_try = pdest + np.array([0.0, 0.0, dz_retry], dtype=np.float64)
+                for q_try in ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_try, Rdest)), q_live):
+                    if not robot_limits_ok(q_try):
+                        continue
+                    retry_res = self.move_to_q_checked(q_try, close, q_tol=0.006,
+                                                       part_class=mid, part_name=part, uncertainty_cov=rel_cov,
+                                                       n_segments=8)
+                    if retry_res.ok:
+                        descend = retry_res
+                        pdest = p_try
+                        release_offset += dz_retry
+                        break
+                if descend.ok:
+                    break
         out["descent"] = {"ok": descend.ok, "reason": descend.reason, "pos_err": descend.pos_err,
                           "target_pinch": pdest.tolist(), "target_part": target_pos.tolist(),
                           "target_rotation": Rdest.tolist(), "actual_pinch": self.pinch_pos_world().tolist(),
