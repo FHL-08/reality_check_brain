@@ -7612,6 +7612,21 @@ class HybridSymbolicExecutor:
                     if b.seat and b.seat != "tray" and not spec_b.on_kind:
                         pinned_seats.add(b.seat)
                 else:
+                    is_qa = (
+                        expanded_from_all[b.goal_index]
+                        if b.goal_index < len(expanded_from_all)
+                        else False
+                    )
+                    est_b = established.get(b.goal_index)
+                    if (
+                        not is_qa
+                        and est_b is not None
+                        and getattr(spec_b, "target_class", None) is None
+                        and est_b[0] in PARTS
+                        and est_b[1] in FIXTURE_SEATS_LOCAL
+                        and len(self.bindings) > 1
+                    ):
+                        spec_b = replace(spec_b, target_class=est_b[0], seat=est_b[1])
                     specs_to_rebind.append(spec_b)
                     indices_to_rebind.append(idx)
             if not specs_to_rebind:
