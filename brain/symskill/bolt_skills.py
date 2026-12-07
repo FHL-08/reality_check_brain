@@ -3756,21 +3756,26 @@ class BoltSkillsMixin:
         z_lying_loc = float(seat_info["top_z"]) + max(0.0, rest_offset) + 0.5 * float(spec_b["across_flats"])
         for lyaw_deg in (0.0, 45.0, 90.0, 135.0):
             R_ly = Rotation.from_euler("z", math.radians(lyaw_deg)).as_matrix()
-            T_ly = fpose_v.copy()
-            T_ly[:3, :3] = fpose_v[:3, :3] @ R_ly
-            T_ly[:3, 3] = (
-                fpose_v[:3, :3] @ np.array([seat_info["xy"][0], seat_info["xy"][1], z_lying_loc])
-                + fpose_v[:3, 3]
-            )
-            cands.append(("lying_top", T_ly))
+            for dx_ly, dy_ly in ((0.0, 0.0), (0.020, 0.0), (-0.020, 0.0), (0.0, 0.020), (0.0, -0.020)):
+                T_ly = np.eye(4, dtype=np.float64)
+                T_ly[:3, :3] = fpose_v[:3, :3] @ R_ly
+                T_ly[:3, 3] = (
+                    fpose_v[:3, :3]
+                    @ np.array([seat_info["xy"][0] + dx_ly, seat_info["xy"][1] + dy_ly, z_lying_loc])
+                    + fpose_v[:3, 3]
+                )
+                cands.append(("lying_top", T_ly))
 
-        roi_poses = [T_seated]
-        rois, rays_roi, visible_fn = self._build_verification_rois(
-            verts_head, evs, arm_masks_full, roi_poses, bore_radius=0.0
+        roi_poses = [T_seated, *[T_c for tag, T_c in cands if tag == "lying_top"]]
+        rois, rays_roi, visible_fn_full = self._build_verification_rois(
+            verts_full, evs, arm_masks_full, roi_poses, bore_radius=0.0
+        )
+        _, _, visible_fn_head = self._build_verification_rois(
+            verts_head, evs, arm_masks_full, [T_seated], bore_radius=0.0
         )
         ev_w = evs["wrist"]
         if rois["wrist"].any():
-            vis_s = visible_fn(T_seated, ev_w, rois["wrist"], rays_roi["wrist"])
+            vis_s = visible_fn_head(T_seated, ev_w, rois["wrist"], rays_roi["wrist"])
             p_in_seat = float(ev_w.part_probability[rois["wrist"]][vis_s].mean()) if np.any(vis_s) else 0.0
         else:
             p_in_seat = 0.0
@@ -3786,14 +3791,16 @@ class BoltSkillsMixin:
         best_sc, best_tag = float("-inf"), "empty"
         best_seated, best_other = float("-inf"), float("-inf")
         for tag, T_c in cands:
-            cand_verts = verts_full if tag == "lying_top" else verts_head
+            is_lying = tag == "lying_top"
+            cand_verts = verts_full if is_lying else verts_head
+            cand_vis_fn = visible_fn_full if is_lying else visible_fn_head
             tot = self._score_multiview_cad(
                 cand_verts,
                 T_c,
                 evs,
                 rois,
                 rays_roi,
-                visible_fn,
+                cand_vis_fn,
                 side_weight=view_weights,
                 edge_weight=0.15,
             )
@@ -3804,7 +3811,7 @@ class BoltSkillsMixin:
             if tot > best_sc:
                 best_sc, best_tag = tot, tag
 
-        ok = bool(best_tag == "seated" and p_in_seat >= 0.25 and best_seated > best_other)
+        ok = bool(best_tag == "seated" and p_in_seat >= 0.25 and (best_seated - best_other) >= 0.50)
         return ok, {
             "mode": "wrist_cad",
             "best_tag": best_tag,

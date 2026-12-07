@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -89,7 +90,14 @@ app = modal.App("trackc-table", image=image)
     timeout=1020,
     retries=0,
 )
-def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) -> dict:
+def episode(
+    mode: str,
+    name: str,
+    spec: str,
+    seed: int,
+    episode_seconds: float,
+    extra_env: dict[str, str] | None = None,
+) -> dict:
     py = f"{W}/.venv/bin/python"
     t = time.time()
     out = Path("/tmp/episodes")
@@ -175,7 +183,10 @@ def episode(mode: str, name: str, spec: str, seed: int, episode_seconds: float) 
             "--episode-seconds",
             str(episode_seconds),
         ]
-    p = subprocess.run(cmd, cwd=W, capture_output=True, text=True, timeout=900, check=False)
+    sub_env = os.environ.copy()
+    if extra_env:
+        sub_env.update(extra_env)
+    p = subprocess.run(cmd, cwd=W, env=sub_env, capture_output=True, text=True, timeout=900, check=False)
     if mode == "camera_perturbed":
         rp = out / ep_id / "result.json"
         data = (
@@ -221,6 +232,7 @@ def main(
     episode_seconds: float = 180.0,
     keyframes: bool = True,
     all_keyframes: bool = False,
+    dq_cbf_qp: bool = False,
 ):
     sys.path.insert(0, str(REPO / "scripts"))
     from symskill_table_run import DEFAULT_CASES
@@ -237,11 +249,12 @@ def main(
     outdir = Path(out).resolve()
     rec = outdir / "episodes"
     rec.mkdir(parents=True, exist_ok=True)
+    extra_env = {"RC_DQ_CBF_QP": "1"} if dq_cbf_qp else None
     jobs = []
     for mode in modes.split(","):
         (outdir / mode).mkdir(exist_ok=True)
         jobs += [
-            (mode, n, specs[n], sd, episode_seconds)
+            (mode, n, specs[n], sd, episode_seconds, extra_env)
             for n, sd in wanted
             if not (outdir / mode / f"{n}_{sd}.json").exists()
         ]
@@ -251,7 +264,7 @@ def main(
         zip(jobs, episode.starmap(jobs, order_outputs=True, return_exceptions=True), strict=False)
     ):
         if isinstance(r, Exception):
-            mode_j, name_j, _spec_j, seed_j, _ep_sec_j = job
+            mode_j, name_j, _spec_j, seed_j, _ep_sec_j, _env_j = job
             stem = outdir / mode_j / f"{name_j}_{seed_j}"
             d = {
                 "success": False,

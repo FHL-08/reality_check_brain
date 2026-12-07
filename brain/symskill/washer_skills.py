@@ -301,8 +301,8 @@ class WasherSkillsMixin:
         R_place = R_down_with_yaw(math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0])))
         part_offset = self.grasp_part_offset_world(part, R_place)
 
-        # Washer centre sits flat on bore top face at z = bore_top[2] + 0.5 * thickness
-        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.003)
+        # Washer centre sits flat on bore top face; release 10 mm above so finger tips clear the fixture top face.
+        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.010)
         p_place = p_seat_centre - part_offset
         p_above = p_place + n_hat * 0.085
         p_transit = np.array([p_above[0], p_above[1], max(float(p_above[2]), 0.24)], dtype=np.float64)
