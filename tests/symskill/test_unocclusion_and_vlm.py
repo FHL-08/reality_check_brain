@@ -14,6 +14,7 @@ from brain.symskill.unocclusion import (
 )
 from brain.vlm.qwen_grounder import (
     compare_live_vs_goal_features,
+    infer_goals_from_perceived_goal_views,
     parse_vlm_goal_json,
     parse_vlm_verification_json,
 )
@@ -124,3 +125,17 @@ def test_live_vs_goal_feature_comparator_separates_match_from_mismatch():
     )
     assert res_same["ok"] and res_same["score"] > 0.95
     assert res_diff["ok"] and res_diff["score"] < 0.45
+
+
+def test_infer_goals_from_perceived_goal_views():
+    """3D perceived goal-view objects resolve directly to fixture CAD seats without regex or VLM."""
+    from brain.symskill.collision import FIXTURE_SEATS_LOCAL
+
+    fpose = np.eye(4, dtype=np.float64)
+    fpose[:3, 3] = [0.60, 0.0, 0.0]
+    T_nut = np.eye(4, dtype=np.float64)
+    hex_xy = FIXTURE_SEATS_LOCAL["hex_m24"]["xy"]
+    T_nut[:3, 3] = [0.60 + hex_xy[0], hex_xy[1], 0.06]
+    specs = infer_goals_from_perceived_goal_views([{"class": "nut_m24", "T": T_nut}], fpose)
+    assert len(specs) == 1
+    assert specs[0].target_class == "nut_m24" and specs[0].seat == "hex_m24"

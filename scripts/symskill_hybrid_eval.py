@@ -110,14 +110,32 @@ def run_hybrid(
                 discovery_metrics, initial_truth_scene = score_initial_discovery(sim)
                 out["discovery"] = discovery_metrics
                 # When regex parsing yields empty specs (novel wording) or RC_VLM_GROUND=1,
-                # ground goals from live Set-of-Mark views + goal views + prompt via Qwen3-VL-8B.
+                # ground goals from live Set-of-Mark views + goal views + prompt via Qwen3-VL-8B,
+                # falling back to 3D perceived goal-view objects when VLM shards are absent.
                 if goal_frames and (not goal_specifications or os.environ.get("RC_VLM_GROUND", "0") == "1"):
-                    from brain.vlm.qwen_grounder import ground_goals_from_vlm
+                    from brain.symskill.scene import fixture_pose_world, object_poses
+                    from brain.vlm.qwen_grounder import (
+                        ground_goals_from_vlm,
+                        infer_goals_from_perceived_goal_views,
+                        perceive_goal_views,
+                    )
 
                     cur_imgs = dict(getattr(initial_obs, "images", None) or {})
                     vlm_specs = ground_goals_from_vlm(instruction_text, cur_imgs, goal_frames)
                     if vlm_specs:
                         goal_specifications = vlm_specs
+                    elif not goal_specifications:
+                        provider = getattr(sim, "provider", None)
+                        perc = getattr(provider, "perception", None) if provider is not None else None
+                        calib = getattr(provider, "calibration", None) if provider is not None else None
+                        poses0 = object_poses(sim.scene())
+                        if perc is not None and calib is not None and "fixture" in poses0:
+                            gp = perceive_goal_views(perc, goal_frames, calib, fixture_pose_world(poses0))
+                            geo_specs = infer_goals_from_perceived_goal_views(
+                                gp.get("objects", []), fixture_pose_world(poses0)
+                            )
+                            if geo_specs:
+                                goal_specifications = geo_specs
             else:
                 sim = (
                     NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17)

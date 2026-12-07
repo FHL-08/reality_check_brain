@@ -1344,23 +1344,31 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         hmaps,
         *,
         other_part_meshes: list | None = None,
+        exclude_pids: set[str] | None = None,
     ) -> tuple[dict, dict]:
         """Build wrist + side-camera ViewEvidence objects and full-res arm masks for CAD verification.
 
-        When `other_part_meshes` is supplied, all other perceived parts' CAD meshes are
-        merged into the camera occluder depth buffers alongside the arm and fixture.
+        When `other_part_meshes` or `exclude_pids` is supplied, all other perceived parts' CAD
+        meshes are merged into the camera occluder depth buffers alongside the arm and fixture.
         """
         import cv2
 
         from brain.perception.grasp_manifold import make_evidence
-        from brain.symskill.unocclusion import rasterize_part_occluders
+        from brain.symskill.unocclusion import collect_other_part_meshes, rasterize_part_occluders
 
         occ_ref = getattr(provider, "occlusion_ref", None)
         q_w, open_w = np.asarray(wframe.q, dtype=np.float64), float(wframe.opening)
         ref_use = occ_ref if occ_ref is not None else perc.ref
         calib = getattr(provider, "calibration", None)
         side_T = dict(getattr(calib, "side", None) or {})
-        part_meshes = list(other_part_meshes or ())
+        if other_part_meshes is not None:
+            part_meshes = list(other_part_meshes)
+        elif exclude_pids is not None and getattr(perc, "objects", None) is not None:
+            part_meshes = collect_other_part_meshes(
+                self.scene_parts(), perc.objects.cad, self.part_pose_world, exclude_pids=exclude_pids
+            )
+        else:
+            part_meshes = []
         arm_masks_full: dict[str, np.ndarray] = {}
         if occ_ref is not None:
             ref_use.set_joints(q_w, open_w)
@@ -1802,7 +1810,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
 
         poses_v = self.scene_parts()
         fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
-        evs, arm_masks_full = self._verification_view_evidences(fpose_v, provider, perc, wframe, hmaps)
+        evs, arm_masks_full = self._verification_view_evidences(
+            fpose_v, provider, perc, wframe, hmaps, exclude_pids={part}
+        )
 
         verts, cad_meta = perc.objects.cad[mid]
         hole_d = float(cad_meta.get("hole", 0.0)) if isinstance(cad_meta, dict) else 0.0
@@ -1949,7 +1959,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             wframe2 = getattr(perc, "_last_wrist_frame", None)
             hmaps2 = getattr(perc, "_last_held_maps", None)
             if view_ev2.get("ok") and wframe2 is not None and hmaps2 is not None:
-                evs2, arm_masks2 = self._verification_view_evidences(fpose_v, provider, perc, wframe2, hmaps2)
+                evs2, arm_masks2 = self._verification_view_evidences(
+                    fpose_v, provider, perc, wframe2, hmaps2, exclude_pids={part}
+                )
                 if "wrist" in evs2:
                     evs["wrist2"] = evs2["wrist"]
                     if "wrist" in arm_masks2:

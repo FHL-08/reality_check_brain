@@ -1509,7 +1509,15 @@ class BoltSkillsMixin:
         from scipy.spatial.transform import Rotation
 
         fpose_v = fixture_pose_world(poses)
-        evs, arm_masks_full = self._verification_view_evidences(fpose_v, provider, perc, wframe, hmaps)
+        tgt_xy = np.asarray(target_pos, dtype=np.float64)[:2]
+        self_pids = {
+            pid
+            for pid, (_m_c, T_c, _cov_c) in poses.items()
+            if pid != "fixture" and float(np.linalg.norm(self.part_pose_world(T_c)[:2, 3] - tgt_xy)) < 0.04
+        }
+        evs, arm_masks_full = self._verification_view_evidences(
+            fpose_v, provider, perc, wframe, hmaps, exclude_pids=self_pids
+        )
         verts = perc.objects.cad[mid][0]
         spec = PARTS[mid]
         L = float(spec["length"])
@@ -3722,7 +3730,9 @@ class BoltSkillsMixin:
 
         poses_v = self.scene_parts()
         fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
-        evs, arm_masks_full = self._verification_view_evidences(fpose_v, provider, perc, wframe, hmaps)
+        evs, arm_masks_full = self._verification_view_evidences(
+            fpose_v, provider, perc, wframe, hmaps, exclude_pids={part}
+        )
         verts_full = np.asarray(perc.objects.cad[mid][0], dtype=np.float64)
         head_mask = verts_full[:, 0] >= (under_head_x - 0.003)
         verts_head = verts_full[head_mask] if int(np.sum(head_mask)) >= 12 else verts_full

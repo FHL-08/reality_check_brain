@@ -38,12 +38,21 @@ def vlm_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _is_complete_vlm_dir(p: Path) -> bool:
+    """True only when `p` holds config, tokenizer files, AND actual weight shards."""
+    if not (p / "config.json").exists():
+        return False
+    has_tok = (p / "tokenizer.json").exists() or (p / "vocab.json").exists()
+    has_weights = any(p.glob("*.safetensors")) or any(p.glob("*.bin"))
+    return bool(has_tok and has_weights)
+
+
 def find_qwen_vl_weights() -> Path | None:
-    """Locate local Qwen3-VL weights directory without any network access."""
+    """Locate a complete local Qwen3-VL weights directory without any network access."""
     env_path = os.environ.get("RC_VLM_WEIGHTS", "").strip()
     if env_path:
         p = Path(env_path)
-        if (p / "config.json").exists():
+        if _is_complete_vlm_dir(p):
             return p
 
     candidates = [
@@ -52,7 +61,7 @@ def find_qwen_vl_weights() -> Path | None:
         Path("weights/qwen3_vl"),
     ]
     for p in candidates:
-        if (p / "config.json").exists():
+        if _is_complete_vlm_dir(p):
             return p
 
     hf_hub = Path.home() / ".cache/huggingface/hub"
@@ -62,8 +71,9 @@ def find_qwen_vl_weights() -> Path | None:
             key=lambda fp: fp.stat().st_mtime,
             reverse=True,
         )
-        if matches:
-            return matches[0].parent
+        for fp in matches:
+            if _is_complete_vlm_dir(fp.parent):
+                return fp.parent
     return None
 
 
@@ -90,7 +100,7 @@ def _ensure_vlm_loaded() -> tuple[Any, Any] | None:
         processor = AutoProcessor.from_pretrained(str(weights_dir), local_files_only=True)
         kwargs: dict[str, Any] = {
             "local_files_only": True,
-            "torch_dtype": torch.bfloat16,
+            "dtype": torch.bfloat16,
             "low_cpu_mem_usage": True,
         }
         if torch.cuda.is_available():
@@ -484,6 +494,64 @@ def perceive_goal_views(
         "maps": maps_by_view,
         "modes": modes,
     }
+
+
+def infer_goals_from_perceived_goal_views(
+    goal_objects: list[dict[str, Any]],
+    fixture_pose: np.ndarray,
+    *,
+    seat_radius_m: float = 0.032,
+) -> list[GoalSpecification]:
+    """Infer `GoalSpecification`s directly from 3D perceived goal-view objects + fixture CAD seats.
+
+    Provides a fast, zero-VLM-weight geometric goal grounder when natural-language regex
+    parsing is ambiguous or Qwen3-VL weight shards are not locally cached.
+    """
+    from brain.perception.part_catalog import part_kind
+    from brain.symskill.collision import FIXTURE_SEATS_LOCAL
+
+    if not goal_objects:
+        return []
+    fpose_inv = np.linalg.inv(np.asarray(fixture_pose, dtype=np.float64))
+    specs: list[GoalSpecification] = []
+    for idx, obj in enumerate(goal_objects):
+        cls_name = str(obj.get("class") or obj.get("type_id") or "")
+        if cls_name not in PART_CLASSES:
+            continue
+        T_w = obj.get("T")
+        if T_w is None:
+            continue
+        T_arr = np.asarray(T_w, dtype=np.float64)
+        if T_arr.shape != (4, 4):
+            continue
+        p_loc = fpose_inv[:3, :3] @ T_arr[:3, 3] + fpose_inv[:3, 3]
+        best_seat = ""
+        best_d = seat_radius_m
+        for seat_id, seat_spec in FIXTURE_SEATS_LOCAL.items():
+            sxy = np.asarray(seat_spec["xy"], dtype=np.float64)
+            d_xy = float(np.linalg.norm(p_loc[:2] - sxy))
+            if seat_id == "tray":
+                if (
+                    not best_seat
+                    and abs(float(p_loc[0] - sxy[0])) <= 0.055
+                    and abs(float(p_loc[1] - sxy[1])) <= 0.115
+                ):
+                    best_seat = "tray"
+            elif d_xy < best_d:
+                best_d = d_xy
+                best_seat = seat_id
+        if best_seat:
+            specs.append(
+                GoalSpecification(
+                    target_class=cls_name,
+                    seat=best_seat,
+                    order=idx,
+                    instruction_evidence=("perceived_goal_views_3d",),
+                    part_kind=part_kind(cls_name),
+                    quantifier="one",
+                )
+            )
+    return specs
 
 
 def compare_live_vs_goal_features(

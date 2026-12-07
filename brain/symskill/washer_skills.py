@@ -382,7 +382,7 @@ class WasherSkillsMixin:
                 poses_v = self.scene_parts()
                 fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
                 evs, arm_masks_full = self._verification_view_evidences(
-                    fpose_v, provider, perc, wframe, hmaps
+                    fpose_v, provider, perc, wframe, hmaps, exclude_pids={part}
                 )
                 verts = np.asarray(perc.objects.cad[mid][0], dtype=np.float64)
                 seat_spec = FIXTURE_SEATS_LOCAL[seat]
