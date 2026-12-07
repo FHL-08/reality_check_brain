@@ -91,8 +91,11 @@ class BoltSkillsMixin:
         diam = float(spec["diameter"])
         ax_flat = ax - s_n * n_hat
         n_flat = float(np.linalg.norm(ax_flat))
-        if abs(s_n) > 0.94:
-            table_z = self.table_z_at(Tw[:2, 3])
+        table_z_g = self.table_z_at(Tw[:2, 3])
+        z_above_g = float(Tw[2, 3]) - float(table_z_g)
+        standing_by_height = L > 0.055 and z_above_g >= 0.85 * 0.5 * (L + hh) and abs(s_n) > 0.75
+        if abs(s_n) > 0.905 or standing_by_height:
+            table_z = table_z_g
             z_top = table_z + L + hh
             ax_xy = (ax_flat / n_flat) if n_flat > 1e-3 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
             ax_xy = np.array([float(ax_xy[0]), float(ax_xy[1]), 0.0], dtype=np.float64)
@@ -3120,14 +3123,22 @@ class BoltSkillsMixin:
             ]
             tr_st = getattr(self, "grasp_tracking", {}).get(part)
             rel_st = tr_st.get("rel") if isinstance(tr_st, dict) else None
+            fixture_cov_st = poses["fixture"][2] if "fixture" in poses else None
             best_stage = None
             for sx in (0.45, 0.52, 0.58, 0.65):
-                for sy in (-0.28, -0.22, -0.15, 0.0, 0.15, 0.22, 0.28):
+                for sy in (-0.30, -0.24, -0.18, 0.0, 0.18, 0.24, 0.30):
                     sxy = np.array([sx, sy], dtype=np.float64)
-                    if float(np.linalg.norm(sxy - fx)) < 0.26:
+                    dist_fx_st = float(np.linalg.norm(sxy - fx))
+                    if dist_fx_st < 0.30:
                         continue
                     min_other = min((float(np.linalg.norm(sxy - oxy)) for oxy in other_xys), default=1.0)
                     if min_other < 0.14:
+                        continue
+                    # Ensure open tabletop clearance for the subsequent -30 deg pitched head-up re-pick.
+                    if not (
+                        chance_tool_clearance(sxy, 0.0, fx, fyaw, fixture_cov_st)["feasible"]
+                        and chance_tool_clearance(sxy, math.pi / 2.0, fx, fyaw, fixture_cov_st)["feasible"]
+                    ):
                         continue
                     for az_deg in (0.0, 90.0, 180.0, 270.0):
                         az = math.radians(az_deg)

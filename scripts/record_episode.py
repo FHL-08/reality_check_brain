@@ -428,6 +428,141 @@ def _render_reproj_overlay(
     return cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)
 
 
+def _render_belief_depth(
+    rgb: np.ndarray,
+    T_cam_world: np.ndarray | None,
+    K: np.ndarray | None,
+    table_est: dict | None,
+    belief_objs: list[dict],
+    cad_verts: dict[str, np.ndarray],
+    fixture_verts: np.ndarray | None,
+) -> np.ndarray:
+    """Render an inferno-colormapped 3D belief depth map (bright yellow=close, dark purple/black=far).
+
+    Uses only the robot's online estimated camera pose, estimated table plane, estimated fixture,
+    and believed object poses (existence >= 0.30). Zero simulator truth is read.
+    """
+    import cv2
+
+    H, W = rgb.shape[:2]
+    if T_cam_world is None or K is None:
+        return np.zeros((H, W, 3), dtype=np.uint8)
+
+    # Half-resolution z-buffer for fast, smooth ray-plane + CAD rasterization
+    hs, ws = H // 2, W // 2
+    sx, sy = W / float(ws), H / float(hs)
+    K_s = np.asarray(K, dtype=np.float64).copy()
+    K_s[0, :] /= sx
+    K_s[1, :] /= sy
+    K_inv = np.linalg.inv(K_s)
+
+    T_cw = np.asarray(T_cam_world, dtype=np.float64)
+    R_wc = T_cw[:3, :3]
+    t_wc = T_cw[:3, 3]
+
+    z_buf = np.full((hs, ws), np.inf, dtype=np.float32)
+
+    # 1. Estimated table plane via vectorized ray-plane intersection
+    if table_est is not None and "normal" in table_est and "offset_world" in table_est:
+        n_w = np.asarray(table_est["normal"], dtype=np.float64)
+        n_w = n_w / max(float(np.linalg.norm(n_w)), 1e-9)
+        d_w = float(table_est["offset_world"])
+        uu, vv = np.meshgrid(np.arange(ws, dtype=np.float64), np.arange(hs, dtype=np.float64))
+        rays_c = np.stack([uu, vv, np.ones_like(uu)], axis=-1) @ K_inv.T  # (hs, ws, 3), z=1
+        rays_w = rays_c @ R_wc.T
+        denom = rays_w @ n_w
+        num = d_w - float(np.dot(n_w, t_wc))
+        valid = np.abs(denom) > 1e-6
+        t_hit = np.where(valid, num / np.where(valid, denom, 1.0), -1.0)
+        hit_w = t_wc[None, None, :] + t_hit[:, :, None] * rays_w
+        on_table = (
+            (t_hit > 0.08)
+            & (t_hit < 3.0)
+            & (hit_w[:, :, 0] >= -0.05)
+            & (hit_w[:, :, 0] <= 1.25)
+            & (hit_w[:, :, 1] >= -0.85)
+            & (hit_w[:, :, 1] <= 0.85)
+        )
+        z_buf = np.where(on_table, t_hit.astype(np.float32), z_buf)
+
+    # 2. Believed fixture & objects (z-buffered per-part convex hulls, back-to-front)
+    R_cw = R_wc.T
+    draw_items: list[tuple[float, np.ndarray, np.ndarray]] = []
+    for obj in belief_objs:
+        oid = obj["id"]
+        tid = obj["type_id"]
+        if oid != "fixture" and float(obj.get("existence", 0.0)) < 0.30:
+            continue
+        T_obj = np.asarray(obj["T_world"], dtype=np.float64)
+        if oid == "fixture":
+            # Render fixture sub-boxes if available for crisp 3D depth structure
+            try:
+                from brain.symskill.collision import fixture_colliders_local
+
+                parts_local = [c["vertices"] for c in fixture_colliders_local()]
+            except Exception:
+                parts_local = [fixture_verts] if fixture_verts is not None else []
+        else:
+            v_arr = cad_verts.get(tid)
+            parts_local = [v_arr] if v_arr is not None else []
+        for verts in parts_local:
+            if verts is None or len(verts) < 3:
+                continue
+            pts_w = verts @ T_obj[:3, :3].T + T_obj[:3, 3]
+            pts_c = (pts_w - t_wc) @ R_cw.T
+            front = pts_c[:, 2] > 0.05
+            if int(np.sum(front)) < 3:
+                continue
+            pc_f = pts_c[front]
+            uv_h = pc_f @ K_s.T
+            uv_f = uv_h[:, :2] / uv_h[:, 2:3]
+            z_med = float(np.median(pc_f[:, 2]))
+            draw_items.append((z_med, uv_f, pc_f[:, 2]))
+
+    # Paint back-to-front using per-hull depth (taking min with z_buf so closer surfaces always win)
+    draw_items.sort(key=lambda it: it[0], reverse=True)
+    for _z_med, uv_f, z_vals in draw_items:
+        hull_idx = cv2.convexHull(uv_f.astype(np.float32), returnPoints=False)
+        if hull_idx is None or len(hull_idx) < 3:
+            continue
+        idx = hull_idx.reshape(-1)
+        poly = np.round(uv_f[idx]).astype(np.int32)
+        mask = np.zeros((hs, ws), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, poly, 255)
+        ys, xs = np.nonzero(mask)
+        if len(xs) == 0:
+            continue
+        # Fit linear depth plane z(u, v) over hull vertices for smooth 3D shading across each surface
+        A = np.column_stack([uv_f, np.ones(len(uv_f), dtype=np.float64)])
+        try:
+            coeff, *_ = np.linalg.lstsq(A, z_vals.astype(np.float64), rcond=None)
+            z_pix = (coeff[0] * xs + coeff[1] * ys + coeff[2]).astype(np.float32)
+            z_pix = np.clip(z_pix, float(np.min(z_vals)), float(np.max(z_vals)))
+        except np.linalg.LinAlgError:
+            z_pix = np.full(len(xs), float(np.median(z_vals)), dtype=np.float32)
+        z_buf[ys, xs] = np.minimum(z_buf[ys, xs], z_pix)
+
+    # 3. Convert metric depth -> inverse depth (disparity) -> inferno colormap (bright yellow = close)
+    valid_z = np.isfinite(z_buf)
+    disp = np.zeros((hs, ws), dtype=np.float32)
+    if np.any(valid_z):
+        z_clip = np.clip(z_buf[valid_z], 0.14, 2.20)
+        d_raw = 1.0 / z_clip
+        d_lo = float(np.percentile(d_raw, 2))
+        d_hi = float(np.percentile(d_raw, 99))
+        if d_hi - d_lo < 1e-4:
+            d_hi = d_lo + 1.0
+        disp_norm = np.clip((d_raw - d_lo) / (d_hi - d_lo), 0.0, 1.0)
+        disp[valid_z] = 0.08 + 0.92 * disp_norm
+    u8 = np.clip(np.round(disp * 255.0), 0, 255).astype(np.uint8)
+    u8_full = cv2.resize(u8, (W, H), interpolation=cv2.INTER_LINEAR)
+    bgr = cv2.applyColorMap(u8_full, cv2.COLORMAP_INFERNO)
+    # Keep unmodeled background (infinite depth) pure black like Depth Anything sky
+    bg_full = cv2.resize((~valid_z).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+    bgr[bg_full] = 0
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
 def _extract_3d_points(last_perception: dict, base_z: float) -> list[list[float]]:
     """Collect multi-view 3D reconstruction points: triangulated rays, fixture kps, foreground grid."""
     from brain.perception.joint_pose import triangulate
@@ -894,6 +1029,16 @@ def record_single_episode(
                     rgb, state["last_conv_maps"].get(v), dino_heats.get(v), len(CONV_PARTS)
                 )
                 _save_jpeg(frames_dir / f"f{k:04d}_{v}_heat.jpg", heat_img, quality=85)
+                depth_img = _render_belief_depth(
+                    rgb,
+                    T_est_by_view.get(v),
+                    K_by_view.get(v),
+                    table_est,
+                    belief_objs,
+                    cad_verts,
+                    fixture_verts,
+                )
+                _save_jpeg(frames_dir / f"f{k:04d}_{v}_depth.jpg", depth_img, quality=86)
                 reproj_img = _render_reproj_overlay(
                     rgb, T_est_by_view.get(v), K_by_view.get(v), belief_objs, cad_verts, fixture_verts
                 )

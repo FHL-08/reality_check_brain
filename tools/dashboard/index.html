@@ -193,9 +193,10 @@
             <span class="sync-title">Cameras</span>
             <div class="sync-btns">
               <button class="sync-btn active-sync" data-mode="rgb">RGB</button>
+              <button class="sync-btn" data-mode="depth">Depth</button>
               <button class="sync-btn" data-mode="pca">PCA</button>
               <button class="sync-btn" data-mode="det">Det</button>
-              <button class="sync-btn" data-mode="heat">Heat</button>
+              <button class="sync-btn" data-mode="heat">Part Heat</button>
               <button class="sync-btn" data-mode="reproj">Reproj</button>
             </div>
           </div>
@@ -205,9 +206,10 @@
               <div class="cam-title"><span class="cam-dot cam-wrist"></span>Wrist</div>
               <select class="cam-mode-select" data-view="wrist" aria-label="Wrist camera layer">
                 <option value="rgb">RGB</option>
+                <option value="depth">Belief Depth</option>
                 <option value="pca">DINOv3 PCA</option>
                 <option value="det">Detections &amp; Masks</option>
-                <option value="heat">Heatmap</option>
+                <option value="heat">Part Heatmap</option>
                 <option value="reproj">Belief Reprojection</option>
               </select>
             </div>
@@ -221,9 +223,10 @@
               <div class="cam-title"><span class="cam-dot cam-left"></span>Left</div>
               <select class="cam-mode-select" data-view="left" aria-label="Left camera layer">
                 <option value="rgb">RGB</option>
+                <option value="depth">Belief Depth</option>
                 <option value="pca">DINOv3 PCA</option>
                 <option value="det">Detections &amp; Masks</option>
-                <option value="heat">Heatmap</option>
+                <option value="heat">Part Heatmap</option>
                 <option value="reproj">Belief Reprojection</option>
               </select>
             </div>
@@ -237,9 +240,10 @@
               <div class="cam-title"><span class="cam-dot cam-right"></span>Right</div>
               <select class="cam-mode-select" data-view="right" aria-label="Right camera layer">
                 <option value="rgb">RGB</option>
+                <option value="depth">Belief Depth</option>
                 <option value="pca">DINOv3 PCA</option>
                 <option value="det">Detections &amp; Masks</option>
-                <option value="heat">Heatmap</option>
+                <option value="heat">Part Heatmap</option>
                 <option value="reproj">Belief Reprojection</option>
               </select>
             </div>
