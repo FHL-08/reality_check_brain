@@ -59,7 +59,7 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        close_cmd = g2f_cmd_for_gap(max(0.004, od - 0.006))
+        close_cmd = g2f_cmd_for_gap(max(0.004, od - 0.012))
 
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
@@ -67,7 +67,7 @@ class WasherSkillsMixin:
         Tw = self.part_pose_world(poses[part][1])
         centre = Tw[:3, 3].copy()
         table_z = float(self.table_z_at(centre[:2]))
-        grasp_z = table_z + max(0.0015, 0.5 * thickness)
+        grasp_z = table_z + min(0.0015, 0.5 * thickness)
         p_grasp = np.array([float(centre[0]), float(centre[1]), grasp_z], dtype=np.float64)
         p_hover = p_grasp + np.array([0.0, 0.0, 0.075], dtype=np.float64)
         p_high = np.array([float(centre[0]), float(centre[1]), max(table_z + 0.24, 0.26)], dtype=np.float64)
@@ -158,7 +158,7 @@ class WasherSkillsMixin:
                 c_s = np.asarray(T_est, dtype=np.float64)[:3, 3]
                 tz_s = float(self.table_z_at(c_s[:2]))
                 p_s = np.array(
-                    [float(c_s[0]), float(c_s[1]), tz_s + max(0.0015, 0.5 * thickness)],
+                    [float(c_s[0]), float(c_s[1]), tz_s + min(0.0015, 0.5 * thickness)],
                     dtype=np.float64,
                 )
                 return p_s, R_pick
@@ -209,8 +209,11 @@ class WasherSkillsMixin:
         )
         lift_end = self._sim_time()
         gap_now = gap_for_g2f_cmd(float(self.sim.gripper()))
-        # Thin washer grasp check: jaws stopped near OD (not fully closed empty)
-        aperture_ok = (od - GRASP_CONTACT_COMPRESSION_M - 0.010) <= gap_now <= (od + 0.012)
+        cmd_gap = gap_for_g2f_cmd(close_cmd)
+        # Real washer grasp stalls jaws measurably above commanded close_cmd (never an empty close).
+        stalled_on_part = (gap_now >= cmd_gap + 0.0035) and (
+            (od - GRASP_CONTACT_COMPRESSION_M - 0.008) <= gap_now <= (od + 0.012)
+        )
         if (
             hasattr(self, "_finish_checkpoint_lift")
             and getattr(getattr(self, "sim", None), "provider", None) is not None
@@ -218,7 +221,7 @@ class WasherSkillsMixin:
             ckpt_ok, ckpt, rel_fin = self._finish_checkpoint_lift(
                 part, mid, od, close_cmd, rel_close, lift_end
             )
-            grasp_ok = bool(ckpt_ok or (aperture_ok and m_lift.ok))
+            grasp_ok = bool(ckpt_ok or (stalled_on_part and m_lift.ok))
             if grasp_ok and not ckpt_ok:
                 self.grasp_evidence[part] = {
                     "verified": True,
@@ -230,7 +233,7 @@ class WasherSkillsMixin:
                     "grasp_checkpoint": ckpt,
                 }
         else:
-            grasp_ok = bool(aperture_ok and m_lift.ok)
+            grasp_ok = bool(stalled_on_part and m_lift.ok)
             if grasp_ok:
                 self.grasp_evidence[part] = {
                     "verified": True,
@@ -606,21 +609,17 @@ class WasherSkillsMixin:
         n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
 
         Tw_bolt = self.part_pose_world(poses[base_bolt][1])
-        ax_b = Tw_bolt[:3, 0] / max(float(np.linalg.norm(Tw_bolt[:3, 0])), 1e-9)
-        # Ensure we pick the upper end (shank tip for head-down standing bolt)
+        # A standing bolt resting on its flat hex head is physically aligned with the table normal n_hat.
+        # Projecting along the raw side-camera bolt axis amplifies 10-15 deg orientation noise into
+        # >10 mm XY error at the shank tip; use n_hat through the perceived bolt centre instead.
         bspec = PARTS[bolt_cls]
         L = float(bspec["length"])
         hh = float(bspec["head_height"])
-        end_pos = Tw_bolt[:3, 3] + ax_b * (0.5 * (L + hh))
-        end_neg = Tw_bolt[:3, 3] - ax_b * (0.5 * (L + hh))
-        tip_world = end_neg if float(end_neg[2]) >= float(end_pos[2]) else end_pos
-        under_head_world = Tw_bolt[:3, 3] + ax_b * (0.5 * (L - hh))
-        if float(end_pos[2]) > float(end_neg[2]):
-            # If axis sign was flipped in perception, bearing face is still hh above table
-            under_head_world = np.array(
-                [float(tip_world[0]), float(tip_world[1]), float(self.table_z_at(tip_world[:2])) + hh],
-                dtype=np.float64,
-            )
+        bolt_xy = Tw_bolt[:2, 3]
+        table_z_b = float(self.table_z_at(bolt_xy))
+        bolt_base = np.array([float(bolt_xy[0]), float(bolt_xy[1]), table_z_b], dtype=np.float64)
+        tip_world = bolt_base + n_hat * (L + hh)
+        under_head_world = bolt_base + n_hat * hh
 
         R_cur = self.current_tool_rotation()
         R_place = R_down_with_yaw(math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0])))

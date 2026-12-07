@@ -3207,19 +3207,22 @@ class BoltSkillsMixin:
                     n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
                     desired = n_hat
 
-        # Gain clearance before large wrist reorientation without switching IK branches.
+        # Gain clearance before large wrist reorientation when still low; skip if already lifted clear.
         p_raise = self.pinch_pos_world().copy()
-        p_raise[2] += 0.03
-        raise_move = self.move_pinch_checked(
-            p_raise,
-            self.current_tool_rotation(),
-            close,
-            0.006,
-            0.08,
-            0.15,
-            part_class=mid,
-            part_name=part,
-        )
+        if float(p_raise[2]) < 0.18:
+            p_raise[2] += 0.03
+            raise_move = self.move_pinch_checked(
+                p_raise,
+                self.current_tool_rotation(),
+                close,
+                0.006,
+                0.08,
+                0.15,
+                part_class=mid,
+                part_name=part,
+            )
+        else:
+            raise_move = MoveResult(True, 0.0, 0.0)
         out["raise"] = {"ok": raise_move.ok, "reason": raise_move.reason}
         if not raise_move.ok:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
@@ -3355,7 +3358,7 @@ class BoltSkillsMixin:
 
         dz_above = L + 0.025 + max(0.0, -rest_offset)
         max_rel = max(0.012, L - 0.015)
-        dz_rel_cands = [d for d in (0.005, 0.012, 0.020, 0.030, 0.042, 0.052) if d <= max_rel]
+        dz_rel_cands = [d for d in (0.005, 0.012, 0.020, 0.030, 0.042, 0.052, 0.064, 0.076) if d <= max_rel]
         if not dz_rel_cands:
             dz_rel_cands = [0.005]
         dz_mouth = max(0.018, L - 0.015)
@@ -3462,6 +3465,7 @@ class BoltSkillsMixin:
         # Horizontal transit above the fixture checked full held-part swept clearance; during
         # straight concentric in-bore insertion the shank intentionally enters the 2 mm-clearance
         # bore while robot/gripper clearance against the fixture remains strictly enforced.
+        xy_shift = np.zeros(3, dtype=np.float64)
         if dz_mouth > dz_rel + 0.005:
             m_mouth = self.move_pinch_checked(
                 p_mouth,
@@ -3473,9 +3477,37 @@ class BoltSkillsMixin:
                 part_class=None,
                 sweep_margin=-0.002,
             )
+            if not m_mouth.ok and m_mouth.reason == "progress stall":
+                # Compliant 4-point +-3 mm chamfer search when shank tip catches on bore/washer lip.
+                for ox, oy in ((0.003, 0.0), (-0.003, 0.0), (0.0, 0.003), (0.0, -0.003)):
+                    cand_shift = np.array([ox, oy, 0.0], dtype=np.float64)
+                    self.move_pinch_checked(
+                        p_above + cand_shift,
+                        R_t,
+                        close,
+                        0.005,
+                        0.04,
+                        0.12,
+                        part_class=None,
+                        sweep_margin=-0.002,
+                    )
+                    m_try = self.move_pinch_checked(
+                        p_mouth + cand_shift,
+                        R_t,
+                        close,
+                        0.004,
+                        0.04,
+                        0.06,
+                        part_class=None,
+                        sweep_margin=-0.002,
+                    )
+                    if m_try.ok:
+                        m_mouth = m_try
+                        xy_shift = cand_shift
+                        break
             if not m_mouth.ok:
                 sols_m = ur_ik.nearest_branch(
-                    ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_mouth, R_t)), self.sim.q()
+                    ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_mouth + xy_shift, R_t)), self.sim.q()
                 )
                 if sols_m:
                     m_mouth = self.move_to_q_checked(
@@ -3484,7 +3516,7 @@ class BoltSkillsMixin:
         else:
             m_mouth = MoveResult(True, 0.0, 0.0)
         m_rel = self.move_pinch_checked(
-            p_rel,
+            p_rel + xy_shift,
             R_t,
             close,
             0.004,
