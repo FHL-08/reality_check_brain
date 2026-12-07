@@ -666,7 +666,10 @@ class WasherSkillsMixin:
             if m_eng.ok
             else m_eng
         )
-        if not m_dn.ok and m_eng.ok:
+        # Only run chamfer wiggle if gripper stalled ABOVE the bolt tip (never lift an already-threaded washer back off!)
+        cur_pinch_z = float(self.pinch_pos_world()[2])
+        already_threaded = cur_pinch_z <= float(tip_world[2] - part_offset[2]) - 0.004
+        if not m_dn.ok and m_eng.ok and not already_threaded:
             # Compliant 4-point +/-4 mm chamfer search around shank tip before falling back
             for dx_c, dy_c in ((0.004, 0.0), (-0.004, 0.0), (0.0, 0.004), (0.0, -0.004)):
                 d_xy = np.array([dx_c, dy_c, 0.0], dtype=np.float64)
@@ -692,9 +695,14 @@ class WasherSkillsMixin:
                     max_lin=0.04,
                     part_class=None,
                 )
-                if m_try.ok:
-                    m_dn = m_try
+                if (
+                    m_try.ok
+                    or float(self.pinch_pos_world()[2]) <= float(tip_world[2] - part_offset[2]) - 0.004
+                ):
+                    m_dn = m_try if m_try.ok else m_eng
                     break
+        if not m_dn.ok and m_eng.ok and already_threaded:
+            m_dn = m_eng
         if not m_dn.ok and m_eng.ok:
             # If threading below tip still stalled lightly, release from engaged height above tip.
             m_dn = m_eng

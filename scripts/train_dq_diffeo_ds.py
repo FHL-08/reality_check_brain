@@ -31,6 +31,7 @@ DEFAULT_SPECS = [
     ("out/symskill_evals/evals/tasks/packs/tier_b/b3_two_nuts_to_pockets.json", 7000),
     ("out/symskill_evals/evals/tasks/packs/tier_a/a4_bolt_standing_in_tray.json", 7001),
     ("out/symskill_evals/evals/tasks/packs/tier_w6/w_26_ord_two_nuts_pockets.json", 7001),
+    ("out/symskill_evals/evals/tasks/packs/tier_v1/hv_02_bolt_m24_hole.json", 7000),
 ]
 
 
