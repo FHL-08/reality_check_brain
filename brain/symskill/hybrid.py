@@ -383,9 +383,10 @@ def validate_schemas() -> None:
 
 from brain.symskill.bolt_skills import BoltSkillsMixin
 from brain.symskill.nut_skills import NutSkillsMixin
+from brain.symskill.washer_skills import WasherSkillsMixin
 
 
-class HybridExecutor(NutSkillsMixin, BoltSkillsMixin):
+class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
     """Execute hand-owned nut primitives through the existing rate-free servo adapter."""
 
     def __init__(self, sim, budget_s: float | None = None):
@@ -3689,7 +3690,264 @@ class HybridSymbolicExecutor:
             )
         raise ValueError(f"unknown hybrid primitive {act.op.name}")
 
+    def _is_pure_hex_nut_goals(self) -> bool:
+        if not self.goal_specifications:
+            return True
+        for spec in self.goal_specifications:
+            if spec.on_kind or spec.pose == "standing":
+                return False
+            if spec.seat == "tray" or spec.seat.startswith("bore") or "bore" in spec.seat:
+                return False
+            if spec.effective_kind() not in ("nut", "any"):
+                return False
+        return True
+
+    def _is_single_standing_bolt_goal(self) -> bool:
+        return bool(
+            self.goal_specifications
+            and len(self.goal_specifications) == 1
+            and self.goal_specifications[0].seat == "tray"
+            and self.goal_specifications[0].pose == "standing"
+        )
+
+    def _find_standing_bolt_id(self, washer_cls: str) -> str | None:
+        """Find the best perceived standing bolt track to thread a washer onto."""
+        poses = self.driver.scene_parts()
+        tplane = self.driver.table_plane_world()
+        n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
+        w_hole = float(PARTS.get(washer_cls, {}).get("hole", 0.034))
+        cands = []
+        for pid, (mid, T, _cov) in poses.items():
+            if pid == "fixture" or PARTS.get(mid, {}).get("kind") != "bolt":
+                continue
+            Tw = self.driver.part_pose_world(T)
+            ax = Tw[:3, 0] / max(float(np.linalg.norm(Tw[:3, 0])), 1e-9)
+            upright_score = abs(float(np.dot(ax, n_hat)))
+            if upright_score < 0.80:
+                continue
+            b_diam = float(PARTS[mid]["diameter"])
+            fits = 1 if b_diam < w_hole + 0.002 else 0
+            cands.append((fits, upright_score, float(Tw[2, 3]), pid))
+        if not cands:
+            return None
+        cands.sort(reverse=True)
+        return cands[0][3]
+
+    def _place_nut_in_tray(self, part: str, part_class: str | None) -> bool:
+        poses = self.driver.scene_parts()
+        if part not in poses:
+            return False
+        fx, fyaw = self.driver.fixture_state(poses)
+        fpose = fixture_pose_world(poses) if "fixture" in poses else None
+        tplane = self.driver.table_plane_world()
+        T = poses[part][1]
+        if self.driver.nut_posture(T) != "flat" and not self.driver.grasp_reorient_edge_nut(
+            part, seat="tray", part_class=part_class
+        ):
+            return False
+        if not self.driver.grasp_evidence.get(part, {}).get("verified") and not self.driver.pick_flat_nut(
+            part, fyaw + math.pi / 2.0, part_class=part_class
+        ):
+            return False
+        close_cmd = float(self.sim.gripper())
+        tray_top = seat_world_pos(fx, fyaw, "tray", fixture_pose=fpose)
+        R_cur = self.driver.current_tool_rotation()
+        p_hi = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.12], dtype=np.float64)
+        p_lo = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.03], dtype=np.float64)
+        m1 = self.driver._move_pinch_or_ik(
+            p_hi, R_cur, close_cmd, fpose, tplane, part_class=part_class, part_name=part
+        )
+        m2 = (
+            self.driver._move_pinch_or_ik(
+                p_lo, R_cur, close_cmd, fpose, tplane, max_lin=0.12, part_class=part_class, part_name=part
+            )
+            if m1.ok
+            else m1
+        )
+        self.driver.hold_gripper(1.0, 0.7)
+        if hasattr(self.driver, "grasp_tracking"):
+            self.driver.grasp_tracking.pop(part, None)
+        if hasattr(self.driver, "grasp_evidence"):
+            self.driver.grasp_evidence.pop(part, None)
+        self.driver._clear_held_class_prior()
+        self.driver._move_pinch_or_ik(p_hi, R_cur, 1.0, fpose, tplane)
+        self.driver.hold_gripper(1.0, 0.4)
+        if m2.ok and self.sim.stop is None:
+            self.driver.verified_seats[(part, "tray")] = True
+            return True
+        return False
+
+    def _run_general_goals(self) -> dict:
+        """Generalized multi-goal executor for bolts-in-bores, washers, standing bolts, tray, and mixed tasks."""
+        self._refresh_goal_binding()
+        expanded_specs = list(getattr(self, "_expanded_goal_specs", None) or self.goal_specifications or ())
+        if not expanded_specs:
+            return {
+                "success": True,
+                "atoms": set(),
+                "actions": self.actions,
+                "events": self.driver.events,
+                "failure": None,
+                "bindings": list(self.binding_history),
+            }
+
+        # Build execution order: preserve instruction order when ordered, and always seat a washer
+        # over a bore BEFORE inserting a bolt through that washer into the same bore.
+        indices = list(range(len(expanded_specs)))
+        if not self.ordered:
+            # Topological priority: washers over bores first, then everything else (bolts with on_kind='washer' last)
+            def _goal_priority(idx: int) -> tuple[int, int]:
+                sp = expanded_specs[idx]
+                kind = sp.effective_kind()
+                if kind == "washer" and sp.seat != "tray" and not sp.on_kind:
+                    return (0, idx)
+                if sp.on_kind == "washer":
+                    return (2, idx)
+                return (1, idx)
+
+            indices.sort(key=_goal_priority)
+
+        seated_washer_thickness_by_bore: dict[str, float] = {}
+        completed_goals: set[int] = set()
+
+        for g_idx in indices:
+            spec = expanded_specs[g_idx]
+            alpha, beta = 2.0, 1.0
+            goal_done = False
+            last_failure = None
+
+            while not self.driver.out_of_time():
+                self._refresh_goal_binding()
+                binding = next((b for b in self.bindings if b.goal_index == g_idx), None)
+                if binding is None or binding.object_id is None:
+                    self._active_look_for_unbound()
+                    self._refresh_goal_binding()
+                    binding = next((b for b in self.bindings if b.goal_index == g_idx), None)
+                    if binding is None or binding.object_id is None:
+                        beta += 1.0
+                        if alpha / (alpha + beta) < 0.25:
+                            last_failure = f"goal {g_idx} unbound ({spec.effective_kind()}, {spec.seat})"
+                            break
+                        continue
+
+                part_id = binding.object_id
+                part_cls = binding.target_class
+                seat = binding.seat or spec.seat
+                kind = PARTS.get(part_cls, {}).get("kind") or spec.effective_kind()
+
+                def _rebind_this(idx=g_idx) -> str | None:
+                    self._refresh_goal_binding()
+                    b_now = next((b for b in self.bindings if b.goal_index == idx), None)
+                    return b_now.object_id if b_now is not None else None
+
+                rec = {
+                    "t": round(self.sim.time() - self.driver.t0, 2),
+                    "action": f"goal[{g_idx}]({kind}:{part_cls}->{seat or spec.on_kind})",
+                    "plan_len": len(indices) - len(completed_goals),
+                }
+                self.actions.append(rec)
+
+                ok = False
+                if kind == "nut" and seat.startswith("hex_"):
+                    sub = HybridSymbolicExecutor(
+                        self.sim,
+                        goals={part_id: seat},
+                        budget_s=self.driver.budget_s,
+                        ordered=False,
+                    )
+                    sub.driver = self.driver
+                    sub._bound_classes = {part_id: part_cls}
+                    sub_res = sub._run_control()
+                    self.actions.extend(sub.actions)
+                    ok = bool(sub_res.get("success"))
+                    last_failure = sub_res.get("failure")
+                elif kind == "nut" and seat == "tray":
+                    ok = self._place_nut_in_tray(part_id, part_cls)
+                    if not ok:
+                        last_failure = "place_nut_in_tray failed"
+                elif kind == "bolt" and seat == "tray" and spec.pose == "standing":
+                    res = self.driver.stand_bolt_in_tray(part_id, rebind_fn=_rebind_this)
+                    ok = bool(res.get("ok"))
+                    last_failure = res.get("failure")
+                elif kind == "bolt" and seat == "tray":
+                    res = self.driver.place_bolt_in_tray(part_id, rebind_fn=_rebind_this)
+                    ok = bool(res.get("ok"))
+                    last_failure = res.get("failure")
+                elif kind == "bolt" and seat.startswith("bore_"):
+                    on_w = spec.on_kind == "washer"
+                    w_thick = seated_washer_thickness_by_bore.get(seat, 0.005 if on_w else 0.0)
+                    res = self.driver.insert_bolt_into_hole(
+                        part_id, seat, on_washer=on_w, washer_thickness=w_thick, rebind_fn=_rebind_this
+                    )
+                    ok = bool(res.get("ok"))
+                    last_failure = res.get("failure")
+                elif kind == "washer" and seat.startswith("bore_"):
+                    res = self.driver.place_washer_over_bore(part_id, seat, part_class=part_cls)
+                    ok = bool(res.get("ok"))
+                    last_failure = res.get("failure")
+                    if ok:
+                        seated_washer_thickness_by_bore[seat] = float(
+                            PARTS.get(part_cls, {}).get("thickness", 0.005)
+                        )
+                elif kind == "washer" and seat == "tray":
+                    res = self.driver.place_washer_in_tray(part_id, part_class=part_cls)
+                    ok = bool(res.get("ok"))
+                    last_failure = res.get("failure")
+                elif kind == "washer" and spec.on_kind == "bolt":
+                    base_bolt = self._find_standing_bolt_id(part_cls)
+                    if base_bolt is None:
+                        self._active_look_for_unbound()
+                        base_bolt = self._find_standing_bolt_id(part_cls)
+                    if base_bolt is None:
+                        ok = False
+                        last_failure = "standing base bolt unobserved"
+                    else:
+                        res = self.driver.place_washer_on_standing_bolt(
+                            part_id, base_bolt, part_class=part_cls
+                        )
+                        ok = bool(res.get("ok"))
+                        last_failure = res.get("failure")
+                else:
+                    last_failure = (
+                        f"unsupported goal ({kind}, seat={seat!r}, on={spec.on_kind!r}, pose={spec.pose!r})"
+                    )
+                    rec["result"] = "failed"
+                    break
+
+                rec["result"] = "done" if ok else "failed"
+                if ok:
+                    completed_goals.add(g_idx)
+                    goal_done = True
+                    break
+                beta += 1.0
+                if alpha / (alpha + beta) < 0.25 or self.sim.stop is not None:
+                    break
+
+            if not goal_done:
+                return {
+                    "success": False,
+                    "atoms": set(),
+                    "actions": self.actions,
+                    "events": self.driver.events,
+                    "failure": last_failure or f"goal {g_idx} failed",
+                    "bindings": list(self.binding_history),
+                }
+
+        self.driver.hold_gripper(1.0, 1.0)
+        return {
+            "success": True,
+            "atoms": set(),
+            "actions": self.actions,
+            "events": self.driver.events,
+            "failure": None,
+            "bindings": list(self.binding_history),
+        }
+
     def run(self) -> dict:
+        if self._is_single_standing_bolt_goal():
+            return self.run_standing_bolt()
+        if not self._is_pure_hex_nut_goals():
+            return self._run_general_goals()
         out = self._run_control()
         out["bindings"] = list(self.binding_history)
         return out

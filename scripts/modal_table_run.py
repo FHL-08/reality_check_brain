@@ -226,6 +226,8 @@ def main(
     from symskill_table_run import DEFAULT_CASES
 
     specs = dict(DEFAULT_CASES)
+    for p_task in (REPO / "out/symskill_evals/evals/tasks").rglob("*.json"):
+        specs.setdefault(p_task.stem, str(p_task.relative_to(REPO)))
     wanted = []
     for item in [c for c in cases.split(",") if c] or list(specs):
         name, _, s = item.partition(":")

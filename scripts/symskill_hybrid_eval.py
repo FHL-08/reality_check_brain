@@ -87,13 +87,6 @@ def run_hybrid(
             parsed_instruction = parse_instruction_specification(instruction_spec.instruction)
             ordered_goals = bool(parsed_instruction["ordered"])
             goal_specifications = parse_goal_specification(instruction_spec)
-            standing_goal_specs = [
-                g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"
-            ]
-            if standing_goal_specs and len(standing_goal_specs) != len(goal_specifications):
-                raise ValueError(
-                    "hybrid vertical slice supports uniform hex-pocket nut goals or tray-standing bolt goals only"
-                )
             discovery_metrics = None
             initial_truth_scene = None
             if perception_fed:
@@ -117,26 +110,11 @@ def run_hybrid(
                     else EngineAdapter(env)
                 )
             goal_specifications = expand_quantified_goals(goal_specifications, sim.scene())
-            standing_goal_specs = [
-                g for g in goal_specifications if g.seat == "tray" and g.pose == "standing"
-            ]
-            if standing_goal_specs:
-                if len(standing_goal_specs) != 1:
-                    raise ValueError("standing vertical slice currently supports one bolt goal")
-                ex = HybridSymbolicExecutor(
-                    sim, ordered=ordered_goals, goal_specifications=goal_specifications
-                )
-                result = ex.run_standing_bolt()
-                if result.get("success") and not sim.done():
-                    ex.driver.hold_gripper(1.0, 1.0)
-            else:
-                ex = HybridSymbolicExecutor(
-                    sim, ordered=ordered_goals, goal_specifications=goal_specifications
-                )
-                result = ex.run()
-                if result["success"] and not sim.done():
-                    # let the engine's own geometric success verdict settle; never use it as a control input
-                    ex.driver.hold_gripper(1.0, 1.0)
+            ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
+            result = ex.run()
+            if result.get("success") and not sim.done():
+                # let the engine's own geometric success verdict settle; never use it as a control input
+                ex.driver.hold_gripper(1.0, 1.0)
             if perception_fed and initial_truth_scene is not None:
                 out["discovery"] = discovery_metrics
                 out["binding_score"] = score_binding_correctness(

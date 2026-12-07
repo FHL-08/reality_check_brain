@@ -73,16 +73,43 @@ PARTS = {
     "nut_m24": {"kind": "nut", "across_flats": 0.036, "thickness": 0.0215},
     "nut_m30": {"kind": "nut", "across_flats": 0.046, "thickness": 0.0256},
     "nut_m36": {"kind": "nut", "across_flats": 0.055, "thickness": 0.0310},
-    "washer_m12": {"kind": "washer", "outer_diameter": 0.024, "thickness": 0.0025},
-    "washer_m16": {"kind": "washer", "outer_diameter": 0.030, "thickness": 0.0030},
-    "washer_m20": {"kind": "washer", "outer_diameter": 0.037, "thickness": 0.0030},
-    "washer_m33": {"kind": "washer", "outer_diameter": 0.060, "thickness": 0.0050},
+    "washer_m12": {"kind": "washer", "outer_diameter": 0.024, "hole": 0.013, "thickness": 0.0025},
+    "washer_m16": {"kind": "washer", "outer_diameter": 0.030, "hole": 0.017, "thickness": 0.0030},
+    "washer_m20": {"kind": "washer", "outer_diameter": 0.037, "hole": 0.021, "thickness": 0.0030},
+    "washer_m33": {"kind": "washer", "outer_diameter": 0.060, "hole": 0.034, "thickness": 0.0050},
 }
 
 FIXTURE_BLOCK_MIN = np.array([-0.026, -0.115])
 FIXTURE_BLOCK_MAX = np.array([0.125, 0.115])
 FIXTURE_SEATS_LOCAL = {
     "tray": {"xy": (-0.0735, 0.000), "floor_z": 0.004, "top_z": 0.022, "kind": "tray"},
+    "bore_m16": {
+        "xy": (0.0072, 0.0035),
+        "floor_z": 0.060,
+        "top_z": 0.115,
+        "kind": "hole_vertical",
+        "diameter": 0.020,
+        "radius": 0.010,
+        "chamfer": 0.008,
+    },
+    "bore_m24": {
+        "xy": (0.0072, 0.0860),
+        "floor_z": 0.040,
+        "top_z": 0.115,
+        "kind": "hole_vertical",
+        "diameter": 0.028,
+        "radius": 0.014,
+        "chamfer": 0.008,
+    },
+    "bore_m30": {
+        "xy": (0.0072, -0.0825),
+        "floor_z": 0.010,
+        "top_z": 0.115,
+        "kind": "hole_vertical",
+        "diameter": 0.035,
+        "radius": 0.0175,
+        "chamfer": 0.008,
+    },
     "hex_m24": {
         "xy": (0.07735, -0.0825),
         "floor_z": 0.105,
@@ -231,10 +258,25 @@ COMMANDED_PROGRESS_RESOLUTION_M = 0.002
 COMMANDED_PROGRESS_RESOLUTION_RAD = 0.010
 
 BORES_LOCAL = {
-    "bore_m16": {"xy": (0.0072, 0.0035), "floor_z": 0.060, "top_z": 0.115, "radius": 0.010},
-    "bore_m24": {"xy": (0.0072, 0.0860), "floor_z": 0.040, "top_z": 0.115, "radius": 0.014},
-    "bore_m30": {"xy": (0.0072, -0.0825), "floor_z": 0.010, "top_z": 0.115, "radius": 0.0175},
+    "bore_m16": {"xy": (0.0072, 0.0035), "floor_z": 0.060, "top_z": 0.115, "radius": 0.010, "chamfer": 0.008},
+    "bore_m24": {"xy": (0.0072, 0.0860), "floor_z": 0.040, "top_z": 0.115, "radius": 0.014, "chamfer": 0.008},
+    "bore_m30": {
+        "xy": (0.0072, -0.0825),
+        "floor_z": 0.010,
+        "top_z": 0.115,
+        "radius": 0.0175,
+        "chamfer": 0.008,
+    },
 }
+
+
+def bolt_head_sink_m(bolt_class: str, seat_id: str) -> float:
+    """CAD distance a seated bolt's bearing face sinks below top_z on the bore's 45-deg mouth chamfer."""
+    part = PARTS[bolt_class]
+    seat = FIXTURE_SEATS_LOCAL[seat_id]
+    corner = float(part["across_flats"]) / math.sqrt(3.0)
+    chamfer = float(seat.get("chamfer", 0.008))
+    return float(np.clip(float(seat["radius"]) + chamfer - corner, 0.0, chamfer))
 
 
 TRAY_SOLID_BOXES_LOCAL = (
@@ -421,9 +463,11 @@ def fixture_sdf_batch(
         void = sd_extruded_xy_shape_batch(p, float(seat["floor_z"]), float(seat["top_z"]), hxy)
         sd = np.maximum(sd, -void)
     for bore in BORES_LOCAL.values():
-        radial = np.linalg.norm(p[:, :2] - np.asarray(bore["xy"], dtype=np.float64), axis=1) - float(
-            bore["radius"]
-        )
+        b_chamfer = float(bore.get("chamfer", 0.008))
+        z_bmouth = float(bore["top_z"]) - b_chamfer
+        b_frac = np.clip((p[:, 2] - z_bmouth) / b_chamfer, 0.0, 1.0)
+        b_radius = float(bore["radius"]) + np.where(p[:, 2] > z_bmouth, b_chamfer * b_frac, 0.0)
+        radial = np.linalg.norm(p[:, :2] - np.asarray(bore["xy"], dtype=np.float64), axis=1) - b_radius
         void = sd_extruded_xy_shape_batch(p, float(bore["floor_z"]), float(bore["top_z"]), radial)
         sd = np.maximum(sd, -void)
     return sd
@@ -433,8 +477,8 @@ def fixture_sdf(p_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> flo
     """CAD signed distance to the fixture solid in tabletop world coordinates.
 
     The raised block is exact. Hex pockets and cylindrical bores are subtracted as vertical CAD
-    prisms, including the 4 mm linear pocket lead-ins. This is the collision geometry used
-    for swept feasibility, not a target-point OBB.
+    prisms, including the 4 mm linear pocket lead-ins and 8 mm bore chamfers. This is the collision
+    geometry used for swept feasibility, not a target-point OBB.
     """
     x, y, z = np.asarray(p_world, dtype=np.float64)
     c, sn = math.cos(fyaw), math.sin(fyaw)
@@ -461,7 +505,12 @@ def fixture_sdf(p_world: np.ndarray, fixture_xy: np.ndarray, fyaw: float) -> flo
         void = sd_extruded_xy_shape(p, seat["xy"], float(seat["floor_z"]), float(seat["top_z"]), hxy)
         sd = max(sd, -void)
     for bore in BORES_LOCAL.values():
-        radial = float(np.linalg.norm(np.array([lx, ly]) - np.asarray(bore["xy"]))) - float(bore["radius"])
+        b_chamfer = float(bore.get("chamfer", 0.008))
+        z_bmouth = float(bore["top_z"]) - b_chamfer
+        b_radius = float(bore["radius"])
+        if float(p[2]) > z_bmouth:
+            b_radius += b_chamfer * min(1.0, (float(p[2]) - z_bmouth) / b_chamfer)
+        radial = float(np.linalg.norm(np.array([lx, ly]) - np.asarray(bore["xy"]))) - b_radius
         void = sd_extruded_xy_shape(p, bore["xy"], float(bore["floor_z"]), float(bore["top_z"]), radial)
         sd = max(sd, -void)
     return float(sd)
