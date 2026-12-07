@@ -9,6 +9,7 @@ object names, seat names, or contact-critical geometry here.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -394,6 +395,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         self.budget_s = budget_s or sim.budget_s
         self.t0 = sim.time()
         self.events: list[dict] = []
+        self.use_dq_cbf_qp: bool = os.environ.get("RC_DQ_CBF_QP", "0") == "1"
         self.grasp_yaw: float | None = None
         self.motion_observer = None
         self.grasp_tracking: dict[str, dict] = {}
@@ -2045,6 +2047,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         max_lin: float = 0.22,
         max_ang: float = 2.0,
         collision_context: dict | None = None,
+        velocity_field_fn=None,
     ) -> MoveResult:
         """Servo the pinch point with a contractive pose-error field, rate-limited per control period."""
         Ttgt = self.tcp_target_for_pinch(p_world, R_tool)
@@ -2129,7 +2132,72 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         return MoveResult(False, pe, oe, "progress stall")
                 window_start, window_err0, window_expected = now, err_scalar, 0.0
             J = ur_ik.jacobian_tcp(qcur)
-            dq = J.T @ np.linalg.solve(J @ J.T + 0.01**2 * np.eye(6), e)
+            if getattr(self, "use_dq_cbf_qp", False) or velocity_field_fn is not None:
+                from brain.control.dq_cbf_qp import (
+                    build_fixture_and_table_cbfs,
+                    dq_from_T,
+                    rate_limited_dq_twist,
+                    solve_dq_cbf_qp,
+                )
+
+                v_des = rate_limited_dq_twist(
+                    dq_from_T(Tcur),
+                    dq_from_T(Ttgt),
+                    max_lin,
+                    max_ang,
+                    self.sim.PERIOD,
+                    velocity_field_fn=velocity_field_fn,
+                )
+                qp_res = solve_dq_cbf_qp(J, v_des, qcur, self.sim.PERIOD, self.sim.CLAMP, None)
+                dq = qp_res.dq
+                if collision_context is not None:
+                    step_free = self.sim._admissible_step(dq)
+                    q_free_next = qcur + step_free
+                    cur_gap_cbf = gap_for_g2f_cmd(float(self.sim.gripper()))
+                    cand_gap_cbf = gap_for_g2f_cmd(float(gripper))
+                    margin_cbf = float(collision_context.get("margin", -0.0002))
+
+                    def _clearance_at_q(
+                        q_eval: np.ndarray,
+                        _cur_gap: float = cur_gap_cbf,
+                        _cand_gap: float = cand_gap_cbf,
+                    ) -> float:
+                        p_ev = self.pinch_pos_for_q(q_eval)
+                        R_ev = self.tool_rotation_for_q(q_eval)
+                        cl_ev, _w = swept_fixture_clearance(
+                            p_ev,
+                            R_ev,
+                            p_ev,
+                            R_ev,
+                            collision_context["fixture_xy"],
+                            collision_context["fixture_yaw"],
+                            _cur_gap,
+                            collision_context.get("part_class"),
+                            part_rel=collision_context.get("part_rel"),
+                            gap1_m=_cand_gap,
+                            fixture_pose=collision_context.get("fixture_pose"),
+                            table_plane=collision_context["table_plane"],
+                            pad_table_compliance_m=float(
+                                collision_context.get("pad_table_compliance_m", 0.0)
+                            ),
+                        )
+                        return float(cl_ev)
+
+                    # Only engage the discrete-time VFI/CBF QP when the unconstrained DQ-log step
+                    # would actually cross the obstacle margin (prevents Zeno braking at contact targets).
+                    if _clearance_at_q(q_free_next) < margin_cbf:
+                        cbfs = build_fixture_and_table_cbfs(
+                            qcur,
+                            _clearance_at_q,
+                            activation_dist_m=0.050,
+                            safety_margin_m=margin_cbf,
+                            gamma=1.0 / max(self.sim.PERIOD, 1e-6),
+                        )
+                        if cbfs:
+                            qp_res = solve_dq_cbf_qp(J, v_des, qcur, self.sim.PERIOD, self.sim.CLAMP, cbfs)
+                            dq = qp_res.dq
+            else:
+                dq = J.T @ np.linalg.solve(J @ J.T + 0.01**2 * np.eye(6), e)
             if joint_fallback and q_goal is not None:
                 qerr = np.asarray(q_goal, dtype=np.float64) - qcur
                 qmax = float(np.abs(qerr).max()) if len(qerr) else 0.0
