@@ -96,9 +96,10 @@ def matching_seat_for_class(seat_relation: str, cls: str) -> str | None:
 
 @dataclass(frozen=True)
 class InstructionSpec:
-    """Strict public instruction boundary: one natural-language sentence only."""
+    """Strict public instruction boundary: one natural-language sentence + optional goal camera views."""
 
     instruction: str
+    goal_frames: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -83,7 +83,13 @@ def run_hybrid(
                     initial_obs = env._obs()
             instruction_text = str(env.spec.instruction)
             out["instruction"] = instruction_text
-            instruction_spec = InstructionSpec(instruction=instruction_text)
+            goal_frames = None
+            if perception_fed and getattr(env, "episode_goal", None) is not None:
+                try:
+                    goal_frames = env.episode_goal.frames()
+                except Exception:
+                    goal_frames = None
+            instruction_spec = InstructionSpec(instruction=instruction_text, goal_frames=goal_frames)
             parsed_instruction = parse_instruction_specification(instruction_spec.instruction)
             ordered_goals = bool(parsed_instruction["ordered"])
             goal_specifications = parse_goal_specification(instruction_spec)
@@ -103,6 +109,15 @@ def run_hybrid(
                     }
                 discovery_metrics, initial_truth_scene = score_initial_discovery(sim)
                 out["discovery"] = discovery_metrics
+                # When regex parsing yields empty specs (novel wording) or RC_VLM_GROUND=1,
+                # ground goals from live Set-of-Mark views + goal views + prompt via Qwen3-VL-8B.
+                if goal_frames and (not goal_specifications or os.environ.get("RC_VLM_GROUND", "0") == "1"):
+                    from brain.vlm.qwen_grounder import ground_goals_from_vlm
+
+                    cur_imgs = dict(getattr(initial_obs, "images", None) or {})
+                    vlm_specs = ground_goals_from_vlm(instruction_text, cur_imgs, goal_frames)
+                    if vlm_specs:
+                        goal_specifications = vlm_specs
             else:
                 sim = (
                     NoisyPoseEngineAdapter(env, noise_seed=seed * 100003 + 17)
@@ -110,7 +125,12 @@ def run_hybrid(
                     else EngineAdapter(env)
                 )
             goal_specifications = expand_quantified_goals(goal_specifications, sim.scene())
-            ex = HybridSymbolicExecutor(sim, ordered=ordered_goals, goal_specifications=goal_specifications)
+            ex = HybridSymbolicExecutor(
+                sim,
+                ordered=ordered_goals,
+                goal_specifications=goal_specifications,
+                goal_frames=goal_frames,
+            )
             result = ex.run()
             if result.get("success") and not sim.done():
                 # let the engine's own geometric success verdict settle; never use it as a control input

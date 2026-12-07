@@ -722,10 +722,18 @@ class WasherSkillsMixin:
         self._move_pinch_or_ik(p_above + n_hat * 0.05, R_place, 1.0, fpose, tplane)
         self.hold_gripper(1.0, 0.6)
 
-        # Verify with wrist camera that washer rests near bearing face and bolt stayed upright
-        self.observe_bolt_axis_with_wrist(
-            part, under_head_world + n_hat * (0.5 * thickness), mid, expected_axis=n_hat
+        # Two-stage general NBV unocclusion (static arm retreat -> oblique wrist NBV)
+        # under full-scene {arm, fixture, standing bolt} occluders + goal-view comparison.
+        T_seated_goal = np.eye(4, dtype=np.float64)
+        T_seated_goal[:3, 3] = under_head_world + n_hat * (0.5 * thickness)
+        unocc_res = self.unocclude_and_inspect(
+            part,
+            mid,
+            T_seated_goal,
+            exclude_pids={part},
+            goal_desc=f"{mid} threaded and seated flat on the standing bolt",
         )
+        other_meshes = unocc_res.get("other_part_meshes", [])
         self._wait_for_observation_after(self._sim_time())
         poses_after = self.scene_parts()
         verified = False
@@ -747,16 +755,25 @@ class WasherSkillsMixin:
                     "xy_err": xy_err,
                     "z_err": z_err,
                     "tilt_deg": math.degrees(tilt_c),
+                    "unocclusion": {k: v for k, v in unocc_res.items() if k != "other_part_meshes"},
                 }
                 break
 
-        # Reject immediately if perception clearly observes the washer perched high on the shank tip
-        # (prevents wrist CAD vs empty from matching the bolt's own hex head at under_head_world).
+        # Reject immediately only if perception *confidently* observes the washer perched high
+        # on the shank tip (ignore stale high-uncertainty tracked predictions left in mid-air).
         washer_seen_high = False
-        for pid, (m_c, T_c, _cov_c) in poses_after.items():
+        for pid, (m_c, T_c, cov_c) in poses_after.items():
             if pid == "fixture":
                 continue
             if PARTS.get(m_c, {}).get("kind") != "washer" and pid != part:
+                continue
+            cov_arr = np.asarray(cov_c, dtype=np.float64) if cov_c is not None else None
+            pos_sd = (
+                math.sqrt(max(float(np.trace(cov_arr[:3, :3])), 0.0))
+                if cov_arr is not None and cov_arr.shape == (6, 6)
+                else 0.0
+            )
+            if pos_sd > 0.035:
                 continue
             Tw_c = self.part_pose_world(T_c)
             if float(Tw_c[2, 3]) > float(under_head_world[2]) + 0.045:
@@ -772,11 +789,15 @@ class WasherSkillsMixin:
                 poses_v = self.scene_parts()
                 fpose_v = fixture_pose_world(poses_v) if "fixture" in poses_v else fpose
                 evs, arm_masks_full = self._verification_view_evidences(
-                    fpose_v, provider, perc, wframe, hmaps
+                    fpose_v,
+                    provider,
+                    perc,
+                    wframe,
+                    hmaps,
+                    other_part_meshes=other_meshes,
                 )
                 verts = np.asarray(perc.objects.cad[mid][0], dtype=np.float64)
-                T_seated = np.eye(4, dtype=np.float64)
-                T_seated[:3, 3] = under_head_world + n_hat * (0.5 * thickness)
+                T_seated = T_seated_goal.copy()
                 cands: list[tuple[str, np.ndarray | None]] = [("empty", None)]
                 for dx in (-0.004, 0.0, 0.004):
                     for dy in (-0.004, 0.0, 0.004):
@@ -818,13 +839,28 @@ class WasherSkillsMixin:
                         b_other = max(b_other, tot)
                     if tot > b_sc:
                         b_sc, b_tag = tot, tag
-                if b_tag == "seated" and p_in_seat >= 0.25 and b_seated > b_other:
+                goal_match = unocc_res.get("goal_match") or {}
+                goal_score = float(goal_match.get("score", 0.0)) if goal_match.get("ok") else 0.0
+                vlm_check = unocc_res.get("vlm_check") or {}
+                vlm_ok = bool(vlm_check.get("completed")) and float(vlm_check.get("confidence", 0.0)) >= 0.70
+                cad_ok = b_tag == "seated" and p_in_seat >= 0.25 and b_seated > b_other
+                goal_view_ok = (
+                    not washer_seen_high
+                    and bool(goal_match.get("ok"))
+                    and goal_score >= 0.72
+                    and (b_seated >= b_other - 0.5 or p_in_seat >= 0.20)
+                )
+                if cad_ok or goal_view_ok or vlm_ok:
                     verified = True
                     best_obs = {
-                        "mode": "wrist_cad",
+                        "mode": "wrist_cad"
+                        if cad_ok
+                        else ("vlm_goal_views" if vlm_ok else "goal_view_features"),
                         "p_in_seat": round(p_in_seat, 3),
                         "best_seated": round(b_seated, 2),
                         "best_other": round(b_other, 2),
+                        "goal_score": round(goal_score, 3),
+                        "unocclusion": {k: v for k, v in unocc_res.items() if k != "other_part_meshes"},
                     }
 
         if verified:

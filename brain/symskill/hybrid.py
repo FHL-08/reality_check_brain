@@ -390,11 +390,13 @@ from brain.symskill.washer_skills import WasherSkillsMixin
 class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
     """Execute hand-owned nut primitives through the existing rate-free servo adapter."""
 
-    def __init__(self, sim, budget_s: float | None = None):
+    def __init__(self, sim, budget_s: float | None = None, goal_frames: dict | None = None):
         self.sim = sim
         self.budget_s = budget_s or sim.budget_s
         self.t0 = sim.time()
         self.events: list[dict] = []
+        self.goal_frames: dict | None = dict(goal_frames) if goal_frames else None
+        self._goal_perception_cache: dict | None = None
         self.use_dq_cbf_qp: bool = os.environ.get("RC_DQ_CBF_QP", "1") == "1"
         self.record_dq_demos: dict[str, list[tuple[np.ndarray, np.ndarray]]] | None = None
         self.dq_diffeo_transit_field = None
@@ -1334,18 +1336,31 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         }
 
     def _verification_view_evidences(
-        self, fpose_v: np.ndarray, provider, perc, wframe, hmaps
+        self,
+        fpose_v: np.ndarray,
+        provider,
+        perc,
+        wframe,
+        hmaps,
+        *,
+        other_part_meshes: list | None = None,
     ) -> tuple[dict, dict]:
-        """Build wrist + side-camera ViewEvidence objects and full-res arm masks for CAD verification."""
+        """Build wrist + side-camera ViewEvidence objects and full-res arm masks for CAD verification.
+
+        When `other_part_meshes` is supplied, all other perceived parts' CAD meshes are
+        merged into the camera occluder depth buffers alongside the arm and fixture.
+        """
         import cv2
 
         from brain.perception.grasp_manifold import make_evidence
+        from brain.symskill.unocclusion import rasterize_part_occluders
 
         occ_ref = getattr(provider, "occlusion_ref", None)
         q_w, open_w = np.asarray(wframe.q, dtype=np.float64), float(wframe.opening)
         ref_use = occ_ref if occ_ref is not None else perc.ref
         calib = getattr(provider, "calibration", None)
         side_T = dict(getattr(calib, "side", None) or {})
+        part_meshes = list(other_part_meshes or ())
         arm_masks_full: dict[str, np.ndarray] = {}
         if occ_ref is not None:
             ref_use.set_joints(q_w, open_w)
@@ -1355,6 +1370,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             ref_use.set_joints(q_w, open_w)
             occ_depth_w = None
         K_w, T_w = ref_use.camera("wrist")
+        if part_meshes:
+            occ_depth_w = rasterize_part_occluders(occ_depth_w, K_w, T_w, part_meshes)
         evs = {
             "wrist": make_evidence(wframe.rgb, K_w, T_w, q_w, open_w, "wrist", hmaps, robot_depth=occ_depth_w)
         }
@@ -1379,6 +1396,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                             )
                             > 0
                         )
+                    if part_meshes:
+                        occ_d_s = rasterize_part_occluders(occ_d_s, m_s.K, m_s.T, part_meshes)
                     evs[v_s] = make_evidence(
                         fr_s.rgb,
                         m_s.K,
@@ -1392,6 +1411,216 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         if occ_ref is not None:
             ref_use.set_fixture(np.eye(4))
         return evs, arm_masks_full
+
+    def goal_perception(self, fpose: np.ndarray) -> dict | None:
+        """Run our multi-view keypoint + 6D CAD perception pipeline once on static goal views."""
+        if not self.goal_frames:
+            return None
+        if self._goal_perception_cache is not None:
+            return self._goal_perception_cache
+        provider = getattr(getattr(self, "sim", None), "provider", None)
+        perc = getattr(provider, "perception", None) if provider is not None else None
+        calib = getattr(provider, "calibration", None) if provider is not None else None
+        if perc is None or calib is None:
+            return None
+        from brain.vlm.qwen_grounder import perceive_goal_views
+
+        try:
+            self._goal_perception_cache = perceive_goal_views(perc, self.goal_frames, calib, fpose)
+        except Exception:
+            self._goal_perception_cache = None
+        return self._goal_perception_cache
+
+    def unocclude_and_inspect(
+        self,
+        part: str,
+        part_class: str,
+        T_goal: np.ndarray,
+        *,
+        exclude_pids: set[str] | None = None,
+        goal_desc: str = "",
+        min_static_vis: float = 0.55,
+    ) -> dict:
+        """Two-stage general NBV unocclusion + live-vs-goal feature/VLM verification.
+
+        Stage A: Check if current or a collision-free retreat arm configuration gives static
+        cameras (`left`, `right`) clear unoccluded sightlines to `T_goal`.
+        Stage B: If static cameras are occluded by the fixture or another perceived part (e.g.
+        a washer seated beneath a standing bolt's hex head), select and move to the best
+        reachable discriminative wrist NBV pose under full-scene `{arm, fixture, other parts}`.
+        """
+        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.unocclusion import (
+            collect_other_part_meshes,
+            evaluate_static_camera_visibility,
+            select_best_wrist_nbv_pose,
+            transform_vertices,
+        )
+        from brain.vlm.qwen_grounder import compare_live_vs_goal_features, verify_completion_with_vlm
+
+        provider = getattr(getattr(self, "sim", None), "provider", None)
+        perc = getattr(provider, "perception", None) if provider is not None else None
+        if provider is None or perc is None or part_class not in perc.objects.cad:
+            return {"ok": False, "stage": "none", "other_part_meshes": []}
+
+        poses = self.scene_parts()
+        if "fixture" not in poses:
+            return {"ok": False, "stage": "none", "other_part_meshes": []}
+        fpose = fixture_pose_world(poses)
+        fpose_inv = np.linalg.inv(fpose)
+        tplane = self.table_plane_world()
+        n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
+
+        target_verts_local = np.asarray(perc.objects.cad[part_class][0], dtype=np.float64)
+        target_verts_world = transform_vertices(target_verts_local, T_goal)
+        skip = set(exclude_pids or {part})
+        other_meshes = collect_other_part_meshes(
+            poses, perc.objects.cad, self.part_pose_world, exclude_pids=skip
+        )
+
+        occ_ref = getattr(provider, "occlusion_ref", None)
+        calib = getattr(provider, "calibration", None)
+        side_T = dict(getattr(calib, "side", None) or {})
+        last_modes = getattr(perc, "_last_modes", None) or {}
+        q_cur = self.sim.q()
+
+        # Stage A: evaluate current & retreat arm configs for static-camera visibility.
+        best_static_vis, static_per_view = evaluate_static_camera_visibility(
+            target_verts_world, q_cur, 1.0, fpose, side_T, occ_ref, last_modes, other_meshes
+        )
+        stage_used = "static_current"
+        if best_static_vis < min_static_vis:
+            # Test a small set of lifted/retracted joint configs to clear arm self-occlusion.
+            q_retreat_cands = [
+                q_cur + np.array([0.0, -0.25, 0.25, 0.0, 0.0, 0.0]),
+                q_cur + np.array([0.35, -0.20, 0.20, 0.0, 0.0, 0.0]),
+                q_cur + np.array([-0.35, -0.20, 0.20, 0.0, 0.0, 0.0]),
+            ]
+            best_q_park = None
+            best_park_vis = best_static_vis
+            for q_c in q_retreat_cands:
+                if not robot_limits_ok(q_c):
+                    continue
+                vis_c, pv_c = evaluate_static_camera_visibility(
+                    target_verts_world, q_c, 1.0, fpose, side_T, occ_ref, last_modes, other_meshes
+                )
+                if vis_c > best_park_vis + 0.08:
+                    best_park_vis, best_q_park, static_per_view = vis_c, q_c, pv_c
+            if best_q_park is not None:
+                m_park = self.move_to_q_checked(best_q_park, 1.0, q_tol=0.03, n_segments=6)
+                if m_park.ok:
+                    best_static_vis = best_park_vis
+                    stage_used = "static_retreat"
+                    self._wait_for_observation_after(self._sim_time())
+
+        # Stage B: discriminative wrist NBV when static views remain occluded by fixture/other parts.
+        nbv_vis = 0.0
+        nbv_elev_deg = None
+        if best_static_vis < min_static_vis:
+            T_cam_tcp = self._wrist_cam_to_tcp_cad()
+            last_scene = getattr(provider, "last_scene", None)
+            cams_meta = getattr(last_scene, "cameras", None) or {}
+            wrist_meta = cams_meta.get("wrist")
+            K_w = (
+                np.asarray(wrist_meta["K"], dtype=np.float64)
+                if wrist_meta is not None and "K" in wrist_meta
+                else np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 180.0], [0.0, 0.0, 1.0]])
+            )
+            fixture_boxes = getattr(perc, "fixture_boxes", None) or ()
+            if T_cam_tcp is not None:
+                cands = select_best_wrist_nbv_pose(
+                    T_goal[:3, 3],
+                    target_verts_world,
+                    normal_world=n_hat,
+                    K_wrist=K_w,
+                    other_part_meshes_world=other_meshes,
+                    fixture_boxes_local=fixture_boxes,
+                    fpose_inv=fpose_inv,
+                    standoff_m=0.19,
+                )
+                q_now = self.sim.q()
+                for cand in cands[:24]:
+                    if cand["visibility"] < 0.20:
+                        break
+                    T_tcp_w = cand["T_cam"] @ T_cam_tcp
+                    T_tcp_b = T_tcp_w.copy()
+                    T_tcp_b[2, 3] -= BASE_Z
+                    sols = ur_ik.nearest_branch(ur_ik.ik_tcp_all(T_tcp_b), q_now)
+                    q_ok = None
+                    for q_c in sols:
+                        if not robot_limits_ok(q_c):
+                            continue
+                        pen_c, _ = mujoco_fixture_robot_penetration(
+                            q_c, fpose, 1.0, table_plane=tplane, check_self=True
+                        )
+                        if pen_c < 0.0:
+                            continue
+                        q_ok = q_c
+                        break
+                    if q_ok is None:
+                        continue
+                    m_nbv = self.move_to_q_checked(q_ok, 1.0, q_tol=0.025, n_segments=6)
+                    if m_nbv.ok:
+                        nbv_vis = float(cand["visibility"])
+                        nbv_elev_deg = round(float(cand["elev_deg"]), 1)
+                        stage_used = "wrist_nbv"
+                        self._wait_for_observation_after(self._sim_time())
+                        break
+
+        # Compare unoccluded live views + detector heatmaps against goal views when available.
+        goal_match = None
+        vlm_check = None
+        if self.goal_frames:
+            last_frames = getattr(perc, "_last_frames", None) or {}
+            live_rgb = {
+                v: np.asarray(last_frames[v].rgb, dtype=np.uint8)
+                for v in ("left", "right")
+                if v in last_frames
+            }
+            cam_models = {v: (last_modes[v].K, last_modes[v].T) for v in ("left", "right") if v in last_modes}
+            goal_perc = self.goal_perception(fpose)
+            live_probs = None
+            goal_probs = None
+            if goal_perc and goal_perc.get("maps"):
+                g_maps = goal_perc["maps"]
+                goal_probs = {
+                    v: np.max(np.asarray(g_maps[v]["cls_prob"], dtype=np.float32), axis=0)
+                    for v in ("left", "right")
+                    if v in g_maps and isinstance(g_maps[v], dict) and "cls_prob" in g_maps[v]
+                }
+                if goal_probs and live_rgb:
+                    batched = perc.kp.maps_batch([live_rgb[v] for v in goal_probs if v in live_rgb])
+                    live_probs = {
+                        v: np.max(np.asarray(mp["cls_prob"], dtype=np.float32), axis=0)
+                        for v, mp in zip([v for v in goal_probs if v in live_rgb], batched, strict=True)
+                        if isinstance(mp, dict) and "cls_prob" in mp
+                    }
+            goal_match = compare_live_vs_goal_features(
+                target_verts_world,
+                live_rgb,
+                self.goal_frames,
+                cam_models,
+                live_part_probs=live_probs,
+                goal_part_probs=goal_probs,
+            )
+            if goal_desc and os.environ.get("RC_VLM_VERIFY", "0") == "1":
+                wframe = getattr(perc, "_last_wrist_frame", None)
+                w_rgb = np.asarray(wframe.rgb, dtype=np.uint8) if wframe is not None else None
+                vlm_check = verify_completion_with_vlm(
+                    goal_desc, live_rgb, self.goal_frames, wrist_frame=w_rgb
+                )
+
+        return {
+            "ok": True,
+            "stage": stage_used,
+            "static_vis": round(float(best_static_vis), 3),
+            "static_per_view": {k: round(float(v), 3) for k, v in static_per_view.items()},
+            "nbv_vis": round(float(nbv_vis), 3),
+            "nbv_elev_deg": nbv_elev_deg,
+            "goal_match": goal_match,
+            "vlm_check": vlm_check,
+            "other_part_meshes": other_meshes,
+        }
 
     @staticmethod
     def _build_verification_rois(
@@ -3191,8 +3420,9 @@ class HybridSymbolicExecutor:
         budget_s: float | None = None,
         ordered: bool = False,
         goal_specifications=None,
+        goal_frames: dict | None = None,
     ):
-        self.driver = HybridExecutor(sim, budget_s)
+        self.driver = HybridExecutor(sim, budget_s, goal_frames=goal_frames)
         self.sim = sim
         self.goal_seats = dict(goals or {})
         self.goal_specifications = tuple(goal_specifications) if goal_specifications is not None else None
