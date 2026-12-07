@@ -99,10 +99,10 @@ class BoltSkillsMixin:
             ax_xy /= max(float(np.linalg.norm(ax_xy)), 1e-9)
             base_yaw = math.atan2(float(ax_xy[1]), float(ax_xy[0])) + math.pi / 2.0
             if s_n < 0.0:
-                # Standing head-down: pinch upper 25 mm along the 3D shaft centerline with straight-down jaws.
-                pinch = Tw[:3, 3] - ax * (0.5 * (L + hh) - 0.025)
+                # Standing head-down: bolt rests on flat hex head, so true shaft centerline is aligned
+                # with n_hat above Tw[:2, 3] (avoid projecting along noisy 15-20 deg side-camera tilt).
                 pinch = np.array(
-                    [float(pinch[0]), float(pinch[1]), max(float(pinch[2]), table_z + hh + 0.010)],
+                    [float(Tw[0, 3]), float(Tw[1, 3]), max(z_top - 0.025, table_z + hh + 0.010)],
                     dtype=np.float64,
                 )
                 return {
@@ -114,10 +114,10 @@ class BoltSkillsMixin:
                     "pitches": (0.0,),
                     "high_dz": max(0.14, z_top + 0.10 - float(pinch[2])),
                 }
-            # Standing head-up: pinch top hex head.
-            pinch = Tw[:3, 3] + ax * (0.5 * L)
+            # Standing head-up: pinch top hex head along n_hat.
             pinch = np.array(
-                [float(pinch[0]), float(pinch[1]), max(float(pinch[2]), table_z + 0.5 * hh)], dtype=np.float64
+                [float(Tw[0, 3]), float(Tw[1, 3]), max(z_top - 0.5 * hh, table_z + 0.5 * hh)],
+                dtype=np.float64,
             )
             return {
                 "posture": "standing_head_up",
@@ -3092,8 +3092,9 @@ class BoltSkillsMixin:
         desired = n_hat  # Head UP (+x_bolt -> +n_table), shank pointing down into bore
         down_vec = -n_hat
 
-        # If picked with pitch=0 or standing_head_down so head-up alignment tilts tool +Z upward,
-        # stage the bolt flat on clear open tabletop and re-pick with a -30 deg pitched head grasp.
+        # If picked with pitch=0 or standing_head_down (holding shank tip) so head-up alignment tilts
+        # tool +Z upward or jaws sit on the shank instead of the hex head, stage the bolt flat on
+        # clear open tabletop (tilted 75 deg so heavy-head bolts never right themselves) and re-pick.
         Tbolt_chk, _ = self.bolt_pose_world_and_covariance(part)
         axis_chk = (
             Tbolt_chk[:3, 0] / max(float(np.linalg.norm(Tbolt_chk[:3, 0])), 1e-9)
@@ -3103,18 +3104,23 @@ class BoltSkillsMixin:
         R_chk = self.current_tool_rotation()
         corr_chk, _ = Rotation.align_vectors([desired], [axis_chk])
         R_al_chk = corr_chk.as_matrix() @ R_chk
-        if (
-            float(np.dot(R_al_chk[:, 2], down_vec)) < 0.25
-            and fpose is not None
-            and hasattr(getattr(self, "sim", None), "q")
-        ):
+        # Check if pinch point is on the shank side (negative bolt-local x) rather than near the hex head
+        holding_shank = False
+        if Tbolt_chk is not None:
+            pinch_in_bolt = Tbolt_chk[:3, :3].T @ (self.pinch_pos_world() - Tbolt_chk[:3, 3])
+            holding_shank = float(pinch_in_bolt[0]) < 0.0
+        needs_stage = float(np.dot(R_al_chk[:, 2], down_vec)) < 0.25 or holding_shank
+        if needs_stage and fpose is not None and hasattr(getattr(self, "sim", None), "q"):
             p_cur_st = self.pinch_pos_world()
+            q_cur_st = self.sim.q()
             other_xys = [
                 self._world_pos(T_o)[:2]
                 for oid, (_m_o, T_o, _c_o) in poses.items()
                 if oid not in (part, "fixture")
             ]
-            best_xy = None
+            tr_st = getattr(self, "grasp_tracking", {}).get(part)
+            rel_st = tr_st.get("rel") if isinstance(tr_st, dict) else None
+            best_stage = None
             for sx in (0.45, 0.52, 0.58, 0.65):
                 for sy in (-0.28, -0.22, -0.15, 0.0, 0.15, 0.22, 0.28):
                     sxy = np.array([sx, sy], dtype=np.float64)
@@ -3123,33 +3129,60 @@ class BoltSkillsMixin:
                     min_other = min((float(np.linalg.norm(sxy - oxy)) for oxy in other_xys), default=1.0)
                     if min_other < 0.14:
                         continue
-                    sc = float(np.linalg.norm(sxy - fx)) - 0.3 * float(np.linalg.norm(sxy - p_cur_st[:2]))
-                    if best_xy is None or sc > best_xy[0]:
-                        best_xy = (sc, sxy)
-            if best_xy is not None:
-                stage_xy = best_xy[1]
+                    for az_deg in (0.0, 90.0, 180.0, 270.0):
+                        az = math.radians(az_deg)
+                        R_cand_st = R_chk.copy()
+                        if abs(float(np.dot(axis_chk, n_hat))) > 0.6:
+                            # Tilt 72 deg from vertical so heavy hex head falls flat and never re-stands.
+                            th_lay = math.radians(72.0)
+                            horiz_dir = np.array([math.cos(az), math.sin(az), 0.0], dtype=np.float64)
+                            tilted_axis = math.cos(th_lay) * down_vec + math.sin(th_lay) * horiz_dir
+                            tilted_axis /= max(float(np.linalg.norm(tilted_axis)), 1e-9)
+                            c_lay, _ = Rotation.align_vectors([tilted_axis], [axis_chk])
+                            R_try = c_lay.as_matrix() @ R_chk
+                            if float(np.dot(R_try[:, 2], down_vec)) < 0.20:
+                                continue
+                            R_cand_st = R_try
+                        z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.030
+                        if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4):
+                            pts_st = (
+                                part_hull_points(mid) @ (R_cand_st @ rel_st[:3, :3]).T
+                                + R_cand_st @ rel_st[:3, 3]
+                            )
+                            z_lo = max(
+                                z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.016
+                            )
+                        p_lo = np.array([sx, sy, z_lo], dtype=np.float64)
+                        sols_st = ur_ik.nearest_branch(
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_lo, R_cand_st)), q_cur_st
+                        )
+                        q_st = next(
+                            (
+                                q
+                                for q in sols_st
+                                if robot_limits_ok(q)
+                                and mujoco_fixture_robot_penetration(
+                                    q, fpose, close, table_plane=tplane, check_self=True
+                                )[0]
+                                == 0.0
+                            ),
+                            None,
+                        )
+                        if q_st is None:
+                            continue
+                        sc = (
+                            float(np.linalg.norm(sxy - fx))
+                            - 0.3 * float(np.linalg.norm(sxy - p_cur_st[:2]))
+                            - 0.1 * float(np.linalg.norm(q_st - q_cur_st))
+                        )
+                        if best_stage is None or sc > best_stage[0]:
+                            best_stage = (sc, sxy, z_lo, R_cand_st)
+                        if abs(float(np.dot(axis_chk, n_hat))) <= 0.6:
+                            break
+            staged_ok = False
+            if best_stage is not None:
+                _sc, stage_xy, z_st_lo, R_stage = best_stage
                 z_st_hi = max(float(p_cur_st[2]), 0.28)
-                # Lay flat: if standing_head_down, tilt 55 deg from vertical so gravity tips it cleanly
-                # onto the open tabletop without driving the wrist horizontal or clipping the table.
-                R_stage = R_chk.copy()
-                if abs(float(np.dot(axis_chk, n_hat))) > 0.7:
-                    th_lay = math.radians(55.0)
-                    tilted_axis = math.cos(th_lay) * down_vec + math.sin(th_lay) * np.array(
-                        [1.0, 0.0, 0.0], dtype=np.float64
-                    )
-                    tilted_axis /= max(float(np.linalg.norm(tilted_axis)), 1e-9)
-                    c_lay, _ = Rotation.align_vectors([tilted_axis], [axis_chk])
-                    R_cand_lay = c_lay.as_matrix() @ R_chk
-                    if float(np.dot(R_cand_lay[:, 2], down_vec)) >= 0.25:
-                        R_stage = R_cand_lay
-                z_st_lo = float(self.table_z_at(stage_xy)) + 0.5 * float(PARTS[mid]["length"]) + 0.035
-                tr_st = getattr(self, "grasp_tracking", {}).get(part)
-                rel_st = tr_st.get("rel") if isinstance(tr_st, dict) else None
-                if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4):
-                    pts_st = part_hull_points(mid) @ (R_stage @ rel_st[:3, :3]).T + R_stage @ rel_st[:3, 3]
-                    z_st_lo = max(
-                        z_st_lo, float(self.table_z_at(stage_xy)) - float(np.min(pts_st[:, 2])) + 0.018
-                    )
                 m_hi = self._move_pinch_or_ik(
                     np.array([stage_xy[0], stage_xy[1], z_st_hi]),
                     R_stage,
@@ -3176,6 +3209,7 @@ class BoltSkillsMixin:
                     else MoveResult(False, float("inf"), float("inf"), "stage high failed")
                 )
                 if m_dn.ok:
+                    staged_ok = True
                     self.open_gripper_for_regrasp(retreat_clear=True)
                     if hasattr(self, "grasp_tracking"):
                         self.grasp_tracking.pop(part, None)
@@ -3206,6 +3240,12 @@ class BoltSkillsMixin:
                     tplane = self.table_plane_world()
                     n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
                     desired = n_hat
+            if not staged_ok:
+                if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
+                    self.release_held_for_regrasp(part, part_class=mid)
+                out["failure"] = "stage flat for head-up regrasp failed"
+                self.events.append(out)
+                return out
 
         # Gain clearance before large wrist reorientation when still low; skip if already lifted clear.
         p_raise = self.pinch_pos_world().copy()
@@ -3325,6 +3365,33 @@ class BoltSkillsMixin:
                     self.update_grasp_covariance(part)
             else:
                 self._wait_for_observation_after(move_end)
+
+        # Fuse fresh upright held-bolt observations before computing concentric bore alignment
+        # so any pick/reorient slip in the jaws is measured rather than carried into bore entry.
+        tr_pre_ins = getattr(self, "grasp_tracking", {}).get(part)
+        if (
+            tr_pre_ins is not None
+            and tr_pre_ins.get("active")
+            and getattr(getattr(self, "sim", None), "provider", None) is not None
+        ):
+            self.collect_grasp_observations(
+                part, minimum_samples=2, after_time=self._sim_time(), max_exposures=2
+            )
+            valid_ins = [
+                x
+                for x in tr_pre_ins.get("samples", [])
+                if isinstance(x, dict)
+                and "part_pose" in x
+                and "tool_pose" in x
+                and not x.get("ood_held_nut_ori")
+            ][-6:]
+            if valid_ins:
+                rels_ins = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in valid_ins]
+                tr_pre_ins["rel"][:3, 3] = np.median([x[:3, 3] for x in rels_ins], axis=0)
+                fused_r_ins = symmetry_medoid_rotation([x[:3, :3] for x in rels_ins], mid)
+                if fused_r_ins is not None:
+                    tr_pre_ins["rel"][:3, :3] = fused_r_ins
+                self.update_grasp_covariance(part)
 
         # Compute bore target and plan concentric insertion trajectory.
         poses = self.scene_parts()
@@ -3670,11 +3737,21 @@ class BoltSkillsMixin:
                     T_c[:3, :3] = fpose_v[:3, :3] @ R_dy @ R_head_up
                     T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, 0.0])
                     cands.append(("seated", T_c))
-        # High-stuck / lying-on-top alternatives
+        # High-stuck and lying-on-top alternatives (prevent false accept when bolt falls sideways on rim/washer)
         for dz_hi in (0.025, 0.045):
             T_hi = T_seated.copy()
             T_hi[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([0.0, 0.0, dz_hi])
             cands.append(("stuck_high", T_hi))
+        z_lying_loc = float(seat_info["top_z"]) + max(0.0, rest_offset) + 0.5 * float(spec_b["across_flats"])
+        for lyaw_deg in (0.0, 45.0, 90.0, 135.0):
+            R_ly = Rotation.from_euler("z", math.radians(lyaw_deg)).as_matrix()
+            T_ly = fpose_v.copy()
+            T_ly[:3, :3] = fpose_v[:3, :3] @ R_ly
+            T_ly[:3, 3] = (
+                fpose_v[:3, :3] @ np.array([seat_info["xy"][0], seat_info["xy"][1], z_lying_loc])
+                + fpose_v[:3, 3]
+            )
+            cands.append(("lying_top", T_ly))
 
         roi_poses = [T_seated]
         rois, rays_roi, visible_fn = self._build_verification_rois(
@@ -3698,8 +3775,9 @@ class BoltSkillsMixin:
         best_sc, best_tag = float("-inf"), "empty"
         best_seated, best_other = float("-inf"), float("-inf")
         for tag, T_c in cands:
+            cand_verts = verts_full if tag == "lying_top" else verts_head
             tot = self._score_multiview_cad(
-                verts_head,
+                cand_verts,
                 T_c,
                 evs,
                 rois,
