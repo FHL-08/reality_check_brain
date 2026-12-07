@@ -24,6 +24,8 @@ from scipy import sparse
 from scipy.spatial.transform import Rotation
 
 from brain.control.dq_kinematics import (
+    UR12E_DH_A,
+    UR12E_DH_D,
     UR12E_Q_DDOT_MAX,
     UR12E_Q_DOT_MAX,
     UR12E_Q_MAX,
@@ -63,6 +65,124 @@ def dq_from_T(T: np.ndarray) -> np.ndarray:
     T_arr = np.asarray(T, dtype=np.float64)
     quat_xyzw = Rotation.from_matrix(T_arr[:3, :3]).as_quat()
     return dq_from_pos_quat_xyzw(T_arr[:3, 3], quat_xyzw)
+
+
+def dq_log_vec6(x_dq: np.ndarray) -> np.ndarray:
+    """Pure dual-quaternion logarithm vec6(log x) = [0.5 * phi * n_hat, 0.5 * p] in R^6.
+
+    Follows the dual-quaternion Lie-algebra parameterization where x = r + eps * 0.5 * p * r,
+    r = [cos(phi/2), sin(phi/2) * n_hat] with r_0 >= 0 (shortest geodesic on S^3).
+    """
+    x = dq_normalize(x_dq)
+    if x[0] < 0.0:
+        x = -x
+    pr = x[:4]
+    v_im = pr[1:4]
+    v_norm = float(np.linalg.norm(v_im))
+    if v_norm < 1e-10:
+        z_r = v_im.copy()
+    else:
+        half_phi = math.atan2(v_norm, float(np.clip(pr[0], -1.0, 1.0)))
+        z_r = (half_phi / v_norm) * v_im
+    p, _q = dq_to_pos_quat_xyzw(x)
+    z_t = 0.5 * np.asarray(p, dtype=np.float64)
+    return np.concatenate([z_r, z_t]).astype(np.float64)
+
+
+def dq_exp_vec6(z: np.ndarray) -> np.ndarray:
+    """Inverse of `dq_log_vec6`: map z = [0.5 * phi * n_hat, 0.5 * p] in R^6 to unit dual quaternion."""
+    z_arr = np.asarray(z, dtype=np.float64).reshape(6)
+    z_r = z_arr[:3]
+    z_t = z_arr[3:]
+    half_phi = float(np.linalg.norm(z_r))
+    if half_phi < 1e-10:
+        q_wxyz = np.array([1.0, z_r[0], z_r[1], z_r[2]], dtype=np.float64)
+    else:
+        q_wxyz = np.concatenate([[math.cos(half_phi)], (math.sin(half_phi) / half_phi) * z_r]).astype(
+            np.float64
+        )
+    q_xyzw = np.array([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]], dtype=np.float64)
+    return dq_from_pos_quat_xyzw(2.0 * z_t, q_xyzw)
+
+
+def dq_G_log(x_dq: np.ndarray) -> np.ndarray:
+    """6x6 Lie-algebra Jacobian G_log(x) = blkdiag(2 * Theta(r), 2 * I_3) (Chen et al. Eq. 6-7).
+
+    Maps d/dt vec6(log x) to [omega(3), p_dot(3)] expressed in the reference frame of x.
+    """
+    x = dq_normalize(x_dq)
+    if x[0] < 0.0:
+        x = -x
+    pr = x[:4]
+    v_im = pr[1:4]
+    v_norm = float(np.linalg.norm(v_im))
+    if v_norm < 1e-10:
+        theta_mat = np.eye(3, dtype=np.float64)
+    else:
+        phi = 2.0 * math.atan2(v_norm, float(np.clip(pr[0], -1.0, 1.0)))
+        n = v_im / v_norm
+        nx = np.array([[0.0, -n[2], n[1]], [n[2], 0.0, -n[0]], [-n[1], n[0], 0.0]], dtype=np.float64)
+        # Left Jacobian of SO(3): Theta(r) = (sin(phi)/phi) I + (1 - sin(phi)/phi) n n^T + ((1 - cos(phi))/phi) [n]_x
+        s_term = math.sin(phi) / phi
+        c_term = (1.0 - math.cos(phi)) / phi
+        theta_mat = s_term * np.eye(3) + (1.0 - s_term) * np.outer(n, n) + c_term * nx
+    G = np.zeros((6, 6), dtype=np.float64)
+    G[:3, :3] = 2.0 * theta_mat
+    G[3:, 3:] = 2.0 * np.eye(3, dtype=np.float64)
+    return G
+
+
+def build_ur_singularity_cbfs(
+    q: np.ndarray,
+    *,
+    phi_elbow_rad: float = math.radians(5.0),
+    phi_wrist_rad: float = math.radians(5.0),
+    d_shoulder_m: float = 0.05,
+    gamma: float = 4.0,
+    activation_margin: float = 0.12,
+) -> list[CBFConstraint]:
+    """Closed-form UR12e singularity CBFs (elbow, wrist, shoulder; Chen et al. Eqs. 11-14, 44-47).
+
+    Uses the exact UR12e DH parameters (a2, a3, d5) where det(J) = a2 * a3 * sin(q3) * sin(q5) * S(q).
+    Only emits constraints when within `activation_margin` of a singular manifold so normal free-space
+    motions stay untouched.
+    """
+    q = np.asarray(q, dtype=np.float64).reshape(6)
+    a2 = float(UR12E_DH_A[1])
+    a3 = float(UR12E_DH_A[2])
+    d5 = float(UR12E_DH_D[4])
+
+    cbfs: list[CBFConstraint] = []
+
+    # Elbow singularity: h_E = |sin(q3)| - sin(phi_E)
+    s3 = math.sin(float(q[2]))
+    h_e = abs(s3) - math.sin(float(phi_elbow_rad))
+    if h_e < activation_margin:
+        g_e = np.zeros(6, dtype=np.float64)
+        g_e[2] = (1.0 if s3 >= 0.0 else -1.0) * math.cos(float(q[2]))
+        cbfs.append(CBFConstraint(name="ur_elbow_singularity", h=h_e, grad_q=g_e, gamma=float(gamma)))
+
+    # Wrist singularity: h_W = |sin(q5)| - sin(phi_W)
+    s5 = math.sin(float(q[4]))
+    h_w = abs(s5) - math.sin(float(phi_wrist_rad))
+    if h_w < activation_margin:
+        g_w = np.zeros(6, dtype=np.float64)
+        g_w[4] = (1.0 if s5 >= 0.0 else -1.0) * math.cos(float(q[4]))
+        cbfs.append(CBFConstraint(name="ur_wrist_singularity", h=h_w, grad_q=g_w, gamma=float(gamma)))
+
+    # Shoulder singularity: h_S = |S(q)| - d_S
+    q2, q23, q234 = float(q[1]), float(q[1] + q[2]), float(q[1] + q[2] + q[3])
+    S_val = a2 * math.cos(q2) + a3 * math.cos(q23) + d5 * math.sin(q234)
+    h_s = abs(S_val) - float(d_shoulder_m)
+    if h_s < activation_margin:
+        sgn_s = 1.0 if S_val >= 0.0 else -1.0
+        d4_s = d5 * math.cos(q234)
+        d3_s = -a3 * math.sin(q23) + d4_s
+        d2_s = -a2 * math.sin(q2) + d3_s
+        g_s = np.array([0.0, sgn_s * d2_s, sgn_s * d3_s, sgn_s * d4_s, 0.0, 0.0], dtype=np.float64)
+        cbfs.append(CBFConstraint(name="ur_shoulder_singularity", h=h_s, grad_q=g_s, gamma=float(gamma)))
+
+    return cbfs
 
 
 def dq_log_twist(x_cur_dq: np.ndarray, x_des_dq: np.ndarray) -> np.ndarray:

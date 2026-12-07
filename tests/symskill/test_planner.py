@@ -1,7 +1,6 @@
 """A* + FF over invented-style operators."""
 
-from brain.symskill.invention import Operator
-from brain.symskill.planner import ground, plan
+from brain.symskill.planner import Operator, ground, plan
 
 
 def _ops():
@@ -46,7 +45,7 @@ def test_unreachable_goal_returns_none():
 
 _DET = r"""
 import json, sys
-from brain.symskill.invention import Operator
+from brain.symskill.planner import Operator
 from brain.symskill.planner import ground, plan
 cls = {"?o": frozenset({"fixture"}), "?r": frozenset({"table"})}
 ops = []

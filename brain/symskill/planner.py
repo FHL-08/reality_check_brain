@@ -10,11 +10,29 @@ from __future__ import annotations
 
 import heapq
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from brain.symskill.invention import TABLE, class_model
+from brain.symskill.scene import TABLE, class_model
 
 FIXED_CLASSES = ("fixture", TABLE)
+
+
+@dataclass
+class Operator:
+    name: str
+    kind: str  # "pick" | "place"
+    params: tuple  # parameter variables, e.g. ("?o", "?r", "?s")
+    param_classes: dict  # variable -> frozenset of mesh classes (or {"table"})
+    pre: frozenset  # atoms over variables: (predicate_name, (vars...))
+    add: frozenset
+    delete: frozenset
+    n: int = 1
+    sources: dict = field(default_factory=dict)
+    skill: object = None
+    retreat: object = None
+    gripper: dict = field(default_factory=dict)
+    approach: object = None
+    key: tuple = ()
 
 
 @dataclass(frozen=True)

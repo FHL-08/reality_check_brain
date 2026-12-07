@@ -1,40 +1,77 @@
-"""Runtime belief through the perception contract, and its abstract (symbolic) state.
+"""Runtime belief through the perception contract (`Scene`, `SceneObject`, `TablePlane`).
 
 The runtime consumes the field layout of Track A's scene contract
-(brain/perception/scene_contract.py: SceneObject{id, type_id, pose, pose_covariance,
-class_distribution, symmetry_modes}, TablePlane{normal, offset, covariance}) and nothing else.
-`Scene`, `SceneObject` and `TablePlane` below carry exactly those fields so the sim stand-in and
-Track A's ViabilityScene are interchangeable: code here only reads those attributes.
-
-SIM STAND-IN (stated plainly): `sim_scene` fills the contract from the simulator's true object
-poses (part bodies, fixture mocap) and a one-hot class distribution. The covariance is not zero:
-`perception_covariance()` publishes Track A's fitted joint perception covariance
-(`brain/perception/joint_covariance.json`: 173 matched simulator objects, seed-split conformal
-fit). This exercises planning and execution under the uncertainty Track F's world-model filter
-will publish through the same contract; it does not perturb the mean or claim real perception.
+(`brain/perception/scene_contract.py`) and nothing else. `Scene`, `SceneObject` and `TablePlane`
+carry those exact fields so the sim stand-in (`sim_scene`) and camera-fed perception
+(`ObservedEngineAdapter`) are interchangeable.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
-from brain.symskill.invention import TABLE, class_model, inv
-from brain.symskill.kinematics import mat_to_quat_xyzw
-from brain.symskill.learn import RelRecord, classify_grasp, state_from_records
-from brain.symskill.segmentation import support_poses
 from brain.types import PoseSE3
 
 FIXTURE = "fixture"
+TABLE = "table"
+
+
+@dataclass(frozen=True)
+class ClassModel:
+    mesh_id: str
+    family: str  # symmetry signature measured from CAD mesh, e.g. "SO2", "C6+flip", "C1"
+    center: np.ndarray  # symmetry centre (body frame)
+    axis: np.ndarray  # symmetry axis (body frame)
+    order: int | None  # None = continuous (SO2)
+    flip: bool
+    L: float  # characteristic length: bounding radius about the centre (m)
+
+
+@lru_cache(maxsize=64)
+def class_model(mesh_id: str) -> ClassModel:
+    """Measure rotational symmetry and characteristic radius from a part's CAD mesh."""
+    from brain.symskill.cell import contact_mesh_path, load_mesh
+    from brain.symskill.symmetry import analyze_mesh
+
+    sym = analyze_mesh(contact_mesh_path(mesh_id))
+    verts = np.asarray(load_mesh(mesh_id).vertices)
+    L = float(np.linalg.norm(verts - sym.center, axis=1).max())
+    fam = "SO2" if sym.order is None else f"C{sym.order}"
+    if sym.flip:
+        fam += "+flip"
+    axis = np.asarray(sym.axis, dtype=np.float64) / np.linalg.norm(sym.axis)
+    return ClassModel(
+        mesh_id, fam, np.asarray(sym.center, dtype=np.float64), axis, sym.order, bool(sym.flip), L
+    )
+
+
+def fixture_prior() -> tuple[np.ndarray, np.ndarray]:
+    """(T_base_fixture, 6x6 covariance) from the cell survey (cell.json)."""
+    from brain.symskill.cell import cell_spec, table_top_z_base
+
+    fx = cell_spec()["fixture"]
+    nom, scan = fx["nominal"], fx["scan_pose"]
+    yaw = math.radians(nom["yaw_deg"])
+    T = np.eye(4)
+    T[:3, :3] = np.array(
+        [[math.cos(yaw), -math.sin(yaw), 0.0], [math.sin(yaw), math.cos(yaw), 0.0], [0.0, 0.0, 1.0]]
+    )
+    T[:3, 3] = [nom["xy"][0], nom["xy"][1], table_top_z_base()]
+    dxy = np.subtract(scan["xy"], nom["xy"])
+    dyaw = math.radians(scan["yaw_deg"] - nom["yaw_deg"])
+    cov = np.diag([dxy[0] ** 2, dxy[1] ** 2, 0.0, 0.0, 0.0, dyaw**2])
+    return T, cov
 
 
 @lru_cache(maxsize=1)
 def perception_covariance() -> np.ndarray:
-    """Track A's measured/calibrated 6x6 pose-error covariance [dp, dtheta] (data, not tuning)."""
+    """Measured/calibrated 6x6 pose-error covariance [dp, dtheta]."""
     p = Path(__file__).resolve().parents[1] / "perception" / "joint_covariance.json"
     v = json.loads(p.read_text())["variance"]
     return np.diag(np.asarray(v, dtype=np.float64))
@@ -77,8 +114,15 @@ def scene_cross_covariance(scene, first: str, second: str) -> np.ndarray | None:
     return None
 
 
+def _T(R, p) -> np.ndarray:
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = p
+    return T
+
+
 def sim_scene(env) -> Scene:
-    """Sim stand-in for perception (see module docstring): true mean poses, measured covariance."""
+    """Sim stand-in for perception: true mean poses with measured perception covariance."""
     from rc_engine.cell import BASE_Z
 
     objs = []
@@ -99,8 +143,6 @@ def sim_scene(env) -> Scene:
         )
     fid = env.model.body("fixture").id
     Tf = _T(np.array(env.data.xmat[fid]).reshape(3, 3), np.array(env.data.xpos[fid]) - [0, 0, BASE_Z])
-    from brain.symskill.real_tracks import fixture_prior
-
     _Tfix_prior, fixture_cov = fixture_prior()
     objs.append(
         SceneObject(FIXTURE, FIXTURE, PoseSE3.from_matrix(Tf), fixture_cov, {FIXTURE: 1.0}, {"family": "C1"})
@@ -109,13 +151,6 @@ def sim_scene(env) -> Scene:
 
     table = TablePlane(np.array([0.0, 0.0, 1.0]), -table_top_z_base(), np.zeros((4, 4)))
     return Scene(tuple(objs), table, {"step": int(env.step_count)})
-
-
-def _T(R, p) -> np.ndarray:
-    T = np.eye(4)
-    T[:3, :3] = R
-    T[:3, 3] = p
-    return T
 
 
 def object_poses(scene) -> dict:
@@ -135,48 +170,3 @@ def plane_height(scene) -> float:
     """Table height along base z from the contract plane n.x + offset = 0 (n ~ +z)."""
     n = np.asarray(scene.table.normal, dtype=np.float64)
     return float(-scene.table.offset / n[2])
-
-
-def relation_records_scene(scene, skip: set) -> list[RelRecord]:
-    poses = object_poses(scene)
-    posed = {n: (mid, T[:3, 3], mat_to_quat_xyzw(T[:3, :3])) for n, (mid, T, _c) in poses.items()}
-    out = []
-    for name, (mid, T, cov) in poses.items():
-        if name in skip or mid == FIXTURE:
-            continue
-        ref = support_poses(posed, name, table_plane=scene.table)
-        cm = class_model(mid)
-        if ref == TABLE:
-            out.append(RelRecord("runtime", "runtime", 0, name, mid, cm.family, TABLE, TABLE, None, T, cov))
-        else:
-            rmid, Tr, rcov = poses[ref]
-            out.append(RelRecord("runtime", "runtime", 0, name, mid, cm.family, ref, rmid, Tr, T, cov + rcov))
-    return out
-
-
-def held_object(scene, lib, T_tcp: np.ndarray) -> tuple[str | None, str | None]:
-    """The part in the hand: the object whose pose in the TCP frame falls in an invented grasp
-    mode (closest by likelihood). Called only while the gripper model reports holding."""
-    best = (None, None)
-    for name, (mid, T, cov) in object_poses(scene).items():
-        if mid == FIXTURE:
-            continue
-        g = classify_grasp(lib.grasps, mid, inv(T_tcp) @ T, cov)
-        if g is not None and (
-            best[0] is None
-            or np.linalg.norm(T[:3, 3] - T_tcp[:3, 3])
-            < np.linalg.norm(object_poses(scene)[best[0]][1][:3, 3] - T_tcp[:3, 3])
-        ):
-            best = (name, g)
-    return best
-
-
-def abstract_state(scene, lib, holding: bool, T_tcp: np.ndarray):
-    """(atoms, supports, held) of a contract scene: the same classification as learning."""
-    held, grasp = held_object(scene, lib, T_tcp) if holding else (None, None)
-    recs = relation_records_scene(scene, skip={held} if held else set())
-    R0 = {k: v for k, v in lib.R0.items() if k[0] != "grasp"}
-    atoms, sup = state_from_records(recs, lib.relations, R0, plane_height(scene), held=held, held_grasp=grasp)
-    if holding and held is None:
-        atoms = atoms - {("F0", ())}  # something blocks the fingers but no grasp mode explains it
-    return atoms, sup, held

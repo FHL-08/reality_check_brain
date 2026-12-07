@@ -15,8 +15,7 @@ import cv2
 import numpy as np
 
 from brain.perception.tracker import UnifiedObjectTracker
-from brain.symskill.invention import class_model
-from brain.symskill.scene import Scene, SceneObject, TablePlane
+from brain.symskill.scene import Scene, SceneObject, TablePlane, class_model
 from brain.types import PoseSE3
 
 VIEWS = ("left", "right", "wrist")

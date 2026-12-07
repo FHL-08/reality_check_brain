@@ -395,7 +395,23 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         self.budget_s = budget_s or sim.budget_s
         self.t0 = sim.time()
         self.events: list[dict] = []
-        self.use_dq_cbf_qp: bool = os.environ.get("RC_DQ_CBF_QP", "0") == "1"
+        self.use_dq_cbf_qp: bool = os.environ.get("RC_DQ_CBF_QP", "1") == "1"
+        self.record_dq_demos: list[tuple[np.ndarray, np.ndarray]] | None = None
+        self.dq_lpvds_field = None
+        if os.environ.get("RC_DQ_DIFFEO_DS", "1") == "1":
+            from pathlib import Path
+
+            diffeo_path = Path(
+                os.environ.get("RC_DQ_DIFFEO_PATH", "out/dq_diffeo_ds/approach_transit_diffeo.pt")
+            )
+            if diffeo_path.is_file():
+                from brain.control.dq_diffeo_ds import DiffeoSE3DS
+
+                diffeo_model = DiffeoSE3DS.load(diffeo_path, map_location="cpu")
+                self.dq_lpvds_field = diffeo_model.make_world_velocity_field(
+                    dt_step=float(getattr(self.sim, "PERIOD", 0.05))
+                )
+                self.use_dq_cbf_qp = True
         self.grasp_yaw: float | None = None
         self.motion_observer = None
         self.grasp_tracking: dict[str, dict] = {}
@@ -2098,17 +2114,37 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         except Exception:
             q_goal = None
         last = MoveResult(False, 1e9, 1e9, "progress stall")
+        rec_demos = getattr(self, "record_dq_demos", None)
+        seg_times: list[float] | None = [] if rec_demos is not None else None
+        seg_poses: list[np.ndarray] | None = [] if rec_demos is not None else None
+        Ttgt_inv = np.linalg.inv(Ttgt) if rec_demos is not None else None
+        pe0: float | None = None
+        oe0: float | None = None
         while not self.out_of_time():
             qcur = self.sim.q()
             Tcur = ur_ik.fk_tcp(qcur)
             raw = ur_ik._pose_err(Tcur, Ttgt)
             pe, oe = float(np.linalg.norm(raw[:3])), float(np.linalg.norm(raw[3:]))
+            if pe0 is None:
+                pe0, oe0 = pe, oe
             err_scalar = pe / max(max_lin, 1e-9) + oe / max(max_ang, 1e-9)
             now = self.sim.time()
+            if seg_times is not None and seg_poses is not None and Ttgt_inv is not None:
+                seg_times.append(float(now))
+                seg_poses.append(Ttgt_inv @ Tcur)
             if window_start is None:
                 window_start, window_err0, window_expected = now, err_scalar, 0.0
             last = MoveResult(False, pe, oe, "progress stall")
             if pe <= pos_tol and oe <= ori_tol:
+                if (
+                    rec_demos is not None
+                    and seg_times is not None
+                    and seg_poses is not None
+                    and len(seg_times) >= 4
+                    and ((pe0 or 0.0) >= 0.02 or (oe0 or 0.0) >= 0.15)
+                ):
+                    t_arr = np.asarray(seg_times, dtype=np.float64)
+                    rec_demos.append((t_arr - t_arr[0], np.asarray(seg_poses, dtype=np.float64)))
                 return MoveResult(True, pe, oe)
             e = self._scaled_pose_error(Tcur, Ttgt, max_lin, max_ang)
             commanded = float(np.linalg.norm(e[:3])) / max(max_lin, 1e-9) + float(
@@ -2132,9 +2168,16 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         return MoveResult(False, pe, oe, "progress stall")
                 window_start, window_err0, window_expected = now, err_scalar, 0.0
             J = ur_ik.jacobian_tcp(qcur)
-            if getattr(self, "use_dq_cbf_qp", False) or velocity_field_fn is not None:
+            lpvds_vf = getattr(self, "dq_lpvds_field", None)
+            active_vf = (
+                velocity_field_fn
+                if velocity_field_fn is not None
+                else (lpvds_vf if (lpvds_vf is not None and (pe > 0.005 or oe > 0.05)) else None)
+            )
+            if getattr(self, "use_dq_cbf_qp", False) or active_vf is not None:
                 from brain.control.dq_cbf_qp import (
                     build_fixture_and_table_cbfs,
+                    build_ur_singularity_cbfs,
                     dq_from_T,
                     rate_limited_dq_twist,
                     solve_dq_cbf_qp,
@@ -2146,9 +2189,10 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     max_lin,
                     max_ang,
                     self.sim.PERIOD,
-                    velocity_field_fn=velocity_field_fn,
+                    velocity_field_fn=active_vf,
                 )
-                qp_res = solve_dq_cbf_qp(J, v_des, qcur, self.sim.PERIOD, self.sim.CLAMP, None)
+                sing_cbfs = build_ur_singularity_cbfs(qcur)
+                qp_res = solve_dq_cbf_qp(J, v_des, qcur, self.sim.PERIOD, self.sim.CLAMP, sing_cbfs or None)
                 dq = qp_res.dq
                 if collision_context is not None:
                     step_free = self.sim._admissible_step(dq)
@@ -2186,13 +2230,16 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     # Only engage the discrete-time VFI/CBF QP when the unconstrained DQ-log step
                     # would actually cross the obstacle margin (prevents Zeno braking at contact targets).
                     if _clearance_at_q(q_free_next) < margin_cbf:
-                        cbfs = build_fixture_and_table_cbfs(
-                            qcur,
-                            _clearance_at_q,
-                            activation_dist_m=0.050,
-                            safety_margin_m=margin_cbf,
-                            gamma=1.0 / max(self.sim.PERIOD, 1e-6),
-                        )
+                        cbfs = [
+                            *sing_cbfs,
+                            *build_fixture_and_table_cbfs(
+                                qcur,
+                                _clearance_at_q,
+                                activation_dist_m=0.050,
+                                safety_margin_m=margin_cbf,
+                                gamma=1.0 / max(self.sim.PERIOD, 1e-6),
+                            ),
+                        ]
                         if cbfs:
                             qp_res = solve_dq_cbf_qp(J, v_des, qcur, self.sim.PERIOD, self.sim.CLAMP, cbfs)
                             dq = qp_res.dq
@@ -3036,7 +3083,7 @@ def part_occupies_seat_geometry(part_class: str, T_world: np.ndarray, seat_id: s
 
 def make_operators():
     """Hand-owned operator schemas in the planner's Operator shape (no invented vocabulary)."""
-    from brain.symskill.invention import Operator
+    from brain.symskill.planner import Operator
 
     nut_classes = frozenset(k for k, v in PARTS.items() if v["kind"] == "nut")
     seat_classes = frozenset(k for k, v in FIXTURE_SEATS_LOCAL.items() if v["kind"] == "hex_pocket")
