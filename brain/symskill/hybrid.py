@@ -1615,7 +1615,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 wframe = getattr(perc, "_last_wrist_frame", None)
                 w_rgb = np.asarray(wframe.rgb, dtype=np.uint8) if wframe is not None else None
                 vlm_check = verify_completion_with_vlm(
-                    goal_desc, live_rgb, self.goal_frames, wrist_frame=w_rgb
+                    goal_desc,
+                    live_rgb,
+                    self.goal_frames,
+                    wrist_frame=w_rgb,
+                    target_verts_world=target_verts_world,
+                    cam_models=cam_models,
                 )
 
         return {

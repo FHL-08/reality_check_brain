@@ -850,12 +850,15 @@ class WasherSkillsMixin:
                     and goal_score >= 0.72
                     and (b_seated >= b_other - 0.5 or p_in_seat >= 0.20)
                 )
-                if cad_ok or goal_view_ok or vlm_ok:
+                # Never allow VLM alone to override negative geometric/CAD evidence (prevents
+                # false accepts when a bare bolt head mimics a seated washer in RGB crops).
+                vlm_corroborated = vlm_ok and (b_seated > b_other - 0.25 and p_in_seat >= 0.25)
+                if cad_ok or goal_view_ok or vlm_corroborated:
                     verified = True
                     best_obs = {
                         "mode": "wrist_cad"
                         if cad_ok
-                        else ("vlm_goal_views" if vlm_ok else "goal_view_features"),
+                        else ("vlm_corroborated" if vlm_corroborated else "goal_view_features"),
                         "p_in_seat": round(p_in_seat, 3),
                         "best_seated": round(b_seated, 2),
                         "best_other": round(b_other, 2),

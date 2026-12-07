@@ -57,8 +57,8 @@ def find_qwen_vl_weights() -> Path | None:
 
     candidates = [
         Path("/weights/qwen3_vl"),
-        Path("submission/weights/qwen3_vl"),
         Path("weights/qwen3_vl"),
+        Path("out/weights/qwen3_vl"),
     ]
     for p in candidates:
         if _is_complete_vlm_dir(p):
@@ -108,10 +108,22 @@ def _ensure_vlm_loaded() -> tuple[Any, Any] | None:
             if vram_gb >= 20.0:
                 kwargs["device_map"] = "cuda:0"
             else:
-                # Cap GPU allocation on 8 GB workstations so MuJoCo + DINOv3 stay resident.
-                gpu_cap = max(3, int(vram_gb) - 3)
-                kwargs["device_map"] = "auto"
-                kwargs["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "24GiB"}
+                # 4-bit NF4 keeps Qwen3-VL-8B (~5.5 GB) resident on 8 GB GPUs with fast GPU inference.
+                try:
+                    from transformers import BitsAndBytesConfig
+
+                    kwargs["quantization_config"] = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                    )
+                    kwargs["device_map"] = "cuda:0"
+                    kwargs.pop("dtype", None)
+                except Exception:
+                    gpu_cap = max(3, int(vram_gb) - 3)
+                    kwargs["device_map"] = "auto"
+                    kwargs["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "24GiB"}
         else:
             kwargs["device_map"] = "cpu"
 
@@ -262,7 +274,15 @@ def _run_vlm_chat(images_rgb: list[np.ndarray], prompt_text: str, *, max_new_tok
         import torch
         from PIL import Image
 
-        pil_images = [Image.fromarray(np.asarray(im, dtype=np.uint8), mode="RGB") for im in images_rgb]
+        pil_images = []
+        for im in images_rgb:
+            arr = np.asarray(im, dtype=np.uint8)
+            if arr.shape[1] > 448:
+                scale = 448.0 / float(arr.shape[1])
+                arr = cv2.resize(
+                    arr, (448, max(28, round(arr.shape[0] * scale))), interpolation=cv2.INTER_AREA
+                )
+            pil_images.append(Image.fromarray(arr, mode="RGB"))
         content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in pil_images]
         content.append({"type": "text", "text": prompt_text})
         messages = [{"role": "user", "content": content}]
@@ -332,36 +352,71 @@ def ground_goals_from_vlm(
     return parse_vlm_goal_json(reply)
 
 
+def _crop_roi(rgb: np.ndarray, uv: np.ndarray, *, pad_px: int = 48) -> np.ndarray | None:
+    """Extract a zoomed square-ish RGB crop around projected 2D vertices `uv`."""
+    img = np.asarray(rgb, dtype=np.uint8)
+    h, w = img.shape[:2]
+    if len(uv) == 0:
+        return None
+    u0 = max(0, int(np.floor(uv[:, 0].min())) - pad_px)
+    u1 = min(w, int(np.ceil(uv[:, 0].max())) + pad_px)
+    v0 = max(0, int(np.floor(uv[:, 1].min())) - pad_px)
+    v1 = min(h, int(np.ceil(uv[:, 1].max())) + pad_px)
+    if (u1 - u0) < 16 or (v1 - v0) < 16:
+        return None
+    return img[v0:v1, u0:u1]
+
+
 def verify_completion_with_vlm(
     goal_desc: str,
     live_frames: dict[str, np.ndarray],
     goal_frames: dict[str, np.ndarray],
     *,
     wrist_frame: np.ndarray | None = None,
+    target_verts_world: np.ndarray | None = None,
+    cam_models: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> dict[str, Any] | None:
-    """Ask Qwen3-VL-8B whether the unoccluded live scene matches the goal views for `goal_desc`."""
+    """Ask Qwen3-VL-8B whether the unoccluded live scene matches the goal views for `goal_desc`.
+
+    When `target_verts_world` and `cam_models` are supplied, sends zoomed ROI crops of LIVE
+    vs GOAL around the target region so small fasteners fill the VLM's vision tokens.
+    """
     images: list[np.ndarray] = []
     labels: list[str] = []
+    pts_w = (
+        np.asarray(target_verts_world, dtype=np.float64).reshape(-1, 3)
+        if target_verts_world is not None and len(target_verts_world) > 0
+        else None
+    )
     for vname in ("left", "right"):
-        if vname in live_frames:
-            images.append(live_frames[vname])
-            labels.append(f"LIVE_{vname.upper()}")
+        if vname in live_frames and vname in goal_frames:
+            live_im = np.asarray(live_frames[vname], dtype=np.uint8)
+            goal_im = np.asarray(goal_frames[vname], dtype=np.uint8)
+            if pts_w is not None and cam_models and vname in cam_models:
+                K, T_cam = cam_models[vname]
+                uv, front = project_points(pts_w, T_cam, K)
+                valid = front & np.isfinite(uv).all(axis=1)
+                if np.any(valid):
+                    lc = _crop_roi(live_im, uv[valid], pad_px=56)
+                    gc = _crop_roi(goal_im, uv[valid], pad_px=56)
+                    if lc is not None and gc is not None:
+                        images.extend([lc, gc])
+                        labels.extend([f"LIVE_{vname.upper()}_CROP", f"GOAL_{vname.upper()}_CROP"])
+                        continue
+            images.extend([live_im, goal_im])
+            labels.extend([f"LIVE_{vname.upper()}", f"GOAL_{vname.upper()}"])
     if wrist_frame is not None:
-        images.append(wrist_frame)
+        images.append(np.asarray(wrist_frame, dtype=np.uint8))
         labels.append("LIVE_WRIST_CLOSEUP")
-    for vname in ("left", "right"):
-        if vname in goal_frames:
-            images.append(goal_frames[vname])
-            labels.append(f"GOAL_{vname.upper()}")
     if not images:
         return None
 
     prompt = (
         f"You are verifying robotic assembly completion. Images in order: {', '.join(labels)}.\n"
         f"Target sub-goal: {goal_desc}\n"
-        "Compare the LIVE views (ignoring the robot arm) against the GOAL views.\n"
-        "Is the target part physically seated in its goal configuration (not perched on a tip, "
-        "not missing, not tipped over)?\n"
+        "Compare each LIVE view directly against its paired GOAL view (ignore any robot gripper/shadow).\n"
+        "Answer true if the target part is in the same assembled position and seating as in the GOAL view; "
+        "answer false if the part is missing from the target location or in a different position.\n"
         'Return ONLY JSON: {"completed": true/false, "confidence": 0.0-1.0, "reason": "brief"}'
     )
     reply = _run_vlm_chat(images, prompt, max_new_tokens=128)
