@@ -630,7 +630,7 @@ class WasherSkillsMixin:
         # stay >=15 mm clear of the bolt shank, while capturing the shank inside the washer bore).
         p_above = tip_world + n_hat * 0.085 - part_offset
         p_engage = tip_world + n_hat * (0.5 * thickness + 0.008) - part_offset
-        p_release = tip_world - n_hat * 0.010 - part_offset
+        p_release = tip_world - n_hat * 0.012 - part_offset
 
         m_ab = self._move_pinch_or_ik(
             p_above, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
@@ -667,7 +667,36 @@ class WasherSkillsMixin:
             else m_eng
         )
         if not m_dn.ok and m_eng.ok:
-            # If threading below tip stalled lightly on chamfer, release from engaged height above tip.
+            # Compliant 4-point +/-4 mm chamfer search around shank tip before falling back
+            for dx_c, dy_c in ((0.004, 0.0), (-0.004, 0.0), (0.0, 0.004), (0.0, -0.004)):
+                d_xy = np.array([dx_c, dy_c, 0.0], dtype=np.float64)
+                self._move_pinch_or_ik(
+                    p_engage + d_xy,
+                    R_place,
+                    close_cmd,
+                    fpose,
+                    tplane,
+                    pos_tol=0.004,
+                    ori_tol=0.05,
+                    max_lin=0.06,
+                    part_class=None,
+                )
+                m_try = self._move_pinch_or_ik(
+                    p_release + d_xy,
+                    R_place,
+                    close_cmd,
+                    fpose,
+                    tplane,
+                    pos_tol=0.005,
+                    ori_tol=0.05,
+                    max_lin=0.04,
+                    part_class=None,
+                )
+                if m_try.ok:
+                    m_dn = m_try
+                    break
+        if not m_dn.ok and m_eng.ok:
+            # If threading below tip still stalled lightly, release from engaged height above tip.
             m_dn = m_eng
         if not m_dn.ok:
             self.release_held_for_regrasp(part, part_class=mid)
@@ -713,8 +742,21 @@ class WasherSkillsMixin:
                 }
                 break
 
+        # Reject immediately if perception clearly observes the washer perched high on the shank tip
+        # (prevents wrist CAD vs empty from matching the bolt's own hex head at under_head_world).
+        washer_seen_high = False
+        for pid, (m_c, T_c, _cov_c) in poses_after.items():
+            if pid == "fixture":
+                continue
+            if PARTS.get(m_c, {}).get("kind") != "washer" and pid != part:
+                continue
+            Tw_c = self.part_pose_world(T_c)
+            if float(Tw_c[2, 3]) > float(under_head_world[2]) + 0.045:
+                washer_seen_high = True
+                break
+
         provider = getattr(getattr(self, "sim", None), "provider", None)
-        if not verified and provider is not None:
+        if not verified and not washer_seen_high and provider is not None:
             perc = getattr(provider, "perception", None)
             wframe = getattr(perc, "_last_wrist_frame", None) if perc is not None else None
             hmaps = getattr(perc, "_last_held_maps", None) if perc is not None else None

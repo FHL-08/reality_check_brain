@@ -396,21 +396,35 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         self.t0 = sim.time()
         self.events: list[dict] = []
         self.use_dq_cbf_qp: bool = os.environ.get("RC_DQ_CBF_QP", "1") == "1"
-        self.record_dq_demos: list[tuple[np.ndarray, np.ndarray]] | None = None
-        self.dq_lpvds_field = None
+        self.record_dq_demos: dict[str, list[tuple[np.ndarray, np.ndarray]]] | None = None
+        self.dq_diffeo_transit_field = None
+        self.dq_diffeo_descent_field = None
         if os.environ.get("RC_DQ_DIFFEO_DS", "1") == "1":
             from pathlib import Path
 
-            diffeo_path = Path(
-                os.environ.get("RC_DQ_DIFFEO_PATH", "out/dq_diffeo_ds/approach_transit_diffeo.pt")
+            dt_sim = float(getattr(self.sim, "PERIOD", 0.05))
+            diffeo_dir = Path(os.environ.get("RC_DQ_DIFFEO_DIR", "out/dq_diffeo_ds"))
+            transit_path = Path(
+                os.environ.get("RC_DQ_DIFFEO_TRANSIT_PATH", str(diffeo_dir / "transit_diffeo.pt"))
             )
-            if diffeo_path.is_file():
+            if not transit_path.is_file():
+                transit_path = Path(
+                    os.environ.get("RC_DQ_DIFFEO_PATH", str(diffeo_dir / "approach_transit_diffeo.pt"))
+                )
+            descent_path = Path(
+                os.environ.get("RC_DQ_DIFFEO_DESCENT_PATH", str(diffeo_dir / "descent_diffeo.pt"))
+            )
+            if transit_path.is_file() or descent_path.is_file():
                 from brain.control.dq_diffeo_ds import DiffeoSE3DS
 
-                diffeo_model = DiffeoSE3DS.load(diffeo_path, map_location="cpu")
-                self.dq_lpvds_field = diffeo_model.make_world_velocity_field(
-                    dt_step=float(getattr(self.sim, "PERIOD", 0.05))
-                )
+                if transit_path.is_file():
+                    self.dq_diffeo_transit_field = DiffeoSE3DS.load(
+                        transit_path, map_location="cpu"
+                    ).make_world_velocity_field(dt_step=dt_sim)
+                if descent_path.is_file():
+                    self.dq_diffeo_descent_field = DiffeoSE3DS.load(
+                        descent_path, map_location="cpu"
+                    ).make_world_velocity_field(dt_step=dt_sim)
                 self.use_dq_cbf_qp = True
         self.grasp_yaw: float | None = None
         self.motion_observer = None
@@ -2120,6 +2134,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         Ttgt_inv = np.linalg.inv(Ttgt) if rec_demos is not None else None
         pe0: float | None = None
         oe0: float | None = None
+        seg_phase: str | None = None
         while not self.out_of_time():
             qcur = self.sim.q()
             Tcur = ur_ik.fk_tcp(qcur)
@@ -2127,6 +2142,10 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             pe, oe = float(np.linalg.norm(raw[:3])), float(np.linalg.norm(raw[3:]))
             if pe0 is None:
                 pe0, oe0 = pe, oe
+                dxy0 = float(np.linalg.norm(raw[:2]))
+                dz0 = abs(float(raw[2]))
+                is_descent = (max_lin <= 0.08) or (dz0 > 2.0 * dxy0 and oe0 < 0.15 and float(raw[2]) < 0.0)
+                seg_phase = "descent" if is_descent else "transit"
             err_scalar = pe / max(max_lin, 1e-9) + oe / max(max_ang, 1e-9)
             now = self.sim.time()
             if seg_times is not None and seg_poses is not None and Ttgt_inv is not None:
@@ -2140,11 +2159,14 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     rec_demos is not None
                     and seg_times is not None
                     and seg_poses is not None
+                    and seg_phase is not None
                     and len(seg_times) >= 4
-                    and ((pe0 or 0.0) >= 0.02 or (oe0 or 0.0) >= 0.15)
+                    and ((pe0 or 0.0) >= 0.015 or (oe0 or 0.0) >= 0.15)
                 ):
                     t_arr = np.asarray(seg_times, dtype=np.float64)
-                    rec_demos.append((t_arr - t_arr[0], np.asarray(seg_poses, dtype=np.float64)))
+                    rec_demos.setdefault(seg_phase, []).append(
+                        (t_arr - t_arr[0], np.asarray(seg_poses, dtype=np.float64))
+                    )
                 return MoveResult(True, pe, oe)
             e = self._scaled_pose_error(Tcur, Ttgt, max_lin, max_ang)
             commanded = float(np.linalg.norm(e[:3])) / max(max_lin, 1e-9) + float(
@@ -2168,11 +2190,15 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         return MoveResult(False, pe, oe, "progress stall")
                 window_start, window_err0, window_expected = now, err_scalar, 0.0
             J = ur_ik.jacobian_tcp(qcur)
-            lpvds_vf = getattr(self, "dq_lpvds_field", None)
+            phase_vf = (
+                getattr(self, "dq_diffeo_descent_field", None)
+                if seg_phase == "descent"
+                else getattr(self, "dq_diffeo_transit_field", None)
+            )
             active_vf = (
                 velocity_field_fn
                 if velocity_field_fn is not None
-                else (lpvds_vf if (lpvds_vf is not None and (pe > 0.005 or oe > 0.05)) else None)
+                else (phase_vf if (phase_vf is not None and (pe > 0.003 or oe > 0.03)) else None)
             )
             if getattr(self, "use_dq_cbf_qp", False) or active_vf is not None:
                 from brain.control.dq_cbf_qp import (
