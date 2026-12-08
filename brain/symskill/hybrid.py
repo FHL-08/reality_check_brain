@@ -1472,8 +1472,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                             - 0.002 * dyaw
                             - 0.05 * abs(x_shift)
                         )
-                        # Exact upper bound assuming chance-feasible with cl >= 0.015.
-                        upper_bound = base_score + 1.015
+                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.015.
+                        upper_bound = base_score + 1.265
                         candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
 
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1494,21 +1494,11 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 fixture_pose=fpose,
                 table_plane=tplane,
             )
-            cl_open, _ = swept_fixture_clearance(
-                p_lo,
-                R_cand,
-                p_hi,
-                R_cand,
-                fx,
-                fyaw,
-                open_gap,
-                None,
-                fixture_pose=fpose,
-                table_plane=tplane,
-            )
-            cl = min(float(cl_hold), float(cl_open))
-            chance_ok = False
-            if cl >= 0.002:
+            hold_ok = False
+            open_ok = False
+            # Require >= 10 mm nominal hold clearance so m_hi's 8 mm tracking tolerance never erodes
+            # clearance below the chance-constraint envelope on descent.
+            if float(cl_hold) >= 0.010:
                 ch_hold = chance_swept_fixture_clearance(
                     p_hi,
                     R_cand,
@@ -1523,7 +1513,21 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     fixture_pose=fpose,
                     table_plane=tplane,
                 )
-                if ch_hold["feasible"]:
+                hold_ok = bool(ch_hold["feasible"])
+            if hold_ok:
+                cl_open, _ = swept_fixture_clearance(
+                    p_lo,
+                    R_cand,
+                    p_hi,
+                    R_cand,
+                    fx,
+                    fyaw,
+                    open_gap,
+                    None,
+                    fixture_pose=fpose,
+                    table_plane=tplane,
+                )
+                if float(cl_open) >= 0.002:
                     ch_open = chance_swept_fixture_clearance(
                         p_lo,
                         R_cand,
@@ -1537,9 +1541,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         fixture_pose=fpose,
                         table_plane=tplane,
                     )
-                    chance_ok = bool(ch_open["feasible"])
-            feasible_bonus = 1.0 if chance_ok else 0.0
-            cl_term = min(cl, 0.015)
+                    open_ok = bool(ch_open["feasible"])
+            feasible_bonus = (1.0 if hold_ok else 0.0) + (0.25 if open_ok else 0.0)
+            cl_term = min(float(cl_hold), 0.015)
             score = base_score + feasible_bonus + cl_term
             if best is None or score > best[0]:
                 best = (score, p_hi, p_lo, R_cand)

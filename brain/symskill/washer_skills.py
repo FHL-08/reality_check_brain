@@ -67,7 +67,11 @@ class WasherSkillsMixin:
         Tw = self.part_pose_world(poses[part][1])
         centre = Tw[:3, 3].copy()
         table_z = float(self.table_z_at(centre[:2]))
-        grasp_z = table_z + min(0.0015, 0.5 * thickness)
+        grasp_z = (
+            float(centre[2])
+            if float(centre[2]) > table_z + 0.015
+            else table_z + min(0.0015, 0.5 * thickness)
+        )
         p_grasp = np.array([float(centre[0]), float(centre[1]), grasp_z], dtype=np.float64)
         p_hover = p_grasp + np.array([0.0, 0.0, 0.075], dtype=np.float64)
         p_high = np.array([float(centre[0]), float(centre[1]), max(table_z + 0.24, 0.26)], dtype=np.float64)
