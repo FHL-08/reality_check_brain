@@ -31,6 +31,19 @@
           </div>
         </div>
         <div class="sidebar-controls">
+          <form id="runTaskForm" class="run-panel">
+            <input id="runTaskInput" class="search-input" list="taskOptions" placeholder="Task ID…" autocomplete="off" />
+            <datalist id="taskOptions"></datalist>
+            <div class="run-row">
+              <input id="runSeedInput" class="seed-input mono" type="number" value="6000" min="0" />
+              <label class="toggle-row compact">
+                <input id="runPerturbToggle" type="checkbox" checked />
+                <span>Perturb</span>
+              </label>
+              <button id="runTaskBtn" class="run-btn" type="submit">Run</button>
+            </div>
+            <div id="runStatus" class="run-status hidden"></div>
+          </form>
           <input id="epSearch" class="search-input" type="search" placeholder="Filter task or seed…" />
           <label class="toggle-row">
             <input id="failedOnlyToggle" type="checkbox" />

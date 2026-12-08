@@ -11,13 +11,81 @@ import argparse
 import functools
 import json
 import mimetypes
+import subprocess
 import sys
+import threading
+import time
+import uuid
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = DASHBOARD_DIR.parents[1]
+
+_RUNS_LOCK = threading.Lock()
+_RUNS: list[dict] = []
+
+
+def _list_available_tasks() -> list[str]:
+    tasks: set[str] = {"bolt_to_tray", "bolt_and_nut_to_fixture"}
+    packs_dir = REPO_ROOT / "out" / "symskill_evals" / "evals" / "tasks" / "packs"
+    if packs_dir.exists():
+        for jp in packs_dir.glob("*/*.json"):
+            tasks.add(jp.stem)
+    return sorted(tasks)
+
+
+def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: bool) -> dict:
+    run_id = uuid.uuid4().hex[:8]
+    rec = {
+        "id": run_id,
+        "task": task,
+        "seed": int(seed),
+        "perturb_cameras": bool(perturb_cameras),
+        "status": "running",
+        "exit_code": None,
+        "started_at": time.time(),
+        "finished_at": None,
+        "episode_id": f"{task}_seed{int(seed)}",
+    }
+    with _RUNS_LOCK:
+        _RUNS.insert(0, rec)
+        del _RUNS[20:]
+
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "record_episode.py"),
+        "--spec",
+        task,
+        "--seed",
+        str(int(seed)),
+        "--overwrite",
+        "--out",
+        str(episodes_dir),
+    ]
+    if perturb_cameras:
+        cmd.append("--perturb-cameras")
+
+    def _worker() -> None:
+        try:
+            proc = subprocess.run(cmd, check=False, cwd=str(REPO_ROOT), capture_output=True, text=True)
+            with _RUNS_LOCK:
+                rec["exit_code"] = int(proc.returncode)
+                rec["status"] = "done" if proc.returncode == 0 else "error"
+                rec["finished_at"] = time.time()
+                if proc.returncode != 0:
+                    rec["error"] = (proc.stderr or proc.stdout or "")[-400:]
+        except Exception as exc:
+            with _RUNS_LOCK:
+                rec["exit_code"] = -1
+                rec["status"] = "error"
+                rec["finished_at"] = time.time()
+                rec["error"] = str(exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return rec
 
 
 def _scan_episodes(episodes_dir: Path) -> list[dict]:
@@ -131,6 +199,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             )
             return
 
+        if req_path == "/api/tasks":
+            self._send_json({"tasks": _list_available_tasks()})
+            return
+
+        if req_path == "/api/runs":
+            with _RUNS_LOCK:
+                self._send_json({"runs": list(_RUNS)})
+            return
+
         if req_path.startswith("/episodes/"):
             rel = req_path[len("/episodes/") :].lstrip("/")
             self._send_file(self.episodes_dir / rel)
@@ -144,6 +221,32 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if req_path in ("/", ""):
             self.path = "/index.html"
         super().do_GET()
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        req_path = unquote(parsed.path)
+        if req_path != "/api/run":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._send_json({"error": "invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        task = str(body.get("task", "")).strip()
+        if not task or task not in set(_list_available_tasks()):
+            self._send_json({"error": f"unknown task: {task!r}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            seed = int(body.get("seed", 6000))
+        except Exception:
+            self._send_json({"error": "invalid seed"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        perturb = bool(body.get("perturb_cameras", True))
+        rec = _start_task_run(self.episodes_dir, task, seed, perturb)
+        self._send_json({"run": rec}, status=HTTPStatus.ACCEPTED)
 
 
 def main() -> None:

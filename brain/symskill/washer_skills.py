@@ -300,6 +300,9 @@ class WasherSkillsMixin:
         R_cur = self.current_tool_rotation()
         R_place = R_down_with_yaw(math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0])))
         part_offset = self.grasp_part_offset_world(part, R_place)
+        # Flat-picked washers sit at the pinch Z plane; keep only horizontal XY offset so depth noise
+        # never shifts release height into or far above the seat.
+        part_offset = part_offset - float(np.dot(part_offset, n_hat)) * n_hat
 
         # Washer centre sits flat on bore top face; release 10 mm above so finger tips clear the fixture top face.
         p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.010)
@@ -362,7 +365,7 @@ class WasherSkillsMixin:
             xy_err = float(np.linalg.norm(Tw_c[:2, 3] - bore_top[:2]))
             z_err = abs(float(Tw_c[2, 3]) - (float(bore_top[2]) + 0.5 * thickness))
             tilt_c = float(math.acos(min(1.0, max(-1.0, abs(float(np.dot(Tw_c[:3, 2], n_hat)))))))
-            if xy_err <= 0.012 and z_err <= 0.010 and tilt_c <= UPRIGHT_TILT_RAD + math.radians(8.0):
+            if xy_err <= 0.007 and z_err <= 0.006 and tilt_c <= UPRIGHT_TILT_RAD + math.radians(6.0):
                 verified = True
                 best_obs = {
                     "mode": "direct_pose",
@@ -590,6 +593,9 @@ class WasherSkillsMixin:
         R_cur = self.current_tool_rotation()
         R_place = R_down_with_yaw(math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0])))
         part_offset = self.grasp_part_offset_world(part, R_place)
+        # Flat-picked washers sit at the pinch Z plane; keep only horizontal XY offset so depth noise
+        # never lifts p_release above the standing bolt tip.
+        part_offset = part_offset - float(np.dot(part_offset, n_hat)) * n_hat
         thickness = float(PARTS[mid]["thickness"])
 
         # Thread the washer 10 mm PAST the shank tip before opening jaws (gripper jaws at washer OD
@@ -668,9 +674,6 @@ class WasherSkillsMixin:
                     m_dn = m_try if m_try.ok else m_eng
                     break
         if not m_dn.ok and m_eng.ok and already_threaded:
-            m_dn = m_eng
-        if not m_dn.ok and m_eng.ok:
-            # If threading below tip still stalled lightly, release from engaged height above tip.
             m_dn = m_eng
         if not m_dn.ok:
             self.release_held_for_regrasp(part, part_class=mid)
@@ -772,6 +775,11 @@ class WasherSkillsMixin:
                         T_c = T_seated.copy()
                         T_c[:3, 3] = T_seated[:3, 3] + np.array([dx, dy, 0.0])
                         cands.append(("seated", T_c))
+                        # Competing perched-on-tip hypothesis so a washer balanced on the shank tip
+                        # cannot score as seated from overhead/oblique views.
+                        T_tip = T_seated.copy()
+                        T_tip[:3, 3] = tip_world + n_hat * (0.5 * thickness) + np.array([dx, dy, 0.0])
+                        cands.append(("perched", T_tip))
                 hole_r = 0.425 * float(PARTS[mid].get("hole", 0.0))
                 rois, rays_roi, visible_fn = self._build_verification_rois(
                     verts, evs, arm_masks_full, [T_seated], bore_radius=hole_r
@@ -809,7 +817,7 @@ class WasherSkillsMixin:
                 goal_score = float(goal_match.get("score", 0.0)) if goal_match.get("ok") else 0.0
                 vlm_check = unocc_res.get("vlm_check") or {}
                 vlm_ok = bool(vlm_check.get("completed")) and float(vlm_check.get("confidence", 0.0)) >= 0.70
-                cad_ok = b_tag == "seated" and p_in_seat >= 0.25 and b_seated > b_other
+                cad_ok = b_tag == "seated" and p_in_seat >= 0.55 and b_seated > b_other + 0.50
                 goal_view_ok = (
                     not washer_seen_high
                     and bool(goal_match.get("ok"))

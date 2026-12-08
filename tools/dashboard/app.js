@@ -1207,4 +1207,104 @@ window.addEventListener('keydown', (e) => {
 
 window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame, switchTab };
 
+async function initTaskRunner() {
+  const form = document.getElementById('runTaskForm');
+  const taskInput = document.getElementById('runTaskInput');
+  const datalist = document.getElementById('taskOptions');
+  const seedInput = document.getElementById('runSeedInput');
+  const perturbToggle = document.getElementById('runPerturbToggle');
+  const runBtn = document.getElementById('runTaskBtn');
+  const statusEl = document.getElementById('runStatus');
+  if (!form || !taskInput || !datalist) return;
+
+  try {
+    const res = await fetch('/api/tasks');
+    const data = await res.json();
+    datalist.innerHTML = '';
+    for (const t of data.tasks || []) {
+      const opt = document.createElement('option');
+      opt.value = t;
+      datalist.appendChild(opt);
+    }
+  } catch (err) {
+    console.error('Failed to load task list', err);
+  }
+
+  let activeRunId = null;
+  let pollTimer = null;
+
+  const setStatus = (text, cls = '') => {
+    if (!text) {
+      statusEl.classList.add('hidden');
+      return;
+    }
+    statusEl.textContent = text;
+    statusEl.className = `run-status ${cls}`.trim();
+  };
+
+  const pollRuns = async () => {
+    try {
+      const res = await fetch('/api/runs');
+      const data = await res.json();
+      const runs = data.runs || [];
+      const cur = activeRunId ? runs.find((r) => r.id === activeRunId) : runs[0];
+      if (!cur) return;
+      if (cur.status === 'running') {
+        const dt = Math.max(0, Math.round(Date.now() / 1000 - cur.started_at));
+        setStatus(`Running ${cur.task} (${dt}s)`, 'running');
+        runBtn.disabled = true;
+      } else {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        runBtn.disabled = false;
+        activeRunId = null;
+        if (cur.status === 'done') {
+          setStatus(`Finished ${cur.task}`, 'done');
+          await loadEpisodeList();
+          if (typeof selectEpisode === 'function') {
+            selectEpisode(cur.episode_id);
+          }
+        } else {
+          setStatus(`Error: ${cur.task}`, 'error');
+        }
+      }
+    } catch (_) {
+      // ignore transient poll errors
+    }
+  };
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const task = taskInput.value.trim();
+    if (!task) return;
+    runBtn.disabled = true;
+    setStatus(`Starting ${task}…`, 'running');
+    try {
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task,
+          seed: Number(seedInput.value || 6000),
+          perturb_cameras: Boolean(perturbToggle.checked),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus(data.error || 'Run failed', 'error');
+        runBtn.disabled = false;
+        return;
+      }
+      activeRunId = data.run.id;
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(pollRuns, 2000);
+      pollRuns();
+    } catch (err) {
+      setStatus(String(err), 'error');
+      runBtn.disabled = false;
+    }
+  });
+}
+
 loadEpisodeList();
+initTaskRunner();
