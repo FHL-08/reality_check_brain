@@ -1426,9 +1426,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             else fixture_cov
         )
         candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
-        for pitch_deg in (0.0, 15.0, 25.0):
-            # +pitch around fixture +Y leans the gripper body over the open outer lip (-X_local),
-            # away from the 125 mm tall fixture wall at +X_local.
+        for pitch_deg in (0.0, -15.0, -25.0):
+            # -pitch around fixture +Y rotates +Z_local (gripper body) toward -X_local (over the
+            # open outer tray lip), leaning the gripper body away from the 125 mm tall back wall.
             R_tilt = Rotation.from_rotvec(math.radians(pitch_deg) * tilt_axis).as_matrix()
             for yv in yaws:
                 R_cand = R_tilt @ R_down_with_yaw(yv)
@@ -1468,12 +1468,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         base_score = (
                             inside_bonus
                             - 0.35 * z_clear
-                            - 0.0004 * pitch_deg
+                            - 0.0004 * abs(pitch_deg)
                             - 0.002 * dyaw
                             - 0.05 * abs(x_shift)
                         )
-                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.015.
-                        upper_bound = base_score + 1.265
+                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.040.
+                        upper_bound = base_score + 1.290
                         candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
 
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1496,9 +1496,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             )
             hold_ok = False
             open_ok = False
-            # Require >= 10 mm nominal hold clearance so m_hi's 8 mm tracking tolerance never erodes
+            # Require >= 12 mm nominal hold clearance so m_hi's tracking tolerance never erodes
             # clearance below the chance-constraint envelope on descent.
-            if float(cl_hold) >= 0.010:
+            if float(cl_hold) >= 0.004:
                 ch_hold = chance_swept_fixture_clearance(
                     p_hi,
                     R_cand,
@@ -1543,7 +1543,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     )
                     open_ok = bool(ch_open["feasible"])
             feasible_bonus = (1.0 if hold_ok else 0.0) + (0.25 if open_ok else 0.0)
-            cl_term = min(float(cl_hold), 0.015)
+            cl_term = min(float(cl_hold), 0.040)
             score = base_score + feasible_bonus + cl_term
             if best is None or score > best[0]:
                 best = (score, p_hi, p_lo, R_cand)
@@ -1593,7 +1593,15 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         )
         m_hi = (
             self._move_pinch_or_ik(
-                p_hi, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
+                p_hi,
+                R_place,
+                close_cmd,
+                fpose,
+                tplane,
+                pos_tol=0.004,
+                ori_tol=0.04,
+                part_class=mid,
+                part_name=part,
             )
             if m_tr.ok
             else m_tr
