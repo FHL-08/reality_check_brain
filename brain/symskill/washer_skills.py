@@ -483,51 +483,17 @@ class WasherSkillsMixin:
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
         tplane = self.table_plane_world()
-        n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
-        tray = FIXTURE_SEATS_LOCAL["tray"]
-        tray_top = seat_world_pos(fx, fyaw, "tray", fixture_pose=fpose)
-        tray_floor = tray_top - n_hat * (float(tray["top_z"]) - float(tray["floor_z"]))
-        R_cur = self.current_tool_rotation()
-        R_place = R_down_with_yaw(math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0])))
-        part_offset = self.grasp_part_offset_world(part, R_place)
-
-        p_drop = tray_floor + n_hat * (0.5 * float(PARTS[mid]["thickness"]) + 0.028) - part_offset
-        p_above = p_drop + n_hat * 0.14
-        p_transit = np.array(
-            [float(p_above[0]), float(p_above[1]), max(float(p_above[2]), 0.26)], dtype=np.float64
+        m_dn = self.release_held_part_in_tray(
+            part,
+            mid,
+            close_cmd,
+            fx,
+            fyaw,
+            fpose,
+            tplane,
+            descent_max_lin=0.10,
+            retract_hold_s=0.5,
         )
-        m_tr = self._move_pinch_or_ik(
-            p_transit, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
-        )
-        m_ab = (
-            self._move_pinch_or_ik(p_above, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part)
-            if m_tr.ok
-            else m_tr
-        )
-        m_dn = (
-            self._move_pinch_or_ik(
-                p_drop,
-                R_place,
-                close_cmd,
-                fpose,
-                tplane,
-                pos_tol=0.008,
-                ori_tol=0.08,
-                max_lin=0.10,
-                part_class=mid,
-                part_name=part,
-            )
-            if m_ab.ok
-            else m_ab
-        )
-        self.hold_gripper(1.0, 0.7)
-        if hasattr(self, "grasp_tracking"):
-            self.grasp_tracking.pop(part, None)
-        if hasattr(self, "grasp_evidence"):
-            self.grasp_evidence.pop(part, None)
-        self._clear_held_class_prior()
-        self._move_pinch_or_ik(p_transit, R_place, 1.0, fpose, tplane)
-        self.hold_gripper(1.0, 0.5)
 
         # Verify washer sits inside the tray via live perception
         self._wait_for_observation_after(self._sim_time())

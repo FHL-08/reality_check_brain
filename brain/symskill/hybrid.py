@@ -1335,6 +1335,291 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             "cad_width_m": float(cad_width_m),
         }
 
+    def best_tray_release_pose(
+        self,
+        part: str,
+        mid: str,
+        close_cmd: float,
+        fx: np.ndarray,
+        fyaw: float,
+        fpose: np.ndarray | None,
+        tplane: tuple[np.ndarray, float],
+        *,
+        part_height_m: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Select a gentle, zero-bounce, maximum-clearance `(p_hi, p_lo, R_place)` inside the tray.
+
+        Evaluates candidate `(x_local_offset, yaw, pitch_away_from_wall)` poses directly against
+        `swept_fixture_clearance` (same clearance-optimization paradigm as grasp selection),
+        placing the part ~8 mm above the tray floor without colliding with the tall back wall.
+        """
+        from scipy.spatial.transform import Rotation
+
+        n_hat = tplane[0] / max(float(np.linalg.norm(tplane[0])), 1e-9)
+        tray = FIXTURE_SEATS_LOCAL["tray"]
+        tray_top = seat_world_pos(fx, fyaw, "tray", fixture_pose=fpose)
+        tray_floor = tray_top - n_hat * (float(tray["top_z"]) - float(tray["floor_z"]))
+        R_cur = self.current_tool_rotation()
+        cur_yaw = math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0]))
+        gap = gap_for_g2f_cmd(float(close_cmd))
+
+        # Fixture local -X points away from the tall back wall toward the low outer tray lip;
+        # tilting the tool +Z slightly toward +X_local leans the gripper body over the open lip.
+        fR = fpose[:3, :3] if fpose is not None else Rotation.from_euler("z", fyaw).as_matrix()
+        f_origin = (
+            fpose[:3, 3]
+            if fpose is not None
+            else tray_floor - fR @ np.array([float(tray["xy"][0]), float(tray["xy"][1]), float(tray["floor_z"])])
+        )
+        wall_away_axis = fR @ np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        tilt_axis = fR @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        # Tray interior cavity bounds from TRAY_SOLID_BOXES_LOCAL with a 5 mm rim margin.
+        rim_margin = 0.005
+        cav_x_min = -0.121 + rim_margin
+        cav_x_max = -0.026 - rim_margin
+        cav_y_min = -0.111 + rim_margin
+        cav_y_max = 0.111 - rim_margin
+
+        measured = getattr(self, "grasp_tracking", {}).get(part, {}).get("rel")
+        if measured is None:
+            measured = getattr(self, "grasp_evidence", {}).get(part, {}).get("rel")
+        part_rel = (
+            (np.asarray(measured, dtype=np.float64)[:3, :3], np.asarray(measured, dtype=np.float64)[:3, 3])
+            if measured is not None
+            else None
+        )
+
+        # Subsample the part CAD hull (plus its 6 axis extrema) for exact tray-cavity containment,
+        # and compute its longest principal axis so any elongated part gets exact long-axis yaws.
+        raw_hull = part_hull_points(mid) if mid in PARTS else None
+        hull_pts: np.ndarray | None = None
+        yaws: list[float] = [fyaw + k * (0.25 * math.pi) for k in range(8)]
+        if raw_hull is not None and len(raw_hull) > 0:
+            step = max(1, len(raw_hull) // 64)
+            ext_idx = [
+                int(np.argmin(raw_hull[:, 0])),
+                int(np.argmax(raw_hull[:, 0])),
+                int(np.argmin(raw_hull[:, 1])),
+                int(np.argmax(raw_hull[:, 1])),
+                int(np.argmin(raw_hull[:, 2])),
+                int(np.argmax(raw_hull[:, 2])),
+            ]
+            hull_pts = np.vstack([raw_hull[::step], raw_hull[ext_idx]])
+            if part_rel is not None:
+                centered = hull_pts - hull_pts.mean(axis=0, keepdims=True)
+                _, _, vh = np.linalg.svd(centered, full_matrices=False)
+                v_hand = part_rel[0] @ vh[0]
+                if math.hypot(float(v_hand[0]), float(v_hand[1])) > 0.25:
+                    alpha = math.atan2(float(v_hand[1]), float(v_hand[0]))
+                    yaws = [fyaw + 0.5 * math.pi + alpha, fyaw - 0.5 * math.pi + alpha, *yaws]
+
+        # Build all candidates and sort by exact upper-bound score (branch-and-bound):
+        # guarantees the exact same global optimum while evaluating only a handful of
+        # clearance checks instead of all candidates.
+        open_gap = gap_for_g2f_cmd(1.0)
+        poses_cov = self.scene_parts()
+        fixture_cov = poses_cov.get("fixture", (None, None, None))[2]
+        hold_cov = (
+            self.relative_fixture_covariance(part, poses_cov)
+            if part in poses_cov
+            else fixture_cov
+        )
+        candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
+        for pitch_deg in (0.0, 15.0, 25.0):
+            # +pitch around fixture +Y leans the gripper body over the open outer lip (-X_local),
+            # away from the 125 mm tall fixture wall at +X_local.
+            R_tilt = Rotation.from_rotvec(math.radians(pitch_deg) * tilt_axis).as_matrix()
+            for yv in yaws:
+                R_cand = R_tilt @ R_down_with_yaw(yv)
+                part_off = self.grasp_part_offset_world(part, R_cand)
+                dyaw = abs((yv - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+                R_part = (R_cand @ part_rel[0]) if part_rel is not None else None
+                # Exact lowest vertex of the held CAD hull along n_hat (accounts for hex corners
+                # and any in-hand tilt so descent never stalls prematurely on the tray floor).
+                if hull_pts is not None and R_part is not None:
+                    bottom_offset = max(
+                        0.5 * float(part_height_m),
+                        -float(np.min((hull_pts @ R_part.T) @ n_hat)),
+                    )
+                else:
+                    bottom_offset = 0.5 * float(part_height_m)
+                for x_shift in (-0.012, 0.0, 0.012, 0.022):
+                    centre_xy = tray_floor + wall_away_axis * x_shift
+                    overhang = 0.0
+                    if hull_pts is not None and part_rel is not None and R_part is not None:
+                        p_part_xy = centre_xy + n_hat * bottom_offset - part_off + R_cand @ part_rel[1]
+                        pts_loc = (p_part_xy + hull_pts @ R_part.T - f_origin) @ fR
+                        over_x = max(
+                            0.0,
+                            cav_x_min - float(pts_loc[:, 0].min()),
+                            float(pts_loc[:, 0].max()) - cav_x_max,
+                        )
+                        over_y = max(
+                            0.0,
+                            cav_y_min - float(pts_loc[:, 1].min()),
+                            float(pts_loc[:, 1].max()) - cav_y_max,
+                        )
+                        overhang = max(over_x, over_y)
+                    inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
+                    for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
+                        p_lo = centre_xy + n_hat * (bottom_offset + z_clear) - part_off
+                        p_hi = p_lo + n_hat * 0.15
+                        base_score = (
+                            inside_bonus
+                            - 0.35 * z_clear
+                            - 0.0004 * pitch_deg
+                            - 0.002 * dyaw
+                            - 0.05 * abs(x_shift)
+                        )
+                        # Exact upper bound assuming chance-feasible with cl >= 0.015.
+                        upper_bound = base_score + 1.015
+                        candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best: tuple[float, np.ndarray, np.ndarray, np.ndarray] | None = None
+        for upper_bound, base_score, p_hi, p_lo, R_cand, _overhang in candidates:
+            if best is not None and upper_bound <= best[0]:
+                break
+            cl_hold, _ = swept_fixture_clearance(
+                p_hi,
+                R_cand,
+                p_lo,
+                R_cand,
+                fx,
+                fyaw,
+                gap,
+                mid if part_rel is not None else None,
+                part_rel=part_rel,
+                fixture_pose=fpose,
+                table_plane=tplane,
+            )
+            cl_open, _ = swept_fixture_clearance(
+                p_lo,
+                R_cand,
+                p_hi,
+                R_cand,
+                fx,
+                fyaw,
+                open_gap,
+                None,
+                fixture_pose=fpose,
+                table_plane=tplane,
+            )
+            cl = min(float(cl_hold), float(cl_open))
+            chance_ok = False
+            if cl >= 0.002:
+                ch_hold = chance_swept_fixture_clearance(
+                    p_hi,
+                    R_cand,
+                    p_lo,
+                    R_cand,
+                    fx,
+                    fyaw,
+                    gap,
+                    mid if part_rel is not None else None,
+                    part_rel=part_rel,
+                    covariance=hold_cov,
+                    fixture_pose=fpose,
+                    table_plane=tplane,
+                )
+                if ch_hold["feasible"]:
+                    ch_open = chance_swept_fixture_clearance(
+                        p_lo,
+                        R_cand,
+                        p_hi,
+                        R_cand,
+                        fx,
+                        fyaw,
+                        open_gap,
+                        None,
+                        covariance=fixture_cov,
+                        fixture_pose=fpose,
+                        table_plane=tplane,
+                    )
+                    chance_ok = bool(ch_open["feasible"])
+            feasible_bonus = 1.0 if chance_ok else 0.0
+            cl_term = min(cl, 0.015)
+            score = base_score + feasible_bonus + cl_term
+            if best is None or score > best[0]:
+                best = (score, p_hi, p_lo, R_cand)
+        assert best is not None
+        return best[1], best[2], best[3]
+
+    def release_held_part_in_tray(
+        self,
+        part: str,
+        mid: str | None,
+        close_cmd: float,
+        fx: np.ndarray,
+        fyaw: float,
+        fpose: np.ndarray | None,
+        tplane: tuple[np.ndarray, float],
+        *,
+        part_height_m: float | None = None,
+        release_hold_s: float = 0.7,
+        retract_hold_s: float = 0.4,
+        descent_max_lin: float = 0.12,
+    ) -> MoveResult:
+        """Unified zero-drop tray placement for any held part (bolt, nut, or washer).
+
+        Computes the clearance- and cavity-optimal release pose via `best_tray_release_pose`,
+        transits safely above the tray, descends gently in Cartesian space (with compliant
+        touchdown acceptance if a heavy part contacts the tray floor early), opens the jaws,
+        clears held-part state, and retracts cleanly.
+        """
+        if part_height_m is None:
+            spec = PARTS.get(mid or "", {})
+            part_height_m = float(spec.get("thickness", spec.get("across_flats", 0.025)))
+        p_hi, p_lo, R_place = self.best_tray_release_pose(
+            part,
+            mid or "",
+            close_cmd,
+            fx,
+            fyaw,
+            fpose,
+            tplane,
+            part_height_m=float(part_height_m),
+        )
+        p_transit = np.array(
+            [float(p_hi[0]), float(p_hi[1]), max(float(p_hi[2]), 0.26)], dtype=np.float64
+        )
+        m_tr = self._move_pinch_or_ik(
+            p_transit, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
+        )
+        m_hi = (
+            self._move_pinch_or_ik(
+                p_hi, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
+            )
+            if m_tr.ok
+            else m_tr
+        )
+        m_lo = (
+            self.move_pinch_checked(
+                p_lo,
+                R_place,
+                close_cmd,
+                pos_tol=0.015,
+                ori_tol=0.12,
+                max_lin=descent_max_lin,
+                part_class=mid,
+                part_name=part,
+            )
+            if m_hi.ok
+            else m_hi
+        )
+        placed_ok = m_hi.ok and (m_lo.ok or (m_lo.reason == "progress stall" and m_lo.pos_err <= 0.05))
+        self.hold_gripper(1.0, release_hold_s)
+        if hasattr(self, "grasp_tracking"):
+            self.grasp_tracking.pop(part, None)
+        if hasattr(self, "grasp_evidence"):
+            self.grasp_evidence.pop(part, None)
+        self._clear_held_class_prior()
+        self._move_pinch_or_ik(p_transit, R_place, 1.0, fpose, tplane)
+        self.hold_gripper(1.0, retract_hold_s)
+        ok = bool(placed_ok and self.sim.stop is None)
+        return MoveResult(ok, float(m_lo.pos_err), float(m_lo.ori_err), "" if ok else m_lo.reason)
+
     def _verification_view_evidences(
         self,
         fpose_v: np.ndarray,
@@ -4138,29 +4423,17 @@ class HybridSymbolicExecutor:
         ):
             return False
         close_cmd = float(self.sim.gripper())
-        tray_top = seat_world_pos(fx, fyaw, "tray", fixture_pose=fpose)
-        R_cur = self.driver.current_tool_rotation()
-        p_hi = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.12], dtype=np.float64)
-        p_lo = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.03], dtype=np.float64)
-        m1 = self.driver._move_pinch_or_ik(
-            p_hi, R_cur, close_cmd, fpose, tplane, part_class=part_class, part_name=part
+        mid = part_class or str(poses[part][0])
+        res = self.driver.release_held_part_in_tray(
+            part,
+            mid,
+            close_cmd,
+            fx,
+            fyaw,
+            fpose,
+            tplane,
         )
-        m2 = (
-            self.driver._move_pinch_or_ik(
-                p_lo, R_cur, close_cmd, fpose, tplane, max_lin=0.12, part_class=part_class, part_name=part
-            )
-            if m1.ok
-            else m1
-        )
-        self.driver.hold_gripper(1.0, 0.7)
-        if hasattr(self.driver, "grasp_tracking"):
-            self.driver.grasp_tracking.pop(part, None)
-        if hasattr(self.driver, "grasp_evidence"):
-            self.driver.grasp_evidence.pop(part, None)
-        self.driver._clear_held_class_prior()
-        self.driver._move_pinch_or_ik(p_hi, R_cur, 1.0, fpose, tplane)
-        self.driver.hold_gripper(1.0, 0.4)
-        if m2.ok and self.sim.stop is None:
+        if res.ok:
             self.driver.verified_seats[(part, "tray")] = True
             return True
         return False

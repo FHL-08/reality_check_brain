@@ -2581,6 +2581,7 @@ class NutSkillsMixin:
             if not reor_move.ok:
                 # Never leave an un-reoriented nut held when direct_seat reorientation fails.
                 self.grasp_tracking.get(part, {})["active"] = False
+                self.grasp_evidence.pop(part, None)
                 self._clear_held_class_prior()
                 self.open_gripper_for_regrasp()
             elif tr is not None:
@@ -2690,6 +2691,7 @@ class NutSkillsMixin:
             )
         if not pl_hi_move.ok:
             self.grasp_tracking.get(part, {})["active"] = False
+            self.grasp_evidence.pop(part, None)
             self._clear_held_class_prior()
             self.open_gripper_for_regrasp()
             self.events.append(
@@ -2708,6 +2710,7 @@ class NutSkillsMixin:
         )
         if not pl_desc.ok:
             self.grasp_tracking.get(part, {})["active"] = False
+            self.grasp_evidence.pop(part, None)
             self._clear_held_class_prior()
             self.open_gripper_for_regrasp()
             self.events.append(
@@ -2722,6 +2725,7 @@ class NutSkillsMixin:
             )
             return False
         self.grasp_tracking.get(part, {})["active"] = False
+        self.grasp_evidence.pop(part, None)
         self._clear_held_class_prior()
         z_ret_flat = float(self.table_z_at(drop_xy)) + 0.18
         if mode == "end_faces":

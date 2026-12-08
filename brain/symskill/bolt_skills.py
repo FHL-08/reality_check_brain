@@ -3896,30 +3896,20 @@ class BoltSkillsMixin:
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
         tplane = self.table_plane_world()
-        tray_top = seat_world_pos(fx, fyaw, "tray", fixture_pose=fpose)
-        R_cur = self.current_tool_rotation()
-        p_hi = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.14], dtype=np.float64)
-        p_lo = np.array([tray_top[0], tray_top[1], float(tray_top[2]) + 0.04], dtype=np.float64)
-        m1 = self._move_pinch_or_ik(p_hi, R_cur, close, fpose, tplane, part_class=mid, part_name=part)
-        m2 = (
-            self._move_pinch_or_ik(
-                p_lo, R_cur, close, fpose, tplane, max_lin=0.12, part_class=mid, part_name=part
-            )
-            if m1.ok
-            else m1
+        res = self.release_held_part_in_tray(
+            part,
+            mid,
+            close,
+            fx,
+            fyaw,
+            fpose,
+            tplane,
+            release_hold_s=0.8,
         )
-        self.hold_gripper(1.0, 0.8)
-        if hasattr(self, "grasp_tracking"):
-            self.grasp_tracking.pop(part, None)
-        if hasattr(self, "grasp_evidence"):
-            self.grasp_evidence.pop(part, None)
-        self._clear_held_class_prior()
-        self._move_pinch_or_ik(p_hi, R_cur, 1.0, fpose, tplane)
-        self.hold_gripper(1.0, 0.4)
-        if m2.ok and self.sim.stop is None:
+        if res.ok:
             self.verified_seats[(part, "tray")] = True
             out["ok"] = True
         else:
-            out["failure"] = f"tray placement failed: {m2.reason}"
+            out["failure"] = f"tray placement failed: {res.reason}"
         self.events.append(out)
         return out
