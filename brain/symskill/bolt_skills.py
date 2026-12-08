@@ -93,7 +93,7 @@ class BoltSkillsMixin:
         n_flat = float(np.linalg.norm(ax_flat))
         table_z_g = self.table_z_at(Tw[:2, 3])
         z_above_g = float(Tw[2, 3]) - float(table_z_g)
-        standing_by_height = L > 0.055 and z_above_g >= 0.85 * 0.5 * (L + hh) and abs(s_n) > 0.75
+        standing_by_height = z_above_g >= 0.85 * 0.5 * (L + hh) and abs(s_n) > 0.75
         if abs(s_n) > 0.905 or standing_by_height:
             table_z = table_z_g
             z_top = table_z + L + hh
@@ -114,7 +114,7 @@ class BoltSkillsMixin:
                     "yaw": base_yaw,
                     "width": diam,
                     "axis_xy": ax_xy,
-                    "pitches": (0.0,),
+                    "pitches": (0.0, 20.0, 30.0),
                     "high_dz": max(0.14, z_top + 0.10 - float(pinch[2])),
                 }
             # Standing head-up: pinch top hex head along n_hat.
@@ -703,8 +703,55 @@ class BoltSkillsMixin:
                     }
                     self.events.append(out)
                     return out
+            # General contact-aware lift target: add outward fixture clearance only when the
+            # grasped part starts within the fixture's clearance boundary (zero fallback loops).
+            lift_target = head_close + np.array([0.0, 0.0, 0.17])
+            if "fixture" in poses_init:
+                fx_c, fyaw_c = self.fixture_state(poses_init)
+                fpose_c = fixture_pose_world(poses_init)
+                tplane_c = self.table_plane_world()
+                cl0, _ = swept_fixture_clearance(
+                    head_close,
+                    R_close,
+                    head_close,
+                    R_close,
+                    fx_c,
+                    fyaw_c,
+                    gap_for_g2f_cmd(close),
+                    mid_bolt_pick,
+                    part_rel=(rel_close[:3, :3], rel_close[:3, 3]),
+                    fixture_pose=fpose_c,
+                    table_plane=tplane_c,
+                )
+                if cl0 < 0.015:
+                    # Outward horizontal clearance gradient via finite differences on the SDF.
+                    eps_g = 0.004
+                    grad_xy = np.zeros(2, dtype=np.float64)
+                    for ax_i in range(2):
+                        dp = np.zeros(3, dtype=np.float64)
+                        dp[ax_i] = eps_g
+                        cl_p, _ = swept_fixture_clearance(
+                            head_close + dp,
+                            R_close,
+                            head_close + dp,
+                            R_close,
+                            fx_c,
+                            fyaw_c,
+                            gap_for_g2f_cmd(close),
+                            mid_bolt_pick,
+                            part_rel=(rel_close[:3, :3], rel_close[:3, 3]),
+                            fixture_pose=fpose_c,
+                            table_plane=tplane_c,
+                        )
+                        grad_xy[ax_i] = (cl_p - cl0) / eps_g
+                    gn = float(np.linalg.norm(grad_xy))
+                    if gn > 1e-6:
+                        shift = min(0.04, max(0.0, 0.015 - cl0) + 0.015)
+                        lift_target = lift_target + np.array(
+                            [grad_xy[0] / gn * shift, grad_xy[1] / gn * shift, 0.0]
+                        )
             lift = self.move_pinch_checked(
-                head_close + np.array([0.0, 0.0, 0.17]),
+                lift_target,
                 R_close,
                 close,
                 0.006,

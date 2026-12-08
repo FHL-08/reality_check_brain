@@ -1005,8 +1005,13 @@ def swept_fixture_clearance(
     sphere_index = 0
     pad_index = 0
     part_index = 0
+    robot_initial_clearance: float | None = None
+    robot_contact_improved = False
+    robot_contact_worst: tuple[float, dict | None] = (float("inf"), None)
     for state in states:
         a = state["t"]
+        step_robot_min = float("inf")
+        step_robot_witness: dict | None = None
         for centre, rad, kind in state["spheres"]:
             raw_tbl = float(np.dot(centre, tbl_n) + tbl_d - rad)
             tbl = raw_tbl + TABLE_CONTACT_SLOP_M
@@ -1019,8 +1024,9 @@ def swept_fixture_clearance(
             else:
                 cl = min(float(sphere_sdf[sphere_index]) - rad, tbl)
             sphere_index += 1
-            if cl < best[0]:
-                best = (cl, {"kind": kind, "point": centre.tolist(), "radius": rad, "t": float(a)})
+            if cl < step_robot_min:
+                step_robot_min = cl
+                step_robot_witness = {"kind": kind, "point": centre.tolist(), "radius": rad, "t": float(a)}
         for shape, shape_centre, shape_fixture in state["pads"]:
             min_corner_tbl = float(np.min(shape["vertices"] @ tbl_n + tbl_d))
             lo = pad_index * pad_vertex_count
@@ -1030,8 +1036,25 @@ def swept_fixture_clearance(
             # Unified pair clearance: unintended pairs (pads<->fixture, non-pad<->table) use
             # allowed=0; intended pad<->support-table contact uses `pad_table_compliance_m`.
             cl = min(fixture_cl, min_corner_tbl + TABLE_CONTACT_SLOP_M + pad_tbl_allow)
-            if cl < best[0]:
-                best = (cl, {"kind": "finger_pad", "point": shape_centre.tolist(), "t": float(a)})
+            if cl < step_robot_min:
+                step_robot_min = cl
+                step_robot_witness = {"kind": "finger_pad", "point": shape_centre.tolist(), "t": float(a)}
+        if step_robot_witness is not None:
+            if robot_initial_clearance is None:
+                robot_initial_clearance = step_robot_min
+            cl_rob = step_robot_min
+            # Unified separating-path rule for all robot colliders (spheres + finger pads):
+            # light grazing / MC-boundary contact at t=0 (>= -6 mm) is allowed only along a
+            # strictly separating path that never penetrates deeper and improves beyond t=0.
+            if -0.006 <= robot_initial_clearance < 0.0:
+                if cl_rob >= 0.0 or cl_rob > robot_initial_clearance + 1e-4:
+                    robot_contact_improved = True
+                if cl_rob >= robot_initial_clearance - TABLE_CONTACT_SLOP_M:
+                    if cl_rob < robot_contact_worst[0]:
+                        robot_contact_worst = (cl_rob, step_robot_witness)
+                    cl_rob = float("inf")
+            if cl_rob < best[0]:
+                best = (cl_rob, step_robot_witness)
         if state["part"] is not None:
             _shape, world, shape_fixture = state["part"]
             lo = part_index * part_vertex_count
@@ -1065,6 +1088,14 @@ def swept_fixture_clearance(
                     cl = float("inf")
             if cl < best[0]:
                 best = (cl, witness)
+    if (
+        robot_initial_clearance is not None
+        and -0.006 <= robot_initial_clearance < 0.0
+        and not robot_contact_improved
+    ):
+        cl, witness = robot_contact_worst
+        if witness is not None and cl < best[0]:
+            best = (cl, witness)
     if part_initial_clearance is not None and part_initial_clearance < 0.0 and not part_contact_improved:
         cl, witness = part_contact_worst
         if witness is not None and cl < best[0]:

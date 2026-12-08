@@ -163,18 +163,20 @@ class DiffeoSE3DS(nn.Module):
     def make_world_velocity_field(self, *, dt_step: float = 0.05):
         """Return Stage 1 `velocity_field_fn(x_cur_dq, x_des_dq) -> twist_world(6)` (Algorithm 1).
 
-        Given current and goal unit dual quaternions in world frame:
-          x_tilde = x_cur^* * x_des
-          z = vec6(log x_tilde)
+        Operates in the fixed goal frame `x_rel = x_des^* * x_cur` (`p_rel = R_des^T (p_cur - p_des)`),
+        so rotation of `x_cur` never injects a spurious `-omega x (p_des - p_cur)` orbital swing
+        into world linear velocity at large orientation errors (up to pi rad):
+          x_rel = x_des^* * x_cur
+          z = vec6(log x_rel)
           z_dot = f_theta(z)
-          x_next = x_des * exp(z + z_dot * dt_step)^*
-          twist_world = dq_log_twist(x_cur, x_next) / dt_step
+          x_next = x_des * exp(z + z_dot * eps)
+          twist_world = dq_log_twist(x_cur, x_next) / eps
         """
         dt = max(float(dt_step), 1e-4)
 
         def _field(x_cur_dq: np.ndarray, x_des_dq: np.ndarray) -> np.ndarray:
-            x_tilde = dq_mul(dq_conj(x_cur_dq), x_des_dq)
-            z = dq_log_vec6(x_tilde)
+            x_rel = dq_mul(dq_conj(x_des_dq), x_cur_dq)
+            z = dq_log_vec6(x_rel)
             z_norm = float(np.linalg.norm(z))
             if z_norm < 1e-10:
                 return np.zeros(6, dtype=np.float64)
@@ -188,16 +190,13 @@ class DiffeoSE3DS(nn.Module):
             target_rate = z_norm / dt
             if zd_norm < target_rate:
                 z_dot = z_dot * (target_rate / zd_norm)
-            step_z = z_dot * dt
-            step_norm = float(np.linalg.norm(step_z))
-            if step_norm > 0.9 * z_norm > 0.0:
-                dt_eff = dt * (0.9 * z_norm / step_norm)
-                step_z = z_dot * dt_eff
-            else:
-                dt_eff = dt
-            x_tilde_next = dq_exp_vec6(z + step_z)
-            x_next = dq_mul(x_des_dq, dq_conj(x_tilde_next))
-            return dq_log_twist(x_cur_dq, x_next) / max(dt_eff, 1e-6)
+                zd_norm = target_rate
+            # Evaluate the exact tangent differential via an infinitesimal step `eps` so
+            # large rotation errors (up to pi rad) never incur finite-step screw-arc distortion.
+            eps = min(1e-3, 1e-2 / max(zd_norm, 1e-6), 0.1 * z_norm / max(zd_norm, 1e-6))
+            x_rel_next = dq_exp_vec6(z + z_dot * eps)
+            x_next = dq_mul(x_des_dq, x_rel_next)
+            return dq_log_twist(x_cur_dq, x_next) / max(eps, 1e-9)
 
         return _field
 
@@ -238,7 +237,8 @@ def demos_rel_to_lie_algebra(
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Convert target-relative demos (times, T_rel = T_goal^{-1} T_cur) to (times, z, z_dot).
 
-    In Chen et al. Eq. (50), x_tilde = x_cur^* * x_goal = T_rel^{-1}.
+    Uses the fixed goal-frame relative pose `x_rel = x_des^* * x_cur = T_rel` so world
+    translation evolves as `p_cur_dot = R_des @ p_rel_dot` with zero `-omega x p` coupling.
     Returns list of (times (T,), z (T, 6), z_dot (T, 6)).
     """
     out = []
@@ -249,9 +249,7 @@ def demos_rel_to_lie_algebra(
             continue
         z = np.zeros((len(ts_a), 6), dtype=np.float64)
         for i in range(len(ts_a)):
-            # x_tilde = x_cur^* * x_goal = inv(T_rel)
-            T_tilde = np.linalg.inv(T_arr[i])
-            z[i] = dq_log_vec6(dq_from_T(T_tilde))
+            z[i] = dq_log_vec6(dq_from_T(T_arr[i]))
         # Ensure exact zero at final equilibrium (Eq. 62 goal alignment)
         z = z - z[-1:]
         # Strictly increasing timestamps for gradient
