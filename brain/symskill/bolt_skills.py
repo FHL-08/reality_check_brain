@@ -720,6 +720,26 @@ class BoltSkillsMixin:
             if has_provider:
                 self._wait_for_observation_after(closed_at)
                 ckpt_ev = self.verify_grasp_checkpoint(part, mid_bolt_pick, width, close, rel_close)
+                spec_pick = PARTS[mid_bolt_pick]
+                min_bolt_dim = min(width, float(spec_pick["diameter"]), float(spec_pick["head_height"]))
+                if (
+                    not ckpt_ev["ok"]
+                    and float(ckpt_ev.get("p_wrist", 0.0)) >= 0.70
+                    and float(ckpt_ev.get("stall_gap_mm", 0.0)) <= 0.5
+                    and min_bolt_dim < width - 0.002
+                ):
+                    # Bolt is visually between the jaws on a narrower dimension (shank or head height)
+                    # than the initial across-flats target: close to min_bolt_dim and re-verify stall.
+                    width = min_bolt_dim
+                    close = close_cmd_for_contact_width(width)
+                    self.hold_gripper(close, 0.55)
+                    closed_at = self._sim_time()
+                    if part in getattr(self, "grasp_tracking", {}):
+                        self.grasp_tracking[part]["motion_start_time"] = closed_at + 1e-6
+                        self.grasp_tracking[part]["closure_fresh"] = True
+                        self.grasp_tracking[part]["close_cmd"] = float(close)
+                    self._wait_for_observation_after(closed_at)
+                    ckpt_ev = self.verify_grasp_checkpoint(part, mid_bolt_pick, width, close, rel_close)
                 if not ckpt_ev["ok"]:
                     self.motion_observer = old_observer
                     self.open_gripper_for_regrasp()
