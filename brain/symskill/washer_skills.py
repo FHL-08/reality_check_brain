@@ -321,7 +321,17 @@ class WasherSkillsMixin:
             p_transit, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
         )
         m_ab = (
-            self._move_pinch_or_ik(p_above, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part)
+            self._move_pinch_or_ik(
+                p_above,
+                R_place,
+                close_cmd,
+                fpose,
+                tplane,
+                pos_tol=0.002,
+                ori_tol=0.03,
+                part_class=mid,
+                part_name=part,
+            )
             if m_tr.ok
             else m_tr
         )
@@ -330,8 +340,8 @@ class WasherSkillsMixin:
                 p_place,
                 R_place,
                 close_cmd,
-                0.003,
-                0.04,
+                0.0015,
+                0.03,
                 0.06,
                 part_class=None,
                 sweep_margin=-0.004,
@@ -589,7 +599,15 @@ class WasherSkillsMixin:
         p_release = tip_world - n_hat * 0.012 - part_offset
 
         m_ab = self._move_pinch_or_ik(
-            p_above, R_place, close_cmd, fpose, tplane, part_class=mid, part_name=part
+            p_above,
+            R_place,
+            close_cmd,
+            fpose,
+            tplane,
+            pos_tol=0.002,
+            ori_tol=0.03,
+            part_class=mid,
+            part_name=part,
         )
         m_eng = (
             self._move_pinch_or_ik(
@@ -598,8 +616,8 @@ class WasherSkillsMixin:
                 close_cmd,
                 fpose,
                 tplane,
-                pos_tol=0.004,
-                ori_tol=0.05,
+                pos_tol=0.0015,
+                ori_tol=0.03,
                 max_lin=0.08,
                 part_class=mid,
                 part_name=part,
@@ -614,8 +632,8 @@ class WasherSkillsMixin:
                 close_cmd,
                 fpose,
                 tplane,
-                pos_tol=0.005,
-                ori_tol=0.05,
+                pos_tol=0.002,
+                ori_tol=0.03,
                 max_lin=0.04,
                 part_class=None,
             )

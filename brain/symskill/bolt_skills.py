@@ -3472,17 +3472,22 @@ class BoltSkillsMixin:
             and tr_pre_ins.get("active")
             and getattr(getattr(self, "sim", None), "provider", None) is not None
         ):
+            reorient_done_t = self._sim_time()
             self.collect_grasp_observations(
-                part, minimum_samples=2, after_time=self._sim_time(), max_exposures=2
+                part, minimum_samples=2, after_time=reorient_done_t, max_exposures=2
             )
-            valid_ins = [
+            all_valid_ins = [
                 x
                 for x in tr_pre_ins.get("samples", [])
                 if isinstance(x, dict)
                 and "part_pose" in x
                 and "tool_pose" in x
                 and not x.get("ood_held_nut_ori")
-            ][-6:]
+            ]
+            fresh_ins = [
+                x for x in all_valid_ins if float(x.get("exposure_time", -1.0)) >= reorient_done_t - 0.1
+            ]
+            valid_ins = fresh_ins[-6:] if fresh_ins else all_valid_ins[-6:]
             if valid_ins:
                 rels_ins = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in valid_ins]
                 tr_pre_ins["rel"][:3, 3] = np.median([x[:3, 3] for x in rels_ins], axis=0)
@@ -3601,15 +3606,15 @@ class BoltSkillsMixin:
 
         _cost, p_above, p_mouth, p_rel, R_t, q_ab, q_rl, dz_rel = chosen_plan
         rel_cov = self.relative_fixture_covariance(part, poses)
-        # 1. Transit high above bore mouth
+        # 1. Transit high above bore mouth (tight XY centering within bore radial clearance)
         m_above = self._move_pinch_or_ik(
             p_above,
             R_t,
             close,
             fpose,
             tplane,
-            pos_tol=0.006,
-            ori_tol=0.05,
+            pos_tol=0.002,
+            ori_tol=0.03,
             max_lin=0.20,
             part_class=mid,
             part_name=part,
@@ -3617,7 +3622,7 @@ class BoltSkillsMixin:
         )
         if not m_above.ok:
             m_above = self.move_to_q_checked(
-                q_ab, close, q_tol=0.010, part_class=mid, part_name=part, uncertainty_cov=rel_cov
+                q_ab, close, q_tol=0.004, part_class=mid, part_name=part, uncertainty_cov=rel_cov
             )
         if not m_above.ok:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
@@ -3636,8 +3641,8 @@ class BoltSkillsMixin:
                 p_mouth,
                 R_t,
                 close,
-                0.004,
-                0.04,
+                0.0015,
+                0.03,
                 0.08,
                 part_class=None,
                 sweep_margin=-0.002,
@@ -3650,8 +3655,8 @@ class BoltSkillsMixin:
                         p_above + cand_shift,
                         R_t,
                         close,
-                        0.005,
-                        0.04,
+                        0.002,
+                        0.03,
                         0.12,
                         part_class=None,
                         sweep_margin=-0.002,
@@ -3660,8 +3665,8 @@ class BoltSkillsMixin:
                         p_mouth + cand_shift,
                         R_t,
                         close,
-                        0.004,
-                        0.04,
+                        0.0015,
+                        0.03,
                         0.06,
                         part_class=None,
                         sweep_margin=-0.002,
@@ -3676,7 +3681,7 @@ class BoltSkillsMixin:
                 )
                 if sols_m:
                     m_mouth = self.move_to_q_checked(
-                        sols_m[0], close, q_tol=0.010, part_class=None, sweep_margin=-0.003
+                        sols_m[0], close, q_tol=0.004, part_class=None, sweep_margin=-0.003
                     )
         else:
             m_mouth = MoveResult(True, 0.0, 0.0)
@@ -3684,14 +3689,14 @@ class BoltSkillsMixin:
             p_rel + xy_shift,
             R_t,
             close,
-            0.004,
-            0.04,
+            0.0015,
+            0.03,
             0.05,
             part_class=None,
             sweep_margin=-0.002,
         )
         if not m_rel.ok:
-            m_rel = self.move_to_q_checked(q_rl, close, q_tol=0.012, part_class=None, sweep_margin=-0.003)
+            m_rel = self.move_to_q_checked(q_rl, close, q_tol=0.005, part_class=None, sweep_margin=-0.003)
         if not m_mouth.ok and not m_rel.ok:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
                 self.release_held_for_regrasp(part, part_class=mid)
