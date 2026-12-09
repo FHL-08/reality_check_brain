@@ -1473,7 +1473,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     if occupied_tray_ys:
                         min_occ_dy = min(abs((tray_y0 + y_shift) - oy) for oy in occupied_tray_ys)
                         occ_pen = 4.0 * max(0.0, 0.055 - min_occ_dy)
-                    for x_shift in (-0.012, 0.0, 0.010):
+                    for x_shift in (-0.020, -0.012, 0.0, 0.010, 0.018):
                         centre_xy = tray_floor + wall_away_axis * x_shift + tilt_axis * y_shift
                         overhang = 0.0
                         if hull_pts is not None and part_rel is not None and R_part is not None:
