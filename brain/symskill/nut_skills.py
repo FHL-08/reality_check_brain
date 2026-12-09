@@ -223,11 +223,14 @@ class NutSkillsMixin:
         R = R_down_with_yaw(yaw)
         self.grasp_yaw = float(yaw)
         width = float(spec["across_flats"])
-        close_width = (
-            min(width, float(spec["thickness"]))
-            if (allow_on_edge and abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65)
-            else width
-        )
+        if allow_on_edge and abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65:
+            # Project the nut's actual thickness vs hex-flat extent onto the jaw-closing axis R[:, 0]
+            # so on-edge grasps apply calibrated squeeze instead of over-closing across hex flats.
+            c_ax = min(1.0, abs(float(np.dot(R[:, 0], T[:3, 2]))))
+            s_ax = math.sqrt(max(0.0, 1.0 - c_ax * c_ax))
+            close_width = c_ax * float(spec["thickness"]) + s_ax * width
+        else:
+            close_width = width
         preopen = g2f_cmd_for_gap(width + 0.024)
         from brain.perception.tracker_model import close_cmd_for_contact_width
 
