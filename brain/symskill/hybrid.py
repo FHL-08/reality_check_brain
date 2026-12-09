@@ -1374,9 +1374,10 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         wall_away_axis = fR @ np.array([-1.0, 0.0, 0.0], dtype=np.float64)
         tilt_axis = fR @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
 
-        # Tray interior cavity bounds from TRAY_SOLID_BOXES_LOCAL with a 5 mm rim margin.
+        # Tray interior cavity bounds from TRAY_SOLID_BOXES_LOCAL with a 10 mm outer-lip margin
+        # so released washers/bolts stay squarely inside the cavity and never bounce over the low rim.
         rim_margin = 0.005
-        cav_x_min = -0.121 + rim_margin
+        cav_x_min = -0.121 + 0.010
         cav_x_max = -0.026 - rim_margin
         cav_y_min = -0.111 + rim_margin
         cav_y_max = 0.111 - rim_margin
@@ -1425,6 +1426,18 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             if part in poses_cov
             else fixture_cov
         )
+        # Detect other believed parts already resting inside the tray cavity so multi-part
+        # tray placements spread along the 222 mm tray length (fixture Y) instead of stacking.
+        occupied_tray_ys: list[float] = []
+        for other_name, (other_pos, _other_R, _other_cov) in poses_cov.items():
+            if other_name in (part, "fixture") or other_pos is None:
+                continue
+            loc = fR.T @ (np.asarray(other_pos, dtype=np.float64) - f_origin)
+            if -0.130 <= float(loc[0]) <= -0.020 and -0.115 <= float(loc[1]) <= 0.115 and float(loc[2]) <= 0.080:
+                occupied_tray_ys.append(float(loc[1]))
+        y_shifts = (-0.055, 0.0, 0.055) if occupied_tray_ys else (0.0,)
+        tray_y0 = float(tray["xy"][1])
+
         candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
         for pitch_deg in (0.0, -15.0, -25.0):
             # -pitch around fixture +Y rotates +Z_local (gripper body) toward -X_local (over the
@@ -1444,37 +1457,48 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     )
                 else:
                     bottom_offset = 0.5 * float(part_height_m)
-                for x_shift in (-0.012, 0.0, 0.012, 0.022):
-                    centre_xy = tray_floor + wall_away_axis * x_shift
-                    overhang = 0.0
-                    if hull_pts is not None and part_rel is not None and R_part is not None:
-                        p_part_xy = centre_xy + n_hat * bottom_offset - part_off + R_cand @ part_rel[1]
-                        pts_loc = (p_part_xy + hull_pts @ R_part.T - f_origin) @ fR
-                        over_x = max(
-                            0.0,
-                            cav_x_min - float(pts_loc[:, 0].min()),
-                            float(pts_loc[:, 0].max()) - cav_x_max,
-                        )
-                        over_y = max(
-                            0.0,
-                            cav_y_min - float(pts_loc[:, 1].min()),
-                            float(pts_loc[:, 1].max()) - cav_y_max,
-                        )
-                        overhang = max(over_x, over_y)
-                    inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
-                    for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
-                        p_lo = centre_xy + n_hat * (bottom_offset + z_clear) - part_off
-                        p_hi = p_lo + n_hat * 0.15
-                        base_score = (
-                            inside_bonus
-                            - 0.35 * z_clear
-                            - 0.002 * abs(pitch_deg)
-                            - 0.002 * dyaw
-                            - 0.05 * abs(x_shift)
-                        )
-                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.015.
-                        upper_bound = base_score + 1.265
-                        candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
+                for y_shift in y_shifts:
+                    occ_pen = 0.0
+                    if occupied_tray_ys:
+                        min_occ_dy = min(abs((tray_y0 + y_shift) - oy) for oy in occupied_tray_ys)
+                        occ_pen = 4.0 * max(0.0, 0.055 - min_occ_dy)
+                    for x_shift in (-0.012, 0.0, 0.010):
+                        centre_xy = tray_floor + wall_away_axis * x_shift + tilt_axis * y_shift
+                        overhang = 0.0
+                        if hull_pts is not None and part_rel is not None and R_part is not None:
+                            p_part_xy = centre_xy + n_hat * bottom_offset - part_off + R_cand @ part_rel[1]
+                            pts_loc = (p_part_xy + hull_pts @ R_part.T - f_origin) @ fR
+                            over_x = max(
+                                0.0,
+                                cav_x_min - float(pts_loc[:, 0].min()),
+                                float(pts_loc[:, 0].max()) - cav_x_max,
+                            )
+                            over_y = max(
+                                0.0,
+                                cav_y_min - float(pts_loc[:, 1].min()),
+                                float(pts_loc[:, 1].max()) - cav_y_max,
+                            )
+                            overhang = max(over_x, over_y)
+                        inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
+                        for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
+                            p_lo = centre_xy + n_hat * (bottom_offset + z_clear) - part_off
+                            p_hi = p_lo + n_hat * 0.15
+                            # Prefer opening the 85 mm jaws along the 222 mm tray length (fixture Y)
+                            # rather than spanning the narrow 95 mm tray width (fixture X).
+                            jaw_along_tray = abs(math.sin(yv - fyaw))
+                            base_score = (
+                                inside_bonus
+                                + 0.08 * jaw_along_tray
+                                - occ_pen
+                                - 0.35 * z_clear
+                                - 0.002 * abs(pitch_deg)
+                                - 0.002 * dyaw
+                                - 0.05 * abs(x_shift)
+                                - 0.02 * abs(y_shift)
+                            )
+                            # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.015.
+                            upper_bound = base_score + 1.265
+                            candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         best: tuple[float, np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -1615,6 +1639,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 or float(self.sim.gripper()) > float(close_cmd) - 0.0022
             )
         )
+        poses_cov_lo = self.scene_parts()
+        fixture_cov_lo = poses_cov_lo.get("fixture", (None, None, None))[2]
         m_lo = (
             self.move_pinch_checked(
                 p_lo,
@@ -1625,6 +1651,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 max_lin=descent_max_lin,
                 part_class=mid,
                 part_name=part,
+                uncertainty_cov=fixture_cov_lo,
             )
             if m_hi.ok
             else m_hi

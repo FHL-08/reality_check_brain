@@ -384,10 +384,10 @@ class NutSkillsMixin:
 
         if ckpt is not None:
             ok, ckpt_lifted, rel_fin = self._finish_checkpoint_lift(
-                part, mid, width, close, rel_close, self._sim_time()
+                part, mid, close_width, close, rel_close, self._sim_time()
             )
             fail_lift = None if ok else "dropped_during_lift"
-            if ok and abs(float(rel_fin[2, 2])) <= 0.75:
+            if not allow_on_edge and ok and abs(float(rel_fin[2, 2])) <= 0.75:
                 self.move_pinch_checked(
                     T_part_close[:3, 3] + np.array([0.0, 0.0, 0.045], dtype=np.float64),
                     R_close,
