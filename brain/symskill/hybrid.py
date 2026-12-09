@@ -1664,13 +1664,11 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             else m_tr
         )
         # Check grasp retention directly over the tray cavity (at p_hi, before m_lo touchdown):
-        # unloaded 2F-85 settles ~0.0031 below close_cmd; a held part holds jaws above close_cmd - 0.0022.
+        # unloaded 2F-140 settles ~0.0031 below close_cmd (or ~0.0 when close_cmd == 0);
+        # any held part holds the jaws above max(0.015, close_cmd - 0.0022).
         held_at_hi = bool(
             m_hi.ok
-            and (
-                float(close_cmd) <= 0.02
-                or float(self.sim.gripper()) > float(close_cmd) - 0.0022
-            )
+            and float(self.sim.gripper()) > max(0.015, float(close_cmd) - 0.0022)
         )
         poses_cov_lo = self.scene_parts()
         fixture_cov_lo = poses_cov_lo.get("fixture", (None, None, None))[2]
@@ -1691,7 +1689,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         )
         placed_ok = m_hi.ok and (m_lo.ok or (m_lo.reason == "progress stall" and m_lo.pos_err <= 0.05))
         held_before_release = held_at_hi or (
-            float(close_cmd) <= 0.02 or float(self.sim.gripper()) > float(close_cmd) - 0.0022
+            float(self.sim.gripper()) > max(0.015, float(close_cmd) - 0.0022)
         )
         self.hold_gripper(1.0, release_hold_s)
         if hasattr(self, "grasp_tracking"):
