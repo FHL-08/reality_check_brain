@@ -1405,6 +1405,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         # and compute its longest principal axis so any elongated part gets exact long-axis yaws.
         raw_hull = part_hull_points(mid) if mid in PARTS else None
         hull_pts: np.ndarray | None = None
+        long_axis_local: np.ndarray | None = None
+        long_half_len = 0.0
         yaws: list[float] = [fyaw + k * (0.25 * math.pi) for k in range(8)]
         if raw_hull is not None and len(raw_hull) > 0:
             step = max(1, len(raw_hull) // 64)
@@ -1417,9 +1419,13 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 int(np.argmax(raw_hull[:, 2])),
             ]
             hull_pts = np.vstack([raw_hull[::step], raw_hull[ext_idx]])
+            centered = hull_pts - hull_pts.mean(axis=0, keepdims=True)
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+            proj = centered @ vh[0]
+            long_half_len = 0.5 * float(proj.max() - proj.min())
+            if long_half_len > 0.025:
+                long_axis_local = vh[0].astype(np.float64)
             if part_rel is not None:
-                centered = hull_pts - hull_pts.mean(axis=0, keepdims=True)
-                _, _, vh = np.linalg.svd(centered, full_matrices=False)
                 v_hand = part_rel[0] @ vh[0]
                 if math.hypot(float(v_hand[0]), float(v_hand[1])) > 0.25:
                     alpha = math.atan2(float(v_hand[1]), float(v_hand[0]))
@@ -1490,6 +1496,22 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                                 float(pts_loc[:, 1].max()) - cav_y_max,
                             )
                             overhang = max(over_x, over_y)
+                            # Also check post-release flat-topple footprint for elongated/tilted parts
+                            # (e.g. leaning bolts grasped by shank) so they topple along tray Y, never over the low X lip.
+                            if long_axis_local is not None:
+                                v_loc = fR.T @ (R_part @ long_axis_local)
+                                h_norm = math.hypot(float(v_loc[0]), float(v_loc[1]))
+                                if h_norm > 0.10:
+                                    c_loc = fR.T @ (p_part_xy - f_origin)
+                                    dx_flat = long_half_len * abs(float(v_loc[0])) / h_norm
+                                    dy_flat = long_half_len * abs(float(v_loc[1])) / h_norm
+                                    overhang = max(
+                                        overhang,
+                                        cav_x_min - (float(c_loc[0]) - dx_flat),
+                                        (float(c_loc[0]) + dx_flat) - cav_x_max,
+                                        cav_y_min - (float(c_loc[1]) - dy_flat),
+                                        (float(c_loc[1]) + dy_flat) - cav_y_max,
+                                    )
                         inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
                         for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
                             p_lo = centre_xy + n_hat * (bottom_offset + z_clear) - part_off
