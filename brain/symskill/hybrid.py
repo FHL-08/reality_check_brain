@@ -4604,8 +4604,83 @@ class HybridSymbolicExecutor:
             return True
         return False
 
+    def _ensure_comparative_discovery(self) -> None:
+        """Before binding a comparative/quantified goal ('nearest', 'larger', 'all'), actively survey
+        unconfirmed tracks or camera-occluded obstacle shadows if fewer than 2 candidates of the
+        goal's kind are confirmed yet."""
+        if not self.goal_specifications or getattr(getattr(self, "sim", None), "provider", None) is None:
+            return
+        from brain.symskill.goal_binding import _kind_probability, _normalized_distribution
+
+        comp_kinds: list[str] = []
+        for sp in self.goal_specifications:
+            if sp.size_selector is not None or sp.spatial_selector is not None or sp.quantifier == "all":
+                k = sp.effective_kind()
+                if k and k not in comp_kinds:
+                    comp_kinds.append(k)
+        if not comp_kinds:
+            return
+
+        def _confirmed_count(scene_cur, kind: str) -> int:
+            n = 0
+            for o in scene_cur.objects:
+                if o.id == "fixture":
+                    continue
+                if float(getattr(o, "existence_probability", 1.0)) >= 0.5:
+                    if _kind_probability(_normalized_distribution(o), kind, ()) >= 0.3:
+                        n += 1
+            return n
+
+        scene = self.sim.scene()
+        missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
+        if not missing_kinds:
+            return
+
+        # 1. Inspect any low-existence unconfirmed tracks that could match a missing kind.
+        unconfirmed = [
+            o
+            for o in scene.objects
+            if o.id != "fixture" and 0.02 <= float(getattr(o, "existence_probability", 0.0)) < 0.5
+        ]
+        unconfirmed.sort(key=lambda o: float(getattr(o, "existence_probability", 0.0)), reverse=True)
+        for o in unconfirmed[:2]:
+            pos = o.pose.to_matrix()[:3, 3] if hasattr(o.pose, "to_matrix") else np.asarray(o.pose)[:3, 3]
+            self.driver.observe_bolt_axis_with_wrist(f"discover_{o.id}", pos, "bolt_m24x70")
+            scene = self.sim.scene()
+            missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
+            if not missing_kinds:
+                return
+
+        # 2. If still < 2 confirmed, survey the geometric shadow behind the fixture from each side camera.
+        perc = getattr(getattr(self.sim, "provider", None), "perception", None)
+        modes = getattr(perc, "_last_modes", None) or {}
+        fix_obj = next((o for o in scene.objects if o.id == "fixture"), None)
+        if fix_obj is not None:
+            f_pos = (
+                fix_obj.pose.to_matrix()[:3, 3]
+                if hasattr(fix_obj.pose, "to_matrix")
+                else np.asarray(fix_obj.pose)[:3, 3]
+            )
+            tz = float(self.driver.table_z_at(f_pos[:2]))
+            for cam_name in ("left", "right"):
+                m = modes.get(cam_name)
+                if m is None:
+                    continue
+                d_xy = np.asarray(f_pos[:2], dtype=np.float64) - np.asarray(m.T[:2, 3], dtype=np.float64)
+                dn = float(np.linalg.norm(d_xy))
+                if dn < 1e-6:
+                    continue
+                shadow_xy = np.asarray(f_pos[:2], dtype=np.float64) + 0.28 * (d_xy / dn)
+                shadow_pt = np.array([float(shadow_xy[0]), float(shadow_xy[1]), tz + 0.03], dtype=np.float64)
+                self.driver.observe_bolt_axis_with_wrist(f"discover_shadow_{cam_name}", shadow_pt, "bolt_m24x70")
+                scene = self.sim.scene()
+                missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
+                if not missing_kinds:
+                    return
+
     def _run_general_goals(self) -> dict:
         """Generalized multi-goal executor for bolts-in-bores, washers, standing bolts, tray, and mixed tasks."""
+        self._ensure_comparative_discovery()
         self._refresh_goal_binding()
         expanded_specs = list(getattr(self, "_expanded_goal_specs", None) or self.goal_specifications or ())
         if not expanded_specs:

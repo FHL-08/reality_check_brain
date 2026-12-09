@@ -3863,9 +3863,11 @@ class BoltSkillsMixin:
             verts_head, evs, arm_masks_full, [T_seated], bore_radius=0.0
         )
         ev_w = evs["wrist"]
+        head_roi_frac = 0.0
         if rois["wrist"].any():
             vis_s = visible_fn_head(T_seated, ev_w, rois["wrist"], rays_roi["wrist"])
             p_in_seat = float(ev_w.part_probability[rois["wrist"]][vis_s].mean()) if np.any(vis_s) else 0.0
+            head_roi_frac = float(np.sum(vis_s)) / max(float(np.sum(rois["wrist"])), 1.0)
         else:
             p_in_seat = 0.0
 
@@ -3900,7 +3902,10 @@ class BoltSkillsMixin:
             if tot > best_sc:
                 best_sc, best_tag = tot, tag
 
-        ok = bool(best_tag == "seated" and p_in_seat >= 0.25 and (best_seated - best_other) >= 0.50)
+        # Scale required ROI-mean log-likelihood margin with the seated head's pixel fraction inside
+        # the multi-pose ROI so small fasteners (e.g. M16) are not penalized for smaller projected area.
+        req_margin = min(0.50, max(0.12, 3.0 * head_roi_frac))
+        ok = bool(best_tag == "seated" and p_in_seat >= 0.25 and (best_seated - best_other) >= req_margin)
         return ok, {
             "mode": "wrist_cad",
             "best_tag": best_tag,
