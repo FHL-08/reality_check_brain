@@ -1468,12 +1468,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                         base_score = (
                             inside_bonus
                             - 0.35 * z_clear
-                            - 0.0004 * abs(pitch_deg)
+                            - 0.002 * abs(pitch_deg)
                             - 0.002 * dyaw
                             - 0.05 * abs(x_shift)
                         )
-                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.040.
-                        upper_bound = base_score + 1.290
+                        # Exact upper bound assuming both hold and open are chance-feasible with cl >= 0.015.
+                        upper_bound = base_score + 1.265
                         candidates.append((upper_bound, base_score, p_hi, p_lo, R_cand, overhang))
 
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1496,9 +1496,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             )
             hold_ok = False
             open_ok = False
-            # Require >= 12 mm nominal hold clearance so m_hi's tracking tolerance never erodes
-            # clearance below the chance-constraint envelope on descent.
-            if float(cl_hold) >= 0.004:
+            # Require >= 10 mm nominal hold clearance so tracking tolerance and occluded-part
+            # covariance growth never erode clearance below the chance-constraint envelope.
+            if float(cl_hold) >= 0.010:
                 ch_hold = chance_swept_fixture_clearance(
                     p_hi,
                     R_cand,
@@ -1543,7 +1543,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     )
                     open_ok = bool(ch_open["feasible"])
             feasible_bonus = (1.0 if hold_ok else 0.0) + (0.25 if open_ok else 0.0)
-            cl_term = min(float(cl_hold), 0.040)
+            cl_term = min(float(cl_hold), 0.015)
             score = base_score + feasible_bonus + cl_term
             if best is None or score > best[0]:
                 best = (score, p_hi, p_lo, R_cand)
@@ -1606,6 +1606,15 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             if m_tr.ok
             else m_tr
         )
+        # Check grasp retention directly over the tray cavity (at p_hi, before m_lo touchdown):
+        # unloaded 2F-85 settles ~0.0031 below close_cmd; a held part holds jaws above close_cmd - 0.0022.
+        held_at_hi = bool(
+            m_hi.ok
+            and (
+                float(close_cmd) <= 0.02
+                or float(self.sim.gripper()) > float(close_cmd) - 0.0022
+            )
+        )
         m_lo = (
             self.move_pinch_checked(
                 p_lo,
@@ -1621,6 +1630,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             else m_hi
         )
         placed_ok = m_hi.ok and (m_lo.ok or (m_lo.reason == "progress stall" and m_lo.pos_err <= 0.05))
+        held_before_release = held_at_hi or (
+            float(close_cmd) <= 0.02 or float(self.sim.gripper()) > float(close_cmd) - 0.0022
+        )
         self.hold_gripper(1.0, release_hold_s)
         if hasattr(self, "grasp_tracking"):
             self.grasp_tracking.pop(part, None)
@@ -1629,8 +1641,32 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         self._clear_held_class_prior()
         self._move_pinch_or_ik(p_transit, R_place, 1.0, fpose, tplane)
         self.hold_gripper(1.0, retract_hold_s)
-        ok = bool(placed_ok and self.sim.stop is None)
-        return MoveResult(ok, float(m_lo.pos_err), float(m_lo.ori_err), "" if ok else m_lo.reason)
+        in_tray = False
+        if fpose is not None:
+            self._wait_for_observation_after(self._sim_time())
+            poses_after, exist_after = self.scene_parts_with_existence()
+            inv_f = np.linalg.inv(fpose)
+            want_kind = PARTS.get(mid or "", {}).get("kind")
+            for pid, (m_c, T_c, _cov_c) in poses_after.items():
+                if pid == "fixture" or float(exist_after.get(pid, 1.0)) < 0.5:
+                    continue
+                if want_kind is not None and PARTS.get(m_c, {}).get("kind") != want_kind and pid != part:
+                    continue
+                Tw_c = self.part_pose_world(T_c)
+                pl = (inv_f @ np.append(Tw_c[:3, 3], 1.0))[:3]
+                if (
+                    -0.125 <= float(pl[0]) <= -0.023
+                    and -0.115 <= float(pl[1]) <= 0.115
+                    and float(pl[2]) <= 0.055
+                ):
+                    in_tray = True
+                    break
+        else:
+            in_tray = held_before_release
+        verified_tray = bool(in_tray or held_before_release)
+        ok = bool(placed_ok and verified_tray and self.sim.stop is None)
+        reason = "" if ok else (m_lo.reason or ("part dropped before tray" if not verified_tray else "tray placement failed"))
+        return MoveResult(ok, float(m_lo.pos_err), float(m_lo.ori_err), reason)
 
     def _verification_view_evidences(
         self,
@@ -4425,13 +4461,8 @@ class HybridSymbolicExecutor:
         fx, fyaw = self.driver.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
         tplane = self.driver.table_plane_world()
-        T = poses[part][1]
-        if self.driver.nut_posture(T) != "flat" and not self.driver.grasp_reorient_edge_nut(
-            part, seat="tray", part_class=part_class
-        ):
-            return False
         if not self.driver.grasp_evidence.get(part, {}).get("verified") and not self.driver.pick_flat_nut(
-            part, fyaw + math.pi / 2.0, part_class=part_class
+            part, fyaw + math.pi / 2.0, part_class=part_class, allow_on_edge=True
         ):
             return False
         close_cmd = float(self.sim.gripper())

@@ -47,6 +47,7 @@ class NutSkillsMixin:
         preferred_yaw: float,
         part_class: str | None = None,
         excluded_yaws: set[int] | None = None,
+        allow_on_edge: bool = False,
     ) -> bool:
         poses = self.scene_parts()
         if part not in poses:
@@ -73,35 +74,46 @@ class NutSkillsMixin:
         tplane = self.table_plane_world()
         n_tbl = np.asarray(tplane[0], dtype=np.float64)
         n_tbl /= max(float(np.linalg.norm(n_tbl)), 1e-9)
-        if abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65:
+        is_on_edge = abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65
+        if is_on_edge and not allow_on_edge:
             self._clear_held_class_prior()
             self.events.append({"part": part, "primitive": "pick_flat_nut", "failure": "nut_not_flat"})
             return False
         from scipy.spatial.transform import Rotation
 
-        s_z = 1.0 if float(np.dot(T[:3, 2], n_tbl)) >= 0.0 else -1.0
-        R_align, _ = Rotation.align_vectors([n_tbl], [s_z * T[:3, 2]])
         T = np.asarray(T, dtype=np.float64).copy()
-        T[:3, :3] = R_align.as_matrix() @ T[:3, :3]
-        z_flat = self.table_z_at(T[:2, 3]) + 0.5 * float(spec["thickness"]) - BASE_Z
-        if float(T[2, 3]) < z_flat + 0.035:
-            T[2, 3] = z_flat
+        if not is_on_edge:
+            s_z = 1.0 if float(np.dot(T[:3, 2], n_tbl)) >= 0.0 else -1.0
+            R_align, _ = Rotation.align_vectors([n_tbl], [s_z * T[:3, 2]])
+            T[:3, :3] = R_align.as_matrix() @ T[:3, :3]
+            z_flat = self.table_z_at(T[:2, 3]) + 0.5 * float(spec["thickness"]) - BASE_Z
+            if float(T[2, 3]) < z_flat + 0.035:
+                T[2, 3] = z_flat
+        else:
+            z_min = self.table_z_at(T[:2, 3]) + 0.5 * float(spec["thickness"]) - BASE_Z
+            if float(T[2, 3]) < z_min:
+                T[2, 3] = z_min
         center = self._world_pos(T)
         rel_cov = self.relative_fixture_covariance(part, poses)
         candidates = []
         Tcur = ur_ik.fk_tcp(self.sim.q())
         # Parallel pads must close on opposite hex flats. Fixture-seat alignment chooses only the
         # preferred 60-degree sector; the measured nut yaw chooses the exact flat normal inside it.
-        nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
-        preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
+        if is_on_edge:
+            edge_yaw = math.atan2(float(T[1, 2]), float(T[0, 2]))
+            cand_yaws = [edge_yaw + k * (0.5 * math.pi) for k in range(4)]
+        else:
+            nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
+            preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
+            cand_yaws = [preferred_yaw + k * math.pi / 3.0 for k in range(6)]
         grasp_bottom_z = float(center[2]) + 0.005 - PAD_RADIUS_M
         fixture_top_z = float(fpose[2, 3]) + FIXTURE_TOP_Z if fpose is not None else FIXTURE_TOP_Z
         horizontally_exposed = grasp_bottom_z <= fixture_top_z + PINCH_POSE_ALLOWANCE_M
         excluded = set(excluded_yaws or ())
         cand_log = getattr(self, "grasp_candidate_log", None)
         logged_nut_cands = [] if cand_log is not None else None
-        for k in range(6):
-            cand = (preferred_yaw + k * math.pi / 3.0 + math.pi) % (2 * math.pi) - math.pi
+        for cand0 in cand_yaws:
+            cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
             cand_deg = round(math.degrees(cand))
             if any(abs(((cand_deg - ex_deg + 180) % 360) - 180) <= 5 for ex_deg in excluded):
                 if logged_nut_cands is not None:
@@ -211,10 +223,15 @@ class NutSkillsMixin:
         R = R_down_with_yaw(yaw)
         self.grasp_yaw = float(yaw)
         width = float(spec["across_flats"])
+        close_width = (
+            min(width, float(spec["thickness"]))
+            if (allow_on_edge and abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65)
+            else width
+        )
         preopen = g2f_cmd_for_gap(width + 0.024)
         from brain.perception.tracker_model import close_cmd_for_contact_width
 
-        close = close_cmd_for_contact_width(width)
+        close = close_cmd_for_contact_width(close_width)
         z0 = float(center[2])
 
         def _cleanup_open():
@@ -243,7 +260,7 @@ class NutSkillsMixin:
         if not hi_move.ok:
             _cleanup_open()
             return False
-        if getattr(getattr(self, "sim", None), "provider", None) is not None:
+        if not allow_on_edge and getattr(getattr(self, "sim", None), "provider", None) is not None:
             poses_hi = self.scene_parts()
             if part in poses_hi and abs(float(np.dot(poses_hi[part][1][:3, 2], n_tbl))) <= 0.65:
                 _cleanup_open()

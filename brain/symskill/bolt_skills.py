@@ -104,8 +104,10 @@ class BoltSkillsMixin:
             if s_n < 0.0:
                 # Standing head-down: bolt rests on flat hex head, so true shaft centerline is aligned
                 # with n_hat above Tw[:2, 3] (avoid projecting along noisy 15-20 deg side-camera tilt).
+                # Grasp the upper shaft (~15 mm below tip) so 2F-85 silicone pads clear the tabletop
+                # at pitch=0 even on short M16x50 bolts (L=50 mm, hh=10 mm).
                 pinch = np.array(
-                    [float(Tw[0, 3]), float(Tw[1, 3]), max(z_top - 0.025, table_z + hh + 0.010)],
+                    [float(Tw[0, 3]), float(Tw[1, 3]), max(z_top - 0.015, table_z + hh + 0.015)],
                     dtype=np.float64,
                 )
                 return {
@@ -342,7 +344,7 @@ class BoltSkillsMixin:
             g_now = self._bolt_grasp_geometry(T_w, mid_b)
             axis_xy = g_now["axis_xy"]
             preopen_c = g2f_cmd_for_gap(width_m + 0.024)
-            close_c = g2f_cmd_for_gap(max(0.004, width_m - 0.006))
+            close_c = g2f_cmd_for_gap(max(0.002, width_m - 0.012))
             fpose_p = fixture_pose_world(poses_now) if "fixture" in poses_now else None
             tplane_p = self.table_plane_world()
             has_sim = getattr(self, "sim", None) is not None and hasattr(self.sim, "q")
@@ -354,7 +356,7 @@ class BoltSkillsMixin:
             else:
                 pitches = g_now["pitches"]
             yaw_angles = (
-                tuple(base_yaw + math.radians(deg) for deg in (180, 0, 90, -90, 45, -45, 135, -135))
+                tuple(fyaw + math.radians(deg) for deg in range(0, 360, 15))
                 if g_now["posture"] == "standing_head_down"
                 else (base_yaw + math.pi, base_yaw)
             )

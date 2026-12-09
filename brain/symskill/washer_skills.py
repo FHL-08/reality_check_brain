@@ -502,30 +502,7 @@ class WasherSkillsMixin:
             retract_hold_s=0.5,
         )
 
-        # Verify washer sits inside the tray via live perception
-        self._wait_for_observation_after(self._sim_time())
-        poses_after = self.scene_parts()
-        in_tray = False
-        if fpose is not None:
-            inv_f = np.linalg.inv(fpose)
-            for pid, (m_c, T_c, _cov_c) in poses_after.items():
-                if pid == "fixture":
-                    continue
-                if PARTS.get(m_c, {}).get("kind") != "washer" and pid != part:
-                    continue
-                Tw_c = self.part_pose_world(T_c)
-                pl = (inv_f @ np.append(Tw_c[:3, 3], 1.0))[:3]
-                if (
-                    -0.123 <= float(pl[0]) <= -0.025
-                    and -0.113 <= float(pl[1]) <= 0.113
-                    and float(pl[2]) <= 0.035
-                ):
-                    in_tray = True
-                    break
-        else:
-            in_tray = bool(m_dn.ok)
-
-        if (in_tray or m_dn.ok) and self.sim.stop is None:
+        if m_dn.ok and self.sim.stop is None:
             self.verified_seats[(part, "tray")] = True
             out["ok"] = True
         else:
