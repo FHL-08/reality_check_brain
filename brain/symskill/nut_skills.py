@@ -347,7 +347,26 @@ class NutSkillsMixin:
             self.grasp_tracking[part]["close_cmd"] = float(close)
         if getattr(getattr(self, "sim", None), "provider", None) is not None:
             self._wait_for_observation_after(closed_at)
-            ckpt = self.verify_grasp_checkpoint(part, mid, width, close, rel_close)
+            ckpt = self.verify_grasp_checkpoint(part, mid, close_width, close, rel_close)
+            min_dim = min(width, float(spec["thickness"]))
+            if (
+                not ckpt["ok"]
+                and allow_on_edge
+                and float(ckpt.get("p_wrist", 0.0)) >= 0.90
+                and float(ckpt.get("stall_gap_mm", 0.0)) <= 0.5
+                and min_dim < close_width - 0.002
+            ):
+                # Object is visually between the jaws but narrower than the initial closure target
+                # (e.g. on-edge orientation presented thickness instead of across-flats): close to min_dim.
+                close_width = min_dim
+                close = close_cmd_for_contact_width(close_width)
+                self.hold_gripper(close, 0.55)
+                closed_at = self._sim_time()
+                if part in self.grasp_tracking:
+                    self.grasp_tracking[part]["motion_start_time"] = closed_at
+                    self.grasp_tracking[part]["close_cmd"] = float(close)
+                self._wait_for_observation_after(closed_at)
+                ckpt = self.verify_grasp_checkpoint(part, mid, close_width, close, rel_close)
             if not ckpt["ok"]:
                 self.grasp_tracking.get(part, {})["active"] = False
                 self._clear_held_class_prior()
