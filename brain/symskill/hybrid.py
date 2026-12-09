@@ -4626,10 +4626,21 @@ class HybridSymbolicExecutor:
             for o in scene_cur.objects:
                 if o.id == "fixture":
                     continue
-                if float(getattr(o, "existence_probability", 1.0)) >= 0.5:
+                if float(getattr(o, "existence_probability", 1.0)) >= 0.70:
                     if _kind_probability(_normalized_distribution(o), kind, ()) >= 0.3:
                         n += 1
             return n
+
+        def _inspect_overhead(pt_world: np.ndarray) -> None:
+            p_view = np.array(
+                [float(pt_world[0]), float(pt_world[1]), max(float(pt_world[2]) + 0.30, 0.34)],
+                dtype=np.float64,
+            )
+            self.driver.move_pinch_checked(
+                p_view, self.driver.current_tool_rotation(), 1.0, 0.012, 0.12, 0.22, 1.5
+            )
+            for _ in range(2):
+                self.driver._wait_for_observation_after(self.driver._sim_time() + 1e-9)
 
         scene = self.sim.scene()
         missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
@@ -4640,12 +4651,12 @@ class HybridSymbolicExecutor:
         unconfirmed = [
             o
             for o in scene.objects
-            if o.id != "fixture" and 0.02 <= float(getattr(o, "existence_probability", 0.0)) < 0.5
+            if o.id != "fixture" and 0.02 <= float(getattr(o, "existence_probability", 0.0)) < 0.70
         ]
         unconfirmed.sort(key=lambda o: float(getattr(o, "existence_probability", 0.0)), reverse=True)
         for o in unconfirmed[:2]:
             pos = o.pose.to_matrix()[:3, 3] if hasattr(o.pose, "to_matrix") else np.asarray(o.pose)[:3, 3]
-            self.driver.observe_bolt_axis_with_wrist(f"discover_{o.id}", pos, "bolt_m24x70")
+            _inspect_overhead(pos)
             scene = self.sim.scene()
             missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
             if not missing_kinds:
@@ -4672,7 +4683,7 @@ class HybridSymbolicExecutor:
                     continue
                 shadow_xy = np.asarray(f_pos[:2], dtype=np.float64) + 0.28 * (d_xy / dn)
                 shadow_pt = np.array([float(shadow_xy[0]), float(shadow_xy[1]), tz + 0.03], dtype=np.float64)
-                self.driver.observe_bolt_axis_with_wrist(f"discover_shadow_{cam_name}", shadow_pt, "bolt_m24x70")
+                _inspect_overhead(shadow_pt)
                 scene = self.sim.scene()
                 missing_kinds = [k for k in comp_kinds if _confirmed_count(scene, k) < 2]
                 if not missing_kinds:
