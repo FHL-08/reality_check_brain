@@ -3653,6 +3653,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             self.grasp_evidence[part] = {
                 "verified": True,
                 "rel": rel_fin.copy(),
+                "close_cmd": float(close_cmd),
                 "aperture_part_width": width,
                 "aperture_slack": 0.014,
                 "measured_aperture_gap": gap_for_g2f_cmd(float(self.sim.gripper())),
@@ -4587,7 +4588,9 @@ class HybridSymbolicExecutor:
             part, fyaw + math.pi / 2.0, part_class=part_class, allow_on_edge=True
         ):
             return False
-        close_cmd = float(self.sim.gripper())
+        close_cmd = float(
+            self.driver.grasp_evidence.get(part, {}).get("close_cmd", self.sim.gripper())
+        )
         mid = part_class or str(poses[part][0])
         res = self.driver.release_held_part_in_tray(
             part,

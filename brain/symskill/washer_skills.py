@@ -59,7 +59,10 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        close_cmd = g2f_cmd_for_gap(max(0.004, od - 0.012))
+        # Scale over-closure with disc thickness so thin discs get gentle friction-safe clamping
+        # without excessive diametral compression that drives snap-through buckling out of the pads.
+        squeeze = min(0.012, max(0.004, 1.5 * thickness))
+        close_cmd = g2f_cmd_for_gap(max(0.004, od - squeeze))
 
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
