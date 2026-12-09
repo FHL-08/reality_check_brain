@@ -1140,6 +1140,16 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 "paused_ticks": 0,
             }
 
+        self._ensure_descent_branch(
+            self.pinch_pos_world(),
+            p_tgt,
+            R_tgt,
+            preopen_cmd,
+            fpose,
+            tplane,
+            pad_table_compliance_m=pad_table_compliance_m,
+        )
+
         last_chance_p = np.asarray(p_tgt, dtype=np.float64).copy()
         last_obs_t, sigma_xy, sigma_yaw = -1.0, 0.004, 0.05
         updates = paused_ticks = consec_unseen = stall_steps = 0
@@ -3546,6 +3556,68 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 return res_q
             res = res_q
         return res
+
+    def _ensure_descent_branch(
+        self,
+        high_pt: np.ndarray,
+        target_pt: np.ndarray,
+        R: np.ndarray,
+        grip: float,
+        fpose,
+        tplane,
+        *,
+        pad_table_compliance_m: float = 0.0,
+    ) -> bool:
+        """Ensure current joint state at `high_pt` shares a limit-safe IK branch with `target_pt`.
+
+        Prevents Jacobian-DLS visual-servo descents from starting on an elbow-limit dead-end
+        branch (e.g. q[2] ≈ -155°) that slams into ±160° mid-descent.
+        """
+        if not hasattr(getattr(self, "sim", None), "q"):
+            return True
+        from brain.symskill.sim_interface import robot_limits_ok
+
+        q_now = self.sim.q()
+        target_sols: list[np.ndarray] = []
+        for q_t in ur_ik.ik_tcp_all(self.tcp_target_for_pinch(target_pt, R)):
+            if not robot_limits_ok(q_t):
+                continue
+            if (
+                fpose is not None
+                and mujoco_fixture_robot_penetration(
+                    q_t,
+                    fpose,
+                    grip,
+                    table_plane=tplane,
+                    pad_table_compliance_m=pad_table_compliance_m,
+                )[0]
+                < 0.0
+            ):
+                continue
+            target_sols.append(q_t)
+        if not target_sols:
+            return False
+        if min(float(np.max(np.abs(q_t - q_now))) for q_t in target_sols) <= 0.85:
+            return True
+
+        ranked: list[tuple[float, float, np.ndarray]] = []
+        for q_h in ur_ik.ik_tcp_all(self.tcp_target_for_pinch(high_pt, R)):
+            if not robot_limits_ok(q_h):
+                continue
+            if (
+                fpose is not None
+                and mujoco_fixture_robot_penetration(q_h, fpose, grip, table_plane=tplane, check_self=True)[0]
+                != 0.0
+            ):
+                continue
+            best_desc = min(float(np.max(np.abs(q_t - q_h))) for q_t in target_sols)
+            if best_desc <= 0.85:
+                ranked.append((best_desc, float(np.linalg.norm(q_h - q_now)), q_h))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        for _, _, q_h in ranked:
+            if self.move_to_q_checked(q_h, grip).ok:
+                return True
+        return False
 
     def _finish_checkpoint_lift(
         self, part: str, mid: str, width: float, close_cmd: float, rel_close: np.ndarray, lift_end: float

@@ -662,6 +662,9 @@ class BoltSkillsMixin:
             g_t = self._bolt_grasp_geometry(Tw_c, mid_bolt_pick)
             if g_init["posture"] == "standing_head_down":
                 cand_y = yaw
+            elif g_init["posture"] == "standing_head_up":
+                hex_yaws = [((g_t["yaw"] + k * (math.pi / 3.0) + math.pi) % (2 * math.pi) - math.pi) for k in range(6)]
+                cand_y = min(hex_yaws, key=lambda yv: abs((yv - yaw + math.pi) % (2 * math.pi) - math.pi))
             else:
                 cand_y = min(
                     ((g_t["yaw"] + math.pi) % (2 * math.pi) - math.pi, g_t["yaw"] % (2 * math.pi) - math.pi),
