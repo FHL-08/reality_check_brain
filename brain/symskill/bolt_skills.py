@@ -119,9 +119,11 @@ class BoltSkillsMixin:
                     "pitches": (0.0, 20.0, 30.0),
                     "high_dz": max(0.14, z_top + 0.10 - float(pinch[2])),
                 }
-            # Standing head-up: pinch top hex head along n_hat.
+            # Standing head-up (on table or partially seated in a fixture bore): pinch the actual
+            # 3D hex-head center along n_hat with vertical + pitched approaches.
+            head_z = float((Tw[:3, 3] + ax * (0.5 * L))[2])
             pinch = np.array(
-                [float(Tw[0, 3]), float(Tw[1, 3]), max(z_top - 0.5 * hh, table_z + 0.5 * hh)],
+                [float(Tw[0, 3]), float(Tw[1, 3]), max(head_z, table_z + 0.5 * hh)],
                 dtype=np.float64,
             )
             return {
@@ -130,7 +132,7 @@ class BoltSkillsMixin:
                 "yaw": base_yaw,
                 "width": af,
                 "axis_xy": ax_xy,
-                "pitches": (30.0, 35.0),
+                "pitches": (0.0, 20.0, 30.0),
                 "high_dz": 0.14,
             }
         head = Tw[:3, 3] + ax * (0.5 * L)
@@ -358,7 +360,11 @@ class BoltSkillsMixin:
             yaw_angles = (
                 tuple(fyaw + math.radians(deg) for deg in range(0, 360, 15))
                 if g_now["posture"] == "standing_head_down"
-                else (base_yaw + math.pi, base_yaw)
+                else (
+                    tuple(base_yaw + k * (math.pi / 3.0) for k in range(6))
+                    if g_now["posture"] == "standing_head_up"
+                    else (base_yaw + math.pi, base_yaw)
+                )
             )
             from scipy.stats import norm
 
@@ -384,8 +390,14 @@ class BoltSkillsMixin:
             for pitch_deg in pitches:
                 for cand0 in yaw_angles:
                     cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                    chance = chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
-                    if not chance["feasible"]:
+                    # When exact 3D swept-CAD + MuJoCo penetration checks run below, do not pre-reject
+                    # pitched 3D grasps with the unpitched 2D horizontal footprint approximation.
+                    chance = (
+                        None
+                        if (has_sim and fpose_p is not None)
+                        else chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
+                    )
+                    if chance is not None and not chance["feasible"]:
                         if logged_bolt_cands is not None:
                             R_dbg = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
                             logged_bolt_cands.append(
@@ -622,9 +634,24 @@ class BoltSkillsMixin:
         fixture_cov_b = poses_init.get("fixture", (None, None, None))[2]
 
         g_init = self._bolt_grasp_geometry(T_bolt_init_w, mid_bolt_pick)
-        # Move to high approach neighbourhood above the bolt grasp site, then wrist-visual-servo to closure.
-        high = self.move_pinch_checked(
-            head + np.array([0.0, 0.0, float(g_init["high_dz"])]), R, preopen, 0.004, 0.08, 0.28
+        # Transit above fixture height via joint-space/Cartesian planner, then settle at high_pt
+        # above the bolt grasp site before wrist-visual-servo descent to closure.
+        high_pt = head + np.array([0.0, 0.0, float(g_init["high_dz"])])
+        fpose_h = fixture_pose_world(poses_init) if "fixture" in poses_init else None
+        tplane_h = self.table_plane_world()
+        p_transit = np.array(
+            [float(high_pt[0]), float(high_pt[1]), max(float(high_pt[2]), 0.28)],
+            dtype=np.float64,
+        )
+        m_tr = self._move_pinch_or_ik(
+            p_transit, R, preopen, fpose_h, tplane_h, pos_tol=0.015, ori_tol=0.12
+        )
+        high = (
+            self._move_pinch_or_ik(
+                high_pt, R, preopen, fpose_h, tplane_h, pos_tol=0.004, ori_tol=0.08
+            )
+            if m_tr.ok
+            else m_tr
         )
         bias_xy = getattr(self, "_retry_bias_xy", {}).get(part)
 
