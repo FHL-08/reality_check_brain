@@ -1429,10 +1429,11 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         # Detect other believed parts already resting inside the tray cavity so multi-part
         # tray placements spread along the 222 mm tray length (fixture Y) instead of stacking.
         occupied_tray_ys: list[float] = []
-        for other_name, (other_pos, _other_R, _other_cov) in poses_cov.items():
-            if other_name in (part, "fixture") or other_pos is None:
+        for other_name, (_other_mid, other_T, _other_cov) in poses_cov.items():
+            if other_name in (part, "fixture") or other_T is None:
                 continue
-            loc = fR.T @ (np.asarray(other_pos, dtype=np.float64) - f_origin)
+            other_Tw = self.part_pose_world(other_T)
+            loc = fR.T @ (other_Tw[:3, 3] - f_origin)
             if -0.130 <= float(loc[0]) <= -0.020 and -0.115 <= float(loc[1]) <= 0.115 and float(loc[2]) <= 0.080:
                 occupied_tray_ys.append(float(loc[1]))
         y_shifts = (-0.055, 0.0, 0.055) if occupied_tray_ys else (0.0,)
