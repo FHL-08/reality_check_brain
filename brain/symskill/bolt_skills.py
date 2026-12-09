@@ -3705,8 +3705,10 @@ class BoltSkillsMixin:
                     )
         else:
             m_mouth = MoveResult(True, 0.0, 0.0)
+        # Return to the nominal bore axis once the shank has cleared the mouth chamfer so a
+        # lateral chamfer search offset does not pin the seated bolt against the bore wall.
         m_rel = self.move_pinch_checked(
-            p_rel + xy_shift,
+            p_rel,
             R_t,
             close,
             0.0015,
@@ -3715,6 +3717,17 @@ class BoltSkillsMixin:
             part_class=None,
             sweep_margin=-0.002,
         )
+        if not m_rel.ok and float(np.linalg.norm(xy_shift)) > 1e-6:
+            m_rel = self.move_pinch_checked(
+                p_rel + xy_shift,
+                R_t,
+                close,
+                0.0015,
+                0.03,
+                0.05,
+                part_class=None,
+                sweep_margin=-0.002,
+            )
         if not m_rel.ok:
             m_rel = self.move_to_q_checked(q_rl, close, q_tol=0.005, part_class=None, sweep_margin=-0.003)
         if not m_mouth.ok and not m_rel.ok:
