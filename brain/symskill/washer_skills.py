@@ -59,11 +59,10 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        # Scale over-closure with exact Euler plate-buckling stiffness (t^3 / D^2) so flexible
-        # high-aspect-ratio discs (e.g. M20, 3x37 mm) stay below diametral buckling (~5 mm) while
-        # stiffer discs (M12 2.5x24 mm, M33 5x60 mm) maintain firm clamping above pad compliance.
-        buckling_ratio = ((thickness / 0.003) ** 3) / max((od / 0.037) ** 2, 1e-6)
-        squeeze = min(0.014, max(0.0045, 0.0050 * buckling_ratio))
+        # Scale over-closure strictly below disc thickness (0.85 * t): opposing rim pinch forces
+        # invert the restoring torque once penetration exceeds the rim thickness t, rolling thin
+        # rigid discs (e.g. M12 2.5 mm, M20 3.0 mm) out of the jaws during transit.
+        squeeze = min(0.010, max(0.0015, 0.85 * thickness))
         close_cmd = g2f_cmd_for_gap(max(0.2 * od, od - squeeze))
 
         fx, fyaw = self.fixture_state(poses)
@@ -220,7 +219,7 @@ class WasherSkillsMixin:
         gap_now = gap_for_g2f_cmd(float(self.sim.gripper()))
         cmd_gap = gap_for_g2f_cmd(close_cmd)
         # Real washer grasp stalls jaws measurably above commanded close_cmd (never an empty close).
-        stalled_on_part = (gap_now >= cmd_gap + 0.0035) and (
+        stalled_on_part = (gap_now >= cmd_gap + min(0.0035, 0.5 * squeeze)) and (
             (od - GRASP_CONTACT_COMPRESSION_M - 0.008) <= gap_now <= (od + 0.012)
         )
         if (

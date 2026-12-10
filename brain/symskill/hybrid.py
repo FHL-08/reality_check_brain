@@ -1356,8 +1356,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         tplane: tuple[np.ndarray, float],
         *,
         part_height_m: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Select a gentle, zero-bounce, maximum-clearance `(p_hi, p_lo, R_place)` inside the tray.
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Select a gentle, zero-bounce, maximum-clearance `(p_hi, p_lo, R_place, release_cmd)` inside the tray.
 
         Evaluates candidate `(x_local_offset, yaw, pitch_away_from_wall)` poses directly against
         `swept_fixture_clearance` (same clearance-optimization paradigm as grasp selection),
@@ -1439,7 +1439,10 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         # Build all candidates and sort by exact upper-bound score (branch-and-bound):
         # guarantees the exact same global optimum while evaluating only a handful of
         # clearance checks instead of all candidates.
-        open_gap = gap_for_g2f_cmd(1.0)
+        # Release only wide enough to clear the held part (+25 mm, min 45 mm) inside the
+        # 95 mm tray cavity; full open (1.0) happens after retracting clear to p_transit.
+        open_gap = min(gap_for_g2f_cmd(1.0), max(gap + 0.025, 0.045))
+        release_cmd = float(np.clip(g2f_cmd_for_gap(open_gap), 0.0, 1.0))
         poses_cov = self.scene_parts()
         fixture_cov = poses_cov.get("fixture", (None, None, None))[2]
         hold_cov = (
@@ -1459,7 +1462,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 o_spec = PARTS.get(other_mid, {})
                 o_half = 0.5 * float(o_spec.get("length", o_spec.get("outer_diameter", o_spec.get("across_flats", 0.04))))
                 occupied_tray.append((float(loc[1]), o_half))
-        y_shifts = (-0.075, -0.055, -0.030, 0.0, 0.030, 0.055, 0.075) if occupied_tray else (0.0,)
+        y_shifts = (-0.068, 0.0, 0.068) if occupied_tray else (0.0,)
         tray_y0 = float(tray["xy"][1])
 
         candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
@@ -1638,7 +1641,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             if best is None or score > best[0]:
                 best = (score, p_hi, p_lo, R_cand)
         assert best is not None
-        return best[1], best[2], best[3]
+        return best[1], best[2], best[3], release_cmd
 
     def release_held_part_in_tray(
         self,
@@ -1665,7 +1668,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         if part_height_m is None:
             spec = PARTS.get(mid or "", {})
             part_height_m = float(spec.get("thickness", spec.get("across_flats", 0.025)))
-        p_hi, p_lo, R_place = self.best_tray_release_pose(
+        p_hi, p_lo, R_place, release_cmd = self.best_tray_release_pose(
             part,
             mid or "",
             close_cmd,
@@ -1697,13 +1700,18 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             else m_tr
         )
         # Check grasp retention directly over the tray cavity (at p_hi, before m_lo touchdown):
-        # unloaded 2F-140 settles ~0.0031 below close_cmd (or ~0.0 when close_cmd == 0);
-        # any held part holds the jaws above max(0.015, close_cmd - 0.0022).
-        held_at_hi = bool(
-            m_hi.ok
-            and float(self.sim.gripper()) > max(0.015, float(close_cmd) - 0.0022)
-        )
-        poses_cov_lo = self.scene_parts()
+        # either the jaws remain stalled above unloaded settle (thick parts) OR the perception
+        # tracker still observes the held part co-located with the pinch center (thin discs whose
+        # compliant squeeze is below the actuator deadband).
+        g_hi = float(self.sim.gripper())
+        stalled_hi = g_hi > max(0.015, float(close_cmd) - 0.0022)
+        poses_cov_lo, exist_lo = self.scene_parts_with_existence()
+        vis_held_hi = False
+        if m_hi.ok and part in poses_cov_lo and float(exist_lo.get(part, 1.0)) >= 0.5:
+            p_pinch_hi = self.pinch_pos_world()
+            p_bel_hi = self.part_pose_world(poses_cov_lo[part][1])[:3, 3]
+            vis_held_hi = float(np.linalg.norm(p_bel_hi - p_pinch_hi)) <= 0.06
+        held_at_hi = bool(m_hi.ok and (stalled_hi or vis_held_hi))
         fixture_cov_lo = poses_cov_lo.get("fixture", (None, None, None))[2]
         m_lo = (
             self.move_pinch_checked(
@@ -1724,13 +1732,13 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         held_before_release = held_at_hi or (
             float(self.sim.gripper()) > max(0.015, float(close_cmd) - 0.0022)
         )
-        self.hold_gripper(1.0, release_hold_s)
+        self.hold_gripper(release_cmd, release_hold_s)
         if hasattr(self, "grasp_tracking"):
             self.grasp_tracking.pop(part, None)
         if hasattr(self, "grasp_evidence"):
             self.grasp_evidence.pop(part, None)
         self._clear_held_class_prior()
-        self._move_pinch_or_ik(p_transit, R_place, 1.0, fpose, tplane)
+        self._move_pinch_or_ik(p_transit, R_place, release_cmd, fpose, tplane)
         self.hold_gripper(1.0, retract_hold_s)
         in_tray = False
         if fpose is not None:
