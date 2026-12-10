@@ -59,10 +59,11 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        # Scale over-closure linearly with disc thickness so thin discs (2.5-3 mm) stay below
-        # their diametral buckling threshold while thick discs (5 mm) keep firm clamping.
-        squeeze = min(0.012, max(0.004, 1.5 * thickness))
-        close_cmd = g2f_cmd_for_gap(max(0.004, od - squeeze))
+        # Scale over-closure with disc thickness^2 (plate-buckling stability P_cr ~ t^3/D^2) so
+        # thin 3 mm discs stay below diametral buckling (~4.5 mm) while thick 5 mm discs get firm
+        # clamping (~12.5 mm) and clear stall-gap observability above pad compliance.
+        squeeze = min(0.014, max(0.004, 0.0045 * (thickness / 0.003) ** 2))
+        close_cmd = g2f_cmd_for_gap(max(0.2 * od, od - squeeze))
 
         fx, fyaw = self.fixture_state(poses)
         fpose = fixture_pose_world(poses) if "fixture" in poses else None
@@ -329,8 +330,8 @@ class WasherSkillsMixin:
         # never shifts release height into or far above the seat.
         part_offset = part_offset - float(np.dot(part_offset, n_hat)) * n_hat
 
-        # Washer centre sits flat on bore top face; release 4 mm above to prevent drop bounce while clearing fixture top.
-        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
+        # Washer centre sits flat on bore top face; release 1 mm above for gentle zero-bounce set-down.
+        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.001)
         p_place = p_seat_centre - part_offset
         p_above = p_place + n_hat * 0.085
         p_transit = np.array([p_above[0], p_above[1], max(float(p_above[2]), 0.24)], dtype=np.float64)
@@ -365,7 +366,7 @@ class WasherSkillsMixin:
                 bore_top = seat_world_pos(fx_ab, fyaw_ab, seat, fixture_pose=fpose_ab)
                 fpose = fpose_ab
                 fx, fyaw = fx_ab, fyaw_ab
-            p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
+            p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.001)
             p_place = p_seat_centre - part_offset
         m_dn = (
             self.move_pinch_checked(

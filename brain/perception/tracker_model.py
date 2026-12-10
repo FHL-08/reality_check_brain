@@ -322,7 +322,7 @@ def close_cmd_for_contact_width(cad_width_m: float, model: dict | None = None) -
             + 6.0 * float(cfg["empty_stall_sigma_m"])
         )
     )
-    return aperture_to_opening_cmd(max(0.003, float(cad_width_m) - squeeze), model)
+    return aperture_to_opening_cmd(max(0.35 * float(cad_width_m), float(cad_width_m) - squeeze), model)
 
 
 def stall_gap_llr(

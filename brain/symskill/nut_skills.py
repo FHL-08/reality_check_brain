@@ -100,8 +100,10 @@ class NutSkillsMixin:
         # Parallel pads must close on opposite hex flats. Fixture-seat alignment chooses only the
         # preferred 60-degree sector; the measured nut yaw chooses the exact flat normal inside it.
         if is_on_edge:
+            # Parallel pads must close across the two parallel flat end faces (along the hole axis),
+            # not across the hex rim vertices which eject narrow on-edge nuts on closure.
             edge_yaw = math.atan2(float(T[1, 2]), float(T[0, 2]))
-            cand_yaws = [edge_yaw + k * (0.5 * math.pi) for k in range(4)]
+            cand_yaws = [edge_yaw, edge_yaw + math.pi]
         else:
             nut_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
             preferred_yaw = nearest_hex_yaw(preferred_yaw, nut_yaw)
@@ -223,14 +225,7 @@ class NutSkillsMixin:
         R = R_down_with_yaw(yaw)
         self.grasp_yaw = float(yaw)
         width = float(spec["across_flats"])
-        if allow_on_edge and abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65:
-            # Project the nut's actual thickness vs hex-flat extent onto the jaw-closing axis R[:, 0]
-            # so on-edge grasps apply calibrated squeeze instead of over-closing across hex flats.
-            c_ax = min(1.0, abs(float(np.dot(R[:, 0], T[:3, 2]))))
-            s_ax = math.sqrt(max(0.0, 1.0 - c_ax * c_ax))
-            close_width = c_ax * float(spec["thickness"]) + s_ax * width
-        else:
-            close_width = width
+        close_width = min(width, float(spec["thickness"])) if allow_on_edge else width
         preopen = g2f_cmd_for_gap(width + 0.024)
         from brain.perception.tracker_model import close_cmd_for_contact_width
 
@@ -304,7 +299,7 @@ class NutSkillsMixin:
         def _nut_target(Tw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if is_on_edge:
                 ey = math.atan2(float(Tw[1, 2]), float(Tw[0, 2]))
-                cands_e = [((ey + k * 0.5 * math.pi + math.pi) % (2.0 * math.pi)) - math.pi for k in range(4)]
+                cands_e = [((ey + k * math.pi + math.pi) % (2.0 * math.pi)) - math.pi for k in range(2)]
                 wy = min(cands_e, key=lambda yv: abs(((yv - yaw + math.pi) % (2.0 * math.pi)) - math.pi))
                 tz_n = float(self.table_z_at(Tw[:2, 3]))
                 z_tgt = tz_n + 0.5 * float(spec["across_flats"])
@@ -361,25 +356,6 @@ class NutSkillsMixin:
         if getattr(getattr(self, "sim", None), "provider", None) is not None:
             self._wait_for_observation_after(closed_at)
             ckpt = self.verify_grasp_checkpoint(part, mid, close_width, close, rel_close)
-            min_dim = min(width, float(spec["thickness"]))
-            if (
-                not ckpt["ok"]
-                and allow_on_edge
-                and float(ckpt.get("p_wrist", 0.0)) >= 0.90
-                and float(ckpt.get("stall_gap_mm", 0.0)) <= 0.5
-                and min_dim < close_width - 0.002
-            ):
-                # Object is visually between the jaws but narrower than the initial closure target
-                # (e.g. on-edge orientation presented thickness instead of across-flats): close to min_dim.
-                close_width = min_dim
-                close = close_cmd_for_contact_width(close_width)
-                self.hold_gripper(close, 0.55)
-                closed_at = self._sim_time()
-                if part in self.grasp_tracking:
-                    self.grasp_tracking[part]["motion_start_time"] = closed_at
-                    self.grasp_tracking[part]["close_cmd"] = float(close)
-                self._wait_for_observation_after(closed_at)
-                ckpt = self.verify_grasp_checkpoint(part, mid, close_width, close, rel_close)
             if not ckpt["ok"]:
                 self.grasp_tracking.get(part, {})["active"] = False
                 self._clear_held_class_prior()

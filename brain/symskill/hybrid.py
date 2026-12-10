@@ -1798,6 +1798,13 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             occ_depth_w = None
         K_w, T_w = ref_use.camera("wrist")
         if part_meshes:
+            other_d_w = rasterize_part_occluders(None, K_w, T_w, part_meshes)
+            other_vis_w = other_d_w > 0.0
+            if occ_depth_w is not None:
+                other_vis_w &= (occ_depth_w <= 0.0) | (other_d_w < occ_depth_w + 0.004)
+            arm_masks_full["wrist"] = (
+                arm_masks_full["wrist"] | other_vis_w if "wrist" in arm_masks_full else other_vis_w
+            )
             occ_depth_w = rasterize_part_occluders(occ_depth_w, K_w, T_w, part_meshes)
         evs = {
             "wrist": make_evidence(wframe.rgb, K_w, T_w, q_w, open_w, "wrist", hmaps, robot_depth=occ_depth_w)
@@ -1824,6 +1831,13 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                             > 0
                         )
                     if part_meshes:
+                        other_d_s = rasterize_part_occluders(None, m_s.K, m_s.T, part_meshes)
+                        other_vis_s = other_d_s > 0.0
+                        if occ_d_s is not None:
+                            other_vis_s &= (occ_d_s <= 0.0) | (other_d_s < occ_d_s + 0.004)
+                        arm_masks_full[v_s] = (
+                            arm_masks_full[v_s] | other_vis_s if v_s in arm_masks_full else other_vis_s
+                        )
                         occ_d_s = rasterize_part_occluders(occ_d_s, m_s.K, m_s.T, part_meshes)
                     evs[v_s] = make_evidence(
                         fr_s.rgb,
@@ -2238,9 +2252,11 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             fpose_v, provider, perc, wframe, hmaps, exclude_pids={part}
         )
 
-        verts, cad_meta = perc.objects.cad[mid]
-        hole_d = float(cad_meta.get("hole", 0.0)) if isinstance(cad_meta, dict) else 0.0
-        bore_r = 0.425 * hole_d if hole_d > 0.0 else 0.0
+        verts, _cad_meta = perc.objects.cad[mid]
+        # Deep threaded nut bores sit over shadowed pocket floors that surface segmentation labels
+        # as metallic part; scoring the solid outer hex hull avoids penalizing flat seated poses
+        # relative to tilted poses whose bore walls close the through-hole line of sight.
+        bore_r = 0.0
         seat_spec = FIXTURE_SEATS_LOCAL[seat]
         top_z, floor_z = float(seat_spec["top_z"]), float(seat_spec["floor_z"])
         z_mouth = top_z - 0.004

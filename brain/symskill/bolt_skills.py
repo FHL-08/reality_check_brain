@@ -3381,10 +3381,12 @@ class BoltSkillsMixin:
                     for az_deg in (0.0, 90.0, 180.0, 270.0):
                         az = math.radians(az_deg)
                         if abs(float(np.dot(axis_chk, n_hat))) > 0.6:
-                            # Tilt 72 deg from vertical so heavy hex head falls flat and never re-stands.
-                            th_lay = math.radians(72.0)
+                            # Tilt 60 deg from vertical (>2x any bolt's topple angle) preserving the
+                            # current vertical sign so the wrist never flips upside down.
+                            th_lay = math.radians(60.0)
+                            vert_sign = 1.0 if float(np.dot(axis_chk, down_vec)) >= 0.0 else -1.0
                             horiz_dir = np.array([math.cos(az), math.sin(az), 0.0], dtype=np.float64)
-                            tilted_axis = math.cos(th_lay) * down_vec + math.sin(th_lay) * horiz_dir
+                            tilted_axis = math.cos(th_lay) * (vert_sign * down_vec) + math.sin(th_lay) * horiz_dir
                             tilted_axis /= max(float(np.linalg.norm(tilted_axis)), 1e-9)
                             c_lay, _ = Rotation.align_vectors([tilted_axis], [axis_chk])
                             R_try = c_lay.as_matrix() @ R_chk
