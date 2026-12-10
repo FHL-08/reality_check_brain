@@ -357,17 +357,12 @@ class BoltSkillsMixin:
                 pitches = (-30.0, -35.0, -45.0, -20.0, 0.0, 20.0, 30.0)
             else:
                 pitches = g_now["pitches"]
-            yaw_passes = (
-                (tuple(fyaw + math.radians(deg) for deg in range(0, 360, 15)),)
+            # Single unified grasp-symmetry enumeration: cylindrical shank grasps have SO(2)
+            # rotational symmetry; hex-head grasps have 6-fold dihedral symmetry (60 deg flats).
+            yaw_angles = (
+                tuple(fyaw + math.radians(deg) for deg in range(0, 360, 15))
                 if g_now["posture"] == "standing_head_down"
-                else (
-                    (tuple(base_yaw + k * (math.pi / 3.0) for k in range(6)),)
-                    if g_now["posture"] == "standing_head_up"
-                    else (
-                        (base_yaw + math.pi, base_yaw),
-                        tuple(base_yaw + k * (math.pi / 3.0) for k in (1, 2, 4, 5)),
-                    )
-                )
+                else tuple(base_yaw + k * (math.pi / 3.0) for k in range(6))
             )
             from scipy.stats import norm
 
@@ -390,99 +385,57 @@ class BoltSkillsMixin:
             out = []
             cand_log = getattr(self, "grasp_candidate_log", None)
             logged_bolt_cands: list[dict] | None = [] if cand_log is not None else None
-            for yaw_angles in yaw_passes:
-                for pitch_deg in pitches:
-                    for cand0 in yaw_angles:
-                        cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
-                        # When exact 3D swept-CAD + MuJoCo penetration checks run below, do not pre-reject
-                        # pitched 3D grasps with the unpitched 2D horizontal footprint approximation.
-                        chance = (
-                            None
-                            if (has_sim and fpose_p is not None)
-                            else chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
-                        )
-                        if chance is not None and not chance["feasible"]:
-                            if logged_bolt_cands is not None:
-                                R_dbg = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
-                                logged_bolt_cands.append(
-                                    {
-                                        "yaw_rad": float(cand),
-                                        "yaw_deg": float(math.degrees(cand)),
-                                        "pitch_deg": float(pitch_deg),
-                                        **self._candidate_geom_record(head_xy, R_dbg),
-                                        "rejected_by": "chance_tool_clearance",
-                                        "margin_m": float(chance["clearance"]),
-                                        "collision_probability": float(chance["probability"]),
-                                        "tray_ok": None,
-                                        "rank_tuple": None,
-                                        "chosen": False,
-                                    }
-                                )
-                            continue
-                        R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
-                        ch_desc_p = None
-                        swept_margin = None
-                        if has_sim:
-                            if fpose_p is not None:
-                                # Intended tabletop-contact grasp: arm/wrist/camera vs table and all
-                                # pairs vs fixture use allowed=0; pads<->support-table uses physical
-                                # silicone pad compliance GRASP_CONTACT_COMPRESSION_M.
-                                ch_desc_p = chance_swept_fixture_clearance(
-                                    head_xy + np.array([0.0, 0.0, 0.05], dtype=np.float64),
-                                    R_cand,
-                                    head_xy,
-                                    R_cand,
-                                    fx,
-                                    fyaw,
-                                    gap_for_g2f_cmd(preopen_c),
-                                    covariance=fixture_cov,
-                                    fixture_pose=fpose_p,
-                                    table_plane=tplane_p,
-                                    pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
-                                )
-                                swept_margin = float(ch_desc_p["clearance"])
-                                if not ch_desc_p["feasible"]:
-                                    if logged_bolt_cands is not None:
-                                        logged_bolt_cands.append(
-                                            {
-                                                "yaw_rad": float(cand),
-                                                "yaw_deg": float(math.degrees(cand)),
-                                                "pitch_deg": float(pitch_deg),
-                                                **self._candidate_geom_record(head_xy, R_cand),
-                                                "rejected_by": "swept_clearance",
-                                                "margin_m": float(ch_desc_p["clearance"]),
-                                                "collision_probability": float(ch_desc_p["probability"]),
-                                                "tray_ok": None,
-                                                "rank_tuple": None,
-                                                "chosen": False,
-                                            }
-                                        )
-                                    continue
-                            sols_p = ur_ik.nearest_branch(
-                                ur_ik.ik_tcp_all(self.tcp_target_for_pinch(head_xy, R_cand)), q_ref
+            for pitch_deg in pitches:
+                for cand0 in yaw_angles:
+                    cand = (cand0 + math.pi) % (2 * math.pi) - math.pi
+                    # When exact 3D swept-CAD + MuJoCo penetration checks run below, do not pre-reject
+                    # pitched 3D grasps with the unpitched 2D horizontal footprint approximation.
+                    chance = (
+                        None
+                        if (has_sim and fpose_p is not None)
+                        else chance_tool_clearance(head_xy[:2], cand, fx, fyaw, fixture_cov)
+                    )
+                    if chance is not None and not chance["feasible"]:
+                        if logged_bolt_cands is not None:
+                            R_dbg = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
+                            logged_bolt_cands.append(
+                                {
+                                    "yaw_rad": float(cand),
+                                    "yaw_deg": float(math.degrees(cand)),
+                                    "pitch_deg": float(pitch_deg),
+                                    **self._candidate_geom_record(head_xy, R_dbg),
+                                    "rejected_by": "chance_tool_clearance",
+                                    "margin_m": float(chance["clearance"]),
+                                    "collision_probability": float(chance["probability"]),
+                                    "tray_ok": None,
+                                    "rank_tuple": None,
+                                    "chosen": False,
+                                }
                             )
-                            pick_ok = False
-                            had_lim_b = False
-                            best_pen_b = float("-inf")
-                            for q_p in sols_p:
-                                if not robot_limits_ok(q_p):
-                                    continue
-                                had_lim_b = True
-                                if fpose_p is not None:
-                                    pen_p, _ = mujoco_fixture_robot_penetration(
-                                        q_p,
-                                        fpose_p,
-                                        preopen_c,
-                                        table_plane=tplane_p,
-                                        pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
-                                    )
-                                    if pen_p > best_pen_b:
-                                        best_pen_b = float(pen_p)
-                                    if pen_p < 0.0:
-                                        continue
-                                pick_ok = True
-                                break
-                            if not pick_ok:
+                        continue
+                    R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
+                    ch_desc_p = None
+                    swept_margin = None
+                    if has_sim:
+                        if fpose_p is not None:
+                            # Intended tabletop-contact grasp: arm/wrist/camera vs table and all
+                            # pairs vs fixture use allowed=0; pads<->support-table uses physical
+                            # silicone pad compliance GRASP_CONTACT_COMPRESSION_M.
+                            ch_desc_p = chance_swept_fixture_clearance(
+                                head_xy + np.array([0.0, 0.0, 0.05], dtype=np.float64),
+                                R_cand,
+                                head_xy,
+                                R_cand,
+                                fx,
+                                fyaw,
+                                gap_for_g2f_cmd(preopen_c),
+                                covariance=fixture_cov,
+                                fixture_pose=fpose_p,
+                                table_plane=tplane_p,
+                                pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
+                            )
+                            swept_margin = float(ch_desc_p["clearance"])
+                            if not ch_desc_p["feasible"]:
                                 if logged_bolt_cands is not None:
                                     logged_bolt_cands.append(
                                         {
@@ -490,65 +443,104 @@ class BoltSkillsMixin:
                                             "yaw_deg": float(math.degrees(cand)),
                                             "pitch_deg": float(pitch_deg),
                                             **self._candidate_geom_record(head_xy, R_cand),
-                                            "rejected_by": (
-                                                "mujoco_penetration"
-                                                if (had_lim_b and fpose_p is not None)
-                                                else "ik_limits"
-                                            ),
-                                            "margin_m": (
-                                                float(best_pen_b) if (had_lim_b and fpose_p is not None) else None
-                                            ),
-                                            "collision_probability": None,
+                                            "rejected_by": "swept_clearance",
+                                            "margin_m": float(ch_desc_p["clearance"]),
+                                            "collision_probability": float(ch_desc_p["probability"]),
                                             "tray_ok": None,
                                             "rank_tuple": None,
                                             "chosen": False,
                                         }
                                     )
                                 continue
-                        tray_ok = (
-                            True
-                            if fixed_pitch is not None
-                            else predict_upright_tray_feasible(head_xy, R_cand, T_w, mid_b, close_c)
+                        sols_p = ur_ik.nearest_branch(
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(head_xy, R_cand)), q_ref
                         )
-                        p_swept = (
-                            float(ch_desc_p["probability"])
-                            if ch_desc_p is not None
-                            else float(chance["probability"])
-                        )
-                        g_margin = float(swept_margin) if swept_margin is not None else float(chance["clearance"])
-                        log_p_vert = float(norm.logsf(g_margin / sigma_z))
-                        p_vert = float(norm.sf(g_margin / sigma_z))
-                        p_col = float(1.0 - (1.0 - p_swept) * (1.0 - p_vert))
-                        log_p_col = math.log(max(p_col, 1e-300)) if p_swept > 1e-12 else log_p_vert
-                        out.append(
+                        pick_ok = False
+                        had_lim_b = False
+                        best_pen_b = float("-inf")
+                        for q_p in sols_p:
+                            if not robot_limits_ok(q_p):
+                                continue
+                            had_lim_b = True
+                            if fpose_p is not None:
+                                pen_p, _ = mujoco_fixture_robot_penetration(
+                                    q_p,
+                                    fpose_p,
+                                    preopen_c,
+                                    table_plane=tplane_p,
+                                    pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
+                                )
+                                if pen_p > best_pen_b:
+                                    best_pen_b = float(pen_p)
+                                if pen_p < 0.0:
+                                    continue
+                            pick_ok = True
+                            break
+                        if not pick_ok:
+                            if logged_bolt_cands is not None:
+                                logged_bolt_cands.append(
+                                    {
+                                        "yaw_rad": float(cand),
+                                        "yaw_deg": float(math.degrees(cand)),
+                                        "pitch_deg": float(pitch_deg),
+                                        **self._candidate_geom_record(head_xy, R_cand),
+                                        "rejected_by": (
+                                            "mujoco_penetration"
+                                            if (had_lim_b and fpose_p is not None)
+                                            else "ik_limits"
+                                        ),
+                                        "margin_m": (
+                                            float(best_pen_b) if (had_lim_b and fpose_p is not None) else None
+                                        ),
+                                        "collision_probability": None,
+                                        "tray_ok": None,
+                                        "rank_tuple": None,
+                                        "chosen": False,
+                                    }
+                                )
+                            continue
+                    tray_ok = (
+                        True
+                        if fixed_pitch is not None
+                        else predict_upright_tray_feasible(head_xy, R_cand, T_w, mid_b, close_c)
+                    )
+                    p_swept = (
+                        float(ch_desc_p["probability"])
+                        if ch_desc_p is not None
+                        else float(chance["probability"])
+                    )
+                    g_margin = float(swept_margin) if swept_margin is not None else float(chance["clearance"])
+                    log_p_vert = float(norm.logsf(g_margin / sigma_z))
+                    p_vert = float(norm.sf(g_margin / sigma_z))
+                    p_col = float(1.0 - (1.0 - p_swept) * (1.0 - p_vert))
+                    log_p_col = math.log(max(p_col, 1e-300)) if p_swept > 1e-12 else log_p_vert
+                    out.append(
+                        {
+                            "tray_ok": bool(tray_ok),
+                            "log_collision_probability": float(log_p_col),
+                            "collision_probability": float(p_col),
+                            "margin_m": float(g_margin),
+                            "pitch_deg": float(pitch_deg),
+                            "yaw_rad": float(cand),
+                            "R": R_cand,
+                        }
+                    )
+                    if logged_bolt_cands is not None:
+                        logged_bolt_cands.append(
                             {
-                                "tray_ok": bool(tray_ok),
-                                "log_collision_probability": float(log_p_col),
-                                "collision_probability": float(p_col),
-                                "margin_m": float(g_margin),
-                                "pitch_deg": float(pitch_deg),
                                 "yaw_rad": float(cand),
-                                "R": R_cand,
+                                "yaw_deg": float(math.degrees(cand)),
+                                "pitch_deg": float(pitch_deg),
+                                **self._candidate_geom_record(head_xy, R_cand),
+                                "rejected_by": None,
+                                "margin_m": float(g_margin),
+                                "collision_probability": float(p_col),
+                                "log_collision_probability": float(log_p_col),
+                                "tray_ok": bool(tray_ok),
+                                "rank_tuple": [float(log_p_col)],
+                                "chosen": False,
                             }
                         )
-                        if logged_bolt_cands is not None:
-                            logged_bolt_cands.append(
-                                {
-                                    "yaw_rad": float(cand),
-                                    "yaw_deg": float(math.degrees(cand)),
-                                    "pitch_deg": float(pitch_deg),
-                                    **self._candidate_geom_record(head_xy, R_cand),
-                                    "rejected_by": None,
-                                    "margin_m": float(g_margin),
-                                    "collision_probability": float(p_col),
-                                    "log_collision_probability": float(log_p_col),
-                                    "tray_ok": bool(tray_ok),
-                                    "rank_tuple": [float(log_p_col)],
-                                    "chosen": False,
-                                }
-                            )
-                if out:
-                    break
             # Tray feasibility as a constraint; choose among feasible candidates by ONE quantity:
             # the chance-constrained collision probability (lowest log collision probability).
             tray_feasible = [c for c in out if c["tray_ok"]]
@@ -3725,17 +3717,6 @@ class BoltSkillsMixin:
             part_class=None,
             sweep_margin=-0.002,
         )
-        if not m_rel.ok and float(np.linalg.norm(xy_shift)) > 1e-6:
-            m_rel = self.move_pinch_checked(
-                p_rel + xy_shift,
-                R_t,
-                close,
-                0.0015,
-                0.03,
-                0.05,
-                part_class=None,
-                sweep_margin=-0.002,
-            )
         if not m_rel.ok:
             m_rel = self.move_to_q_checked(q_rl, close, q_tol=0.005, part_class=None, sweep_margin=-0.003)
         if not m_mouth.ok and not m_rel.ok:
