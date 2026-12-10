@@ -3874,8 +3874,18 @@ class BoltSkillsMixin:
                 sweep_margin=-0.002,
             )
             if not m_mouth.ok and m_mouth.reason == "progress stall":
-                # Compliant 4-point +-3 mm chamfer search when shank tip catches on bore/washer lip.
-                for ox, oy in ((0.003, 0.0), (-0.003, 0.0), (0.0, 0.003), (0.0, -0.003)):
+                # Compliant concentric chamfer search over the 2-sigma posterior uncertainty disk
+                # (3 mm cardinals + 5 mm diagonals) when the shank tip catches on the bore/washer lip.
+                for ox, oy in (
+                    (0.003, 0.0),
+                    (-0.003, 0.0),
+                    (0.0, 0.003),
+                    (0.0, -0.003),
+                    (0.0035, 0.0035),
+                    (-0.0035, 0.0035),
+                    (0.0035, -0.0035),
+                    (-0.0035, -0.0035),
+                ):
                     cand_shift = np.array([ox, oy, 0.0], dtype=np.float64)
                     self.move_pinch_checked(
                         p_above + cand_shift,
