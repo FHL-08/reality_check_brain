@@ -3376,17 +3376,34 @@ class BoltSkillsMixin:
                             if float(np.dot(R_try[:, 2], down_vec)) < 0.20:
                                 continue
                             R_cand_st = R_try
-                        z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.032
+                        z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.048
                         if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4):
                             pts_st = (
                                 part_hull_points(mid) @ (R_cand_st @ rel_st[:3, :3]).T
                                 + R_cand_st @ rel_st[:3, 3]
                             )
                             z_lo = max(
-                                z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.032
+                                z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.048
                             )
                         p_hi = np.array([sx, sy, z_st_hi], dtype=np.float64)
                         p_lo = np.array([sx, sy, z_lo], dtype=np.float64)
+                        if (
+                            swept_fixture_clearance(
+                                p_hi,
+                                R_cand_st,
+                                p_lo,
+                                R_cand_st,
+                                fx,
+                                fyaw,
+                                gap_for_g2f_cmd(g_plan_st),
+                                mid,
+                                part_rel=part_rel_st,
+                                fixture_pose=fpose,
+                                table_plane=tplane,
+                            )[0]
+                            < 0.010
+                        ):
+                            continue
                         sols_hi = ur_ik.nearest_branch(
                             ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_hi, R_cand_st)), q_cur_st
                         )
