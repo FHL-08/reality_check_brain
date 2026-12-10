@@ -1371,7 +1371,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         tray_floor = tray_top - n_hat * (float(tray["top_z"]) - float(tray["floor_z"]))
         R_cur = self.current_tool_rotation()
         cur_yaw = math.atan2(float(R_cur[1, 0]), float(R_cur[0, 0]))
-        gap = gap_for_g2f_cmd(float(close_cmd))
+        g_plan = (
+            max(float(close_cmd), float(self.sim.gripper()))
+            if getattr(self, "sim", None) is not None and hasattr(self.sim, "gripper")
+            else float(close_cmd)
+        )
+        gap = gap_for_g2f_cmd(g_plan)
 
         # Fixture local -X points away from the tall back wall toward the low outer tray lip;
         # tilting the tool +Z slightly toward +X_local leans the gripper body over the open lip.
