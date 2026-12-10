@@ -566,19 +566,20 @@ class NutSkillsMixin:
         gap = gap_for_g2f_cmd(float(gripper))
         half_thickness = 0.5 * float(PARTS[part_class]["thickness"])
         tilted_grasp = abs(float(measured[2, 2])) <= 0.92
-        # Derive the lowest release height from the part's CAD half-thickness so position-controlled
-        # descent does not drive a tall nut (e.g. M36, 31 mm) into the pocket wall before release.
+        # Derive release heights from CAD half-thickness and, for tilted/sideways grasps, the
+        # vertical extent of the opened jaws so the lower pad can clear the fixture top on release.
         min_z_above = max(0.010, round(half_thickness + (0.004 if tilted_grasp else 0.0), 4))
-        z_levels = tuple(
-            sorted(
-                {
-                    min_z_above,
-                    max(min_z_above, 0.014),
-                    max(min_z_above, 0.018),
-                    max(min_z_above + 0.005, 0.022),
-                }
-            )
-        )
+        z_set = {
+            min_z_above,
+            max(min_z_above, 0.014),
+            max(min_z_above, 0.018),
+            max(min_z_above + 0.005, 0.022),
+        }
+        if tilted_grasp:
+            rel_gap_est = float(PARTS[part_class]["across_flats"]) + 0.022
+            z_jaw_clear = round(0.5 * rel_gap_est + PAD_RADIUS_M + 0.006, 4)
+            z_set.update({max(min_z_above, 0.030), z_jaw_clear, round(z_jaw_clear + 0.010, 4)})
+        z_levels = tuple(sorted(z_set))
         excluded = set(excluded_candidates or ())
         candidates = []
         if tilted_grasp:
