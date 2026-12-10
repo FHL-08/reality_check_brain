@@ -3337,7 +3337,14 @@ class BoltSkillsMixin:
             ]
             tr_st = getattr(self, "grasp_tracking", {}).get(part)
             rel_st = tr_st.get("rel") if isinstance(tr_st, dict) else None
+            part_rel_st = (
+                (rel_st[:3, :3], rel_st[:3, 3])
+                if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4)
+                else None
+            )
             fixture_cov_st = poses["fixture"][2] if "fixture" in poses else None
+            rel_cov_st = self.relative_fixture_covariance(part, poses)
+            z_st_hi = max(float(p_cur_st[2]), 0.28)
             best_stage = None
             for sx in (0.45, 0.52, 0.58, 0.65):
                 for sy in (-0.30, -0.24, -0.18, 0.0, 0.18, 0.24, 0.30):
@@ -3377,19 +3384,77 @@ class BoltSkillsMixin:
                             z_lo = max(
                                 z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.016
                             )
+                        p_hi = np.array([sx, sy, z_st_hi], dtype=np.float64)
                         p_lo = np.array([sx, sy, z_lo], dtype=np.float64)
+                        sols_hi = ur_ik.nearest_branch(
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_hi, R_cand_st)), q_cur_st
+                        )
+                        q_hi_st = next(
+                            (
+                                qh
+                                for qh in sols_hi
+                                if robot_limits_ok(qh)
+                                and all(
+                                    mujoco_fixture_robot_penetration(
+                                        q_cur_st + s * (qh - q_cur_st),
+                                        fpose,
+                                        close,
+                                        table_plane=tplane,
+                                        check_self=True,
+                                    )[0]
+                                    >= 0.0
+                                    for s in (0.2, 0.4, 0.6, 0.8, 1.0)
+                                )
+                                and self._joint_path_chance_clearance(
+                                    q_cur_st,
+                                    qh,
+                                    close,
+                                    fx,
+                                    fyaw,
+                                    part_class=mid,
+                                    part_rel=part_rel_st,
+                                    covariance=rel_cov_st,
+                                    fixture_pose=fpose,
+                                    table_plane=tplane,
+                                    n_segments=8,
+                                )["feasible"]
+                            ),
+                            None,
+                        )
+                        if q_hi_st is None:
+                            continue
                         sols_st = ur_ik.nearest_branch(
-                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_lo, R_cand_st)), q_cur_st
+                            ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_lo, R_cand_st)), q_hi_st
                         )
                         q_st = next(
                             (
                                 q
                                 for q in sols_st
                                 if robot_limits_ok(q)
-                                and mujoco_fixture_robot_penetration(
-                                    q, fpose, close, table_plane=tplane, check_self=True
-                                )[0]
-                                == 0.0
+                                and all(
+                                    mujoco_fixture_robot_penetration(
+                                        q_hi_st + s * (q - q_hi_st),
+                                        fpose,
+                                        close,
+                                        table_plane=tplane,
+                                        check_self=True,
+                                    )[0]
+                                    >= 0.0
+                                    for s in (0.2, 0.4, 0.6, 0.8, 1.0)
+                                )
+                                and self._joint_path_chance_clearance(
+                                    q_hi_st,
+                                    q,
+                                    close,
+                                    fx,
+                                    fyaw,
+                                    part_class=mid,
+                                    part_rel=part_rel_st,
+                                    covariance=rel_cov_st,
+                                    fixture_pose=fpose,
+                                    table_plane=tplane,
+                                    n_segments=8,
+                                )["feasible"]
                             ),
                             None,
                         )
@@ -3401,34 +3466,28 @@ class BoltSkillsMixin:
                             - 0.1 * float(np.linalg.norm(q_st - q_cur_st))
                         )
                         if best_stage is None or sc > best_stage[0]:
-                            best_stage = (sc, sxy, z_lo, R_cand_st)
+                            best_stage = (sc, sxy, q_hi_st, q_st)
                         if abs(float(np.dot(axis_chk, n_hat))) <= 0.6:
                             break
             staged_ok = False
             if best_stage is not None:
-                _sc, stage_xy, z_st_lo, R_stage = best_stage
-                z_st_hi = max(float(p_cur_st[2]), 0.28)
-                m_hi = self._move_pinch_or_ik(
-                    np.array([stage_xy[0], stage_xy[1], z_st_hi]),
-                    R_stage,
+                _sc, stage_xy, q_hi_st, q_lo_st = best_stage
+                m_hi = self.move_to_q_checked(
+                    q_hi_st,
                     close,
-                    fpose,
-                    tplane,
+                    q_tol=0.015,
                     part_class=mid,
                     part_name=part,
+                    uncertainty_cov=rel_cov_st,
                 )
                 m_dn = (
-                    self._move_pinch_or_ik(
-                        np.array([stage_xy[0], stage_xy[1], z_st_lo]),
-                        R_stage,
+                    self.move_to_q_checked(
+                        q_lo_st,
                         close,
-                        fpose,
-                        tplane,
-                        pos_tol=0.008,
-                        ori_tol=0.10,
-                        max_lin=0.14,
+                        q_tol=0.012,
                         part_class=mid,
                         part_name=part,
+                        uncertainty_cov=rel_cov_st,
                     )
                     if m_hi.ok
                     else MoveResult(False, float("inf"), float("inf"), "stage high failed")

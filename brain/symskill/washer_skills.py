@@ -731,8 +731,10 @@ class WasherSkillsMixin:
                 break
 
         # Reject immediately only if perception *confidently* observes the washer perched high
-        # on the shank tip (ignore stale high-uncertainty tracked predictions left in mid-air).
+        # on the shank tip (physically in contact with the bolt axis below/at tip height,
+        # never a stale airborne track floating above the bolt or away from its axis).
         washer_seen_high = False
+        od_w = float(PARTS.get(mid, {}).get("od", 0.05))
         for pid, (m_c, T_c, cov_c) in poses_after.items():
             if pid == "fixture":
                 continue
@@ -747,7 +749,12 @@ class WasherSkillsMixin:
             if pos_sd > 0.035:
                 continue
             Tw_c = self.part_pose_world(T_c)
-            if float(Tw_c[2, 3]) > float(under_head_world[2]) + 0.045:
+            xy_c = float(np.linalg.norm(Tw_c[:2, 3] - under_head_world[:2]))
+            z_c = float(Tw_c[2, 3])
+            if (
+                xy_c <= 0.5 * od_w + 0.015
+                and float(under_head_world[2]) + 0.045 < z_c <= float(tip_world[2]) + 0.025
+            ):
                 washer_seen_high = True
                 break
 
