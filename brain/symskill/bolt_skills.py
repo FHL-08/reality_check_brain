@@ -422,6 +422,8 @@ class BoltSkillsMixin:
                     R_cand = pitched_bolt_rotation(cand, axis_xy, float(pitch_deg))
                     ch_desc_p = None
                     swept_margin = None
+                    q_tr_chosen = None
+                    q_hi_chosen = None
                     if has_sim:
                         if fpose_p is not None:
                             # Intended tabletop-contact grasp: arm/wrist/camera vs table and all
@@ -519,20 +521,62 @@ class BoltSkillsMixin:
                                     and robot_limits_ok(0.5 * (qt + q_hi))
                                     and (
                                         fpose_p is None
-                                        or mujoco_fixture_robot_penetration(
-                                            qt,
-                                            fpose_p,
-                                            preopen_c,
-                                            table_plane=tplane_p,
-                                            check_self=True,
-                                        )[0]
-                                        >= 0.0
+                                        or (
+                                            all(
+                                                mujoco_fixture_robot_penetration(
+                                                    q_ref + s * (qt - q_ref),
+                                                    fpose_p,
+                                                    preopen_c,
+                                                    table_plane=tplane_p,
+                                                    check_self=True,
+                                                )[0]
+                                                >= 0.0
+                                                for s in (0.2, 0.4, 0.6, 0.8, 1.0)
+                                            )
+                                            and all(
+                                                mujoco_fixture_robot_penetration(
+                                                    qt + s * (q_hi - qt),
+                                                    fpose_p,
+                                                    preopen_c,
+                                                    table_plane=tplane_p,
+                                                    check_self=True,
+                                                )[0]
+                                                >= 0.0
+                                                for s in (0.2, 0.4, 0.6, 0.8, 1.0)
+                                            )
+                                        )
                                     )
+                                    and self._joint_path_chance_clearance(
+                                        q_ref,
+                                        qt,
+                                        preopen_c,
+                                        fx,
+                                        fyaw,
+                                        part_class=None,
+                                        covariance=fixture_cov,
+                                        fixture_pose=fpose_p,
+                                        table_plane=tplane_p,
+                                        n_segments=8,
+                                    )["feasible"]
+                                    and self._joint_path_chance_clearance(
+                                        qt,
+                                        q_hi,
+                                        preopen_c,
+                                        fx,
+                                        fyaw,
+                                        part_class=None,
+                                        covariance=fixture_cov,
+                                        fixture_pose=fpose_p,
+                                        table_plane=tplane_p,
+                                        n_segments=8,
+                                    )["feasible"]
                                 ),
                                 None,
                             )
                             if q_tr is None:
                                 continue
+                            q_tr_chosen = q_tr
+                            q_hi_chosen = q_hi
                             pick_ok = True
                             break
                         if not pick_ok:
@@ -582,6 +626,8 @@ class BoltSkillsMixin:
                             "pitch_deg": float(pitch_deg),
                             "yaw_rad": float(cand),
                             "R": R_cand,
+                            "q_tr": q_tr_chosen,
+                            "q_hi": q_hi_chosen,
                         }
                     )
                     if logged_bolt_cands is not None:
@@ -691,25 +737,29 @@ class BoltSkillsMixin:
         fixture_cov_b = poses_init.get("fixture", (None, None, None))[2]
 
         g_init = self._bolt_grasp_geometry(T_bolt_init_w, mid_bolt_pick)
-        # Transit above fixture height via joint-space/Cartesian planner, then settle at high_pt
-        # above the bolt grasp site before wrist-visual-servo descent to closure.
-        high_pt = head + np.array([0.0, 0.0, float(g_init["high_dz"])])
-        fpose_h = fixture_pose_world(poses_init) if "fixture" in poses_init else None
-        tplane_h = self.table_plane_world()
-        p_transit = np.array(
-            [float(high_pt[0]), float(high_pt[1]), max(float(high_pt[2]), 0.28)],
-            dtype=np.float64,
-        )
-        m_tr = self._move_pinch_or_ik(
-            p_transit, R, preopen, fpose_h, tplane_h, pos_tol=0.015, ori_tol=0.12
-        )
-        high = (
-            self._move_pinch_or_ik(
-                high_pt, R, preopen, fpose_h, tplane_h, pos_tol=0.004, ori_tol=0.08
+        # Execute the verified collision-free joint-space transit to p_transit and high_pt
+        # directly, avoiding Cartesian wrist singularities and IK branch switches.
+        q_tr = best_cand.get("q_tr")
+        q_hi = best_cand.get("q_hi")
+        if q_tr is not None and q_hi is not None:
+            m_tr = self.move_to_q_checked(q_tr, preopen, q_tol=0.015)
+            high = (
+                self.move_to_q_checked(q_hi, preopen, q_tol=0.008)
+                if m_tr.ok
+                else m_tr
             )
-            if m_tr.ok
-            else m_tr
-        )
+        else:
+            high_pt = head + np.array([0.0, 0.0, float(g_init["high_dz"])])
+            p_transit = np.array(
+                [float(high_pt[0]), float(high_pt[1]), max(float(high_pt[2]), 0.28)],
+                dtype=np.float64,
+            )
+            m_tr = self.move_pinch_checked(p_transit, R, preopen, 0.015, 0.12)
+            high = (
+                self.move_pinch_checked(high_pt, R, preopen, 0.004, 0.08)
+                if m_tr.ok
+                else m_tr
+            )
         bias_xy = getattr(self, "_retry_bias_xy", {}).get(part)
 
         def _bolt_target(Tw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -3646,7 +3696,7 @@ class BoltSkillsMixin:
                                     check_self=True,
                                 )[0]
                                 == 0.0
-                                for s in (0.25, 0.5, 0.75, 1.0)
+                                for s in (0.2, 0.4, 0.6, 0.8, 1.0)
                             )
                         )
                     ),
@@ -3665,7 +3715,7 @@ class BoltSkillsMixin:
                     covariance=rel_cov,
                     fixture_pose=fpose,
                     table_plane=tplane,
-                    n_segments=6,
+                    n_segments=8,
                 )["feasible"]:
                     continue
                 sols_rl = ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_rel, R_t)), q_ab)
@@ -3714,24 +3764,15 @@ class BoltSkillsMixin:
 
         _cost, p_above, p_mouth, p_rel, R_t, q_ab, q_rl, dz_rel = chosen_plan
         rel_cov = self.relative_fixture_covariance(part, poses)
-        # 1. Transit high above bore mouth (coarse transit tolerance above static gravity sag)
-        m_above = self._move_pinch_or_ik(
-            p_above,
-            R_t,
+        # 1. Transit high above bore mouth along the verified collision-free joint-space path.
+        m_above = self.move_to_q_checked(
+            q_ab,
             close,
-            fpose,
-            tplane,
-            pos_tol=0.006,
-            ori_tol=0.05,
-            max_lin=0.20,
+            q_tol=0.010,
             part_class=mid,
             part_name=part,
             uncertainty_cov=rel_cov,
         )
-        if not m_above.ok:
-            m_above = self.move_to_q_checked(
-                q_ab, close, q_tol=0.010, part_class=mid, part_name=part, uncertainty_cov=rel_cov
-            )
         if not m_above.ok:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
                 self.release_held_for_regrasp(part, part_class=mid)
