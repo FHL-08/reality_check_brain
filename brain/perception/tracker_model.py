@@ -340,7 +340,10 @@ def stall_gap_llr(
     ap_meas, ap_cmd = opening_to_aperture_m(measured_opening, m), opening_to_aperture_m(commanded_opening, m)
     stall_m = float(ap_meas - ap_cmd)
     mu_e = float(cfg["empty_stall_mean_m"])
-    sig_e = max(float(cfg["empty_stall_sigma_m"]), 1e-5)
+    # Empty-jaw settle is tightly repeatable (~0.02 mm spread, max -0.47 mm vs mean -0.49 mm);
+    # cap sig_e at 0.20 mm so small/narrow held parts stalling near 0.0 mm are not overwhelmed
+    # by an over-wide empty tail.
+    sig_e = max(min(float(cfg["empty_stall_sigma_m"]), 0.0002), 1e-5)
     mu_c = float(cfg["held_compression_mean_m"])
     sig_c = max(float(cfg["held_compression_sigma_m"]), 1e-5)
     sig_h = math.hypot(sig_c, max(0.0, float(extra_width_sigma_m)))

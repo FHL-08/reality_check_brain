@@ -82,6 +82,15 @@ class NutSkillsMixin:
         from scipy.spatial.transform import Rotation
 
         T = np.asarray(T, dtype=np.float64).copy()
+        if is_on_edge and getattr(getattr(self, "sim", None), "provider", None) is not None:
+            # Close-range oblique wrist view refines the hole axis of small on-edge nuts before
+            # aligning parallel jaws across their flat end faces (side cameras alone can be off by >30 deg).
+            self.observe_bolt_axis_with_wrist(part, self._world_pos(T), mid)
+            poses_ref = self.scene_parts()
+            if part in poses_ref:
+                _m_ref, T_ref, _cov_ref = poses_ref[part]
+                T = np.asarray(T_ref, dtype=np.float64).copy()
+                is_on_edge = abs(float(np.dot(T[:3, 2], n_tbl))) <= 0.65
         if not is_on_edge:
             s_z = 1.0 if float(np.dot(T[:3, 2], n_tbl)) >= 0.0 else -1.0
             R_align, _ = Rotation.align_vectors([n_tbl], [s_z * T[:3, 2]])
