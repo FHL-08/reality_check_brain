@@ -3721,6 +3721,7 @@ class BoltSkillsMixin:
             dz_rel_cands = [0.005]
         dz_mouth = max(0.018, L - 0.015)
         q_cur = self.sim.q()
+        g_plan = max(float(close), float(self.sim.gripper()))
         rel_cov = self.relative_fixture_covariance(part, poses)
         part_rel_ins = (rel_ins[:3, :3], rel_ins[:3, 3])
         chosen_plan = None
@@ -3750,7 +3751,7 @@ class BoltSkillsMixin:
                                 mujoco_fixture_robot_penetration(
                                     q_cur + s * (q - q_cur),
                                     fpose,
-                                    close,
+                                    g_plan,
                                     table_plane=tplane,
                                     check_self=True,
                                 )[0]
@@ -3766,7 +3767,7 @@ class BoltSkillsMixin:
                 if not self._joint_path_chance_clearance(
                     q_cur,
                     q_ab,
-                    close,
+                    g_plan,
                     fx,
                     fyaw,
                     part_class=mid,
@@ -3786,7 +3787,7 @@ class BoltSkillsMixin:
                         and (
                             fpose is None
                             or mujoco_fixture_robot_penetration(
-                                q, fpose, close, table_plane=tplane, check_self=True
+                                q, fpose, g_plan, table_plane=tplane, check_self=True
                             )[0]
                             == 0.0
                         )
@@ -3798,15 +3799,31 @@ class BoltSkillsMixin:
                 if not self._joint_path_chance_clearance(
                     q_ab,
                     q_rl,
-                    close,
+                    g_plan,
                     fx,
                     fyaw,
                     part_class=None,
                     covariance=poses.get("fixture", (None, None, None))[2],
                     fixture_pose=fpose,
                     table_plane=tplane,
-                    n_segments=6,
+                    n_segments=8,
                 )["feasible"]:
+                    continue
+                if (
+                    swept_fixture_clearance(
+                        p_above,
+                        R_t,
+                        p_rel,
+                        R_t,
+                        fx,
+                        fyaw,
+                        gap_for_g2f_cmd(g_plan),
+                        None,
+                        fixture_pose=fpose,
+                        table_plane=tplane,
+                    )[0]
+                    < -0.002
+                ):
                     continue
                 dq_cost = float(np.linalg.norm(q_ab - q_cur)) + float(np.linalg.norm(q_rl - q_ab))
                 if chosen_plan is None or dq_cost < chosen_plan[0]:
