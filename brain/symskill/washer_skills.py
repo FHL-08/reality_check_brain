@@ -622,7 +622,7 @@ class WasherSkillsMixin:
                 Tw_washer_ab = self.part_pose_world(poses_ab[part][1])
                 live_off = Tw_washer_ab[:3, 3] - self.pinch_pos_world()
                 live_off_h = live_off - float(np.dot(live_off, n_hat)) * n_hat
-                max_off = 0.5 * float(PARTS[mid]["diameter"])
+                max_off = 0.5 * float(PARTS[mid]["outer_diameter"])
                 if float(np.linalg.norm(live_off_h)) <= max_off:
                     part_offset = live_off_h
             if base_bolt in poses_ab:
