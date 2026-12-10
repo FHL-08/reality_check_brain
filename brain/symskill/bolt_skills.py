@@ -3548,7 +3548,9 @@ class BoltSkillsMixin:
 
         dz_above = L + 0.025 + max(0.0, -rest_offset)
         max_rel = max(0.012, L - 0.015)
-        dz_rel_cands = [d for d in (0.005, 0.012, 0.020, 0.030, 0.042, 0.052, 0.064, 0.076) if d <= max_rel]
+        dz_rel_cands = [
+            d for d in (0.001, 0.003, 0.005, 0.012, 0.020, 0.030, 0.042, 0.052, 0.064, 0.076) if d <= max_rel
+        ]
         if not dz_rel_cands:
             dz_rel_cands = [0.005]
         dz_mouth = max(0.018, L - 0.015)
