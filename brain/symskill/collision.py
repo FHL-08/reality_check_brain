@@ -1015,14 +1015,7 @@ def swept_fixture_clearance(
         for centre, rad, kind in state["spheres"]:
             raw_tbl = float(np.dot(centre, tbl_n) + tbl_d - rad)
             tbl = raw_tbl + TABLE_CONTACT_SLOP_M
-            # Fast exact-sign broadphase: above the highest fixture solid there can be no fixture
-            # contact. The positive value is a lower-bound surrogate only; negative/edge cases still
-            # use the detailed CAD signed distance. Contact slop applies to the table only, never
-            # to this fixture-height broadphase.
-            if float(centre[2] - rad) > fixture_top_world_z:
-                cl = min(float(centre[2] - rad) - fixture_top_world_z, tbl)
-            else:
-                cl = min(float(sphere_sdf[sphere_index]) - rad, tbl)
+            cl = min(float(sphere_sdf[sphere_index]) - rad, tbl)
             sphere_index += 1
             if cl < step_robot_min:
                 step_robot_min = cl
@@ -1060,16 +1053,9 @@ def swept_fixture_clearance(
             lo = part_index * part_vertex_count
             part_index += 1
             world_sdf = part_sdf[lo : lo + part_vertex_count]
-            sdf_hint = float("inf")
-            min_z = float(np.min(world[:, 2]))
             min_tbl = float(np.min(world @ tbl_n + tbl_d))
-            min_j = 0
-            low = np.nonzero(world[:, 2] <= fixture_top_world_z)[0]
-            if len(low):
-                sdf_hint = float(np.min(world_sdf[low]))
-                min_j = int(low[-1])
-            if sdf_hint == float("inf"):
-                sdf_hint = min_z - fixture_top_world_z
+            min_j = int(np.argmin(world_sdf))
+            sdf_hint = float(world_sdf[min_j])
             fixture_cl = collision_margin_against_fixture(shape_fixture, colliders, sdf_hint)
             cl = min(fixture_cl, min_tbl + TABLE_CONTACT_SLOP_M)
             if part_initial_clearance is None:

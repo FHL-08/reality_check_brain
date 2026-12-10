@@ -330,8 +330,8 @@ class WasherSkillsMixin:
         # never shifts release height into or far above the seat.
         part_offset = part_offset - float(np.dot(part_offset, n_hat)) * n_hat
 
-        # Washer centre sits flat on bore top face; release 1 mm above for gentle zero-bounce set-down.
-        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.001)
+        # Washer centre sits flat on bore top face; release 4 mm above to prevent drop bounce while clearing fixture top.
+        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
         p_place = p_seat_centre - part_offset
         p_above = p_place + n_hat * 0.085
         p_transit = np.array([p_above[0], p_above[1], max(float(p_above[2]), 0.24)], dtype=np.float64)
@@ -366,7 +366,7 @@ class WasherSkillsMixin:
                 bore_top = seat_world_pos(fx_ab, fyaw_ab, seat, fixture_pose=fpose_ab)
                 fpose = fpose_ab
                 fx, fyaw = fx_ab, fyaw_ab
-            p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.001)
+            p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
             p_place = p_seat_centre - part_offset
         m_dn = (
             self.move_pinch_checked(
