@@ -3344,6 +3344,7 @@ class BoltSkillsMixin:
             )
             fixture_cov_st = poses["fixture"][2] if "fixture" in poses else None
             rel_cov_st = self.relative_fixture_covariance(part, poses)
+            g_plan_st = max(float(close), float(self.sim.gripper()))
             z_st_hi = max(float(p_cur_st[2]), 0.28)
             best_stage = None
             for sx in (0.45, 0.52, 0.58, 0.65):
@@ -3375,14 +3376,14 @@ class BoltSkillsMixin:
                             if float(np.dot(R_try[:, 2], down_vec)) < 0.20:
                                 continue
                             R_cand_st = R_try
-                        z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.030
+                        z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.032
                         if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4):
                             pts_st = (
                                 part_hull_points(mid) @ (R_cand_st @ rel_st[:3, :3]).T
                                 + R_cand_st @ rel_st[:3, 3]
                             )
                             z_lo = max(
-                                z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.016
+                                z_lo, float(self.table_z_at(sxy)) - float(np.min(pts_st[:, 2])) + 0.032
                             )
                         p_hi = np.array([sx, sy, z_st_hi], dtype=np.float64)
                         p_lo = np.array([sx, sy, z_lo], dtype=np.float64)
@@ -3398,7 +3399,7 @@ class BoltSkillsMixin:
                                     mujoco_fixture_robot_penetration(
                                         q_cur_st + s * (qh - q_cur_st),
                                         fpose,
-                                        close,
+                                        g_plan_st,
                                         table_plane=tplane,
                                         check_self=True,
                                     )[0]
@@ -3408,7 +3409,7 @@ class BoltSkillsMixin:
                                 and self._joint_path_chance_clearance(
                                     q_cur_st,
                                     qh,
-                                    close,
+                                    g_plan_st,
                                     fx,
                                     fyaw,
                                     part_class=mid,
@@ -3435,7 +3436,7 @@ class BoltSkillsMixin:
                                     mujoco_fixture_robot_penetration(
                                         q_hi_st + s * (q - q_hi_st),
                                         fpose,
-                                        close,
+                                        g_plan_st,
                                         table_plane=tplane,
                                         check_self=True,
                                     )[0]
@@ -3445,7 +3446,7 @@ class BoltSkillsMixin:
                                 and self._joint_path_chance_clearance(
                                     q_hi_st,
                                     q,
-                                    close,
+                                    g_plan_st,
                                     fx,
                                     fyaw,
                                     part_class=mid,

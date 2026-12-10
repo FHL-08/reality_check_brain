@@ -3289,16 +3289,16 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             elif now - window_start >= progress_window_s - 1e-9:
                 if (window_qerr0 - qnorm) < 0.002 and qmax > q_tol + 0.005:
                     stall_votes += 1
-                    if stall_votes >= 2:
+                    if stall_votes >= 4:
                         return MoveResult(False, pe, oe, "progress stall")
                 else:
                     stall_votes = 0
                 window_start, window_qerr0 = now, qnorm
-            if qmax <= 0.08:
-                q_trim = np.clip(q_trim + 0.15 * qerr, -0.05, 0.05)
+            if qmax <= 0.25:
+                q_trim = np.clip(q_trim + 0.30 * qerr, -0.08, 0.08)
             q_eff_err = (q_goal + q_trim) - qcur
             q_eff_max = float(np.abs(q_eff_err).max())
-            max_jstep = min(0.035, 0.5 * float(self.sim.CLAMP))
+            max_jstep = min(0.055, 0.8 * float(self.sim.CLAMP))
             dq_cmd = q_eff_err * (max_jstep / q_eff_max) if q_eff_max > max_jstep else q_eff_err
             step = self.sim._admissible_step(dq_cmd)
             if not np.any(step):
