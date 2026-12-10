@@ -674,6 +674,23 @@ class BoltSkillsMixin:
                 )
             return feasible_pool
 
+        # Rise into the obstacle-free corridor above fixture height before planning horizontal
+        # joint-space transit q_ref -> q_tr so a low starting wrist never sweeps through the fixture.
+        if getattr(self, "sim", None) is not None and hasattr(self.sim, "q"):
+            p_now_b = self.pinch_pos_world()
+            if float(p_now_b[2]) < 0.25:
+                fpose_r = fixture_pose_world(poses) if "fixture" in poses else None
+                tplane_r = self.table_plane_world()
+                self._move_pinch_or_ik(
+                    np.array([float(p_now_b[0]), float(p_now_b[1]), 0.28], dtype=np.float64),
+                    self.current_tool_rotation(),
+                    1.0,
+                    fpose_r,
+                    tplane_r,
+                    pos_tol=0.015,
+                    ori_tol=0.12,
+                )
+
         candidates = bolt_grasp_candidates(head, preferred_yaw, width)
         if not candidates:
             return {
