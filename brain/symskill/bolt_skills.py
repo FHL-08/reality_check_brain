@@ -704,7 +704,6 @@ class BoltSkillsMixin:
         from brain.perception.tracker_model import close_cmd_for_contact_width
 
         preopen = g2f_cmd_for_gap(width + 0.024)
-        close = close_cmd_for_contact_width(width)
         mid_bolt_pick, p_bolt_pick = self._resolve_bolt_class_posterior(part, poses)
         if mid_bolt_pick is None or mid_bolt_pick not in PARTS or PARTS[mid_bolt_pick].get("kind") != "bolt":
             bound_c = getattr(self, "_bound_classes", {}).get(part)
@@ -719,6 +718,9 @@ class BoltSkillsMixin:
                 }
                 self.events.append(out)
                 return out
+        # Stepped-part closure: derive target aperture from the narrower adjacent cross-section
+        # (shank diameter) so full clamping force and positive stall gap hold on both head and shank.
+        close = close_cmd_for_contact_width(min(width, float(PARTS[mid_bolt_pick]["diameter"])))
         zmin = [10.0]
         low_xy = [0.0]
         last_low = [None]
@@ -844,26 +846,6 @@ class BoltSkillsMixin:
             if has_provider:
                 self._wait_for_observation_after(closed_at)
                 ckpt_ev = self.verify_grasp_checkpoint(part, mid_bolt_pick, width, close, rel_close)
-                spec_pick = PARTS[mid_bolt_pick]
-                min_bolt_dim = min(width, float(spec_pick["diameter"]), float(spec_pick["head_height"]))
-                if (
-                    not ckpt_ev["ok"]
-                    and float(ckpt_ev.get("p_wrist", 0.0)) >= 0.70
-                    and float(ckpt_ev.get("stall_gap_mm", 0.0)) <= 0.5
-                    and min_bolt_dim < width - 0.002
-                ):
-                    # Bolt is visually between the jaws on a narrower dimension (shank or head height)
-                    # than the initial across-flats target: close to min_bolt_dim and re-verify stall.
-                    width = min_bolt_dim
-                    close = close_cmd_for_contact_width(width)
-                    self.hold_gripper(close, 0.55)
-                    closed_at = self._sim_time()
-                    if part in getattr(self, "grasp_tracking", {}):
-                        self.grasp_tracking[part]["motion_start_time"] = closed_at + 1e-6
-                        self.grasp_tracking[part]["closure_fresh"] = True
-                        self.grasp_tracking[part]["close_cmd"] = float(close)
-                    self._wait_for_observation_after(closed_at)
-                    ckpt_ev = self.verify_grasp_checkpoint(part, mid_bolt_pick, width, close, rel_close)
                 if not ckpt_ev["ok"]:
                     self.motion_observer = old_observer
                     self.open_gripper_for_regrasp()
@@ -3364,8 +3346,8 @@ class BoltSkillsMixin:
             g_plan_st = max(float(close), float(self.sim.gripper()))
             z_st_hi = max(float(p_cur_st[2]), 0.28)
             best_stage = None
-            for sx in (0.45, 0.52, 0.58, 0.65):
-                for sy in (-0.30, -0.24, -0.18, 0.0, 0.18, 0.24, 0.30):
+            for sx in (0.38, 0.45, 0.52, 0.58, 0.65, 0.70):
+                for sy in (-0.30, -0.24, -0.18, -0.12, 0.0, 0.12, 0.18, 0.24, 0.30):
                     sxy = np.array([sx, sy], dtype=np.float64)
                     dist_fx_st = float(np.linalg.norm(sxy - fx))
                     if dist_fx_st < 0.30:
@@ -3381,7 +3363,6 @@ class BoltSkillsMixin:
                         continue
                     for az_deg in (0.0, 90.0, 180.0, 270.0):
                         az = math.radians(az_deg)
-                        R_cand_st = R_chk.copy()
                         if abs(float(np.dot(axis_chk, n_hat))) > 0.6:
                             # Tilt 72 deg from vertical so heavy hex head falls flat and never re-stands.
                             th_lay = math.radians(72.0)
@@ -3393,6 +3374,9 @@ class BoltSkillsMixin:
                             if float(np.dot(R_try[:, 2], down_vec)) < 0.20:
                                 continue
                             R_cand_st = R_try
+                        else:
+                            # Rotate horizontal bolt around table normal so wrist/elbow clear fixture.
+                            R_cand_st = Rotation.from_rotvec(az * n_hat).as_matrix() @ R_chk
                         z_lo = float(self.table_z_at(sxy)) + 0.5 * float(PARTS[mid]["length"]) + 0.048
                         if isinstance(rel_st, np.ndarray) and rel_st.shape == (4, 4):
                             pts_st = (
@@ -3502,8 +3486,6 @@ class BoltSkillsMixin:
                         )
                         if best_stage is None or sc > best_stage[0]:
                             best_stage = (sc, sxy, q_hi_st, q_st)
-                        if abs(float(np.dot(axis_chk, n_hat))) <= 0.6:
-                            break
             staged_ok = False
             if best_stage is not None:
                 _sc, stage_xy, q_hi_st, q_lo_st = best_stage
@@ -3747,7 +3729,7 @@ class BoltSkillsMixin:
         R_al_base = corr_ins.as_matrix() @ Ttool[:3, :3]
         base_yaw = self._upright_pad_yaw_delta(R_al_base, fyaw)
 
-        dz_above = L + 0.025 + max(0.0, -rest_offset)
+        dz_above = L + 0.045 + max(0.0, -rest_offset)
         max_rel = max(0.012, L - 0.015)
         dz_rel_cands = [
             d for d in (0.001, 0.003, 0.005, 0.012, 0.020, 0.030, 0.042, 0.052, 0.064, 0.076) if d <= max_rel
@@ -3857,7 +3839,7 @@ class BoltSkillsMixin:
                         fixture_pose=fpose,
                         table_plane=tplane,
                     )[0]
-                    < -0.002
+                    < 0.008
                 ):
                     continue
                 dq_cost = float(np.linalg.norm(q_ab - q_cur)) + float(np.linalg.norm(q_rl - q_ab))
