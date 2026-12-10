@@ -1505,25 +1505,35 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                                 float(pts_loc[:, 1].max()) - cav_y_max,
                             )
                             overhang = max(over_x, over_y)
-                            # Also check post-release flat-topple footprint for elongated parts:
-                            # tilted parts topple along their horizontal projection; nearly vertical
-                            # parts (h_norm <= 0.10) can topple in any azimuth (worst-case disk).
+                            # Exact rigid-body post-release topple footprint for elongated parts:
+                            # a released part pivots around its lowest contact vertex p_low along
+                            # its principal axis projection; endpoints land at p_low + [s_min, s_max]*u_horiz.
+                            # Nearly vertical parts (h_norm <= 0.10) can topple in any azimuth.
                             if long_axis_local is not None:
                                 v_loc = fR.T @ (R_part @ long_axis_local)
+                                p_low = pts_loc[int(np.argmin(pts_loc[:, 2]))]
+                                s_proj = (pts_loc - p_low) @ v_loc
+                                s_min, s_max = float(s_proj.min()), float(s_proj.max())
                                 h_norm = math.hypot(float(v_loc[0]), float(v_loc[1]))
-                                c_loc = fR.T @ (p_part_xy - f_origin)
                                 if h_norm > 0.10:
-                                    dx_flat = long_half_len * abs(float(v_loc[0])) / h_norm
-                                    dy_flat = long_half_len * abs(float(v_loc[1])) / h_norm
+                                    ux = float(v_loc[0]) / h_norm
+                                    uy = float(v_loc[1]) / h_norm
+                                    px0 = float(p_low[0]) + s_min * ux
+                                    px1 = float(p_low[0]) + s_max * ux
+                                    py0 = float(p_low[1]) + s_min * uy
+                                    py1 = float(p_low[1]) + s_max * uy
+                                    x_min_f, x_max_f = min(px0, px1), max(px0, px1)
+                                    y_min_f, y_max_f = min(py0, py1), max(py0, py1)
                                 else:
-                                    dx_flat = long_half_len
-                                    dy_flat = long_half_len
+                                    r_topple = max(abs(s_min), abs(s_max))
+                                    x_min_f, x_max_f = float(p_low[0]) - r_topple, float(p_low[0]) + r_topple
+                                    y_min_f, y_max_f = float(p_low[1]) - r_topple, float(p_low[1]) + r_topple
                                 overhang = max(
                                     overhang,
-                                    cav_x_min - (float(c_loc[0]) - dx_flat),
-                                    (float(c_loc[0]) + dx_flat) - cav_x_max,
-                                    cav_y_min - (float(c_loc[1]) - dy_flat),
-                                    (float(c_loc[1]) + dy_flat) - cav_y_max,
+                                    cav_x_min - x_min_f,
+                                    x_max_f - cav_x_max,
+                                    cav_y_min - y_min_f,
+                                    y_max_f - cav_y_max,
                                 )
                         inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
                         for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
