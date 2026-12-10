@@ -197,7 +197,7 @@ class WasherSkillsMixin:
         poses_close = self.scene_parts()
         Tw_close = self.part_pose_world(poses_close[part][1]) if part in poses_close else Tw
         rel_close = np.linalg.inv(Ttool_close) @ Tw_close
-        rel_close[:2, 3] = np.clip(rel_close[:2, 3], -0.0015, 0.0015)
+        rel_close[:2, 3] = np.clip(rel_close[:2, 3], -0.5 * od, 0.5 * od)
         if hasattr(self, "init_grasp_tracking"):
             self.init_grasp_tracking(part, mid, rel_close)
 
@@ -615,9 +615,16 @@ class WasherSkillsMixin:
         )
         if m_ab.ok:
             # Close-range overhead wrist observation directly above the standing bolt refines
-            # bolt_xy before concentric threading descent (cuts side-camera parallax error).
+            # both bolt_xy and live held-washer offset before concentric threading descent.
             self._wait_for_observation_after(self._sim_time())
             poses_ab = self.scene_parts()
+            if part in poses_ab:
+                Tw_washer_ab = self.part_pose_world(poses_ab[part][1])
+                live_off = Tw_washer_ab[:3, 3] - self.pinch_pos_world()
+                live_off_h = live_off - float(np.dot(live_off, n_hat)) * n_hat
+                max_off = 0.5 * float(PARTS[mid]["od"])
+                if float(np.linalg.norm(live_off_h)) <= max_off:
+                    part_offset = live_off_h
             if base_bolt in poses_ab:
                 Tw_bolt_ab = self.part_pose_world(poses_ab[base_bolt][1])
                 bolt_xy = Tw_bolt_ab[:2, 3]
@@ -625,8 +632,8 @@ class WasherSkillsMixin:
                 bolt_base = np.array([float(bolt_xy[0]), float(bolt_xy[1]), table_z_b], dtype=np.float64)
                 tip_world = bolt_base + n_hat * (L + hh)
                 under_head_world = bolt_base + n_hat * hh
-                p_engage = tip_world + n_hat * (0.5 * thickness + 0.008) - part_offset
-                p_release = tip_world - n_hat * 0.012 - part_offset
+            p_engage = tip_world + n_hat * (0.5 * thickness + 0.008) - part_offset
+            p_release = tip_world - n_hat * 0.012 - part_offset
         m_eng = (
             self._move_pinch_or_ik(
                 p_engage,
