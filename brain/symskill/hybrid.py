@@ -1334,7 +1334,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 p_wrist, llr_wrist = wrist_visual_presence_llr(feats, model)
         p_held = float(expit(np.clip(float(llr_stall + llr_wrist), -20.0, 20.0)))
         return {
-            "ok": bool((llr_stall > 0.0 or (p_wrist >= 0.99 and stall_m > 0.0004)) and p_held >= 0.5),
+            "ok": bool((llr_stall > -2.0 or (p_wrist >= 0.99 and stall_m > 0.0004)) and p_held >= 0.5),
             "p_held": p_held,
             "llr_stall": float(llr_stall),
             "llr_wrist": float(llr_wrist),

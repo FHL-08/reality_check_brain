@@ -59,9 +59,9 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        # Over-close enough to cover silicone pad compliance + adjacent-size OD uncertainty
-        # while staying bounded for thin discs.
-        squeeze = min(0.012, max(0.009, 2.5 * thickness))
+        # Scale over-closure linearly with disc thickness so thin discs (2.5-3 mm) stay below
+        # their diametral buckling threshold while thick discs (5 mm) keep firm clamping.
+        squeeze = min(0.012, max(0.004, 1.5 * thickness))
         close_cmd = g2f_cmd_for_gap(max(0.004, od - squeeze))
 
         fx, fyaw = self.fixture_state(poses)
