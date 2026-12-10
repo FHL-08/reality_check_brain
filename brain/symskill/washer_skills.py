@@ -311,8 +311,8 @@ class WasherSkillsMixin:
         # never shifts release height into or far above the seat.
         part_offset = part_offset - float(np.dot(part_offset, n_hat)) * n_hat
 
-        # Washer centre sits flat on bore top face; release 10 mm above so finger tips clear the fixture top face.
-        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.010)
+        # Washer centre sits flat on bore top face; release 4 mm above to prevent drop bounce while clearing fixture top.
+        p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
         p_place = p_seat_centre - part_offset
         p_above = p_place + n_hat * 0.085
         p_transit = np.array([p_above[0], p_above[1], max(float(p_above[2]), 0.24)], dtype=np.float64)
@@ -422,6 +422,10 @@ class WasherSkillsMixin:
                         T_c = T_seated.copy()
                         T_c[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([dx, dy, 0.0])
                         cands.append(("seated", T_c))
+                for ox, oy in ((0.012, 0.0), (-0.012, 0.0), (0.0, 0.012), (0.0, -0.012)):
+                    T_off = T_seated.copy()
+                    T_off[:3, 3] = T_seated[:3, 3] + fpose_v[:3, :3] @ np.array([ox, oy, 0.0])
+                    cands.append(("offcenter", T_off))
                 hole_r = 0.425 * float(spec.get("hole", 0.0))
                 rois, rays_roi, visible_fn = self._build_verification_rois(
                     verts, evs, arm_masks_full, [T_seated], bore_radius=hole_r
