@@ -465,7 +465,12 @@ class BoltSkillsMixin:
                         had_lim_b = False
                         best_pen_b = float("-inf")
                         high_cand = head_xy + np.array([0.0, 0.0, float(g_now["high_dz"])], dtype=np.float64)
+                        transit_cand = np.array(
+                            [float(high_cand[0]), float(high_cand[1]), max(float(high_cand[2]), 0.28)],
+                            dtype=np.float64,
+                        )
                         sols_hi_all = ur_ik.ik_tcp_all(self.tcp_target_for_pinch(high_cand, R_cand))
+                        sols_tr_all = ur_ik.ik_tcp_all(self.tcp_target_for_pinch(transit_cand, R_cand))
                         for q_p in sols_p:
                             if not robot_limits_ok(q_p):
                                 continue
@@ -504,6 +509,29 @@ class BoltSkillsMixin:
                                 None,
                             )
                             if q_hi is None:
+                                continue
+                            q_tr = next(
+                                (
+                                    qt
+                                    for qt in ur_ik.nearest_branch(sols_tr_all, q_hi)
+                                    if robot_limits_ok(qt)
+                                    and robot_limits_ok(0.5 * (q_ref + qt))
+                                    and robot_limits_ok(0.5 * (qt + q_hi))
+                                    and (
+                                        fpose_p is None
+                                        or mujoco_fixture_robot_penetration(
+                                            qt,
+                                            fpose_p,
+                                            preopen_c,
+                                            table_plane=tplane_p,
+                                            check_self=True,
+                                        )[0]
+                                        >= 0.0
+                                    )
+                                ),
+                                None,
+                            )
+                            if q_tr is None:
                                 continue
                             pick_ok = True
                             break
