@@ -613,6 +613,20 @@ class WasherSkillsMixin:
             part_class=mid,
             part_name=part,
         )
+        if m_ab.ok:
+            # Close-range overhead wrist observation directly above the standing bolt refines
+            # bolt_xy before concentric threading descent (cuts side-camera parallax error).
+            self._wait_for_observation_after(self._sim_time())
+            poses_ab = self.scene_parts()
+            if base_bolt in poses_ab:
+                Tw_bolt_ab = self.part_pose_world(poses_ab[base_bolt][1])
+                bolt_xy = Tw_bolt_ab[:2, 3]
+                table_z_b = float(self.table_z_at(bolt_xy))
+                bolt_base = np.array([float(bolt_xy[0]), float(bolt_xy[1]), table_z_b], dtype=np.float64)
+                tip_world = bolt_base + n_hat * (L + hh)
+                under_head_world = bolt_base + n_hat * hh
+                p_engage = tip_world + n_hat * (0.5 * thickness + 0.008) - part_offset
+                p_release = tip_world - n_hat * 0.012 - part_offset
         m_eng = (
             self._move_pinch_or_ik(
                 p_engage,
@@ -794,8 +808,10 @@ class WasherSkillsMixin:
                         T_tip[:3, 3] = tip_world + n_hat * (0.5 * thickness) + np.array([dx, dy, 0.0])
                         cands.append(("perched", T_tip))
                 hole_r = 0.425 * float(PARTS[mid].get("hole", 0.0))
+                T_tip_center = T_seated.copy()
+                T_tip_center[:3, 3] = tip_world + n_hat * (0.5 * thickness)
                 rois, rays_roi, visible_fn = self._build_verification_rois(
-                    verts, evs, arm_masks_full, [T_seated], bore_radius=hole_r
+                    verts, evs, arm_masks_full, [T_seated, T_tip_center], bore_radius=hole_r
                 )
                 ev_w = evs["wrist"]
                 p_in_seat = (
@@ -835,7 +851,8 @@ class WasherSkillsMixin:
                     not washer_seen_high
                     and bool(goal_match.get("ok"))
                     and goal_score >= 0.72
-                    and (b_seated >= b_other - 0.5 or p_in_seat >= 0.20)
+                    and b_seated > b_other
+                    and p_in_seat >= 0.20
                 )
                 # Never allow VLM alone to override negative geometric/CAD evidence (prevents
                 # false accepts when a bare bolt head mimics a seated washer in RGB crops).
