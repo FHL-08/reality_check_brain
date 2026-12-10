@@ -59,10 +59,11 @@ class WasherSkillsMixin:
         od = float(spec["outer_diameter"])
         thickness = float(spec["thickness"])
         preopen = g2f_cmd_for_gap(od + 0.024)
-        # Scale over-closure with disc thickness^2 (plate-buckling stability P_cr ~ t^3/D^2) so
-        # thin 3 mm discs stay below diametral buckling (~4.5 mm) while thick 5 mm discs get firm
-        # clamping (~12.5 mm) and clear stall-gap observability above pad compliance.
-        squeeze = min(0.014, max(0.004, 0.0045 * (thickness / 0.003) ** 2))
+        # Scale over-closure with exact Euler plate-buckling stiffness (t^3 / D^2) so flexible
+        # high-aspect-ratio discs (e.g. M20, 3x37 mm) stay below diametral buckling (~5 mm) while
+        # stiffer discs (M12 2.5x24 mm, M33 5x60 mm) maintain firm clamping above pad compliance.
+        buckling_ratio = ((thickness / 0.003) ** 3) / max((od / 0.037) ** 2, 1e-6)
+        squeeze = min(0.014, max(0.0045, 0.0050 * buckling_ratio))
         close_cmd = g2f_cmd_for_gap(max(0.2 * od, od - squeeze))
 
         fx, fyaw = self.fixture_state(poses)
