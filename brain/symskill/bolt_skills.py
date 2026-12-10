@@ -357,12 +357,18 @@ class BoltSkillsMixin:
                 pitches = (-30.0, -35.0, -45.0, -20.0, 0.0, 20.0, 30.0)
             else:
                 pitches = g_now["pitches"]
-            # Single unified grasp-symmetry enumeration: cylindrical shank grasps have SO(2)
-            # rotational symmetry; hex-head grasps have 6-fold dihedral symmetry (60 deg flats).
+            # Exact grasp symmetry group about the vertical approach axis n_hat:
+            # - cylindrical shank aligned with n_hat -> SO(2) rotational symmetry
+            # - hex head axis aligned with n_hat     -> C_6 dihedral symmetry (60 deg flats)
+            # - horizontal bolt axis perp to n_hat   -> C_2 symmetry perpendicular to shank
             yaw_angles = (
                 tuple(fyaw + math.radians(deg) for deg in range(0, 360, 15))
                 if g_now["posture"] == "standing_head_down"
-                else tuple(base_yaw + k * (math.pi / 3.0) for k in range(6))
+                else (
+                    tuple(base_yaw + k * (math.pi / 3.0) for k in range(6))
+                    if g_now["posture"] == "standing_head_up"
+                    else (base_yaw + math.pi, base_yaw)
+                )
             )
             from scipy.stats import norm
 
