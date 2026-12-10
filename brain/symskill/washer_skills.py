@@ -274,6 +274,24 @@ class WasherSkillsMixin:
         self.events.append(out)
         return out
 
+    def _live_held_washer_offset(
+        self,
+        part: str,
+        mid: str,
+        poses: dict,
+        n_hat: np.ndarray,
+        fallback: np.ndarray,
+    ) -> np.ndarray:
+        """Closed-loop horizontal offset of a held flat washer from the pinch centre."""
+        if part not in poses:
+            return fallback
+        Tw_now = self.part_pose_world(poses[part][1])
+        live_off = Tw_now[:3, 3] - self.pinch_pos_world()
+        live_off_h = live_off - float(np.dot(live_off, n_hat)) * n_hat
+        if float(np.linalg.norm(live_off_h)) <= 0.5 * float(PARTS[mid]["outer_diameter"]):
+            return live_off_h
+        return fallback
+
     def place_washer_over_bore(
         self,
         part: str,
@@ -335,6 +353,20 @@ class WasherSkillsMixin:
             if m_tr.ok
             else m_tr
         )
+        if m_ab.ok:
+            # Close-range overhead wrist observation directly above the bore refines both
+            # fixture bore_top and live held-washer offset before concentric descent.
+            self._wait_for_observation_after(self._sim_time())
+            poses_ab = self.scene_parts()
+            part_offset = self._live_held_washer_offset(part, mid, poses_ab, n_hat, part_offset)
+            if "fixture" in poses_ab:
+                fx_ab, fyaw_ab = self.fixture_state(poses_ab)
+                fpose_ab = fixture_pose_world(poses_ab)
+                bore_top = seat_world_pos(fx_ab, fyaw_ab, seat, fixture_pose=fpose_ab)
+                fpose = fpose_ab
+                fx, fyaw = fx_ab, fyaw_ab
+            p_seat_centre = bore_top + n_hat * (0.5 * thickness + 0.004)
+            p_place = p_seat_centre - part_offset
         m_dn = (
             self.move_pinch_checked(
                 p_place,
@@ -618,13 +650,7 @@ class WasherSkillsMixin:
             # both bolt_xy and live held-washer offset before concentric threading descent.
             self._wait_for_observation_after(self._sim_time())
             poses_ab = self.scene_parts()
-            if part in poses_ab:
-                Tw_washer_ab = self.part_pose_world(poses_ab[part][1])
-                live_off = Tw_washer_ab[:3, 3] - self.pinch_pos_world()
-                live_off_h = live_off - float(np.dot(live_off, n_hat)) * n_hat
-                max_off = 0.5 * float(PARTS[mid]["outer_diameter"])
-                if float(np.linalg.norm(live_off_h)) <= max_off:
-                    part_offset = live_off_h
+            part_offset = self._live_held_washer_offset(part, mid, poses_ab, n_hat, part_offset)
             if base_bolt in poses_ab:
                 Tw_bolt_ab = self.part_pose_world(poses_ab[base_bolt][1])
                 bolt_xy = Tw_bolt_ab[:2, 3]
