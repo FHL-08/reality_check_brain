@@ -274,6 +274,7 @@ class NutSkillsMixin:
         # Choose the lowest chance-feasible pinch height above the estimated (possibly tilted) table
         # plane starting from the nut's vertical center so thin nuts (e.g. M12) are gripped across
         # their full flat engagement span using physical silicone-pad table compliance.
+        pad_comp = GRASP_CONTACT_COMPRESSION_M + 0.004
         preopen_gap = gap_for_g2f_cmd(preopen)
         max_z_off = max(0.003, min(0.010, 0.5 * float(spec["thickness"])))
         z_offsets = sorted({0.0, min(0.003, max_z_off), max_z_off})
@@ -291,7 +292,7 @@ class NutSkillsMixin:
                 covariance=rel_cov,
                 fixture_pose=fpose,
                 table_plane=tplane,
-                pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
+                pad_table_compliance_m=pad_comp,
             )
             if ch_desc["feasible"]:
                 chosen_z_off = float(z_off)
@@ -320,7 +321,7 @@ class NutSkillsMixin:
             pos_tol=PINCH_POSE_ALLOWANCE_M,
             ori_tol=0.05,
             bias_xy=bias_xy,
-            pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
+            pad_table_compliance_m=pad_comp,
         )
         R_close = np.asarray(servo_info.get("R_target", R), dtype=np.float64)
         self.grasp_yaw = float(math.atan2(float(R_close[1, 0]), float(R_close[0, 0])))
