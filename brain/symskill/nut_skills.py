@@ -299,8 +299,13 @@ class NutSkillsMixin:
         bias_xy = getattr(self, "_retry_bias_xy", {}).get(part)
 
         def _nut_target(Tw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            ny = math.atan2(float(Tw[1, 0]), float(Tw[0, 0]))
-            wy = nearest_hex_yaw(yaw, ny)
+            if is_on_edge:
+                ey = math.atan2(float(Tw[1, 2]), float(Tw[0, 2]))
+                cands_e = [((ey + k * 0.5 * math.pi + math.pi) % (2.0 * math.pi)) - math.pi for k in range(4)]
+                wy = min(cands_e, key=lambda yv: abs(((yv - yaw + math.pi) % (2.0 * math.pi)) - math.pi))
+            else:
+                ny = math.atan2(float(Tw[1, 0]), float(Tw[0, 0]))
+                wy = nearest_hex_yaw(yaw, ny)
             return Tw[:3, 3] + np.array([0.0, 0.0, chosen_z_off], dtype=np.float64), R_down_with_yaw(wy)
 
         r, servo_info = self.servo_descent_to_grasp(
