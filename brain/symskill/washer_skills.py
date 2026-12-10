@@ -85,7 +85,7 @@ class WasherSkillsMixin:
         q_cur = self.sim.q()
 
         best_cand = None
-        for deg in (0, 90, 180, 270, 45, 135, 225, 315):
+        for deg in range(0, 360, 15):
             yaw = ((base_yaw + math.radians(deg)) + math.pi) % (2.0 * math.pi) - math.pi
             R_pick = R_down_with_yaw(yaw)
             ch = chance_swept_fixture_clearance(
