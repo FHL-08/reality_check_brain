@@ -3584,6 +3584,8 @@ class BoltSkillsMixin:
             dz_rel_cands = [0.005]
         dz_mouth = max(0.018, L - 0.015)
         q_cur = self.sim.q()
+        rel_cov = self.relative_fixture_covariance(part, poses)
+        part_rel_ins = (rel_ins[:3, :3], rel_ins[:3, 3])
         chosen_plan = None
         for dz_rel in dz_rel_cands:
             for deg in (0, 90, 180, 270, 45, 135, 225, 315):
@@ -3623,6 +3625,20 @@ class BoltSkillsMixin:
                     None,
                 )
                 if q_ab is None:
+                    continue
+                if not self._joint_path_chance_clearance(
+                    q_cur,
+                    q_ab,
+                    close,
+                    fx,
+                    fyaw,
+                    part_class=mid,
+                    part_rel=part_rel_ins,
+                    covariance=rel_cov,
+                    fixture_pose=fpose,
+                    table_plane=tplane,
+                    n_segments=6,
+                )["feasible"]:
                     continue
                 sols_rl = ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_rel, R_t)), q_ab)
                 q_rl = next(
