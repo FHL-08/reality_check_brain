@@ -1447,17 +1447,19 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             if part in poses_cov
             else fixture_cov
         )
-        # Detect other believed parts already resting inside the tray cavity so multi-part
-        # tray placements spread along the 222 mm tray length (fixture Y) instead of stacking.
-        occupied_tray_ys: list[float] = []
-        for other_name, (_other_mid, other_T, _other_cov) in poses_cov.items():
+        # Detect other believed parts already resting inside the tray cavity (with their half-length)
+        # so multi-part tray placements separate by actual CAD extent along the 222 mm tray Y-axis.
+        occupied_tray: list[tuple[float, float]] = []
+        for other_name, (other_mid, other_T, _other_cov) in poses_cov.items():
             if other_name in (part, "fixture") or other_T is None:
                 continue
             other_Tw = self.part_pose_world(other_T)
             loc = fR.T @ (other_Tw[:3, 3] - f_origin)
             if -0.130 <= float(loc[0]) <= -0.020 and -0.115 <= float(loc[1]) <= 0.115 and float(loc[2]) <= 0.080:
-                occupied_tray_ys.append(float(loc[1]))
-        y_shifts = (-0.055, 0.0, 0.055) if occupied_tray_ys else (0.0,)
+                o_spec = PARTS.get(other_mid, {})
+                o_half = 0.5 * float(o_spec.get("length", o_spec.get("outer_diameter", o_spec.get("across_flats", 0.04))))
+                occupied_tray.append((float(loc[1]), o_half))
+        y_shifts = (-0.075, -0.055, -0.030, 0.0, 0.030, 0.055, 0.075) if occupied_tray else (0.0,)
         tray_y0 = float(tray["xy"][1])
 
         candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
@@ -1490,9 +1492,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     bottom_offset = 0.5 * float(part_height_m)
                 for y_shift in y_shifts:
                     occ_pen = 0.0
-                    if occupied_tray_ys:
-                        min_occ_dy = min(abs((tray_y0 + y_shift) - oy) for oy in occupied_tray_ys)
-                        occ_pen = 4.0 * max(0.0, 0.055 - min_occ_dy)
+                    if occupied_tray:
+                        my_half = max(0.020, long_half_len)
+                        occ_pen = max(
+                            4.0 * max(0.0, (my_half + o_half + 0.010) - abs((tray_y0 + y_shift) - oy))
+                            for oy, o_half in occupied_tray
+                        )
                     for x_shift in (-0.020, -0.012, 0.0, 0.010, 0.018):
                         centre_xy = tray_floor + wall_away_axis * x_shift + tilt_axis * y_shift
                         overhang = 0.0
@@ -1552,7 +1557,7 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                                 + 0.08 * jaw_along_tray
                                 - occ_pen
                                 - 0.35 * z_clear
-                                - 0.002 * abs(pitch_deg)
+                                - 0.025 * abs(pitch_deg)
                                 - 0.002 * dyaw
                                 - 0.05 * abs(x_shift)
                                 - 0.02 * abs(y_shift)
