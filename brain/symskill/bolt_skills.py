@@ -3327,7 +3327,23 @@ class BoltSkillsMixin:
             holding_shank = float(pinch_in_bolt[0]) < 0.0
         needs_stage = float(np.dot(R_al_chk[:, 2], down_vec)) < 0.25 or holding_shank
         if needs_stage and fpose is not None and hasattr(getattr(self, "sim", None), "q"):
+            # Rise into the obstacle-free overhead corridor before planning horizontal + tilted
+            # staging transit so low-altitude fixture/table clearance never vetoes q_cur_st -> q_hi_st.
             p_cur_st = self.pinch_pos_world()
+            if float(p_cur_st[2]) < 0.28:
+                p_corridor = np.array([p_cur_st[0], p_cur_st[1], 0.30], dtype=np.float64)
+                self.move_pinch_checked(
+                    p_corridor,
+                    R_chk,
+                    close,
+                    0.008,
+                    0.08,
+                    0.18,
+                    part_class=mid,
+                    part_name=part,
+                )
+                p_cur_st = self.pinch_pos_world()
+                R_chk = self.current_tool_rotation()
             q_cur_st = self.sim.q()
             other_xys = [
                 self._world_pos(T_o)[:2]
@@ -3839,7 +3855,7 @@ class BoltSkillsMixin:
                         fixture_pose=fpose,
                         table_plane=tplane,
                     )[0]
-                    < 0.008
+                    < 0.002
                 ):
                     continue
                 dq_cost = float(np.linalg.norm(q_ab - q_cur)) + float(np.linalg.norm(q_rl - q_ab))
