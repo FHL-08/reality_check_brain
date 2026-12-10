@@ -1456,10 +1456,19 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         tray_y0 = float(tray["xy"][1])
 
         candidates: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]] = []
-        for pitch_deg in (0.0, -15.0, -25.0):
+        tilt_specs: list[tuple[float, np.ndarray]] = [
+            (0.0, tilt_axis),
+            (-15.0, tilt_axis),
+            (-25.0, tilt_axis),
+        ]
+        if long_axis_local is not None:
+            # Tilting around wall_away_axis (fixture -X) leans an upright elongated part along the
+            # long 222 mm tray Y-axis so it topples deterministically inside the cavity, never over the X lip.
+            tilt_specs.extend([(25.0, wall_away_axis), (-25.0, wall_away_axis)])
+        for pitch_deg, rot_axis in tilt_specs:
             # -pitch around fixture +Y rotates +Z_local (gripper body) toward -X_local (over the
             # open outer tray lip), leaning the gripper body away from the 125 mm tall back wall.
-            R_tilt = Rotation.from_rotvec(math.radians(pitch_deg) * tilt_axis).as_matrix()
+            R_tilt = Rotation.from_rotvec(math.radians(pitch_deg) * rot_axis).as_matrix()
             for yv in yaws:
                 R_cand = R_tilt @ R_down_with_yaw(yv)
                 part_off = self.grasp_part_offset_world(part, R_cand)
@@ -1496,22 +1505,26 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                                 float(pts_loc[:, 1].max()) - cav_y_max,
                             )
                             overhang = max(over_x, over_y)
-                            # Also check post-release flat-topple footprint for elongated/tilted parts
-                            # (e.g. leaning bolts grasped by shank) so they topple along tray Y, never over the low X lip.
+                            # Also check post-release flat-topple footprint for elongated parts:
+                            # tilted parts topple along their horizontal projection; nearly vertical
+                            # parts (h_norm <= 0.10) can topple in any azimuth (worst-case disk).
                             if long_axis_local is not None:
                                 v_loc = fR.T @ (R_part @ long_axis_local)
                                 h_norm = math.hypot(float(v_loc[0]), float(v_loc[1]))
+                                c_loc = fR.T @ (p_part_xy - f_origin)
                                 if h_norm > 0.10:
-                                    c_loc = fR.T @ (p_part_xy - f_origin)
                                     dx_flat = long_half_len * abs(float(v_loc[0])) / h_norm
                                     dy_flat = long_half_len * abs(float(v_loc[1])) / h_norm
-                                    overhang = max(
-                                        overhang,
-                                        cav_x_min - (float(c_loc[0]) - dx_flat),
-                                        (float(c_loc[0]) + dx_flat) - cav_x_max,
-                                        cav_y_min - (float(c_loc[1]) - dy_flat),
-                                        (float(c_loc[1]) + dy_flat) - cav_y_max,
-                                    )
+                                else:
+                                    dx_flat = long_half_len
+                                    dy_flat = long_half_len
+                                overhang = max(
+                                    overhang,
+                                    cav_x_min - (float(c_loc[0]) - dx_flat),
+                                    (float(c_loc[0]) + dx_flat) - cav_x_max,
+                                    cav_y_min - (float(c_loc[1]) - dy_flat),
+                                    (float(c_loc[1]) + dy_flat) - cav_y_max,
+                                )
                         inside_bonus = 2.0 if overhang <= 0.0 else -20.0 * overhang
                         for z_clear in (0.012, 0.020, 0.028, 0.040, 0.052):
                             p_lo = centre_xy + n_hat * (bottom_offset + z_clear) - part_off
