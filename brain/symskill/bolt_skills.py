@@ -464,6 +464,8 @@ class BoltSkillsMixin:
                         pick_ok = False
                         had_lim_b = False
                         best_pen_b = float("-inf")
+                        high_cand = head_xy + np.array([0.0, 0.0, float(g_now["high_dz"])], dtype=np.float64)
+                        sols_hi_all = ur_ik.ik_tcp_all(self.tcp_target_for_pinch(high_cand, R_cand))
                         for q_p in sols_p:
                             if not robot_limits_ok(q_p):
                                 continue
@@ -475,11 +477,34 @@ class BoltSkillsMixin:
                                     preopen_c,
                                     table_plane=tplane_p,
                                     pad_table_compliance_m=GRASP_CONTACT_COMPRESSION_M,
+                                    check_self=True,
                                 )
                                 if pen_p > best_pen_b:
                                     best_pen_b = float(pen_p)
                                 if pen_p < 0.0:
                                     continue
+                            q_hi = next(
+                                (
+                                    qh
+                                    for qh in ur_ik.nearest_branch(sols_hi_all, q_p)
+                                    if robot_limits_ok(qh)
+                                    and robot_limits_ok(0.5 * (q_p + qh))
+                                    and (
+                                        fpose_p is None
+                                        or mujoco_fixture_robot_penetration(
+                                            qh,
+                                            fpose_p,
+                                            preopen_c,
+                                            table_plane=tplane_p,
+                                            check_self=True,
+                                        )[0]
+                                        >= 0.0
+                                    )
+                                ),
+                                None,
+                            )
+                            if q_hi is None:
+                                continue
                             pick_ok = True
                             break
                         if not pick_ok:
