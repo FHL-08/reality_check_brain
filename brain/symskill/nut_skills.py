@@ -306,10 +306,14 @@ class NutSkillsMixin:
                 ey = math.atan2(float(Tw[1, 2]), float(Tw[0, 2]))
                 cands_e = [((ey + k * 0.5 * math.pi + math.pi) % (2.0 * math.pi)) - math.pi for k in range(4)]
                 wy = min(cands_e, key=lambda yv: abs(((yv - yaw + math.pi) % (2.0 * math.pi)) - math.pi))
+                tz_n = float(self.table_z_at(Tw[:2, 3]))
+                z_tgt = tz_n + 0.5 * float(spec["across_flats"])
             else:
                 ny = math.atan2(float(Tw[1, 0]), float(Tw[0, 0]))
                 wy = nearest_hex_yaw(yaw, ny)
-            return Tw[:3, 3] + np.array([0.0, 0.0, chosen_z_off], dtype=np.float64), R_down_with_yaw(wy)
+                tz_n = float(self.table_z_at(Tw[:2, 3]))
+                z_tgt = tz_n + min(0.008, 0.35 * float(spec["thickness"])) + chosen_z_off
+            return np.array([float(Tw[0, 3]), float(Tw[1, 3]), z_tgt], dtype=np.float64), R_down_with_yaw(wy)
 
         r, servo_info = self.servo_descent_to_grasp(
             part,
