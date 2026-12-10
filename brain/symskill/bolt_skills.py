@@ -1480,15 +1480,16 @@ class BoltSkillsMixin:
             else 1.5
         )
         sigma_img_rad = edge_sigma_px / f_px
-        # Distance where the bolt occupies ~35% of vertical FOV, bounded by gripper-body clearance.
-        d_opt = max(2.5 * bolt_half_len, (L + head_h) * f_px / (0.35 * h_px))
+        # Distance where the part occupies ~35% of vertical FOV, bounded below by wrist-camera-to-tip
+        # standoff + table clearance (~0.26 m) so small parts never push the gripper into the table.
+        d_opt = max(0.26, 2.5 * bolt_half_len, (L + head_h) * f_px / (0.35 * h_px))
         # Minimum tray-rim elevation angle from fixture CAD (wall height over half tray width).
         tray_spec = FIXTURE_SEATS_LOCAL.get("tray", {})
         rim_h = max(0.0, float(tray_spec.get("top_z", 0.022)) - float(tray_spec.get("floor_z", 0.0)))
         tray_half_w = max(0.03, 0.5 * float(tray_spec.get("width", 0.09)))
         min_elev_rad = math.atan2(rim_h, tray_half_w) + math.radians(15.0)
         elev_lo, elev_hi = elev_range if elev_range is not None else (min_elev_rad, math.radians(70.0))
-        az_lo, az_hi = az_range if az_range is not None else (math.pi, 1.5 * math.pi)
+        az_lo, az_hi = az_range if az_range is not None else (0.0, 2.0 * math.pi)
         elev_grid = np.linspace(elev_lo, elev_hi, 4)
         az_grid = np.linspace(
             az_lo, az_hi, 8 if (az_hi - az_lo) > math.pi else 5, endpoint=(az_hi - az_lo) < 1.99 * math.pi
