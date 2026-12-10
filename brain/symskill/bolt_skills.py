@@ -3686,15 +3686,15 @@ class BoltSkillsMixin:
 
         _cost, p_above, p_mouth, p_rel, R_t, q_ab, q_rl, dz_rel = chosen_plan
         rel_cov = self.relative_fixture_covariance(part, poses)
-        # 1. Transit high above bore mouth (tight XY centering within bore radial clearance)
+        # 1. Transit high above bore mouth (coarse transit tolerance above static gravity sag)
         m_above = self._move_pinch_or_ik(
             p_above,
             R_t,
             close,
             fpose,
             tplane,
-            pos_tol=0.002,
-            ori_tol=0.03,
+            pos_tol=0.006,
+            ori_tol=0.05,
             max_lin=0.20,
             part_class=mid,
             part_name=part,
@@ -3702,7 +3702,7 @@ class BoltSkillsMixin:
         )
         if not m_above.ok:
             m_above = self.move_to_q_checked(
-                q_ab, close, q_tol=0.004, part_class=mid, part_name=part, uncertainty_cov=rel_cov
+                q_ab, close, q_tol=0.010, part_class=mid, part_name=part, uncertainty_cov=rel_cov
             )
         if not m_above.ok:
             if getattr(self, "sim", None) is not None and hasattr(self.sim, "hold"):
