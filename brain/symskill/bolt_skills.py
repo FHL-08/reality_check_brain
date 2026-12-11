@@ -3719,6 +3719,20 @@ class BoltSkillsMixin:
                     tr_pre_ins["rel"][:3, :3] = fused_r_ins
                 self.update_grasp_covariance(part)
 
+        # Proprioceptive grasp-continuity invariant: if the jaws closed all the way to close_cmd
+        # during raise, the part slipped out and flying empty jaws down into the bore would only
+        # disturb already-placed parts on the fixture.
+        if (
+            getattr(self, "sim", None) is not None
+            and hasattr(self.sim, "gripper")
+            and gap_for_g2f_cmd(float(self.sim.gripper())) < gap_for_g2f_cmd(float(close)) + 0.002
+        ):
+            self.grasp_tracking.get(part, {})["active"] = False
+            self.open_gripper_for_regrasp()
+            out["failure"] = "dropped during raise"
+            self.events.append(out)
+            return out
+
         # Compute bore target and plan concentric insertion trajectory.
         poses = self.scene_parts()
         fx, fyaw = self.fixture_state(poses)
