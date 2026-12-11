@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { renderInputsAndRegex, renderPlannerDynamics } from './planner_graph.js';
+import { renderInputsAndRegex, renderPlannerDynamics, updatePlannerActiveTime } from './planner_graph.js';
+
+function escHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 // ---- Global State ----
 const state = {
@@ -9,8 +17,11 @@ const state = {
   sidebarMode: 'episodes',
   workspaceView: 'replay',
   analysis: null,
+  customRegexTrace: null,
+  customParseError: null,
   selectedAstarCall: 0,
-  lastPlannerActionIdx: -2,
+  plannerRenderedEp: null,
+  plannerRenderedCall: -1,
   currentEp: null,
   meta: null,
   frames: [],
@@ -64,7 +75,7 @@ class SceneViewer {
     this.pointerDownPos = null;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1120);
+    this.scene.background = new THREE.Color(0x0a0b0e);
 
     const w = Math.max(100, container.clientWidth || 800);
     const h = Math.max(100, container.clientHeight || 420);
@@ -309,6 +320,12 @@ class SceneViewer {
     this.clearGroup(this.beliefGroup);
     this.beliefGroup.visible = !!layers.belief;
     if (layers.belief && frame.belief) {
+      const boundIds = new Set(
+        ((state.analysis && state.analysis.bindings) || [])
+          .map((b) => b && b.object_id)
+          .filter(Boolean)
+      );
+      const estCams = frame.cameras_est || {};
       for (const obj of frame.belief) {
         const isFixture = obj.id === 'fixture';
         const ex = Number(obj.existence ?? 1.0);
@@ -322,9 +339,9 @@ class SceneViewer {
         const mat = new THREE.MeshStandardMaterial({
           color: col,
           emissive: col,
-          emissiveIntensity: 0.24,
+          emissiveIntensity: 0.22,
           transparent: true,
-          opacity: isFixture ? 0.18 : Math.max(0.28, Math.min(0.72, 0.25 + 0.45 * ex)),
+          opacity: isFixture ? 0.18 : Math.max(0.14, Math.min(0.75, 0.12 + 0.60 * ex)),
           depthWrite: false,
           roughness: 0.3,
         });
@@ -333,6 +350,7 @@ class SceneViewer {
           kind: 'belief',
           obj,
           nearestTruth,
+          rayAlign: null,
         };
         const mesh = new THREE.Mesh(geo, mat);
         mesh.position.set(obj.pos_world[0], obj.pos_world[1], obj.pos_world[2]);
@@ -347,26 +365,78 @@ class SceneViewer {
             [obj.cov_6x6[2][0], obj.cov_6x6[2][1], obj.cov_6x6[2][2]],
           ];
           const { vals, vecs } = jacobiEigen3x3(cov3);
-          // Unclamped true 1-sigma radii so massive uncertainty is genuinely visible!
           const radii = vals.map((v) => Math.max(0.002, Math.sqrt(Math.max(0, v))));
-          const ellMat = new THREE.MeshBasicMaterial({
-            color: col,
-            wireframe: true,
-            transparent: true,
-            opacity: 0.32,
-          });
-          const ell = new THREE.Mesh(this.unitSphereGeo, ellMat);
-          ell.position.set(obj.pos_world[0], obj.pos_world[1], obj.pos_world[2]);
-          const R = new THREE.Matrix4().set(
-            vecs[0][0], vecs[0][1], vecs[0][2], 0,
-            vecs[1][0], vecs[1][1], vecs[1][2], 0,
-            vecs[2][0], vecs[2][1], vecs[2][2], 0,
-            0, 0, 0, 1
-          );
-          ell.quaternion.setFromRotationMatrix(R);
-          ell.scale.set(radii[0], radii[1], radii[2]);
-          ell.userData.pickInfo = pickInfo;
-          this.beliefGroup.add(ell);
+          const order = [0, 1, 2].sort((a, b) => radii[b] - radii[a]);
+          const maxIdx = order[0];
+          const rMax = radii[maxIdx];
+          const rMid = radii[order[1]];
+          const mainAxis = new THREE.Vector3(vecs[0][maxIdx], vecs[1][maxIdx], vecs[2][maxIdx]).normalize();
+
+          // Check camera line-of-sight alignment for elongated uncertainty
+          if (rMax > rMid * 4) {
+            const pObj = new THREE.Vector3(...obj.pos_world);
+            let bestCam = null;
+            let bestCos = 0;
+            for (const camName of ['left', 'right', 'wrist']) {
+              const c = estCams[camName];
+              if (!c || !c.pos) continue;
+              const ray = pObj.clone().sub(new THREE.Vector3(...c.pos)).normalize();
+              const cs = Math.abs(ray.dot(mainAxis));
+              if (cs > bestCos) {
+                bestCos = cs;
+                bestCam = camName;
+              }
+            }
+            if (bestCam && bestCos >= 0.92) {
+              pickInfo.rayAlign = `${bestCam} cam (cos ${bestCos.toFixed(2)}, ±${(rMax * 1000).toFixed(0)}mm)`;
+            }
+          }
+
+          const showUncertainty = ex >= 0.3 || boundIds.has(obj.id) || state.showNoise;
+          if (showUncertainty) {
+            const p0 = new THREE.Vector3(...obj.pos_world);
+            if (rMax > rMid * 10) {
+              // Needle uncertainty: crisp ±1σ line with perpendicular end ticks
+              const endA = p0.clone().addScaledVector(mainAxis, -rMax);
+              const endB = p0.clone().addScaledVector(mainAxis, rMax);
+              const perp = new THREE.Vector3(vecs[0][order[1]], vecs[1][order[1]], vecs[2][order[1]]).normalize();
+              const tickHalf = Math.max(0.006, Math.min(0.014, rMid * 1.5));
+              const segPts = [
+                endA, endB,
+                endA.clone().addScaledVector(perp, -tickHalf), endA.clone().addScaledVector(perp, tickHalf),
+                endB.clone().addScaledVector(perp, -tickHalf), endB.clone().addScaledVector(perp, tickHalf),
+              ];
+              const lineGeo = new THREE.BufferGeometry().setFromPoints(segPts);
+              const lineMat = new THREE.LineBasicMaterial({
+                color: col,
+                transparent: true,
+                opacity: Math.max(0.18, Math.min(0.85, 0.15 + 0.7 * ex)),
+              });
+              const seg = new THREE.LineSegments(lineGeo, lineMat);
+              seg.userData.pickInfo = pickInfo;
+              this.beliefGroup.add(seg);
+            } else {
+              const ellMat = new THREE.MeshBasicMaterial({
+                color: col,
+                transparent: true,
+                opacity: Math.max(0.05, Math.min(0.22, 0.04 + 0.18 * ex)),
+                depthWrite: false,
+                side: THREE.DoubleSide,
+              });
+              const ell = new THREE.Mesh(this.unitSphereGeo, ellMat);
+              ell.position.copy(p0);
+              const R = new THREE.Matrix4().set(
+                vecs[0][0], vecs[0][1], vecs[0][2], 0,
+                vecs[1][0], vecs[1][1], vecs[1][2], 0,
+                vecs[2][0], vecs[2][1], vecs[2][2], 0,
+                0, 0, 0, 1
+              );
+              ell.quaternion.setFromRotationMatrix(R);
+              ell.scale.set(radii[0], radii[1], radii[2]);
+              ell.userData.pickInfo = pickInfo;
+              this.beliefGroup.add(ell);
+            }
+          }
         }
       }
     }
@@ -651,6 +721,7 @@ function showPickTooltip(pickInfo, x, y) {
         <span class="k">Held prob</span><span class="v">${Number(b.held_probability || 0).toFixed(3)} (${b.support || '—'})</span>
         <span class="k">1σ Pos</span><span class="v">${sdP}</span>
         <span class="k">1σ Ori</span><span class="v">${sdO}</span>
+        ${pickInfo.rayAlign ? `<span class="k">LOS ray</span><span class="v">${escHtml(pickInfo.rayAlign)}</span>` : ''}
         <span class="k">Nearest truth</span><span class="v">${nt ? `${nt.id} (${nt.posErrMm.toFixed(1)}mm / ${nt.oriErrDeg.toFixed(1)}°)` : 'none'}</span>
       </div>
       <div class="pick-cls-list">${clsTop || '—'}</div>
@@ -695,20 +766,46 @@ function showPickTooltip(pickInfo, x, y) {
 // ---- UI Rendering ----
 const viewer = new SceneViewer(document.getElementById('viewport3d'));
 
-async function loadEpisodeList() {
+async function loadEpisodeList(preferredEpDir = null) {
   const res = await fetch('/api/episodes');
   const data = await res.json();
   state.episodes = data.episodes || [];
+  const nEp = state.episodes.length;
   const nFail = state.episodes.filter((e) => !e.success || e.false_accept).length;
-  document.getElementById('sidebarSubtitle').textContent = `${state.episodes.length} episodes · ${nFail} failed`;
+  document.getElementById('sidebarSubtitle').textContent = `${nEp} ${nEp === 1 ? 'episode' : 'episodes'} · ${nFail} failed`;
   renderSidebar();
 
   const urlParams = new URLSearchParams(window.location.search);
-  const reqEp = urlParams.get('episode');
+  const reqEp = preferredEpDir || urlParams.get('episode');
   const initial = (reqEp && state.episodes.find((e) => e.episode_id === reqEp || e.dir === reqEp)) || state.episodes[0];
   if (initial) {
     await selectEpisode(initial.dir);
+  } else {
+    clearCurrentEpisode();
   }
+}
+
+function clearCurrentEpisode() {
+  state.playing = false;
+  updatePlayButton();
+  state.currentEp = null;
+  state.meta = null;
+  state.frames = [];
+  state.truthFrames = [];
+  state.events = [];
+  state.candidates = [];
+  state.analysis = null;
+  state.customRegexTrace = null;
+  state.customParseError = null;
+  state.plannerRenderedEp = null;
+  document.getElementById('taskTitle').textContent = 'No episodes';
+  document.getElementById('seedChip').textContent = 'seed —';
+  document.getElementById('taskInstruction').textContent = '—';
+  document.getElementById('outcomeChips').innerHTML = '<span class="chip chip-muted">—</span>';
+  document.getElementById('failureReasonBox').classList.add('hidden');
+  document.getElementById('calInline').textContent = '';
+  document.getElementById('frameCounter').textContent = '0 / 0 · 0.00s';
+  renderRoboViewPanels(true);
 }
 
 function renderSidebar() {
@@ -727,14 +824,17 @@ function renderSidebar() {
       const card = document.createElement('div');
       card.className = 'task-cat-item';
       const ordChip = t.ordered ? '<span class="chip chip-amber">ordered</span>' : '';
+      const ng = Number(t.n_goals || 0);
+      const goalLbl = `${ng} ${ng === 1 ? 'goal' : 'goals'}`;
       card.innerHTML = `
         <div class="task-cat-head">
-          <span class="task-cat-id" title="${t.task_id}">${t.task_id}</span>
+          <span class="task-cat-id" title="${escHtml(t.task_id)}">${escHtml(t.task_id)}</span>
           <button class="task-cat-run" type="button">Run</button>
         </div>
+        ${t.instruction ? `<div class="task-cat-instr" title="${escHtml(t.instruction)}">${escHtml(t.instruction)}</div>` : ''}
         <div class="task-cat-meta">
-          <span class="chip chip-muted mono">${t.tier || '—'}</span>
-          <span class="mono">${t.n_goals || 0}g</span>
+          <span class="chip chip-muted mono">${escHtml(t.tier || '—')}</span>
+          <span class="mono">${goalLbl}</span>
           ${ordChip}
         </div>
       `;
@@ -779,10 +879,10 @@ function renderSidebar() {
         healthChips += `<span class="chip chip-red" title="Ghost copies left at pick spot">ghost ${h.ghost_frames}</span>`;
       }
       if (h.air_dup_frames > 0) {
-        healthChips += `<span class="chip chip-amber" title="Airborne duplicate belief frames">dup ${h.air_dup_frames}</span>`;
+        healthChips += `<span class="chip chip-amber" title="Airborne duplicate belief frames">dups ${h.air_dup_frames}</span>`;
       }
       if (h.conf_wrong > 0) {
-        healthChips += `<span class="chip chip-red" title="Confidently wrong object-frames">cw ${h.conf_wrong}</span>`;
+        healthChips += `<span class="chip chip-red" title="Confidently wrong object-frames">wrong ${h.conf_wrong}</span>`;
       }
     }
     btn.innerHTML = `
@@ -822,8 +922,11 @@ async function selectEpisode(epDir) {
   state.events = events || [];
   state.candidates = candidates || [];
   state.analysis = analysis;
+  state.customRegexTrace = null;
+  state.customParseError = null;
   state.selectedAstarCall = 0;
-  state.lastPlannerActionIdx = -2;
+  state.plannerRenderedEp = null;
+  state.plannerRenderedCall = -1;
   state.frameIdx = 0;
   state.selectedCandBatch = -1;
 
@@ -837,21 +940,27 @@ async function selectEpisode(epDir) {
   document.getElementById('commitBadge').textContent = `${meta.commit_sha || '—'} · ${meta.seconds ?? '—'}s`;
 
   const chips = [];
-  chips.push(meta.success
-    ? '<span class="chip chip-green">Phys PASS</span>'
-    : '<span class="chip chip-red">Phys FAIL</span>');
-  chips.push(meta.symbolic_success
-    ? '<span class="chip chip-green">Believed PASS</span>'
-    : '<span class="chip chip-muted">Believed FAIL</span>');
   if (meta.false_accept) {
-    chips.push('<span class="chip chip-amber">⚠ FALSE ACCEPT</span>');
+    chips.push('<span class="chip chip-amber">FALSE ACCEPT</span>');
+  } else if (meta.success) {
+    chips.push('<span class="chip chip-green">PASS</span>');
+  } else {
+    chips.push('<span class="chip chip-red">FAIL</span>');
+  }
+  if (meta.success && !meta.symbolic_success) {
+    chips.push('<span class="chip chip-muted">sym fail</span>');
   }
   document.getElementById('outcomeChips').innerHTML = chips.join('');
 
   const failBox = document.getElementById('failureReasonBox');
-  failBox.textContent = meta.failure || 'Completed cleanly';
-  failBox.title = failBox.textContent;
-  failBox.className = 'failure-inline' + (meta.failure ? ' is-fail' : '');
+  if (meta.failure) {
+    failBox.textContent = meta.failure;
+    failBox.title = meta.failure;
+    failBox.classList.remove('hidden');
+  } else {
+    failBox.textContent = '';
+    failBox.classList.add('hidden');
+  }
 
   const cal = meta.camera_localization || {};
   const lc = cal.cameras && cal.cameras.left;
@@ -907,6 +1016,8 @@ function renderRoboViewPanels(force = false) {
 
   if (state.workspaceView === 'inputs' || force) {
     renderInputsAndRegex(state.analysis, document.getElementById('view-inputs'), {
+      customRegexTrace: state.customRegexTrace,
+      parseError: state.customParseError,
       onParseCustom: async (text) => {
         try {
           const res = await fetch('/api/parse-instruction', {
@@ -915,27 +1026,37 @@ function renderRoboViewPanels(force = false) {
             body: JSON.stringify({ instruction: text }),
           });
           const rx = await res.json();
-          if (state.analysis) {
-            state.analysis = { ...state.analysis, regex_trace: rx };
-            renderRoboViewPanels(true);
+          if (!res.ok) {
+            state.customParseError = rx.error || `HTTP ${res.status}`;
+          } else {
+            state.customParseError = null;
+            state.customRegexTrace = rx;
           }
+          renderRoboViewPanels(true);
         } catch (err) {
-          console.error('Parse failed', err);
+          state.customParseError = String(err);
+          renderRoboViewPanels(true);
         }
+      },
+      onResetCustom: () => {
+        state.customRegexTrace = null;
+        state.customParseError = null;
+        renderRoboViewPanels(true);
       },
       onZoomImage: openLightbox,
     });
   }
 
   if (state.workspaceView === 'planner') {
-    const actions = (state.analysis && state.analysis.actions) || [];
-    let actIdx = -1;
-    for (let i = 0; i < actions.length; i++) {
-      if (Number(actions[i].t ?? 0) <= curT + 0.05) actIdx = i;
-    }
-    if (force || actIdx !== state.lastPlannerActionIdx) {
-      state.lastPlannerActionIdx = actIdx;
-      renderPlannerDynamics(state.analysis, curT, document.getElementById('view-planner'), {
+    const plannerRoot = document.getElementById('view-planner');
+    const needsFullRender =
+      force ||
+      state.plannerRenderedEp !== state.currentEp ||
+      state.plannerRenderedCall !== state.selectedAstarCall;
+    if (needsFullRender) {
+      state.plannerRenderedEp = state.currentEp;
+      state.plannerRenderedCall = state.selectedAstarCall;
+      renderPlannerDynamics(state.analysis, curT, plannerRoot, {
         selectedCallIdx: state.selectedAstarCall,
         onSelectCall: (idx) => {
           state.selectedAstarCall = idx;
@@ -943,6 +1064,8 @@ function renderRoboViewPanels(force = false) {
         },
         onSeekTime: seekToTime,
       });
+    } else {
+      updatePlannerActiveTime(state.analysis, curT, plannerRoot);
     }
   }
 }
@@ -1319,6 +1442,13 @@ document.querySelectorAll('.preset-btn').forEach((btn) => {
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'Escape') {
+    const lb = document.getElementById('rvLightbox');
+    if (lb && !lb.classList.contains('hidden')) {
+      lb.classList.add('hidden');
+      return;
+    }
+  }
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if (e.code === 'Space') {
     e.preventDefault();
@@ -1330,6 +1460,13 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'ArrowRight') {
     document.getElementById('btnNext').click();
   }
+});
+
+document.getElementById('legendToggleBtn')?.addEventListener('click', (e) => {
+  const leg = document.getElementById('viewportLegend');
+  if (!leg) return;
+  const open = leg.classList.toggle('hidden');
+  e.currentTarget.classList.toggle('active', !open);
 });
 
 window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame, switchTab, switchWorkspaceView };
@@ -1357,14 +1494,23 @@ const pickFolderBtn = document.getElementById('pickFolderBtn');
 if (pickFolderBtn && window.roboview && window.roboview.isElectron) {
   pickFolderBtn.classList.remove('hidden');
   pickFolderBtn.addEventListener('click', async () => {
-    const dir = await window.roboview.pickEpisodesDir();
-    if (!dir) return;
-    await fetch('/api/episodes-dir', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: dir }),
-    });
-    await loadEpisodeList();
+    try {
+      const dir = await window.roboview.pickEpisodesDir();
+      if (!dir) return;
+      const res = await fetch('/api/episodes-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: dir }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        window.alert(err.error || `Failed to open folder (${res.status})`);
+        return;
+      }
+      await loadEpisodeList();
+    } catch (err) {
+      window.alert(String(err));
+    }
   });
 }
 
@@ -1381,12 +1527,30 @@ async function initTaskRunner() {
   const statusEl = document.getElementById('runStatus');
   if (!form || !taskInput || !datalist) return;
 
+  const syncBackendButtonLabel = () => {
+    if (!backendSelect || !runBtn) return;
+    const val = backendSelect.value;
+    runBtn.textContent = val.startsWith('colab:') ? `Run · ${val.split(':')[1]}` : 'Run';
+  };
+  if (backendSelect) {
+    const saved = window.localStorage.getItem('roboview.backend');
+    if (saved && [...backendSelect.options].some((o) => o.value === saved)) {
+      backendSelect.value = saved;
+    }
+    syncBackendButtonLabel();
+    backendSelect.addEventListener('change', () => {
+      window.localStorage.setItem('roboview.backend', backendSelect.value);
+      syncBackendButtonLabel();
+    });
+  }
+
   const refreshColabStatus = async () => {
     try {
       const res = await fetch('/api/colab/status');
       const st = await res.json();
       if (backendSelect && !st.available) {
         backendSelect.value = 'local';
+        syncBackendButtonLabel();
         for (const opt of backendSelect.options) {
           if (opt.value.startsWith('colab:')) opt.disabled = true;
         }
@@ -1405,8 +1569,12 @@ async function initTaskRunner() {
       stopColabBtn.disabled = true;
       setStatus('Stopping Colab VM…', 'running');
       try {
-        await fetch('/api/colab/stop', { method: 'POST' });
-        setStatus('Colab VM stopped', 'done');
+        const res = await fetch('/api/colab/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        setStatus(res.ok ? 'Colab VM stopped' : 'Stop VM failed', res.ok ? 'done' : 'error');
       } finally {
         stopColabBtn.disabled = false;
         refreshColabStatus();
@@ -1444,18 +1612,33 @@ async function initTaskRunner() {
   if (stopBtn) {
     stopBtn.addEventListener('click', async () => {
       if (!activeRunId) return;
-      await fetch(`/api/runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' }).catch(() => {});
-      stopBtn.classList.add('hidden');
-      runBtn.disabled = false;
-      setStatus('Stopped', 'error');
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+      stopBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(activeRunId)}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.cancelled) {
+          stopBtn.classList.add('hidden');
+          runBtn.disabled = false;
+          setStatus('Stopped', 'error');
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          activeRunId = null;
+        } else {
+          setStatus('Cancel failed', 'error');
+        }
+      } finally {
+        stopBtn.disabled = false;
       }
-      activeRunId = null;
     });
   }
 
+  let pollTicks = 0;
   const pollRuns = async () => {
     try {
       const res = await fetch('/api/runs');
@@ -1469,6 +1652,10 @@ async function initTaskRunner() {
         setStatus(`${stage} (${dt}s)`, 'running');
         runBtn.disabled = true;
         if (stopBtn) stopBtn.classList.remove('hidden');
+        pollTicks += 1;
+        if (cur.backend === 'colab' && pollTicks % 3 === 1) {
+          refreshColabStatus();
+        }
       } else {
         clearInterval(pollTimer);
         pollTimer = null;
@@ -1478,10 +1665,7 @@ async function initTaskRunner() {
         refreshColabStatus();
         if (cur.status === 'done') {
           setStatus(`Finished ${cur.task}`, 'done');
-          await loadEpisodeList();
-          if (typeof selectEpisode === 'function') {
-            selectEpisode(cur.episode_id);
-          }
+          await loadEpisodeList(cur.episode_id);
         } else {
           setStatus(`${cur.status === 'cancelled' ? 'Stopped' : 'Error'}: ${cur.error || cur.task}`, 'error');
         }
@@ -1498,6 +1682,9 @@ async function initTaskRunner() {
     const rawBackend = backendSelect ? backendSelect.value : 'local';
     const isColab = rawBackend.startsWith('colab:');
     const gpu = isColab ? rawBackend.split(':')[1] : 'L4';
+    if (isColab && !window.confirm(`Run ${task} on Colab ${gpu}?`)) {
+      return;
+    }
     runBtn.disabled = true;
     setStatus(isColab ? `Starting Colab ${gpu}…` : `Starting ${task}…`, 'running');
     try {

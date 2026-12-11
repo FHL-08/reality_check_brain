@@ -105,6 +105,16 @@ def _load_task_catalog() -> tuple[list[str], list[dict]]:
                 if not instrs and data.get("instruction"):
                     instrs = [data["instruction"]]
                 goals = data.get("goals") or []
+                variants = data.get("variants") or []
+                if variants and isinstance(variants[0], dict):
+                    v0 = variants[0]
+                    if not instrs:
+                        v_instrs = v0.get("instructions") or []
+                        if not v_instrs and v0.get("instruction"):
+                            v_instrs = [v0["instruction"]]
+                        instrs = v_instrs
+                    if not goals:
+                        goals = v0.get("goals") or []
                 catalog_by_id[tid] = {
                     "task_id": str(data.get("task_id") or tid),
                     "tier": tier,
@@ -119,7 +129,9 @@ def _load_task_catalog() -> tuple[list[str], list[dict]]:
                     "task_id": tid,
                     "tier": tier,
                     "ordered": False,
+                    "instruction": "",
                     "instructions": [],
+                    "n_goals": 0,
                     "goals": [],
                 }
     ids = sorted(catalog_by_id.keys())
@@ -158,15 +170,42 @@ def _trace_instruction_regex(text: str) -> dict:
         tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "shape"})
     for m in re.finditer(r"\bm(?:12|16|20|24|30|33|36)(?:x\d+)?\b", lower):
         tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "size"})
-    for w in _SELECTOR_WORDS:
+    selector_all = (
+        *_SELECTOR_WORDS,
+        "leftmost",
+        "rightmost",
+        "frontmost",
+        "backmost",
+        "topmost",
+        "bottommost",
+        "left",
+        "right",
+        "front",
+        "back",
+        "center",
+        "centre",
+        "standing",
+        "upright",
+        "flat",
+    )
+    for w in selector_all:
         for m in re.finditer(rf"\b{re.escape(w)}\b", lower):
             tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "selector"})
-    for m in re.finditer(r"\b(tray|bin|box|hole|bore|socket|pocket|recess|hex|washer)\b", lower):
+    for m in re.finditer(r"\b(tray|bin|box|hole|bore|socket|pocket|recess|hex|slot|fixture)\b", lower):
         tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "seat"})
     for w in _ORDER_WORDS:
         for m in re.finditer(rf"\b{re.escape(w)}\b", lower):
             tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "order"})
-    tokens.sort(key=lambda t: (t["start"], -(t["end"] - t["start"])))
+    # Deduplicate overlapping spans (prefer earlier start, then longer match, then shape > size > selector > seat > order)
+    _kind_prio = {"shape": 0, "size": 1, "selector": 2, "seat": 3, "order": 4}
+    tokens.sort(key=lambda t: (t["start"], -(t["end"] - t["start"]), _kind_prio.get(t["kind"], 9)))
+    dedup_tokens: list[dict] = []
+    last_end = -1
+    for tok in tokens:
+        if tok["start"] >= last_end:
+            dedup_tokens.append(tok)
+            last_end = tok["end"]
+    tokens = dedup_tokens
 
     raw_clauses = gb._split_top_level_clauses(raw)
     excluded_kinds: set[str] = set()
@@ -287,9 +326,57 @@ def _build_episode_analysis(ep_dir: Path, rel_name: str) -> dict:
             p = matches[0] if matches else p
         input_images[view] = f"/episodes/{rel_name}/frames/{p.name}" if p.exists() else None
 
+    frames_meta = json.loads((ep_dir / "frames.json").read_text()) if (ep_dir / "frames.json").exists() else []
+    input_images_t = float(frames_meta[0]["t"]) if frames_meta and "t" in frames_meta[0] else 0.0
+
+    # Stamp actions and driver_events with real recorded timestamps from events.json
     bindings = result.get("bindings") or []
-    actions = result.get("actions") or []
-    driver_events = result.get("events") or []
+    raw_actions = result.get("actions") or []
+    raw_driver_events = result.get("events") or []
+
+    timed_action_ts = [
+        float(ev["t"])
+        for ev in events
+        if isinstance(ev.get("data"), dict) and "action" in ev["data"]
+    ]
+    actions = []
+    for idx, a in enumerate(raw_actions):
+        item = dict(a) if isinstance(a, dict) else {"action": str(a)}
+        if not item.get("t") and idx < len(timed_action_ts):
+            item["t"] = timed_action_ts[idx]
+        actions.append(item)
+
+    # Match each driver_event by primitive name in chronological order (preferring stage-entry timestamp)
+    stage_cursors: dict[str, int] = {}
+    stage_by_prim: dict[str, list[float]] = {}
+    any_by_prim: dict[str, list[float]] = {}
+    for ev in events:
+        prim = str(ev.get("primitive") or (ev.get("data") or {}).get("primitive") or "")
+        if not prim:
+            continue
+        t_ev = float(ev["t"])
+        any_by_prim.setdefault(prim, []).append(t_ev)
+        if ev.get("kind") == "stage" and str(ev.get("summary", "")).startswith("enter "):
+            stage_by_prim.setdefault(prim, []).append(t_ev)
+
+    any_cursors: dict[str, int] = {}
+    driver_events = []
+    for d in raw_driver_events:
+        item = dict(d) if isinstance(d, dict) else {"primitive": str(d)}
+        if item.get("t") is None:
+            prim = str(item.get("primitive") or "")
+            st_list = stage_by_prim.get(prim) or []
+            si = stage_cursors.get(prim, 0)
+            if si < len(st_list):
+                item["t"] = st_list[si]
+                stage_cursors[prim] = si + 1
+            else:
+                al = any_by_prim.get(prim) or []
+                ai = any_cursors.get(prim, 0)
+                if ai < len(al):
+                    item["t"] = al[ai]
+                    any_cursors[prim] = ai + 1
+        driver_events.append(item)
 
     return {
         "episode_id": meta.get("episode_id", rel_name),
@@ -297,6 +384,7 @@ def _build_episode_analysis(ep_dir: Path, rel_name: str) -> dict:
         "seed": meta.get("seed"),
         "instruction": instruction,
         "input_images": input_images,
+        "input_images_t": round(input_images_t, 2),
         "regex_trace": regex_trace,
         "bindings": bindings,
         "actions": actions,
@@ -350,6 +438,7 @@ def _start_task_run(
         def _colab_worker() -> None:
             try:
                 rc, out, err = colab_runner.run_episode_on_colab(
+                    run_id=run_id,
                     episodes_dir=episodes_dir,
                     task=task,
                     seed=int(seed),
@@ -359,7 +448,8 @@ def _start_task_run(
                     progress_cb=_set_stage,
                 )
                 with _RUNS_LOCK:
-                    if rec["status"] == "cancelled":
+                    if rec["status"] == "cancelled" or rc == -15:
+                        rec["status"] = "cancelled"
                         rec["exit_code"] = -15
                         rec["finished_at"] = time.time()
                         return
@@ -370,6 +460,10 @@ def _start_task_run(
                         rec["error"] = (err or out or "")[-400:]
             except Exception as exc:
                 with _RUNS_LOCK:
+                    if rec["status"] == "cancelled":
+                        rec["exit_code"] = -15
+                        rec["finished_at"] = time.time()
+                        return
                     rec["exit_code"] = -1
                     rec["status"] = "error"
                     rec["finished_at"] = time.time()
@@ -400,6 +494,11 @@ def _start_task_run(
 
     def _worker() -> None:
         try:
+            with _RUNS_LOCK:
+                if rec["status"] == "cancelled":
+                    rec["exit_code"] = -15
+                    rec["finished_at"] = time.time()
+                    return
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(REPO_ROOT),
@@ -409,6 +508,11 @@ def _start_task_run(
                 text=True,
             )
             with _RUNS_LOCK:
+                if rec["status"] == "cancelled":
+                    proc.terminate()
+                    rec["exit_code"] = -15
+                    rec["finished_at"] = time.time()
+                    return
                 _RUN_PROCS[run_id] = proc
             out, err = proc.communicate()
             with _RUNS_LOCK:
@@ -435,16 +539,25 @@ def _start_task_run(
 
 
 def _cancel_run(run_id: str) -> bool:
+    is_colab = False
+    found_running = False
     with _RUNS_LOCK:
         proc = _RUN_PROCS.get(run_id)
         for r in _RUNS:
             if r["id"] == run_id and r["status"] == "running":
                 r["status"] = "cancelled"
                 r["finished_at"] = time.time()
+                is_colab = r.get("backend") == "colab"
+                found_running = True
         if proc is not None and proc.poll() is None:
             proc.terminate()
             return True
-    return False
+    if is_colab:
+        from tools.dashboard import colab_runner
+
+        colab_runner.cancel_colab_run(run_id)
+        return True
+    return found_running
 
 
 def _scan_episodes(episodes_dir: Path) -> list[dict]:
@@ -516,8 +629,31 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return self.app_state["episodes_dir"]
 
     def log_message(self, format: str, *args) -> None:
-        if args and str(args[1]).startswith(("4", "5")):
+        if len(args) >= 2 and str(args[1]).startswith(("4", "5")):
             super().log_message(format, *args)
+
+    def _check_host(self) -> bool:
+        port = self.server.server_port
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in allowed_hosts:
+            self._send_json({"error": "forbidden host"}, status=HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def _check_csrf(self) -> bool:
+        if not self._check_host():
+            return False
+        port = self.server.server_port
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            self._send_json({"error": "forbidden origin"}, status=HTTPStatus.FORBIDDEN)
+            return False
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return False
+        return True
 
     def _send_json(self, payload, status=HTTPStatus.OK) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -567,6 +703,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:
+        if not self._check_host():
+            return
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
 
@@ -615,6 +753,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self) -> None:
+        if not self._check_csrf():
+            return
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
 
@@ -623,8 +763,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if body is None:
                 self._send_json({"error": "invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            text = str(body.get("instruction", ""))
-            self._send_json(_trace_instruction_regex(text))
+            try:
+                text = str(body.get("instruction", ""))
+                self._send_json(_trace_instruction_regex(text))
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         if req_path == "/api/episodes-dir":
@@ -633,6 +776,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "missing path"}, status=HTTPStatus.BAD_REQUEST)
                 return
             new_dir = Path(str(body["path"])).expanduser().resolve()
+            allowed_roots = (REPO_ROOT.resolve(), Path.home().resolve())
+            if not any(new_dir.is_relative_to(r) and new_dir != r.anchor for r in allowed_roots) or new_dir == Path.home().resolve():
+                self._send_json({"error": "directory must be inside repo or a subdirectory of home"}, status=HTTPStatus.FORBIDDEN)
+                return
             new_dir.mkdir(parents=True, exist_ok=True)
             with _STATE_LOCK:
                 self.app_state["episodes_dir"] = new_dir
@@ -672,6 +819,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         perturb = bool(body.get("perturb_cameras", True))
         backend = str(body.get("backend", "local")).strip().lower()
         gpu = str(body.get("gpu", "L4")).strip().upper()
+        if backend not in ("local", "colab"):
+            self._send_json({"error": f"invalid backend: {backend!r}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if backend == "colab":
+            from tools.dashboard import colab_runner
+
+            if gpu not in colab_runner.VALID_GPUS:
+                self._send_json({"error": f"invalid GPU: {gpu!r}"}, status=HTTPStatus.BAD_REQUEST)
+                return
         rec = _start_task_run(
             self.episodes_dir,
             task,

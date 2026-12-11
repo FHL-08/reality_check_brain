@@ -4,16 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RoboView</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23181b22' stroke='%233b82f6' stroke-width='2'/%3E%3Cpath d='M16 7l8 4.5v9L16 25l-8-4.5v-9L16 7z' fill='none' stroke='%23e5e7eb' stroke-width='1.8'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        "three": "/vendor/three.module.js",
+        "three/addons/controls/OrbitControls.js": "/vendor/OrbitControls.js"
       }
     }
   </script>
@@ -24,12 +21,15 @@
     <aside class="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <div class="brand-mark"></div>
+          <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" fill="none" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
+          </svg>
           <div class="brand-text">
             <div class="brand-title">RoboView</div>
             <div class="brand-sub" id="sidebarSubtitle">Loading…</div>
           </div>
-          <button id="pickFolderBtn" class="folder-btn hidden" type="button" title="Episodes folder">Folder</button>
+          <button id="pickFolderBtn" class="folder-btn hidden" type="button">Folder</button>
         </div>
         <div class="sidebar-controls">
           <form id="runTaskForm" class="run-panel">
@@ -37,16 +37,16 @@
             <datalist id="taskOptions"></datalist>
             <div class="run-row">
               <select id="runBackendSelect" class="select-compact backend-select" aria-label="Compute backend">
+                <option value="local" selected>Local CPU</option>
                 <option value="colab:L4">Colab L4</option>
                 <option value="colab:A100">Colab A100</option>
                 <option value="colab:H100">Colab H100</option>
                 <option value="colab:T4">Colab T4</option>
-                <option value="local">Local CPU</option>
               </select>
               <button id="stopColabBtn" class="stop-vm-btn hidden" type="button">Stop VM</button>
             </div>
             <div class="run-row">
-              <input id="runSeedInput" class="seed-input mono" type="number" value="6000" min="0" />
+              <input id="runSeedInput" class="seed-input mono" type="number" value="6000" min="0" aria-label="Seed" />
               <label class="toggle-row compact">
                 <input id="runPerturbToggle" type="checkbox" checked />
                 <span>Perturb</span>
@@ -70,83 +70,77 @@
       <div class="episode-list" id="episodeList"></div>
     </aside>
 
-    <!-- MAIN SINGLE-VIEWPORT SHELL: TOP BAR / CONTENT (1fr) / TIMELINE -->
+    <!-- MAIN SINGLE-VIEWPORT SHELL -->
     <main class="main-shell">
-      <!-- ROW 1: COMPACT TOP STATUS BAR (~56px) -->
       <header class="card top-bar">
         <div class="top-task">
           <div class="top-title-line">
-            <h1 id="taskTitle" title="">Select an episode</h1>
-            <span class="chip chip-accent" id="seedChip">seed —</span>
-            <span class="chip chip-muted mono" id="stageChip">—</span>
-            <span class="chip chip-muted mono" id="gripperChip">grip —</span>
+            <h1 id="taskTitle">Select an episode</h1>
+            <span class="chip chip-muted mono" id="seedChip">seed —</span>
+            <div class="outcome-chips" id="outcomeChips">
+              <span class="chip chip-muted">—</span>
+            </div>
+            <span class="meta-inline mono" id="stageChip">—</span>
+            <span class="meta-inline mono" id="gripperChip">grip —</span>
+            <span class="cal-inline mono" id="calInline"></span>
           </div>
           <div class="top-sub-line">
             <span class="instruction-inline" id="taskInstruction">—</span>
-            <span class="cal-inline" id="calInline"></span>
+            <span class="failure-inline hidden" id="failureReasonBox"></span>
           </div>
         </div>
-        <div class="top-outcome">
-          <div class="workspace-tabs" id="workspaceTabs">
-            <button class="ws-tab active" data-ws="replay" type="button">Replay</button>
-            <button class="ws-tab" data-ws="inputs" type="button">Inputs &amp; Regex</button>
-            <button class="ws-tab" data-ws="planner" type="button">Planner &amp; A*</button>
-          </div>
-          <div class="outcome-chips" id="outcomeChips">
-            <span class="chip chip-muted">—</span>
-          </div>
-          <div class="failure-inline" id="failureReasonBox" title="">—</div>
+        <div class="workspace-tabs" id="workspaceTabs">
+          <button class="ws-tab active" data-ws="replay" type="button">Replay</button>
+          <button class="ws-tab" data-ws="inputs" type="button">Inputs &amp; Regex</button>
+          <button class="ws-tab" data-ws="planner" type="button">Planner &amp; A*</button>
         </div>
       </header>
 
-      <!-- ROW 2: WORKSPACE VIEWS -->
+      <!-- WORKSPACE: REPLAY -->
       <section class="content-grid" id="view-replay">
-        <!-- LEFT COLUMN -->
         <div class="left-col">
-          <!-- MAIN 3D VIEWPORT CARD -->
           <section class="card scene-card">
             <div class="card-bar">
               <div class="bar-left">
-                <h2>3D Scene Replay</h2>
-                <span class="subtle-badge" id="commitBadge">—</span>
+                <h2>3D Scene</h2>
+                <span class="subtle-badge mono" id="commitBadge">—</span>
               </div>
               <div class="layer-toggles" id="layerToggles">
-                <button class="layer-btn active" data-layer="truth">Truth</button>
-                <button class="layer-btn active" data-layer="belief">Belief + 1σ</button>
-                <button class="layer-btn active" data-layer="points">3D Pts</button>
-                <button class="layer-btn active" data-layer="cameras">Cameras</button>
-                <button class="layer-btn active" data-layer="table">Table</button>
-                <button class="layer-btn active" data-layer="candidates">Grasp Cands</button>
+                <button class="layer-btn active" data-layer="truth" type="button">Truth</button>
+                <button class="layer-btn active" data-layer="belief" type="button">Belief + 1σ</button>
+                <button class="layer-btn active" data-layer="points" type="button">3D Pts</button>
+                <button class="layer-btn active" data-layer="cameras" type="button">Cameras</button>
+                <button class="layer-btn active" data-layer="table" type="button">Table</button>
+                <button class="layer-btn active" data-layer="candidates" type="button">Grasp Cands</button>
+                <button class="layer-btn" id="legendToggleBtn" type="button">Legend</button>
               </div>
             </div>
             <div class="viewport-wrap">
               <div id="viewport3d" class="viewport-3d"></div>
               <div class="view-presets">
-                <button class="preset-btn" data-preset="orbit">Orbit</button>
-                <button class="preset-btn" data-preset="top">Top</button>
-                <button class="preset-btn" data-preset="side">Side</button>
-                <button class="preset-btn" data-preset="close">Workcell</button>
+                <button class="preset-btn" data-preset="orbit" type="button">Orbit</button>
+                <button class="preset-btn" data-preset="top" type="button">Top</button>
+                <button class="preset-btn" data-preset="side" type="button">Side</button>
+                <button class="preset-btn" data-preset="close" type="button">Workcell</button>
               </div>
-              <div class="viewport-legend">
+              <div class="viewport-legend hidden" id="viewportLegend">
                 <span class="leg-group">
-                  <span class="leg-title">Belief:</span>
+                  <span class="leg-title">Belief</span>
                   <span class="leg-item"><i class="dot" style="background:#cbd5e1"></i>Truth</span>
                   <span class="leg-item"><i class="dot" style="background:#22c55e"></i>≥0.7</span>
                   <span class="leg-item"><i class="dot" style="background:#f59e0b"></i>0.3–0.7</span>
-                  <span class="leg-item"><i class="dot" style="background:#f43f5e"></i>&lt;0.3</span>
+                  <span class="leg-item"><i class="dot" style="background:#ef4444"></i>&lt;0.3</span>
                 </span>
-                <span class="leg-sep">|</span>
                 <span class="leg-group">
-                  <span class="leg-title">Grasp:</span>
+                  <span class="leg-title">Grasp</span>
                   <span class="leg-item"><i class="dot" style="background:#06b6d4"></i>Chosen</span>
                   <span class="leg-item"><i class="dot" style="background:#38bdf8"></i>Alt</span>
-                  <span class="leg-item"><i class="dot" style="background:#8b5cf6"></i>Clearance Rej</span>
-                  <span class="leg-item"><i class="dot" style="background:#e879f9"></i>Penetration Rej</span>
+                  <span class="leg-item"><i class="dot" style="background:#a855f7"></i>Clearance</span>
+                  <span class="leg-item"><i class="dot" style="background:#ec4899"></i>Penetration</span>
                   <span class="leg-item"><i class="dot" style="background:#facc15"></i>Cam-Down</span>
                 </span>
-                <span class="leg-sep">|</span>
                 <span class="leg-group">
-                  <span class="leg-item"><i class="dot" style="background:#818cf8"></i>Est Cam</span>
+                  <span class="leg-item"><i class="dot" style="background:#60a5fa"></i>Est Cam</span>
                   <span class="leg-item"><i class="dot" style="background:#34d399"></i>True Cam</span>
                 </span>
               </div>
@@ -154,13 +148,12 @@
             </div>
           </section>
 
-          <!-- COMPACT TABBED INSPECTOR (BELIEF ERROR TABLE / GRASP CANDIDATES / EVENTS) -->
           <section class="card inspector-card">
             <div class="card-bar inspector-bar">
               <div class="tab-group" id="inspectorTabs">
-                <button class="tab-btn active" data-tab="errors">Belief vs Truth Error</button>
-                <button class="tab-btn" data-tab="candidates" id="tabCandidatesBtn">Grasp Candidates</button>
-                <button class="tab-btn" data-tab="events">Events &amp; Calibration</button>
+                <button class="tab-btn active" data-tab="errors" type="button">Belief vs Truth</button>
+                <button class="tab-btn" data-tab="candidates" id="tabCandidatesBtn" type="button">Grasp Candidates</button>
+                <button class="tab-btn" data-tab="events" type="button">Events</button>
               </div>
               <div class="inspector-controls">
                 <label class="toggle-row compact-toggle" id="noiseToggleWrap">
@@ -171,7 +164,6 @@
               </div>
             </div>
 
-            <!-- TAB 1: ERROR TABLE (INTERNALLY SCROLLABLE) -->
             <div class="tab-pane active" id="pane-errors">
               <div class="table-scroll">
                 <table class="data-table" id="errorTable">
@@ -194,7 +186,6 @@
               </div>
             </div>
 
-            <!-- TAB 2: GRASP CANDIDATES (INTERNALLY SCROLLABLE) -->
             <div class="tab-pane" id="pane-candidates">
               <div class="table-scroll">
                 <table class="data-table" id="candidatesTable">
@@ -214,24 +205,22 @@
               </div>
             </div>
 
-            <!-- TAB 3: EVENTS & CALIBRATION SUMMARY (INTERNALLY SCROLLABLE) -->
             <div class="tab-pane" id="pane-events">
               <div class="table-scroll events-pane-body" id="eventsPaneBody"></div>
             </div>
           </section>
         </div>
 
-        <!-- RIGHT COLUMN: SYNC BAR + 3 STACKED 16:9 CAMERA CARDS -->
         <div class="right-col">
           <div class="sync-bar">
             <span class="sync-title">Cameras</span>
             <div class="sync-btns">
-              <button class="sync-btn active-sync" data-mode="rgb">RGB</button>
-              <button class="sync-btn" data-mode="depth">Depth</button>
-              <button class="sync-btn" data-mode="pca">PCA</button>
-              <button class="sync-btn" data-mode="det">Det</button>
-              <button class="sync-btn" data-mode="heat">Part Heat</button>
-              <button class="sync-btn" data-mode="reproj">Reproj</button>
+              <button class="sync-btn active-sync" data-mode="rgb" type="button">RGB</button>
+              <button class="sync-btn" data-mode="depth" type="button">Depth</button>
+              <button class="sync-btn" data-mode="pca" type="button">PCA</button>
+              <button class="sync-btn" data-mode="det" type="button">Det</button>
+              <button class="sync-btn" data-mode="heat" type="button">Heat</button>
+              <button class="sync-btn" data-mode="reproj" type="button">Reproj</button>
             </div>
           </div>
 
@@ -291,13 +280,12 @@
       <section id="view-inputs" class="rv-view hidden"></section>
       <section id="view-planner" class="rv-view hidden"></section>
 
-      <!-- ROW 3: COMPACT TIMELINE BAR (~72px) -->
       <footer class="card timeline-card">
         <div class="timeline-controls">
           <div class="transport-group">
-            <button id="btnPrev" class="icon-btn" title="Previous frame (←)">⟨</button>
-            <button id="btnPlay" class="play-btn" title="Play / Pause (Space)">▶ Play</button>
-            <button id="btnNext" class="icon-btn" title="Next frame (→)">⟩</button>
+            <button id="btnPrev" class="icon-btn" type="button" aria-label="Previous frame">⟨</button>
+            <button id="btnPlay" class="play-btn" type="button">▶ Play</button>
+            <button id="btnNext" class="icon-btn" type="button" aria-label="Next frame">⟩</button>
             <select id="speedSelect" class="select-compact" aria-label="Playback speed">
               <option value="0.25">0.25×</option>
               <option value="0.5">0.5×</option>
@@ -308,7 +296,7 @@
           </div>
           <div class="scrubber-wrap">
             <div class="marker-track" id="markerTrack"></div>
-            <input id="frameSlider" class="frame-slider" type="range" min="0" max="0" value="0" step="1" />
+            <input id="frameSlider" class="frame-slider" type="range" min="0" max="0" value="0" step="1" aria-label="Timeline frame" />
           </div>
           <div class="frame-counter" id="frameCounter">0 / 0 · 0.00s</div>
         </div>
@@ -317,13 +305,13 @@
     </main>
   </div>
 
-  <div id="rvLightbox" class="rv-lightbox hidden">
+  <div id="rvLightbox" class="rv-lightbox hidden" role="dialog" aria-modal="true">
     <div class="rv-lightbox-inner">
       <div class="rv-lightbox-head">
         <span id="rvLightboxTitle" class="mono"></span>
-        <button id="rvLightboxClose" class="icon-btn" type="button">×</button>
+        <button id="rvLightboxClose" class="icon-btn" type="button" aria-label="Close">×</button>
       </div>
-      <img id="rvLightboxImg" alt="Zoomed view" />
+      <img id="rvLightboxImg" alt="Zoomed camera view" />
     </div>
   </div>
 

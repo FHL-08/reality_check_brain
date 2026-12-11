@@ -163,19 +163,27 @@ def _ff_delete_relaxation_heuristic_bits(
     return total_cost
 
 
+def _fmt_atom_trace(atom) -> str:
+    pred, args = atom
+    return f"{pred}({', '.join(str(a) for a in args)})" if args else str(pred)
+
+
 def plan(
     state: frozenset,
     goal: frozenset,
     actions: list[GroundedAction],
     max_expansions: int = 20000,
     cost_of=None,
+    trace_out: list | None = None,
+    max_trace_nodes: int = 120,
 ):
     """Cheapest action sequence from state to a superset of goal, or None. `cost_of(action)` is
     measured negative-log reliability when the executor supplies it; absent evidence is uniform."""
-    atoms = set(state) | set(goal)
-    for a in actions:
-        atoms |= a.pre | a.add | a.delete
-    bit = {x: 1 << i for i, x in enumerate(sorted(atoms, key=repr))}
+    sorted_atoms = sorted(
+        set(state) | set(goal) | {x for a in actions for x in (a.pre | a.add | a.delete)},
+        key=repr,
+    )
+    bit = {x: 1 << i for i, x in enumerate(sorted_atoms)}
     mask = lambda s: sum(bit[x] for x in s)
     pre = [mask(a.pre) for a in actions]
     add = [mask(a.add) for a in actions]
@@ -188,15 +196,126 @@ def plan(
     pre_bits = [sorted(bit[x] for x in a.pre) for a in actions]
     s0 = mask(state)
     h0 = _ff_delete_relaxation_heuristic_bits(s0, g_mask, pre, add, cost, g_bits, pre_bits)
-    if h0 == float("inf"):
-        return None
-    frontier = [(h0, 0, next(_tie), s0)]
+    recording = trace_out is not None
+    inv_bit = {1 << i: _fmt_atom_trace(x) for i, x in enumerate(sorted_atoms)} if recording else {}
+    depth_map = {s0: 0} if recording else {}
+    h_map = {s0: h0} if recording else {}
+    edge_records: list[tuple[int, int, int, float]] = []
+
+    def _emit_trace(goal_hit: int | None, exp_count: int) -> None:
+        if not recording:
+            return
+        sol_states_ordered: list[int] = []
+        sol_pairs: set[tuple[int, int]] = set()
+        plan_steps: list[dict] = []
+        if goal_hit is not None:
+            cur = goal_hit
+            while cur is not None:
+                sol_states_ordered.append(cur)
+                p_entry = parent.get(cur)
+                if p_entry is None:
+                    break
+                prev_s, act_idx = p_entry
+                sol_pairs.add((prev_s, cur))
+                act_obj = actions[act_idx]
+                plan_steps.append(
+                    {
+                        "action": str(act_obj),
+                        "name": str(act_obj.op.name),
+                        "args": [f"{v}={o}" for v, o in act_obj.binding],
+                        "cost": round(float(cost[act_idx]), 3),
+                    }
+                )
+                cur = prev_s
+            sol_states_ordered.reverse()
+            plan_steps.reverse()
+        sol_set = set(sol_states_ordered)
+        # Always include s0 and every solution-path state, then fill up to max_trace_nodes with explored states
+        kept: list[int] = []
+        kept_set: set[int] = set()
+        for s_item in [s0, *sol_states_ordered]:
+            if s_item not in kept_set:
+                kept.append(s_item)
+                kept_set.add(s_item)
+        for s_item in g_cost:
+            if len(kept) >= max_trace_nodes:
+                break
+            if s_item not in kept_set:
+                kept.append(s_item)
+                kept_set.add(s_item)
+        node_ids = {s_item: idx for idx, s_item in enumerate(kept)}
+        nodes_out = []
+        for s_item, nid in node_ids.items():
+            g_val = float(g_cost.get(s_item, 0.0))
+            h_val = h_map.get(s_item)
+            f_val = None if (h_val is None or h_val == float("inf")) else g_val + float(h_val)
+            p_entry = parent.get(s_item)
+            added_list: list[str] = []
+            deleted_list: list[str] = []
+            via_action = None
+            if p_entry is not None:
+                prev_s, act_idx = p_entry
+                via_action = str(actions[act_idx])
+                added_bits = add[act_idx] & ~prev_s
+                del_bits = dele[act_idx] & prev_s
+                added_list = [inv_bit[b] for b in inv_bit if added_bits & b][:4]
+                deleted_list = [inv_bit[b] for b in inv_bit if del_bits & b][:4]
+            nodes_out.append(
+                {
+                    "id": nid,
+                    "g": round(g_val, 3),
+                    "h": (None if (h_val is None or h_val == float("inf")) else round(float(h_val), 3)),
+                    "f": (None if f_val is None else round(float(f_val), 3)),
+                    "depth": int(depth_map.get(s_item, 0)),
+                    "on_path": s_item in sol_set,
+                    "is_goal": bool((s_item & g_mask) == g_mask),
+                    "via_action": via_action,
+                    "added": added_list,
+                    "deleted": deleted_list,
+                }
+            )
+        seen_edges: set[tuple[int, int, int]] = set()
+        edges_out = []
+        for src_s, dst_s, act_idx, ac in edge_records:
+            if src_s in node_ids and dst_s in node_ids:
+                ek = (src_s, dst_s, act_idx)
+                if ek in seen_edges:
+                    continue
+                seen_edges.add(ek)
+                edges_out.append(
+                    {
+                        "src": node_ids[src_s],
+                        "dst": node_ids[dst_s],
+                        "action": str(actions[act_idx]),
+                        "cost": round(float(ac), 3),
+                        "on_path": (src_s, dst_s) in sol_pairs,
+                    }
+                )
+        trace_out.append(
+            {
+                "state_atoms": sorted(_fmt_atom_trace(a) for a in state),
+                "goal_atoms": sorted(_fmt_atom_trace(a) for a in goal),
+                "n_actions": len(actions),
+                "h0": (None if h0 == float("inf") else round(float(h0), 3)),
+                "expansions": exp_count,
+                "found": goal_hit is not None,
+                "plan": plan_steps,
+                "nodes": nodes_out,
+                "edges": edges_out,
+            }
+        )
+
     parent = {s0: None}
     g_cost = {s0: 0}
+    if h0 == float("inf"):
+        _emit_trace(None, 0)
+        return None
+    frontier = [(h0, 0, next(_tie), s0)]
     exp = 0
     while frontier and exp < max_expansions:
         _f, g, _t, s = heapq.heappop(frontier)
         if (s & g_mask) == g_mask:
+            _emit_trace(s, exp)
             out = []
             while parent[s] is not None:
                 s, i = parent[s]
@@ -215,7 +334,12 @@ def plan(
                 continue
             g_cost[s2] = g + ac
             parent[s2] = (s, i)
+            if recording:
+                depth_map[s2] = depth_map.get(s, 0) + 1
+                h_map[s2] = h
+                edge_records.append((s, s2, i, ac))
             heapq.heappush(frontier, (g + ac + h, g + ac, next(_tie), s2))
+    _emit_trace(None, exp)
     return None
 
 
