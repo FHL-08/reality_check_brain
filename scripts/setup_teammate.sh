@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 HF_REPO="azarath-faisal/reality-check-brain-weights"
-HF_REV="8241484dc63134940610f8f1aa59c95c864ca595"
+HF_REV="$(cat scripts/submission_weights_revision.txt)"
 WEIGHTS_DIR="${RC_WEIGHTS_DIR:-$REPO_ROOT/out/submission_weights}"
 PACK_ZIP=""
 SKIP_VLM=0
@@ -56,6 +56,7 @@ echo "==> [2/4] Downloading pinned offline weights ($HF_REPO @ ${HF_REV:0:12}) -
 mkdir -p "$WEIGHTS_DIR"
 .venv/bin/python - "$HF_REPO" "$HF_REV" "$WEIGHTS_DIR" "$SKIP_VLM" <<'PY'
 import sys
+from pathlib import Path
 from huggingface_hub import snapshot_download
 
 repo_id, rev, local_dir, skip_vlm = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
@@ -66,6 +67,13 @@ path = snapshot_download(
     local_dir=local_dir,
     ignore_patterns=ignore,
 )
+keypoints = Path(path) / "keypoint_net"
+for detector in ("astro_keypoint_detector", "astro_realcell_detector"):
+    for ext in ("json", "safetensors"):
+        if not (keypoints / f"{detector}.{ext}").is_file():
+            raise SystemExit(f"Missing {detector}.{ext} in the weights snapshot")
+for old in ("keypoint_net.safetensors", "config.json", "domain_cls.safetensors", "domain.json"):
+    (keypoints / old).unlink(missing_ok=True)
 print(f"Downloaded weights snapshot to: {path}")
 PY
 
