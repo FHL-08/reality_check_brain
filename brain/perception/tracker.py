@@ -475,7 +475,19 @@ class UnifiedObjectTracker:
         for tid in track_ids:
             tr = self.tracks[tid]
             verts = cad[tr.map_class][0] if tr.map_class in cad else None
-            T_stat, C_stat = tr.static_pose.copy(), tr.static_total_cov
+            T_stat = tr.static_pose.copy()
+            # Contact-disturbance process noise: when the gripper pads are within physical contact
+            # reach of a static track's CAD geometry, a nudge/tip can perturb its pose.
+            if H_t is not None and verts is not None and tr.held_prob < 0.5:
+                pg_stat = pad_contact_geometry(verts, np.linalg.solve(H_t, T_stat), pad_centre_h, pad_size)
+                d_pad = float(pg_stat["min_dist_3d_m"])
+                if d_pad < 0.045:
+                    w_c = float(np.clip(1.0 - d_pad / 0.045, 0.0, 1.0))
+                    Q_contact = np.diag(
+                        [(0.025 * w_c) ** 2] * 3 + [(math.radians(35.0) * w_c) ** 2] * 3
+                    )
+                    tr.static_local_cov = _psd(tr.static_local_cov + Q_contact)
+            C_stat = tr.static_total_cov
             pred = {
                 "T_stat": T_stat,
                 "C_stat": C_stat,
@@ -905,45 +917,42 @@ class UnifiedObjectTracker:
                 # ---- Static track update ----
                 just_released = prev_held >= 0.5 and tr.hand_pose is not None and H_t is not None
                 if just_released:
-                    tr.static_pose = H_t @ tr.hand_pose
-                    tr.static_local_cov = np.diag([0.025**2] * 3 + [math.radians(25.0) ** 2] * 3)
+                    T_rel = H_t @ tr.hand_pose
+                    C_hand_tot = _psd(
+                        (tr.hand_local_cov if tr.hand_local_cov is not None else np.diag([0.015**2] * 3 + [math.radians(15.0) ** 2] * 3))
+                        + (tr.hand_sys_cov if tr.hand_sys_cov is not None else np.zeros((6, 6), dtype=np.float64))
+                    )
+                    C_rel = _adjoint_rotate_cov(H_t[:3, :3], C_hand_tot)
+                    h_above = 0.0
+                    n_p = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    if (
+                        workspace_bounds is not None
+                        and workspace_bounds.get("plane_normal") is not None
+                        and workspace_bounds.get("plane_offset") is not None
+                    ):
+                        n_p = np.asarray(workspace_bounds["plane_normal"], dtype=np.float64)
+                        n_p = n_p / max(float(np.linalg.norm(n_p)), 1e-9)
+                        h_above = float(np.dot(n_p, T_rel[:3, 3]) + float(workspace_bounds["plane_offset"]))
+                        if h_above < 0.0:
+                            T_rel[:3, 3] = T_rel[:3, 3] - h_above * n_p
+                            h_above = 0.0
+                    # Keep the measured release pose as mean (never teleport through a tray/pocket floor)
+                    # and inflate covariance anisotropically along the support normal + orientation to cover
+                    # physical settling (standing, tipping, or dropping onto tray/pocket/table).
+                    xy_settle = max(0.025, 0.25 * min(h_above, 0.15))
+                    z_settle = max(0.030, 0.55 * min(h_above, 0.15))
+                    Q_pos_rel = (xy_settle**2) * (np.eye(3) - np.outer(n_p, n_p)) + (z_settle**2) * np.outer(n_p, n_p)
+                    Q_rel = np.zeros((6, 6), dtype=np.float64)
+                    Q_rel[:3, :3] = Q_pos_rel
+                    Q_rel[3:, 3:] = np.eye(3, dtype=np.float64) * (math.radians(45.0) ** 2)
+                    tr.static_pose = T_rel
+                    tr.static_local_cov = _psd(C_rel + Q_rel)
                     tr.static_shared_cov = np.zeros((6, 6), dtype=np.float64)
                     tr.static_samples = 0
                     tr.static_modes = []
                 if h_now < 0.05:
                     tr.hand_pose = tr.hand_local_cov = tr.hand_sys_cov = None
                     tr.hand_measured = False
-                if (
-                    just_released
-                    and workspace_bounds is not None
-                    and workspace_bounds.get("plane_normal") is not None
-                    and workspace_bounds.get("plane_offset") is not None
-                    and not self._in_fixture_pocket(tr.static_pose[:3, 3], workspace_bounds)
-                ):
-                    n_p = np.asarray(workspace_bounds["plane_normal"], dtype=np.float64)
-                    n_p = n_p / max(float(np.linalg.norm(n_p)), 1e-9)
-                    h_above = float(
-                        np.dot(n_p, tr.static_pose[:3, 3]) + float(workspace_bounds["plane_offset"])
-                    )
-                    z_rest = (
-                        max(
-                            0.005,
-                            0.5 * float(min(np.ptp(verts[:, 0]), np.ptp(verts[:, 1]), np.ptp(verts[:, 2]))),
-                        )
-                        if (verts is not None and len(verts))
-                        else 0.015
-                    )
-                    if h_above > z_rest + 0.040:
-                        drop_h = h_above - z_rest
-                        tr.static_pose[:3, 3] = tr.static_pose[:3, 3] - drop_h * n_p
-                        xy_sig = max(0.025, 0.25 * math.sqrt(2.0 * max(drop_h, 0.0) / 9.81))
-                        z_sig = max(0.015, 0.20 * drop_h)
-                        tr.static_local_cov = np.diag(
-                            [xy_sig**2, xy_sig**2, z_sig**2] + [math.radians(45.0) ** 2] * 3
-                        )
-                        tr.static_shared_cov = np.zeros((6, 6), dtype=np.float64)
-                        tr.static_samples = 0
-                        tr.static_modes = []
 
                 if (
                     det_idx is not None
@@ -1018,10 +1027,6 @@ class UnifiedObjectTracker:
                             tr.static_shared_cov = eff_shared.copy()
                             tr.static_samples += 1
                         else:
-                            near_hand = (
-                                pad_centre_w is not None
-                                and float(np.linalg.norm(tr.static_pose[:3, 3] - pad_centre_w)) < 0.12
-                            )
                             post_T_p, post_loc_p, pos_fused = _fuse_se3_quotient(
                                 tr.static_pose,
                                 tr.static_local_cov,
@@ -1032,14 +1037,16 @@ class UnifiedObjectTracker:
                                 max_mahalanobis2=30.0,
                             )
                             if pos_fused:
+                                d_rot = quotient_error(tr.static_pose, z_pose, kind_now)[3:]
                                 tr.static_pose = post_T_p
-                                tr.static_local_cov = post_loc_p
-                                if not near_hand:
-                                    tr.static_local_cov[3:, 3:] += np.eye(3, dtype=np.float64) * (
-                                        math.radians(8.0) ** 2
-                                    )
+                                tr.static_local_cov = _psd(post_loc_p)
+                                tr.static_local_cov[3:, 3:] = _psd(
+                                    tr.static_local_cov[3:, 3:]
+                                    + 0.5 * np.outer(d_rot, d_rot)
+                                    + np.eye(3, dtype=np.float64) * (math.radians(10.0) ** 2)
+                                )
                                 tr.static_shared_cov = eff_shared.copy()
-                            elif tr.static_samples < 2 and not near_hand:
+                            elif tr.static_samples < 2:
                                 tr.static_pose = z_pose.copy()
                                 tr.static_local_cov = eff_local.copy()
                                 tr.static_shared_cov = eff_shared.copy()

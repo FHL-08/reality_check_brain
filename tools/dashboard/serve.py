@@ -457,7 +457,7 @@ def _start_task_run(
                     rec["status"] = "done" if rc == 0 else "error"
                     rec["finished_at"] = time.time()
                     if rc != 0:
-                        rec["error"] = (err or out or "")[-400:]
+                        rec["error"] = (err or out or "")[-2000:]
             except Exception as exc:
                 with _RUNS_LOCK:
                     if rec["status"] == "cancelled":
@@ -525,7 +525,7 @@ def _start_task_run(
                 rec["status"] = "done" if proc.returncode == 0 else "error"
                 rec["finished_at"] = time.time()
                 if proc.returncode != 0:
-                    rec["error"] = (err or out or "")[-400:]
+                    rec["error"] = (err or out or "")[-2000:]
         except Exception as exc:
             with _RUNS_LOCK:
                 _RUN_PROCS.pop(run_id, None)

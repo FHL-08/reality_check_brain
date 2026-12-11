@@ -45,6 +45,137 @@ class Modes:
     shared_rotation: np.ndarray | None = None
 
 
+def _stable_rest_faces(vertices: np.ndarray) -> list[tuple[np.ndarray, float]]:
+    """Quasi-static resting face normals and solid-angle probabilities from CAD convex hull + COM."""
+    verts = np.asarray(vertices, dtype=np.float64)
+    if len(verts) < 4:
+        return []
+    hull = ConvexHull(verts)
+    com = np.mean(verts[hull.vertices], axis=0)
+    groups: list[dict] = []
+    for simp, eq in zip(hull.simplices, hull.equations, strict=True):
+        n = eq[:3] / max(float(np.linalg.norm(eq[:3])), 1e-12)
+        d = float(eq[3])
+        placed = False
+        for g in groups:
+            if float(np.dot(g["n"], n)) > 0.998 and abs(g["d"] - d) < 5e-4:
+                g["tris"].append(simp)
+                placed = True
+                break
+        if not placed:
+            groups.append({"n": n, "d": d, "tris": [simp]})
+    faces: list[tuple[np.ndarray, float]] = []
+    for g in groups:
+        n = g["n"]
+        h_com = float(-(np.dot(n, com) + g["d"]))
+        if h_com <= 1e-6:
+            continue
+        omega = 0.0
+        v_idx: set[int] = set()
+        for tri in g["tris"]:
+            v_idx.update(tri.tolist())
+            a, b, c = verts[tri[0]] - com, verts[tri[1]] - com, verts[tri[2]] - com
+            la, lb, lc = float(np.linalg.norm(a)), float(np.linalg.norm(b)), float(np.linalg.norm(c))
+            num = abs(float(np.dot(a, np.cross(b, c))))
+            den = (
+                la * lb * lc
+                + float(np.dot(a, b)) * lc
+                + float(np.dot(b, c)) * la
+                + float(np.dot(c, a)) * lb
+            )
+            omega += 2.0 * math.atan2(num, max(den, 1e-15))
+        if omega <= 1e-4:
+            continue
+        p_proj = com + h_com * n
+        fpts = verts[sorted(v_idx)]
+        ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = np.cross(n, ref)
+        u /= max(float(np.linalg.norm(u)), 1e-12)
+        v = np.cross(n, u)
+        pts2 = np.column_stack([(fpts - p_proj) @ u, (fpts - p_proj) @ v])
+        if len(pts2) < 3:
+            continue
+        try:
+            h2 = ConvexHull(pts2)
+            margin = float(-np.max(h2.equations[:, 2]))
+        except Exception:
+            continue
+        if margin >= -1e-4:
+            faces.append((n, omega))
+    total = sum(om for _, om in faces)
+    return [(n, om / total) for n, om in faces] if total > 0.0 else []
+
+
+def _resting_pose_log_prior(
+    rest_faces: list[tuple[np.ndarray, float]], T: np.ndarray, plane: np.ndarray
+) -> float:
+    """Smooth log-prior density over quasi-static CAD resting faces on the perceived support plane."""
+    if not rest_faces:
+        return 0.0
+    n_plane = np.array([-float(plane[0]), -float(plane[1]), 1.0], dtype=np.float64)
+    n_plane /= max(float(np.linalg.norm(n_plane)), 1e-12)
+    # Downward world direction in object body frame
+    d_body = -np.asarray(T[:3, :3], dtype=np.float64).T @ n_plane
+    sigma_rad = math.radians(8.0)
+    inv_2sig2 = 0.5 / (sigma_rad * sigma_rad)
+    # Small uniform floor over S^2 so leaning/non-resting poses remain reachable when visually supported
+    eps_free = 0.02
+    density = eps_free / (4.0 * math.pi)
+    norm_const = 2.0 * math.pi * sigma_rad * sigma_rad
+    for n_f, p_f in rest_faces:
+        cos_a = float(np.clip(np.dot(d_body, n_f), -1.0, 1.0))
+        ang = math.acos(cos_a)
+        density += (1.0 - eps_free) * p_f * math.exp(-ang * ang * inv_2sig2) / norm_const
+    return float(math.log(max(density, 1e-12)))
+
+
+def _bounded_laplace_log_volume(
+    C_red: np.ndarray,
+    kind: str,
+    plane: np.ndarray | None = None,
+    resting: bool = False,
+) -> float:
+    """Laplace log-volume bounded by the compact symmetry-quotient / resting-face orientation prior."""
+    C_sym = 0.5 * (C_red + C_red.T)
+    pos_cov = C_sym[:3, :3]
+    rot_cov = C_sym[3:, 3:]
+    pos_eigs = np.maximum(np.linalg.eigvalsh(pos_cov), 1e-18)
+    if resting and plane is not None and rot_cov.shape == (3, 3):
+        # In a quasi-static resting mode on a support plane, the physical prior is tight along the
+        # 2 tilt axes perpendicular to the plane normal and symmetry-bounded around the plane normal (yaw).
+        n_p = np.array([-float(plane[0]), -float(plane[1]), 1.0], dtype=np.float64)
+        n_p /= max(float(np.linalg.norm(n_p)), 1e-12)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(n_p[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        t1 = np.cross(n_p, ref)
+        t1 /= max(float(np.linalg.norm(t1)), 1e-12)
+        t2 = np.cross(n_p, t1)
+        R_pl = np.column_stack([t1, t2, n_p])
+        C_rot_pl = R_pl.T @ rot_cov @ R_pl
+        # Tilt prior cap (10 deg) and symmetry-reduced yaw cell cap
+        tilt_var_cap = math.radians(10.0) ** 2
+        yaw_order = 6 if kind in ("nut", "bolt") else 1
+        yaw_var_cap = (math.pi / (yaw_order * math.sqrt(3.0))) ** 2
+        caps = np.array([tilt_var_cap, tilt_var_cap, yaw_var_cap], dtype=np.float64)
+        # Bound each principal variance in the support-plane basis via congruence scaling
+        D_inv_sqrt = 1.0 / np.sqrt(caps)
+        C_norm = (C_rot_pl * D_inv_sqrt[:, None]) * D_inv_sqrt[None, :]
+        eigs_norm = np.clip(np.linalg.eigvalsh(0.5 * (C_norm + C_norm.T)), 1e-18, 1.0)
+        log_rot = float(np.sum(np.log(eigs_norm)) + np.sum(np.log(caps)))
+        return float(0.5 * (np.sum(np.log(pos_eigs)) + log_rot))
+
+    # Free / held 3D orientation: cap at compact symmetry-quotient cell variance
+    if kind == "washer":
+        rot_var_cap = math.radians(10.0) ** 2 if resting else 1.0
+    elif kind == "nut":
+        rot_var_cap = ((8.0 * math.pi**2 / 12.0) / ((2.0 * math.pi) ** 1.5)) ** (2.0 / 3.0)
+    elif kind == "bolt":
+        rot_var_cap = ((8.0 * math.pi**2 / 6.0) / ((2.0 * math.pi) ** 1.5)) ** (2.0 / 3.0)
+    else:
+        rot_var_cap = ((8.0 * math.pi**2) / ((2.0 * math.pi) ** 1.5)) ** (2.0 / 3.0)
+    rot_eigs = np.clip(np.linalg.eigvalsh(rot_cov), 1e-18, rot_var_cap)
+    return float(0.5 * (np.sum(np.log(pos_eigs)) + np.sum(np.log(rot_eigs))))
+
+
 @cache
 def sensor_model():
     return json.loads(Path(__file__).with_name("observation_r3.json").read_text())
@@ -379,6 +510,7 @@ class JointPose:
         self.cad = {}
         self.cad_size = {}
         self.cad_half_height = {}
+        self.cad_rest_faces = {}
         manifest = json.loads((assets / "fasteners/manifest.json").read_text())
         for part in manifest["parts"]:
             path = assets / "fasteners" / part["file"]
@@ -389,6 +521,7 @@ class JointPose:
             self.cad_half_height[path.stem] = float(
                 (np.ptp(verts[:, 1]) if path.stem.startswith("bolt") else np.ptp(verts[:, 2])) / 2
             )
+            self.cad_rest_faces[path.stem] = _stable_rest_faces(verts)
 
         self.scene_height = max(np.ptp(v, axis=0).max() for v, _ in self.cad.values())
         self.allowed_classes = None
@@ -834,14 +967,13 @@ class JointPose:
                     for label, start in seeds
                 }
             fitted = [fitted_by_label[label] for label, _ in seeds]
-            # Starts reaching the same quotient basin are not separate observations.
+            # Starts reaching the same quotient basin (within 3 deg) are not separate observations.
             distinct = []
             for (label, _), fit in sorted(
                 zip(seeds, fitted, strict=True), key=lambda item: -item[1]["log_mass"]
             ):
                 if not any(
-                    np.linalg.norm(quotient_error(fit["pose"], other["pose"], kind)[3:])
-                    < np.sqrt(np.finfo(np.float32).eps)
+                    np.linalg.norm(quotient_error(fit["pose"], other["pose"], kind)[3:]) < 0.05
                     for other in distinct
                 ):
                     distinct.append(dict(fit, label=label))
@@ -1015,7 +1147,9 @@ class JointPose:
                     rel = vertices @ P[:3, :3].T
                     lowest = np.argmin(rel[:, 2])
                     contact = P[:3, 3] + rel[lowest]
-                    denominator = self.scene_height / np.sqrt(12)
+                    # Perceived-plane contact sigma from plane/calibration height uncertainty, not largest part height.
+                    plane_z_std = math.sqrt(max(float(cal_c[14, 14]), 0.0)) if cal_c.shape == (15, 15) else 0.0
+                    denominator = max(plane_z_std * 2.0, 0.006)
                     out.append(np.atleast_1d((contact[2] - pl[2] - pl[:2] @ contact[:2]) / denominator))
                     Jp = point_jacobian(vertices[lowest])
                     row = np.r_[-pl[0], -pl[1], 1.0] @ Jp[:3] / denominator
@@ -1167,13 +1301,25 @@ class JointPose:
             support = support_points(vertices, np.linalg.solve(m.T, T), m.K)
             if support is not None:
                 area.append(cv2.contourArea(cv2.convexHull(support[1].astype("f"))))
-        log_volume = 0.5 * np.linalg.slogdet(B.T @ (inv @ inv.T) @ B)[1]
+        log_volume = _bounded_laplace_log_volume(
+            B.T @ (inv @ inv.T) @ B, kind, plane=plane, resting=(held_centre is None)
+        )
+        rest_prior = 0.0
+        if held_centre is None:
+            part_name = Path(part["file"]).stem if isinstance(part, dict) and "file" in part else None
+            rest_faces = (
+                self.cad_rest_faces.get(part_name)
+                if (hasattr(self, "cad_rest_faces") and part_name)
+                else _stable_rest_faces(vertices)
+            )
+            if rest_faces:
+                rest_prior = _resting_pose_log_prior(rest_faces, T, plane)
         return {
             "pose": T.tolist(),
             "covariance": (C + G @ calibration_covariance @ G.T).tolist(),
             "shared_covariance": (G @ calibration_covariance @ G.T).tolist(),
             "shared_jacobian": G.tolist(),
-            "log_mass": float(-fit.cost + log_volume),
+            "log_mass": float(-fit.cost + log_volume + rest_prior),
             "converged": bool(converged),
             "area_px": float(np.mean(area)) if area else 0.0,
         }

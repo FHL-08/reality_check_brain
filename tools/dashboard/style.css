@@ -300,6 +300,13 @@ html, body {
 .run-status.error {
   background: var(--red-soft);
   color: #fca5a5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  text-overflow: clip;
+  max-height: 180px;
+  user-select: text;
+  line-height: 1.35;
 }
 
 .sidebar-mode-tabs {

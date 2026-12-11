@@ -272,7 +272,8 @@ def test_tracker_release_only_gravity_projection(monkeypatch):
     tracker.update(detections=[], hand_state=None, cad_by_class=cad, modes={}, workspace_bounds=ws)
     assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.20, abs=1e-6)
 
-    # 2. Genuine release (prev_held >= 0.5 -> held_prob < 0.5) drops static_pose to CAD half-height z_rest=0.011.
+    # 2. Genuine release (prev_held >= 0.5 -> held_prob < 0.5) keeps measured release pose
+    # (never teleporting through a tray/pocket floor) and inflates vertical + rotational settling covariance.
     tracker.tracks["t1"].held_prob = 0.9
     tracker.tracks["t1"].hand_pose = np.eye(4)
     H_rel = np.eye(4)
@@ -284,7 +285,10 @@ def test_tracker_release_only_gravity_projection(monkeypatch):
         "aperture": 0.08,
     }
     tracker.update(detections=[], hand_state=hs, cad_by_class=cad, modes={}, workspace_bounds=ws)
-    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.011, abs=1e-5)
+    assert tracker.tracks["t1"].static_pose[2, 3] == pytest.approx(0.20, abs=1e-5)
+    assert float(np.sqrt(tracker.tracks["t1"].static_local_cov[2, 2])) >= 0.05
+    assert float(np.sqrt(tracker.tracks["t1"].static_local_cov[3, 3])) >= np.radians(40.0)
+    assert tracker.tracks["t1"].static_samples == 0
     assert tracker.tracks["t1"].static_local_cov[0, 0] > 0.001
 
 

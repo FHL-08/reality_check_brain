@@ -30,15 +30,14 @@ _SESSION_STATE: dict[str, object] = {
     "gpu": None,
     "synced_sig": None,
     "pack_ready": False,
+    "models_ready": False,
     "deps_ready": False,
     "weights_ready": False,
 }
 
 _INCLUDE_PATHS = (
     "brain",
-    "scripts/record_episode.py",
-    "scripts/episode_health.py",
-    "scripts/submission_weights_revision.txt",
+    "scripts",
     "evals",
     "pyproject.toml",
 )
@@ -112,7 +111,7 @@ def is_session_active(session_name: str = DEFAULT_SESSION) -> bool:
     rc, out, _ = _run_tracked(["colab", "sessions"], timeout=20)
     if rc != 0:
         return False
-    return bool(re.search(rf"(?<!\S){re.escape(session_name)}(?!\S)", out))
+    return bool(re.search(rf"(?:^|[\s\[]){re.escape(session_name)}(?:[\s\]]|$)", out, flags=re.MULTILINE))
 
 
 def colab_status(session_name: str = DEFAULT_SESSION) -> dict:
@@ -123,6 +122,7 @@ def colab_status(session_name: str = DEFAULT_SESSION) -> dict:
             _SESSION_STATE["gpu"] = None
             _SESSION_STATE["synced_sig"] = None
             _SESSION_STATE["pack_ready"] = False
+            _SESSION_STATE["models_ready"] = False
             _SESSION_STATE["deps_ready"] = False
             _SESSION_STATE["weights_ready"] = False
         gpu = _SESSION_STATE.get("gpu")
@@ -157,6 +157,7 @@ def stop_colab_session(session_name: str = DEFAULT_SESSION) -> dict:
         _SESSION_STATE["gpu"] = None
         _SESSION_STATE["synced_sig"] = None
         _SESSION_STATE["pack_ready"] = False
+        _SESSION_STATE["models_ready"] = False
         _SESSION_STATE["deps_ready"] = False
         _SESSION_STATE["weights_ready"] = False
     return {"ok": rc == 0, "output": (out or err).strip()}
@@ -236,6 +237,16 @@ def _read_colab_pip_deps() -> list[str]:
     return out
 
 
+def _read_hf_token() -> str | None:
+    tok = os.environ.get("HF_TOKEN")
+    if tok:
+        return tok.strip()
+    tok_file = Path.home() / ".cache" / "huggingface" / "token"
+    if tok_file.is_file():
+        return tok_file.read_text().strip() or None
+    return None
+
+
 def _read_weights_revision() -> str:
     rev_file = REPO_ROOT / "scripts" / "submission_weights_revision.txt"
     return rev_file.read_text().strip() if rev_file.exists() else "main"
@@ -247,6 +258,7 @@ def _colab_exec_py(
     *,
     run_id: str | None = None,
     idle_timeout: float = 0.0,
+    hard_timeout: float | None = 600.0,
     env_vars: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
@@ -265,7 +277,7 @@ def _colab_exec_py(
         ]
         for k, v in (env_vars or {}).items():
             cmd.extend(["--env", f"{k}={v}"])
-        return _run_tracked(cmd, run_id=run_id, timeout=None)
+        return _run_tracked(cmd, run_id=run_id, timeout=hard_timeout)
     finally:
         try:
             os.unlink(tmp_path)
@@ -299,18 +311,19 @@ def _ensure_session_ready(
         cmd = ["colab", "new", "--session", session_name, "--gpu", gpu]
         if gpu in ("A100", "H100"):
             cmd.append("--high-mem")
-        rc, out, err = _run_tracked(cmd, run_id=run_id, timeout=180)
+        rc, out, err = _run_tracked(cmd, run_id=run_id, timeout=300)
         if rc != 0:
             raise RuntimeError(f"colab new failed: {(err or out).strip()[:240]}")
         with _META_LOCK:
             _SESSION_STATE.update(
-                {"gpu": gpu, "synced_sig": None, "pack_ready": False, "deps_ready": False, "weights_ready": False}
+                {"gpu": gpu, "synced_sig": None, "pack_ready": False, "models_ready": False, "deps_ready": False, "weights_ready": False}
             )
 
     sig = _compute_code_signature()
     with _META_LOCK:
         need_sync = _SESSION_STATE.get("synced_sig") != sig
         need_pack = not _SESSION_STATE.get("pack_ready")
+        need_models = not _SESSION_STATE.get("models_ready")
         need_deps = not _SESSION_STATE.get("deps_ready")
         need_weights = not _SESSION_STATE.get("weights_ready")
 
@@ -336,7 +349,7 @@ def _ensure_session_ready(
             "    tf.extractall(root, filter='data')\n"
             "print('SYNC_OK')\n"
         )
-        rc, out, err = _colab_exec_py(session_name, extract_code, run_id=run_id, idle_timeout=120)
+        rc, out, err = _colab_exec_py(session_name, extract_code, run_id=run_id, idle_timeout=60, hard_timeout=90)
         if rc != 0 or "SYNC_OK" not in out:
             raise RuntimeError(f"colab extract failed: {(err or out).strip()[:240]}")
         with _META_LOCK:
@@ -346,6 +359,19 @@ def _ensure_session_ready(
         pack_dir = _find_engine_pack()
         if pack_dir is None:
             raise FileNotFoundError("rc_engine pack not found locally (expected out/contestant_pack_latest)")
+        # Skip re-uploading the 84 MB pack if this warm VM already has the exact pack extracted
+        chk_rc, chk_out, _ = _colab_exec_py(
+            session_name,
+            "import os; print('HAS_PACK' if os.path.isdir('/content/rc_pack/engine/rc_engine') else 'NO_PACK')",
+            run_id=run_id,
+            idle_timeout=30,
+            hard_timeout=60,
+        )
+        if chk_rc == 0 and "HAS_PACK" in chk_out:
+            with _META_LOCK:
+                _SESSION_STATE["pack_ready"] = True
+            need_pack = False
+    if need_pack:
         progress_cb("Uploading engine pack…")
         with tempfile.TemporaryDirectory(prefix="rv_colab_pack_") as td:
             pack_tar = Path(td) / "rc_pack.tar.gz"
@@ -367,11 +393,81 @@ def _ensure_session_ready(
             "    tf.extractall(dst, filter='data')\n"
             "print('PACK_OK')\n"
         )
-        rc, out, err = _colab_exec_py(session_name, pack_code, run_id=run_id, idle_timeout=120)
+        rc, out, err = _colab_exec_py(session_name, pack_code, run_id=run_id, idle_timeout=90, hard_timeout=120)
         if rc != 0 or "PACK_OK" not in out:
             raise RuntimeError(f"engine pack extract failed: {(err or out).strip()[:240]}")
         with _META_LOCK:
             _SESSION_STATE["pack_ready"] = True
+
+    if need_models:
+        local_pm = REPO_ROOT / "out" / "perception_models"
+        if (local_pm / "held_pose_net" / "heads.json").exists() and (local_pm / "keypoint_net" / "heads.json").exists():
+            chk_rc, chk_out, _ = _colab_exec_py(
+                session_name,
+                "import os; print('HAS_MODELS' if os.path.isfile('/content/rc_models/keypoint_net/heads.json') and os.path.isdir('/content/rc_models/backbone') else 'NO_MODELS')",
+                run_id=run_id,
+                idle_timeout=30,
+                hard_timeout=60,
+            )
+            if chk_rc == 0 and "HAS_MODELS" in chk_out:
+                with _META_LOCK:
+                    _SESSION_STATE["models_ready"] = True
+                need_models = False
+        else:
+            need_models = False
+
+    if need_models:
+        local_pm = REPO_ROOT / "out" / "perception_models"
+        progress_cb("Uploading perception heads…")
+        with tempfile.TemporaryDirectory(prefix="rv_colab_models_") as td:
+            models_tar = Path(td) / "rc_models.tar.gz"
+            with tarfile.open(models_tar, "w:gz") as tf:
+                for sub, files in (
+                    ("held_pose_net", ("heads.json", "held_head.safetensors", "calibration.json")),
+                    ("keypoint_net", ("heads.json", "heads.safetensors", "TAG")),
+                ):
+                    for fn in files:
+                        fp = local_pm / sub / fn
+                        if fp.is_file():
+                            tf.add(fp, arcname=f"{sub}/{fn}")
+            rc, out, err = _run_tracked(
+                ["colab", "upload", "--session", session_name, str(models_tar), "/content/rc_models.tar.gz"],
+                run_id=run_id,
+                timeout=120,
+            )
+            if rc != 0:
+                raise RuntimeError(f"models upload failed: {(err or out).strip()[:240]}")
+        hf_tok = _read_hf_token()
+        bb_env = {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+        if hf_tok:
+            bb_env["HF_TOKEN"] = hf_tok
+        models_code = (
+            "import os, shutil, tarfile\n"
+            "os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'\n"
+            "os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'\n"
+            "from huggingface_hub import snapshot_download\n"
+            "dst = '/content/rc_models'\n"
+            "if os.path.exists(dst): shutil.rmtree(dst)\n"
+            "os.makedirs(dst, exist_ok=True)\n"
+            "with tarfile.open('/content/rc_models.tar.gz', 'r:gz') as tf:\n"
+            "    tf.extractall(dst, filter='data')\n"
+            "bb = snapshot_download('facebook/dinov3-vits16-pretrain-lvd1689m', revision='114c1379950215c8b35dfcd4e90a5c251dde0d32', token=os.environ.get('HF_TOKEN') or False)\n"
+            "for sub in ('held_pose_net', 'keypoint_net'):\n"
+            "    lnk = os.path.join(dst, sub, 'backbone')\n"
+            "    if os.path.islink(lnk) or os.path.exists(lnk): os.unlink(lnk)\n"
+            "    os.symlink(bb, lnk)\n"
+            "if os.path.islink(os.path.join(dst, 'backbone')):\n"
+            "    os.unlink(os.path.join(dst, 'backbone'))\n"
+            "os.symlink(bb, os.path.join(dst, 'backbone'))\n"
+            "print('MODELS_OK', bb, flush=True)\n"
+        )
+        rc, out, err = _colab_exec_py(
+            session_name, models_code, run_id=run_id, idle_timeout=180, hard_timeout=240, env_vars=bb_env
+        )
+        if rc != 0 or "MODELS_OK" not in out:
+            raise RuntimeError(f"models setup failed: {(err or out).strip()[:240]}")
+        with _META_LOCK:
+            _SESSION_STATE["models_ready"] = True
 
     if need_deps:
         progress_cb("Installing dependencies…")
@@ -385,7 +481,7 @@ def _ensure_session_ready(
             "    open(marker, 'w').write('ok')\n"
             "print('DEPS_OK')\n"
         )
-        rc, out, err = _colab_exec_py(session_name, setup_code, run_id=run_id, idle_timeout=300)
+        rc, out, err = _colab_exec_py(session_name, setup_code, run_id=run_id, idle_timeout=240, hard_timeout=360)
         if rc != 0 or "DEPS_OK" not in out:
             raise RuntimeError(f"colab deps failed: {(err or out).strip()[:240]}")
         with _META_LOCK:
@@ -394,17 +490,24 @@ def _ensure_session_ready(
     if need_weights:
         progress_cb("Downloading model weights…")
         rev = _read_weights_revision()
-        hf_env = {}
-        if os.environ.get("HF_TOKEN"):
-            hf_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
+        hf_env = {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+        hf_tok = _read_hf_token()
+        if hf_tok:
+            hf_env["HF_TOKEN"] = hf_tok
         weights_code = (
             "import os\n"
-            "from huggingface_hub import snapshot_download\n"
-            f"p = snapshot_download({HF_WEIGHTS_REPO!r}, revision={rev!r})\n"
-            "print('WEIGHTS_OK', p)\n"
+            "os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'\n"
+            "os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'\n"
+            f"snap = '/root/.cache/huggingface/hub/models--azarath-faisal--reality-check-brain-weights/snapshots/{rev}'\n"
+            "if os.path.isdir(snap) and os.listdir(snap):\n"
+            "    print('WEIGHTS_OK', snap, flush=True)\n"
+            "else:\n"
+            "    from huggingface_hub import snapshot_download\n"
+            f"    p = snapshot_download({HF_WEIGHTS_REPO!r}, revision={rev!r}, token=os.environ.get('HF_TOKEN') or False)\n"
+            "    print('WEIGHTS_OK', p, flush=True)\n"
         )
         rc, out, err = _colab_exec_py(
-            session_name, weights_code, run_id=run_id, idle_timeout=300, env_vars=hf_env
+            session_name, weights_code, run_id=run_id, idle_timeout=180, hard_timeout=240, env_vars=hf_env
         )
         if rc != 0 or "WEIGHTS_OK" not in out:
             raise RuntimeError(f"weights download failed: {(err or out).strip()[:240]}")
@@ -441,19 +544,35 @@ def run_episode_on_colab(
         _ensure_session_ready(session_name, gpu, run_id, progress_cb)
         progress_cb(f"Recording {task} on {gpu}…")
 
+        rev = _read_weights_revision()
+        snap_dir = f"/root/.cache/huggingface/hub/models--azarath-faisal--reality-check-brain-weights/snapshots/{rev}"
         perturb_flag = "'--perturb-cameras'," if perturb_cameras else ""
         run_code = f"""
-import os, subprocess, sys, tarfile
+import os, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 os.chdir('/content/rc_brain')
+os.makedirs('/content/rc_brain/out', exist_ok=True)
+pm_link = '/content/rc_brain/out/perception_models'
+if os.path.islink(pm_link) or os.path.exists(pm_link):
+    if os.path.islink(pm_link):
+        os.unlink(pm_link)
+if not os.path.exists(pm_link):
+    if os.path.isdir('/content/rc_models'):
+        os.symlink('/content/rc_models', pm_link)
+    elif os.path.isdir({snap_dir!r}):
+        os.symlink({snap_dir!r}, pm_link)
 env = dict(os.environ)
 env['MUJOCO_GL'] = 'egl'
-env['PYTHONPATH'] = '/content/rc_brain'
+env['PYTHONPATH'] = '/content/rc_brain:/content/rc_brain/scripts'
 env['RC_PACK_DIR'] = '/content/rc_pack'
 env['RC_TASK_PACKS_DIR'] = '/content/rc_brain/evals/tasks/packs'
+env['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
+env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'
+env['PYTHONUNBUFFERED'] = '1'
 cmd = [
     sys.executable,
+    '-u',
     'scripts/record_episode.py',
     '--spec', {task!r},
     '--seed', {str(int(seed))!r},
@@ -462,9 +581,26 @@ cmd = [
     '--out', '/content/rc_out',
     {perturb_flag}
 ]
-res = subprocess.run(cmd, env=env)
-if res.returncode != 0:
-    sys.exit(res.returncode)
+stop_hb = threading.Event()
+ep_frames_dir = Path('/content/rc_out') / {ep_id!r} / 'frames'
+t_start = time.time()
+def _heartbeat():
+    while not stop_hb.wait(10.0):
+        nf = len(list(ep_frames_dir.glob('*_wrist_rgb.jpg'))) if ep_frames_dir.is_dir() else 0
+        print(f'[colab] recording {{int(time.time()-t_start)}}s frames={{nf}}', flush=True)
+hb = threading.Thread(target=_heartbeat, daemon=True)
+hb.start()
+proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+tail = []
+for line in proc.stdout:
+    print(line, end='', flush=True)
+    tail.append(line)
+    if len(tail) > 40:
+        tail.pop(0)
+rc = proc.wait()
+stop_hb.set()
+if rc != 0:
+    raise RuntimeError(f'record_episode exited {{rc}}:\\n' + ''.join(tail[-15:]))
 
 out_root = Path('/content/rc_out')
 ep_dir = out_root / {ep_id!r}
@@ -475,9 +611,9 @@ with tarfile.open(tar_out, 'w:gz') as tf:
     meshes_dir = out_root / '_meshes'
     if meshes_dir.exists():
         tf.add(meshes_dir, arcname='_meshes')
-print('RECORD_COLAB_OK')
+print('RECORD_COLAB_OK', flush=True)
 """
-        rc, out, err = _colab_exec_py(session_name, run_code, run_id=run_id, idle_timeout=0)
+        rc, out, err = _colab_exec_py(session_name, run_code, run_id=run_id, idle_timeout=180, hard_timeout=900)
         with _META_LOCK:
             if run_id in _CANCELLED_RUNS:
                 return -15, "", "cancelled"
