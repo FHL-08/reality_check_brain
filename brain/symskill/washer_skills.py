@@ -218,8 +218,9 @@ class WasherSkillsMixin:
         lift_end = self._sim_time()
         gap_now = gap_for_g2f_cmd(float(self.sim.gripper()))
         cmd_gap = gap_for_g2f_cmd(close_cmd)
-        # Real washer grasp stalls jaws measurably above commanded close_cmd (never an empty close).
-        stalled_on_part = (gap_now >= cmd_gap + min(0.0035, 0.5 * squeeze)) and (
+        # Real washer grasp stalls jaws measurably above unloaded 2F-140 settle (cmd_gap - 0.49 mm);
+        # thin discs clamped at 0.85*t stall ~0.15-0.35 mm above unloaded settle.
+        stalled_on_part = (gap_now >= cmd_gap - 0.00035) and (
             (od - GRASP_CONTACT_COMPRESSION_M - 0.008) <= gap_now <= (od + 0.012)
         )
         if (

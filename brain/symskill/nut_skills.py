@@ -421,6 +421,21 @@ class NutSkillsMixin:
                 )
                 ok = False
                 fail_lift = "tilted_in_jaws_after_flat_pick"
+            if ok and abs(float(rel_fin[2, 2])) > 0.92:
+                # Two parallel flat jaws clamping a flat regular hex nut mechanically lock
+                # opposite hex flats flush against the pads (yaw_in_tool = k * 60 deg), removing
+                # visual yaw noise before hex-pocket insertion.
+                yaw_rel = math.atan2(float(rel_fin[1, 0]), float(rel_fin[0, 0]))
+                snap_yaw = round(yaw_rel / (math.pi / 3.0)) * (math.pi / 3.0)
+                d_yaw = snap_yaw - yaw_rel
+                c_y, s_y = math.cos(d_yaw), math.sin(d_yaw)
+                Rz_snap = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                rel_fin = np.asarray(rel_fin, dtype=np.float64).copy()
+                rel_fin[:3, :3] = Rz_snap @ rel_fin[:3, :3]
+                if part in self.grasp_tracking:
+                    self.grasp_tracking[part]["rel"] = rel_fin.copy()
+                if part in getattr(self, "grasp_evidence", {}):
+                    self.grasp_evidence[part]["rel"] = rel_fin.copy()
             self.grasp_tracking.get(part, {})["active"] = False
             z1 = float((self.tool_pose_world() @ rel_fin)[2, 3])
             self.events.append(
@@ -1042,7 +1057,9 @@ class NutSkillsMixin:
         else:
             tracked = self.tracked_part_pose_world(part)
             Tmeasured = tracked if tracked is not None else poses[part][1]
-            yaw = seat_tool_yaw_for_measured_nut(Tmeasured, fyaw, base)
+            Rcur_pre = self.current_tool_rotation()
+            cur_yaw_pre = math.atan2(float(Rcur_pre[1, 0]), float(Rcur_pre[0, 0]))
+            yaw = seat_tool_yaw_for_measured_nut(Tmeasured, fyaw, cur_yaw_pre)
             R = R_down_with_yaw(yaw)
             high_target = self.seat_pinch_target(part, seat_p, 0.15, R)
         # Separate the vertical and horizontal transport segments. A direct diagonal can graze the
