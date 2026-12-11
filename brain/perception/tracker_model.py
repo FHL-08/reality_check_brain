@@ -361,6 +361,9 @@ def stall_gap_llr(
     if ap_meas < float(min_dim_m) - mu_c - 3.0 * sig_c:
         deficit = (float(min_dim_m) - mu_c - 3.0 * sig_c) - ap_meas
         log_p_held -= 0.5 * (deficit / sig_c) ** 2
+    if ap_cmd > float(cad_width_m):
+        excess_cmd = ap_cmd - float(cad_width_m)
+        log_p_held -= 0.5 * (excess_cmd / max(sig_c, 0.001)) ** 2
     if ap_meas > float(cad_width_m) + 2.5 * sig_h:
         excess = ap_meas - (float(cad_width_m) + 2.5 * sig_h)
         log_p_held -= 0.5 * (excess / sig_h) ** 2

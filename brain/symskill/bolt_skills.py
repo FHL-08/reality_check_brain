@@ -3947,6 +3947,54 @@ class BoltSkillsMixin:
             self.events.append(out)
             return out
 
+        # Closed-loop horizontal bore-centering trim from a fresh observation at p_above:
+        # corrects in-hand slip accumulated during transit before descending into the bore mouth.
+        if getattr(self, "sim", None) is not None and hasattr(self, "_wait_for_observation_after"):
+            self._wait_for_observation_after(self._sim_time())
+            Tbolt_ab, _ = self.bolt_pose_world_and_covariance(part)
+            if Tbolt_ab is not None:
+                err_vec = Tbolt_ab[:3, 3] - bore_top
+                err_h = err_vec - float(np.dot(err_vec, n_hat)) * n_hat
+                err_norm = float(np.linalg.norm(err_h))
+                if 0.0015 < err_norm <= 0.020:
+                    p_above_c = p_above - err_h
+                    p_mouth_c = p_mouth - err_h
+                    p_rel_c = p_rel - err_h
+                    if (
+                        swept_fixture_clearance(
+                            p_above_c,
+                            R_t,
+                            p_rel_c,
+                            R_t,
+                            fx,
+                            fyaw,
+                            gap_for_g2f_cmd(g_plan),
+                            None,
+                            fixture_pose=fpose,
+                            table_plane=tplane,
+                        )[0]
+                        >= 0.002
+                    ):
+                        m_trim = self.move_pinch_checked(
+                            p_above_c,
+                            R_t,
+                            close,
+                            0.0015,
+                            0.03,
+                            0.10,
+                            part_class=None,
+                            sweep_margin=-0.002,
+                        )
+                        if m_trim.ok:
+                            p_above = p_above_c
+                            p_mouth = p_mouth_c
+                            p_rel = p_rel_c
+                            sols_rl_c = ur_ik.nearest_branch(
+                                ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_rel, R_t)), self.sim.q()
+                            )
+                            if sols_rl_c and robot_limits_ok(sols_rl_c[0]):
+                                q_rl = sols_rl_c[0]
+
         # 2. Slow concentric vertical descent into bore mouth then to release height.
         # Horizontal transit above the fixture checked full held-part swept clearance; during
         # straight concentric in-bore insertion the shank intentionally enters the 2 mm-clearance

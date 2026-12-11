@@ -520,7 +520,7 @@ class UnifiedObjectTracker:
                     )
                     T_h, pg, R_ref = (
                         (T_rel_prev, pg_prev, H_prev[:3, :3])
-                        if pg_prev["min_dist_3d_m"] <= pg_curr["min_dist_3d_m"]
+                        if pg_prev["min_dist_3d_m"] < pg_curr["min_dist_3d_m"]
                         else (T_rel_curr, pg_curr, H_t[:3, :3])
                     )
                     if pg["min_dist_3d_m"] < 0.055:
@@ -842,14 +842,10 @@ class UnifiedObjectTracker:
                             commanded_opening=commanded_opening,
                         )
                         pos_only = llr_w_net < -3.0 and llr_w_pr > llr_w_net + 2.0
+                    chi2_99 = 11.34 if pos_only else 16.81
                     T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=64.0
+                        T_h, C_hl, T_net_h, C_net_meas, kind, position_only=pos_only, max_mahalanobis2=chi2_99
                     )
-                    if not fused and not pos_only:
-                        pos_only = True
-                        T_h_new, C_hl_new, fused = _fuse_se3_quotient(
-                            T_h, C_hl, T_net_h, C_net_meas, kind, position_only=True, max_mahalanobis2=36.0
-                        )
                     if fused:
                         T_h, C_hl = T_h_new, C_hl_new
                         if C_net_sys is not None:

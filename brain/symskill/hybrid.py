@@ -753,11 +753,31 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             R_rot[3:, 3:] = R_meas_tool[3:, 3:]
             P_pre = np.zeros((6, 6), dtype=np.float64)
             P_pre[:3, :3] = np.eye(3, dtype=np.float64)
-            # Tight physical pad-contact prior in tool frame: measured rigid-body in-hand slip
-            # between clamped parallel jaws is <= 3 deg, so noisy occluded wrist held_net
-            # predictions cannot drag a verified pre-closure orientation off-axis.
+            # Physical pad-contact prior in tool frame: tight ([4, 4, 6] deg) while the jaws hold
+            # steady without slip, and widening smoothly with measured proprioceptive jaw-opening
+            # slip so genuine in-hand rotation during reorientation is tracked cleanly.
+            if (
+                "pre_closure_gripper" not in tr
+                and getattr(self, "sim", None) is not None
+                and hasattr(self.sim, "gripper")
+            ):
+                tr["pre_closure_gripper"] = float(self.sim.gripper())
+            da_slip = (
+                abs(float(self.sim.gripper()) - float(tr["pre_closure_gripper"]))
+                if (
+                    "pre_closure_gripper" in tr
+                    and getattr(self, "sim", None) is not None
+                    and hasattr(self.sim, "gripper")
+                )
+                else 0.0
+            )
+            slip_rot_extra = min(math.radians(25.0), math.radians(20.0) * (da_slip / 0.03))
             P_pre[3:, 3:] = np.diag(
-                [math.radians(4.0) ** 2, math.radians(4.0) ** 2, math.radians(6.0) ** 2]
+                [
+                    math.hypot(math.radians(4.0), slip_rot_extra) ** 2,
+                    math.hypot(math.radians(4.0), slip_rot_extra) ** 2,
+                    math.hypot(math.radians(6.0), slip_rot_extra) ** 2,
+                ]
             )
             T_pre_rot = rel_meas.copy()
             T_pre_rot[:3, :3] = pre_rel[:3, :3]
