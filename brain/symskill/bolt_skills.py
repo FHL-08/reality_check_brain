@@ -141,7 +141,10 @@ class BoltSkillsMixin:
             ax_use = ax_flat / n_flat
         head = Tw[:3, 3] + ax_use * (0.5 * L)
         min_head_z = self.table_z_at(head[:2]) + 0.5 * af
-        if float(head[2]) < min_head_z:
+        if float(head[2]) < min_head_z or (z_above_g <= 0.5 * af + 0.010 and abs(s_n) < 0.35):
+            # A bolt lying flat on the tabletop rests its hex head directly on the table at
+            # equator height table_z + 0.5 * af; clamping upward axis noise prevents pinching
+            # the upper 30 deg hex bevel above the equator and extruding the bolt out of the jaws.
             head = np.array([float(head[0]), float(head[1]), float(min_head_z)], dtype=np.float64)
         ax_xy = np.array([float(ax[0]), float(ax[1]), 0.0], dtype=np.float64)
         n_xy = float(np.linalg.norm(ax_xy))
