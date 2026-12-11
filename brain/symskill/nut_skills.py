@@ -422,16 +422,8 @@ class NutSkillsMixin:
                 ok = False
                 fail_lift = "tilted_in_jaws_after_flat_pick"
             if ok and abs(float(rel_fin[2, 2])) > 0.92:
-                # Two parallel flat jaws clamping a flat regular hex nut mechanically lock
-                # opposite hex flats flush against the pads (yaw_in_tool = k * 60 deg), removing
-                # visual yaw noise before hex-pocket insertion.
-                yaw_rel = math.atan2(float(rel_fin[1, 0]), float(rel_fin[0, 0]))
-                snap_yaw = round(yaw_rel / (math.pi / 3.0)) * (math.pi / 3.0)
-                d_yaw = snap_yaw - yaw_rel
-                c_y, s_y = math.cos(d_yaw), math.sin(d_yaw)
-                Rz_snap = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
                 rel_fin = np.asarray(rel_fin, dtype=np.float64).copy()
-                rel_fin[:3, :3] = Rz_snap @ rel_fin[:3, :3]
+                rel_fin[:3, :3] = self._snap_flat_hex_rel_rotation(rel_fin[:3, :3])
                 if part in self.grasp_tracking:
                     self.grasp_tracking[part]["rel"] = rel_fin.copy()
                 if part in getattr(self, "grasp_evidence", {}):
@@ -480,6 +472,43 @@ class NutSkillsMixin:
                 }
             )
         return ok
+
+    @staticmethod
+    def _fuse_held_nut_translation(tr: dict, rel_samples: list[np.ndarray]) -> np.ndarray:
+        """Precision-weighted fusion of in-hand nut translation in tool frame.
+
+        Two symmetrical parallel jaws clamping a symmetric regular hex nut mechanically center
+        it along the jaw-closing axis (tool X = 0). Along pad-tangent (Y) and approach (Z),
+        fuse the unoccluded pre-closure geometric prior with occluded live visual estimates by
+        Gaussian precision weighting instead of blindly overwriting with a single noisy frame.
+        """
+        meas_med = np.median([x[:3, 3] for x in rel_samples], axis=0)
+        pre_rel = tr.get("pre_closure_rel")
+        if not isinstance(pre_rel, np.ndarray):
+            pre_rel = tr.get("rel")
+        if not isinstance(pre_rel, np.ndarray):
+            out = np.asarray(meas_med, dtype=np.float64).copy()
+            out[0] = 0.0
+            return out
+        prior = np.asarray(pre_rel[:3, 3], dtype=np.float64).copy()
+        prior[0] = 0.0
+        n_samp = max(1, len(rel_samples))
+        w_prior = np.array([1.0 / (0.001**2), 1.0 / (0.003**2), 1.0 / (0.005**2)], dtype=np.float64)
+        w_meas = np.full(3, float(n_samp) / (0.012**2), dtype=np.float64)
+        return (w_prior * prior + w_meas * meas_med) / (w_prior + w_meas)
+
+    @staticmethod
+    def _snap_flat_hex_rel_rotation(rel_R: np.ndarray) -> np.ndarray:
+        """Project a flat parallel-jaw hex nut grasp rotation onto the k * 60 deg flat-contact manifold."""
+        R_out = np.asarray(rel_R, dtype=np.float64).copy()
+        if abs(float(R_out[2, 2])) > 0.92:
+            yaw_rel = math.atan2(float(R_out[1, 0]), float(R_out[0, 0]))
+            snap_yaw = round(yaw_rel / (math.pi / 3.0)) * (math.pi / 3.0)
+            d_yaw = snap_yaw - yaw_rel
+            c_y, s_y = math.cos(d_yaw), math.sin(d_yaw)
+            Rz_snap = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R_out = Rz_snap @ R_out
+        return R_out
 
     def grasp_part_offset_world(self, part: str, R_tool: np.ndarray) -> np.ndarray:
         """Measured held-part centre offset from the pinch point in world coordinates."""
@@ -1188,10 +1217,10 @@ class NutSkillsMixin:
             ]
             rel_samples = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in transport_samples]
             if rel_samples:
-                tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rel_samples], axis=0)
+                tr["rel"][:3, 3] = self._fuse_held_nut_translation(tr, rel_samples)
                 fused_rotation = symmetry_medoid_rotation([x[:3, :3] for x in rel_samples], mid)
                 if fused_rotation is not None:
-                    tr["rel"][:3, :3] = fused_rotation
+                    tr["rel"][:3, :3] = self._snap_flat_hex_rel_rotation(fused_rotation)
             self.update_grasp_covariance(part)
         poses_now = self.scene_parts()
         # The fixture is rigidly mounted to the tabletop. Hovering directly above the pocket can
@@ -2652,10 +2681,10 @@ class NutSkillsMixin:
                 ]
                 if reor_samples and isinstance(tr.get("rel"), np.ndarray):
                     rels_r = [np.linalg.inv(x["tool_pose"]) @ x["part_pose"] for x in reor_samples]
-                    tr["rel"][:3, 3] = np.median([x[:3, 3] for x in rels_r], axis=0)
+                    tr["rel"][:3, 3] = self._fuse_held_nut_translation(tr, rels_r)
                     fused_r = symmetry_medoid_rotation([x[:3, :3] for x in rels_r], mid)
                     if fused_r is not None:
-                        tr["rel"][:3, :3] = fused_r
+                        tr["rel"][:3, :3] = self._snap_flat_hex_rel_rotation(fused_r)
                     if part in self.grasp_evidence:
                         self.grasp_evidence[part]["rel"] = tr["rel"].copy()
                     self.update_grasp_covariance(part)

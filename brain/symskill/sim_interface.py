@@ -66,27 +66,34 @@ def _limits():
     return arm_limits
 
 
-def robot_limits_ok(q) -> bool:
-    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges,
-    all revolute joints inside +-2pi, and every UR joint origin inside the safety planes
-    (PLANE_MARGIN inside), URDF link chain."""
+def robot_limits_margin(q) -> float:
+    """Minimum clearance (m) inside the robot's safety planes beyond PLANE_MARGIN, or -inf if
+    any joint limit is violated."""
     global _KIN
     L = _limits()
     BOX_BODIES, J1_RANGE, J3_RANGE, SAFETY_PLANES = L.BOX_BODIES, L.J1_RANGE, L.J3_RANGE, L.SAFETY_PLANES
     q_arr = np.asarray(q, dtype=np.float64)
     if np.any(np.abs(q_arr) > 2.0 * math.pi - 0.02):
-        return False
+        return -float("inf")
     if not (J1_RANGE[0] <= q_arr[0] <= J1_RANGE[1] and J3_RANGE[0] <= q_arr[2] <= J3_RANGE[1]):
-        return False
+        return -float("inf")
     if _KIN is None:
         from brain.control.dq_kinematics import UR12eDQKinematics
 
         _KIN = UR12eDQKinematics(base_pos=(0.0, 0.0, 0.0), tcp_offset=(0.0, 0.0, 0.0))
     frames, _, _ = _KIN.fk_chain(q_arr)
     pts = np.array([frames[b][0] for b in BOX_BODIES])
-    return all(
-        np.min(sign * (pts[:, axis] - bound)) >= PLANE_MARGIN for axis, bound, sign in SAFETY_PLANES.values()
+    return min(
+        float(np.min(sign * (pts[:, axis] - bound)) - PLANE_MARGIN)
+        for axis, bound, sign in SAFETY_PLANES.values()
     )
+
+
+def robot_limits_ok(q) -> bool:
+    """The real arm's safety configuration (rc_engine/arm_limits.py): J1/J3 inside their ranges,
+    all revolute joints inside +-2pi, and every UR joint origin inside the safety planes
+    (PLANE_MARGIN inside), URDF link chain."""
+    return robot_limits_margin(q) >= 0.0
 
 
 def _pose_err(T_from, T_to) -> np.ndarray:

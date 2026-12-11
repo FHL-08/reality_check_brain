@@ -3325,6 +3325,8 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         window_start = None
         window_qerr0 = 0.0
         stall_votes = 0
+        from brain.symskill.sim_interface import robot_limits_ok
+
         q_trim = np.zeros_like(q_goal)
         last = MoveResult(False, 1e9, 1e9, "progress stall")
         while not self.out_of_time():
@@ -3352,7 +3354,9 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                     stall_votes = 0
                 window_start, window_qerr0 = now, qnorm
             if qmax <= 0.25:
-                q_trim = np.clip(q_trim + 0.30 * qerr, -0.08, 0.08)
+                q_trim_cand = np.clip(q_trim + 0.30 * qerr, -0.08, 0.08)
+                if robot_limits_ok(q_goal + q_trim_cand):
+                    q_trim = q_trim_cand
             q_eff_err = (q_goal + q_trim) - qcur
             q_eff_max = float(np.abs(q_eff_err).max())
             max_jstep = min(0.055, 0.8 * float(self.sim.CLAMP))
@@ -4043,8 +4047,16 @@ class HybridSymbolicExecutor:
                     if b.goal_index < len(self._expanded_from_all)
                     else False
                 )
+                obj_b = next((o for o in scene.objects if o.id == b.object_id), None) if b.object_id else None
+                is_on_edge_nut = (
+                    obj_b is not None
+                    and PARTS.get(b.target_class, {}).get("kind") == "nut"
+                    and hasattr(self.driver, "nut_posture")
+                    and self.driver.nut_posture(obj_b.pose.to_matrix()) != "flat"
+                )
                 if (
                     not is_quant_all
+                    and not is_on_edge_nut
                     and b.object_id is not None
                     and b.assignment_confidence >= 0.5
                     and b.class_probability >= 0.5
@@ -4166,6 +4178,19 @@ class HybridSymbolicExecutor:
                         and updated.object_id is not None
                         and updated.assignment_confidence >= 0.5
                         and updated.class_probability >= 0.5
+                        and not (
+                            PARTS.get(updated.target_class, {}).get("kind") == "nut"
+                            and hasattr(self.driver, "nut_posture")
+                            and (
+                                (
+                                    obj_u := next(
+                                        (o for o in scene.objects if o.id == updated.object_id), None
+                                    )
+                                )
+                                is not None
+                                and self.driver.nut_posture(obj_u.pose.to_matrix()) != "flat"
+                            )
+                        )
                     ):
                         established[old.goal_index] = (updated.target_class, updated.seat)
                 elif updated.object_id is None:
@@ -4512,10 +4537,17 @@ class HybridSymbolicExecutor:
         and a verified held part is encoder-propagated through wrist occlusion. Only unseated,
         unheld goal parts need a table observation before planning can continue.
         """
+        live_existence: dict[str, float] = {}
+        sim = getattr(self, "sim", None)
+        if sim is not None and hasattr(sim, "scene"):
+            for obj in getattr(sim.scene(), "objects", ()) or ():
+                live_existence[obj.id] = float(getattr(obj, "existence", 1.0))
         return [
             p
             for p, seat in self.goal_seats.items()
-            if p not in poses and not self._seat_state(p, seat) and not self._holding_state(p)
+            if (p not in poses or live_existence.get(p, 1.0) < 0.5)
+            and not self._seat_state(p, seat)
+            and not self._holding_state(p)
         ]
 
     def goal_atoms(self) -> frozenset:

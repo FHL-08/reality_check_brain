@@ -245,7 +245,7 @@ class BoltSkillsMixin:
                 return True
             from scipy.spatial.transform import Rotation
 
-            from brain.symskill.sim_interface import robot_limits_ok
+            from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
             q_ref = self.sim.q()
             fpose_p = fixture_pose_world(poses)
@@ -332,7 +332,7 @@ class BoltSkillsMixin:
             # Pitching tool +Z slightly toward the bolt head (+axis_xy) around the horizontal
             # finger-opening axis ensures that after rotating the bolt head-down (+axis -> -Z),
             # tool +Z still angles downward so wrist_1 clears the tabletop and fixture walls.
-            from brain.symskill.sim_interface import robot_limits_ok
+            from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
             fixture_cov = poses["fixture"][2]
             poses_now = self.scene_parts()
@@ -1390,7 +1390,7 @@ class BoltSkillsMixin:
     ) -> dict:
         """Active perception action: select the reachable, chance-feasible wrist viewpoint
         maximizing expected task-information gain minus joint-travel cost using calibrated optics."""
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         T_cam_tcp = self._wrist_cam_to_tcp_cad()
         if T_cam_tcp is None or getattr(self, "sim", None) is None or not hasattr(self.sim, "q"):
@@ -2043,7 +2043,7 @@ class BoltSkillsMixin:
         # leaves tool +Z nearly horizontal (dot(tool_z, -n_table) < 0.25), driving wrist_1/wrist_2
         # into the tabletop at the tray. Stage the bolt once onto clear open tabletop oriented so a
         # CAD-verified 30 deg pitched regrasp clears both the fixture and the tray descent.
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         Tbolt_chk, _ = self.bolt_pose_world_and_covariance(part)
         axis_chk = (
@@ -2267,7 +2267,7 @@ class BoltSkillsMixin:
         # gain on shaft tilt across wrist and online-localised side cameras. World-Z yaw and
         # clearance height are chosen jointly for IK reachability, joint limits, exact chance-
         # constrained clearance (P <= 1e-3), and maximal axis observability, with no fixed retries.
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         reorient_moves = []
         visited_poses: list[tuple[np.ndarray, np.ndarray]] = []
@@ -2477,7 +2477,7 @@ class BoltSkillsMixin:
         # (180 degrees is a hex-head symmetry), but not for the trailing gripper body. Score both
         # descent corridors with the same swept CAD collision invariant instead of fixing a sign.
         yaw_choices = []
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         tray_spec = FIXTURE_SEATS_LOCAL["tray"]
         spec = PARTS[mid]
@@ -3272,7 +3272,7 @@ class BoltSkillsMixin:
         """Pick a bolt, reorient it head-up, align concentrically over a fixture bore, insert, and verify."""
         from scipy.spatial.transform import Rotation
 
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         out = {"part": part, "seat": seat, "primitive": "insert_bolt_into_hole", "ok": False}
         pick = self.pick_flat_bolt_head(part, rebind_fn=rebind_fn, target_upright="head_up", target_seat=seat)
@@ -3814,6 +3814,24 @@ class BoltSkillsMixin:
                     n_segments=8,
                 )["feasible"]:
                     continue
+                if any(
+                    swept_fixture_clearance(
+                        self.pinch_pos_for_q(q_cur + (k / 12.0) * (q_ab - q_cur)),
+                        self.tool_rotation_for_q(q_cur + (k / 12.0) * (q_ab - q_cur)),
+                        self.pinch_pos_for_q(q_cur + ((k + 1) / 12.0) * (q_ab - q_cur)),
+                        self.tool_rotation_for_q(q_cur + ((k + 1) / 12.0) * (q_ab - q_cur)),
+                        fx,
+                        fyaw,
+                        gap_for_g2f_cmd(g_plan),
+                        mid,
+                        part_rel=part_rel_ins,
+                        fixture_pose=fpose,
+                        table_plane=tplane,
+                    )[0]
+                    < 0.005
+                    for k in range(12)
+                ):
+                    continue
                 sols_rl = ur_ik.nearest_branch(ur_ik.ik_tcp_all(self.tcp_target_for_pinch(p_rel, R_t)), q_ab)
                 q_rl = next(
                     (
@@ -3861,7 +3879,15 @@ class BoltSkillsMixin:
                     < 0.002
                 ):
                     continue
-                dq_cost = float(np.linalg.norm(q_ab - q_cur)) + float(np.linalg.norm(q_rl - q_ab))
+                min_margin = min(
+                    robot_limits_margin(q_cur + (k / 20.0) * (q_ab - q_cur)) for k in range(1, 21)
+                )
+                min_margin = min(min_margin, robot_limits_margin(q_rl))
+                dq_cost = (
+                    float(np.linalg.norm(q_ab - q_cur))
+                    + float(np.linalg.norm(q_rl - q_ab))
+                    + 0.05 / max(min_margin, 0.002)
+                )
                 if chosen_plan is None or dq_cost < chosen_plan[0]:
                     chosen_plan = (dq_cost, p_above, p_mouth, p_rel, R_t, q_ab, q_rl, dz_rel)
             if chosen_plan is not None:
