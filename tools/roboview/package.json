@@ -1,0 +1,13 @@
+{
+  "name": "roboview",
+  "version": "1.0.0",
+  "description": "RoboView local desktop app for Reality Check Brain",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

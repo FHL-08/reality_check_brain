@@ -793,6 +793,171 @@ def _classify_event(raw: dict) -> dict:
     return {"t": t, "kind": kind, "primitive": prim, "part": part, "summary": summary, "data": d}
 
 
+def _fmt_atom(atom) -> str:
+    pred, args = atom
+    return f"{pred}({', '.join(str(a) for a in args)})" if args else str(pred)
+
+
+def _fmt_action(act) -> str:
+    op = getattr(act, "op", None)
+    name = str(getattr(op, "name", getattr(act, "name", str(act))))
+    binding = getattr(act, "binding", None)
+    if binding:
+        return f"{name}({', '.join(f'{v}={o}' for v, o in binding)})"
+    return str(act)
+
+
+def trace_astar_search(
+    st,
+    goal,
+    actions,
+    *,
+    max_expansions: int = 20000,
+    cost_of=None,
+    t: float = 0.0,
+    call_idx: int = 0,
+) -> dict:
+    import heapq
+    from brain.symskill import planner as planner_mod
+
+    atoms_set = set(st) | set(goal)
+    for a in actions:
+        atoms_set |= a.pre | a.add | a.delete
+    sorted_atoms = sorted(atoms_set, key=repr)
+    bit = {x: 1 << i for i, x in enumerate(sorted_atoms)}
+    inv_bit = {1 << i: _fmt_atom(x) for i, x in enumerate(sorted_atoms)}
+
+    def mask_of(s):
+        return sum(bit[x] for x in s)
+
+    pre = [mask_of(a.pre) for a in actions]
+    add = [mask_of(a.add) for a in actions]
+    dele = [mask_of(a.delete) for a in actions]
+    costs = [float(cost_of(a)) if cost_of is not None else 1.0 for a in actions]
+    g_mask = mask_of(goal)
+    g_bits = sorted(bit[x] for x in goal)
+    pre_bits = [sorted(bit[x] for x in a.pre) for a in actions]
+    s0 = mask_of(st)
+    h0 = planner_mod._ff_delete_relaxation_heuristic_bits(s0, g_mask, pre, add, costs, g_bits, pre_bits)
+    node_ids = {s0: 0}
+    nodes = {
+        0: {
+            "id": 0,
+            "g": 0.0,
+            "h": (None if h0 == float("inf") else round(float(h0), 3)),
+            "f": (None if h0 == float("inf") else round(float(h0), 3)),
+            "depth": 0,
+            "on_path": False,
+            "is_goal": bool((s0 & g_mask) == g_mask),
+            "added": [],
+            "deleted": [],
+        }
+    }
+    edges: list[dict] = []
+    parent: dict[int, tuple[int, int] | None] = {s0: None}
+    g_cost: dict[int, float] = {s0: 0.0}
+    depth_map: dict[int, int] = {s0: 0}
+    goal_mask_hit: int | None = None
+    exp = 0
+    tie = 0
+    frontier = [] if h0 == float("inf") else [(h0, 0.0, 0, s0)]
+    max_trace_nodes = 120
+    while frontier and exp < max_expansions:
+        _f, g, _t, s = heapq.heappop(frontier)
+        if (s & g_mask) == g_mask:
+            goal_mask_hit = s
+            break
+        exp += 1
+        src_id = node_ids.get(s)
+        for i in range(len(actions)):
+            if (s & pre[i]) != pre[i]:
+                continue
+            s2 = (s & ~dele[i]) | add[i]
+            ac = costs[i]
+            if s2 in g_cost and g_cost[s2] <= g + ac:
+                continue
+            h = planner_mod._ff_delete_relaxation_heuristic_bits(s2, g_mask, pre, add, costs, g_bits, pre_bits)
+            if h == float("inf"):
+                continue
+            g_cost[s2] = g + ac
+            parent[s2] = (s, i)
+            depth_map[s2] = depth_map.get(s, 0) + 1
+            tie += 1
+            heapq.heappush(frontier, (g + ac + h, g + ac, tie, s2))
+            if src_id is not None and len(node_ids) < max_trace_nodes:
+                dst_id = node_ids.get(s2)
+                if dst_id is None:
+                    dst_id = len(node_ids)
+                    node_ids[s2] = dst_id
+                    added_bits = add[i] & ~s
+                    del_bits = dele[i] & s
+                    nodes[dst_id] = {
+                        "id": dst_id,
+                        "g": round(float(g + ac), 3),
+                        "h": round(float(h), 3),
+                        "f": round(float(g + ac + h), 3),
+                        "depth": depth_map[s2],
+                        "on_path": False,
+                        "is_goal": bool((s2 & g_mask) == g_mask),
+                        "added": [inv_bit[b] for b in inv_bit if added_bits & b][:4],
+                        "deleted": [inv_bit[b] for b in inv_bit if del_bits & b][:4],
+                    }
+                edges.append(
+                    {
+                        "src": src_id,
+                        "dst": dst_id,
+                        "action": _fmt_action(actions[i]),
+                        "cost": round(float(ac), 3),
+                        "on_path": False,
+                    }
+                )
+    sol_states: set[int] = set()
+    sol_pairs: set[tuple[int, int]] = set()
+    plan_steps: list[dict] = []
+    if goal_mask_hit is not None:
+        cur = goal_mask_hit
+        while cur is not None:
+            if cur in node_ids:
+                sol_states.add(node_ids[cur])
+            p_entry = parent.get(cur)
+            if p_entry is None:
+                break
+            prev_s, act_idx = p_entry
+            if prev_s in node_ids and cur in node_ids:
+                sol_pairs.add((node_ids[prev_s], node_ids[cur]))
+            act_obj = actions[act_idx]
+            op_obj = getattr(act_obj, "op", None)
+            plan_steps.append(
+                {
+                    "action": _fmt_action(act_obj),
+                    "name": str(getattr(op_obj, "name", getattr(act_obj, "name", str(act_obj)))),
+                    "args": [f"{v}={o}" for v, o in getattr(act_obj, "binding", ())],
+                    "cost": round(float(costs[act_idx]), 3),
+                }
+            )
+            cur = prev_s
+        plan_steps.reverse()
+    for nid in sol_states:
+        if nid in nodes:
+            nodes[nid]["on_path"] = True
+    for e in edges:
+        if (e["src"], e["dst"]) in sol_pairs:
+            e["on_path"] = True
+    return {
+        "t": round(float(t), 3),
+        "call_idx": int(call_idx),
+        "state_atoms": sorted(_fmt_atom(a) for a in st),
+        "goal_atoms": sorted(_fmt_atom(a) for a in goal),
+        "n_actions": len(actions),
+        "h0": (None if h0 == float("inf") else round(float(h0), 3)),
+        "expansions": exp,
+        "found": goal_mask_hit is not None,
+        "plan": plan_steps,
+        "nodes": [nodes[k] for k in sorted(nodes.keys())],
+        "edges": edges,
+    }
+
+
 def record_single_episode(
     spec: str,
     seed: int,
@@ -841,6 +1006,7 @@ def record_single_episode(
         "truth_frames": [],
         "timed_events": [],
         "candidates": [],
+        "planner_traces": [],
         "stage": "localize_cameras",
         "geoms_static": None,
         "mesh_files": {},
@@ -855,6 +1021,8 @@ def record_single_episode(
     }
 
     # Save originals to restore cleanly
+    from brain.symskill import planner as planner_mod
+
     orig_adapter_init = si.ObservedEngineAdapter.__init__
     orig_observe_step = si.ObservedEngineAdapter._observe_step
     orig_raw_scene = MultiCamPerception.raw_scene
@@ -863,6 +1031,7 @@ def record_single_episode(
     orig_hexec_init = hybrid.HybridExecutor.__init__
     orig_hsexec_init = hybrid.HybridSymbolicExecutor.__init__
     orig_perturb = perception_scoring.perturb_cameras_and_table
+    orig_planner_plan = planner_mod.plan
     orig_stage_methods = {
         "pick_flat_bolt_head": hybrid.HybridExecutor.pick_flat_bolt_head,
         "stand_bolt_in_tray": hybrid.HybridExecutor.stand_bolt_in_tray,
@@ -1162,6 +1331,25 @@ def record_single_episode(
 
         return wrapped
 
+    def hooked_planner_plan(st, goal, actions, max_expansions=20000, cost_of=None):
+        res = orig_planner_plan(st, goal, actions, max_expansions=max_expansions, cost_of=cost_of)
+        try:
+            t_now = float(state["sim"].time()) if state["sim"] is not None else 0.0
+            state["planner_traces"].append(
+                trace_astar_search(
+                    st,
+                    goal,
+                    actions,
+                    max_expansions=max_expansions,
+                    cost_of=cost_of,
+                    t=t_now,
+                    call_idx=len(state["planner_traces"]),
+                )
+            )
+        except Exception:
+            pass
+        return res
+
     perception_scoring.perturb_cameras_and_table = hooked_perturb
     ConvKeypoints.maps_batch = hooked_maps_batch
     MultiCamPerception.measurement_factors = hooked_meas_factors
@@ -1170,6 +1358,7 @@ def record_single_episode(
     si.ObservedEngineAdapter._observe_step = hooked_observe_step
     hybrid.HybridExecutor.__init__ = hooked_hexec_init
     hybrid.HybridSymbolicExecutor.__init__ = hooked_hsexec_init
+    planner_mod.plan = hooked_planner_plan
     for mname, mfn in orig_stage_methods.items():
         setattr(hybrid.HybridExecutor, mname, _make_stage_wrapper(mname, mfn))
 
@@ -1191,6 +1380,7 @@ def record_single_episode(
         si.ObservedEngineAdapter._observe_step = orig_observe_step
         hybrid.HybridExecutor.__init__ = orig_hexec_init
         hybrid.HybridSymbolicExecutor.__init__ = orig_hsexec_init
+        planner_mod.plan = orig_planner_plan
         for mname, mfn in orig_stage_methods.items():
             setattr(hybrid.HybridExecutor, mname, mfn)
 
@@ -1217,7 +1407,7 @@ def record_single_episode(
     meta = {
         "episode_id": ep_id,
         "task_id": str(task.task_id),
-        "instruction": str(getattr(task, "instruction", "") or ""),
+        "instruction": str(result.get("instruction") or getattr(task, "instruction", "") or ""),
         "description": str(getattr(task, "description", "") or ""),
         "spec": str(spec),
         "seed": int(seed),
@@ -1247,6 +1437,7 @@ def record_single_episode(
     (ep_dir / "events.json").write_text(json.dumps(events_clean, indent=2, default=str))
     (ep_dir / "candidates.json").write_text(json.dumps(state["candidates"], indent=2, default=str))
     (ep_dir / "result.json").write_text(json.dumps(result, indent=2, default=str))
+    (ep_dir / "planner_trace.json").write_text(json.dumps(state["planner_traces"], indent=2, default=str))
 
     # Auto health report (health.json) strictly offline from recorded frames/truth
     try:

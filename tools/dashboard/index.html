@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Reality Check · Episode Debug Dashboard</title>
+  <title>RoboView</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -26,14 +26,25 @@
         <div class="brand">
           <div class="brand-mark"></div>
           <div class="brand-text">
-            <div class="brand-title">Episode Debug</div>
+            <div class="brand-title">RoboView</div>
             <div class="brand-sub" id="sidebarSubtitle">Loading…</div>
           </div>
+          <button id="pickFolderBtn" class="folder-btn hidden" type="button" title="Episodes folder">Folder</button>
         </div>
         <div class="sidebar-controls">
           <form id="runTaskForm" class="run-panel">
             <input id="runTaskInput" class="search-input" list="taskOptions" placeholder="Task ID…" autocomplete="off" />
             <datalist id="taskOptions"></datalist>
+            <div class="run-row">
+              <select id="runBackendSelect" class="select-compact backend-select" aria-label="Compute backend">
+                <option value="colab:L4">Colab L4</option>
+                <option value="colab:A100">Colab A100</option>
+                <option value="colab:H100">Colab H100</option>
+                <option value="colab:T4">Colab T4</option>
+                <option value="local">Local CPU</option>
+              </select>
+              <button id="stopColabBtn" class="stop-vm-btn hidden" type="button">Stop VM</button>
+            </div>
             <div class="run-row">
               <input id="runSeedInput" class="seed-input mono" type="number" value="6000" min="0" />
               <label class="toggle-row compact">
@@ -41,13 +52,18 @@
                 <span>Perturb</span>
               </label>
               <button id="runTaskBtn" class="run-btn" type="submit">Run</button>
+              <button id="stopRunBtn" class="stop-btn hidden" type="button">Stop</button>
             </div>
             <div id="runStatus" class="run-status hidden"></div>
           </form>
-          <input id="epSearch" class="search-input" type="search" placeholder="Filter task or seed…" />
-          <label class="toggle-row">
+          <div class="sidebar-mode-tabs" id="sidebarModeTabs">
+            <button class="sb-tab active" data-sb-mode="episodes" type="button">Episodes</button>
+            <button class="sb-tab" data-sb-mode="tasks" type="button">All Tasks</button>
+          </div>
+          <input id="epSearch" class="search-input" type="search" placeholder="Filter…" />
+          <label class="toggle-row" id="failedOnlyWrap">
             <input id="failedOnlyToggle" type="checkbox" />
-            <span>Failed / false-accept only</span>
+            <span>Failed only</span>
           </label>
         </div>
       </div>
@@ -71,6 +87,11 @@
           </div>
         </div>
         <div class="top-outcome">
+          <div class="workspace-tabs" id="workspaceTabs">
+            <button class="ws-tab active" data-ws="replay" type="button">Replay</button>
+            <button class="ws-tab" data-ws="inputs" type="button">Inputs &amp; Regex</button>
+            <button class="ws-tab" data-ws="planner" type="button">Planner &amp; A*</button>
+          </div>
           <div class="outcome-chips" id="outcomeChips">
             <span class="chip chip-muted">—</span>
           </div>
@@ -78,8 +99,8 @@
         </div>
       </header>
 
-      <!-- ROW 2: CONTENT 2-COLUMN GRID (LEFT 60%: 3D + TABLE TABS | RIGHT 40%: 3 CAMERAS) -->
-      <section class="content-grid">
+      <!-- ROW 2: WORKSPACE VIEWS -->
+      <section class="content-grid" id="view-replay">
         <!-- LEFT COLUMN -->
         <div class="left-col">
           <!-- MAIN 3D VIEWPORT CARD -->
@@ -267,6 +288,9 @@
         </div>
       </section>
 
+      <section id="view-inputs" class="rv-view hidden"></section>
+      <section id="view-planner" class="rv-view hidden"></section>
+
       <!-- ROW 3: COMPACT TIMELINE BAR (~72px) -->
       <footer class="card timeline-card">
         <div class="timeline-controls">
@@ -291,6 +315,16 @@
         <div class="event-strip" id="eventStrip"></div>
       </footer>
     </main>
+  </div>
+
+  <div id="rvLightbox" class="rv-lightbox hidden">
+    <div class="rv-lightbox-inner">
+      <div class="rv-lightbox-head">
+        <span id="rvLightboxTitle" class="mono"></span>
+        <button id="rvLightboxClose" class="icon-btn" type="button">×</button>
+      </div>
+      <img id="rvLightboxImg" alt="Zoomed view" />
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HTTP server for the Track C Episode Debug Dashboard.
+"""Local HTTP server for RoboView (Track C Episode Debug & Planner Inspector).
 
 Usage:
     uv run python tools/dashboard/serve.py <episodes_dir> [--port 8765] [--host 127.0.0.1]
@@ -11,11 +11,14 @@ import argparse
 import functools
 import json
 import mimetypes
+import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,27 +26,310 @@ from urllib.parse import unquote, urlparse
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = DASHBOARD_DIR.parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 _RUNS_LOCK = threading.Lock()
 _RUNS: list[dict] = []
+_RUN_PROCS: dict[str, subprocess.Popen] = {}
+_STATE_LOCK = threading.Lock()
+
+_SELECTOR_WORDS = (
+    "smallest",
+    "smaller",
+    "small",
+    "largest",
+    "larger",
+    "bigger",
+    "big",
+    "short",
+    "shorter",
+    "shortest",
+    "long",
+    "longer",
+    "longest",
+    "widest",
+    "mid-sized",
+    "medium-sized",
+    "middle-sized",
+    "medium",
+    "middle",
+    "second-largest",
+    "nearest",
+    "nearer",
+    "closest",
+    "farthest",
+    "farther",
+    "furthest",
+)
+
+_ORDER_WORDS = ("first", "then", "after", "before", "next", "finally", "once", "second")
+
+
+def _load_task_catalog() -> tuple[list[str], list[dict]]:
+    catalog_by_id: dict[str, dict] = {
+        "bolt_to_tray": {
+            "task_id": "bolt_to_tray",
+            "tier": "public",
+            "ordered": False,
+            "instruction": "Place the bolt in the tray.",
+            "instructions": ["Place the bolt in the tray."],
+            "n_goals": 1,
+            "goals": [],
+        },
+        "bolt_and_nut_to_fixture": {
+            "task_id": "bolt_and_nut_to_fixture",
+            "tier": "public",
+            "ordered": False,
+            "instruction": "Insert the bolt into its hole and seat the nut in its hex pocket.",
+            "instructions": ["Insert the bolt into its hole and seat the nut in its hex pocket."],
+            "n_goals": 2,
+            "goals": [],
+        },
+    }
+    pack_roots = [
+        REPO_ROOT / "evals" / "tasks" / "packs",
+        REPO_ROOT / "out" / "symskill_evals" / "evals" / "tasks" / "packs",
+    ]
+    for root in pack_roots:
+        if not root.exists():
+            continue
+        for jp in sorted(root.glob("*/*.json")):
+            tid = jp.stem
+            if tid in catalog_by_id:
+                continue
+            tier = jp.parent.name
+            try:
+                data = json.loads(jp.read_text())
+                instrs = data.get("instructions") or []
+                if not instrs and data.get("instruction"):
+                    instrs = [data["instruction"]]
+                goals = data.get("goals") or []
+                catalog_by_id[tid] = {
+                    "task_id": str(data.get("task_id") or tid),
+                    "tier": tier,
+                    "ordered": bool(data.get("ordered", False)),
+                    "instruction": str(instrs[0]) if instrs else "",
+                    "instructions": [str(x) for x in instrs[:3]],
+                    "n_goals": len(goals),
+                    "goals": goals,
+                }
+            except Exception:
+                catalog_by_id[tid] = {
+                    "task_id": tid,
+                    "tier": tier,
+                    "ordered": False,
+                    "instructions": [],
+                    "goals": [],
+                }
+    ids = sorted(catalog_by_id.keys())
+    catalog = [catalog_by_id[k] for k in ids]
+    return ids, catalog
 
 
 def _list_available_tasks() -> list[str]:
-    tasks: set[str] = {"bolt_to_tray", "bolt_and_nut_to_fixture"}
-    packs_dir = REPO_ROOT / "out" / "symskill_evals" / "evals" / "tasks" / "packs"
-    if packs_dir.exists():
-        for jp in packs_dir.glob("*/*.json"):
-            tasks.add(jp.stem)
-    return sorted(tasks)
+    ids, _ = _load_task_catalog()
+    return ids
 
 
-def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: bool) -> dict:
+def _trace_instruction_regex(text: str) -> dict:
+    """Run the exact SymSkill regex parser and return step-by-step regex matches."""
+    from brain.symskill import goal_binding as gb
+
+    raw = str(text or "").strip()
+    lower = raw.lower()
+    if not raw:
+        return {
+            "raw": "",
+            "tokens": [],
+            "shapes": [],
+            "explicit_classes": [],
+            "selectors": [],
+            "excluded_kinds": [],
+            "clauses": [],
+            "goals": [],
+            "ordered": False,
+        }
+
+    parsed = gb.parse_instruction_specification(raw)
+
+    tokens: list[dict] = []
+    for m in re.finditer(r"\b(bolts?|nuts?|washers?|fasteners?|parts?|pieces?|items?)\b", lower):
+        tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "shape"})
+    for m in re.finditer(r"\bm(?:12|16|20|24|30|33|36)(?:x\d+)?\b", lower):
+        tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "size"})
+    for w in _SELECTOR_WORDS:
+        for m in re.finditer(rf"\b{re.escape(w)}\b", lower):
+            tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "selector"})
+    for m in re.finditer(r"\b(tray|bin|box|hole|bore|socket|pocket|recess|hex|washer)\b", lower):
+        tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "seat"})
+    for w in _ORDER_WORDS:
+        for m in re.finditer(rf"\b{re.escape(w)}\b", lower):
+            tokens.append({"start": m.start(), "end": m.end(), "text": raw[m.start() : m.end()], "kind": "order"})
+    tokens.sort(key=lambda t: (t["start"], -(t["end"] - t["start"])))
+
+    raw_clauses = gb._split_top_level_clauses(raw)
+    excluded_kinds: set[str] = set()
+    clause_steps: list[dict] = []
+    for cl in raw_clauses:
+        cl_low = cl.lower()
+        if gb._is_exclusion_clause(cl_low):
+            kinds = [k for _, k, _ in gb._kind_mentions(cl_low)]
+            excluded_kinds.update(kinds)
+            clause_steps.append(
+                {
+                    "text": cl,
+                    "role": "exclusion",
+                    "excluded_kinds": kinds,
+                    "subject": "",
+                    "destination": "",
+                    "seat": "",
+                    "on_kind": "",
+                    "standing": False,
+                    "refs": [],
+                }
+            )
+            continue
+        clause_steps.append({"text": cl, "role": "pending"})
+
+    has_prior_goal = False
+    last_kind = ""
+    last_seat = ""
+    last_bore_seat = ""
+    for item in clause_steps:
+        if item["role"] == "exclusion":
+            continue
+        cl = item["text"]
+        cl_low = cl.lower()
+        if gb._is_start_state_clause(cl_low, has_prior_goal=has_prior_goal):
+            km = gb._kind_mentions(cl_low)
+            if len(km) == 1:
+                last_kind = km[0][1]
+            item.update(
+                {
+                    "role": "start_state",
+                    "subject": cl,
+                    "destination": "",
+                    "seat": "",
+                    "on_kind": "",
+                    "standing": False,
+                    "refs": [],
+                }
+            )
+            continue
+        subj_text, dest_text, is_standing = gb._split_subject_and_destination(cl)
+        seat, on_kind = gb._parse_seat_text(dest_text)
+        if on_kind == "washer" and seat in ("", "matching_bore"):
+            seat = last_bore_seat if last_bore_seat else "matching_bore"
+        if not seat and not on_kind and last_seat == "tray":
+            seat = "tray"
+        refs = gb._parse_subject_refs(
+            subj_text,
+            inherited_kind=last_kind,
+            excluded_kinds=tuple(sorted(excluded_kinds)),
+        )
+        if refs:
+            has_prior_goal = True
+            last_kind = refs[-1]["kind"]
+        if seat:
+            last_seat = seat
+            if seat.startswith("bore_") or seat == "matching_bore":
+                last_bore_seat = seat
+        item.update(
+            {
+                "role": "goal",
+                "subject": subj_text,
+                "destination": dest_text,
+                "seat": seat,
+                "on_kind": on_kind,
+                "standing": bool(is_standing),
+                "refs": refs,
+            }
+        )
+
+    goals_out = []
+    for g in parsed.get("goals") or ():
+        gd = asdict(g) if hasattr(g, "__dataclass_fields__") else dict(g)
+        goals_out.append(gd)
+
+    return {
+        "raw": raw,
+        "tokens": tokens,
+        "shapes": list(parsed.get("shapes") or ()),
+        "explicit_classes": list(parsed.get("explicit_classes") or ()),
+        "selectors": list(parsed.get("selectors") or ()),
+        "excluded_kinds": sorted(excluded_kinds),
+        "clauses": clause_steps,
+        "goals": goals_out,
+        "ordered": bool(parsed.get("ordered", False)),
+    }
+
+
+def _build_episode_analysis(ep_dir: Path, rel_name: str) -> dict:
+    meta = json.loads((ep_dir / "meta.json").read_text()) if (ep_dir / "meta.json").exists() else {}
+    result = json.loads((ep_dir / "result.json").read_text()) if (ep_dir / "result.json").exists() else {}
+    events = json.loads((ep_dir / "events.json").read_text()) if (ep_dir / "events.json").exists() else []
+    planner_traces = (
+        json.loads((ep_dir / "planner_trace.json").read_text())
+        if (ep_dir / "planner_trace.json").exists()
+        else []
+    )
+
+    instruction = str(result.get("instruction") or meta.get("instruction") or "")
+    regex_trace = _trace_instruction_regex(instruction)
+
+    input_images: dict[str, str | None] = {}
+    frames_dir = ep_dir / "frames"
+    for view in ("wrist", "left", "right"):
+        p = frames_dir / f"f0000_{view}_rgb.jpg"
+        if not p.exists() and frames_dir.exists():
+            matches = sorted(frames_dir.glob(f"*_{view}_rgb.jpg"))
+            p = matches[0] if matches else p
+        input_images[view] = f"/episodes/{rel_name}/frames/{p.name}" if p.exists() else None
+
+    bindings = result.get("bindings") or []
+    actions = result.get("actions") or []
+    driver_events = result.get("events") or []
+
+    return {
+        "episode_id": meta.get("episode_id", rel_name),
+        "task_id": meta.get("task_id", rel_name),
+        "seed": meta.get("seed"),
+        "instruction": instruction,
+        "input_images": input_images,
+        "regex_trace": regex_trace,
+        "bindings": bindings,
+        "actions": actions,
+        "driver_events": driver_events,
+        "timed_events": events,
+        "planner_traces": planner_traces,
+        "success": bool(meta.get("success")),
+        "symbolic_success": bool(meta.get("symbolic_success")),
+        "seconds": meta.get("seconds"),
+        "failure": meta.get("failure"),
+    }
+
+
+def _start_task_run(
+    episodes_dir: Path,
+    task: str,
+    seed: int,
+    perturb_cameras: bool,
+    episode_seconds: int = 180,
+    backend: str = "local",
+    gpu: str = "L4",
+) -> dict:
     run_id = uuid.uuid4().hex[:8]
+    use_colab = backend == "colab"
     rec = {
         "id": run_id,
         "task": task,
         "seed": int(seed),
         "perturb_cameras": bool(perturb_cameras),
+        "episode_seconds": int(episode_seconds),
+        "backend": "colab" if use_colab else "local",
+        "gpu": gpu if use_colab else None,
+        "stage": f"Starting {gpu}…" if use_colab else f"Running {task}",
         "status": "running",
         "exit_code": None,
         "started_at": time.time(),
@@ -52,7 +338,45 @@ def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: b
     }
     with _RUNS_LOCK:
         _RUNS.insert(0, rec)
-        del _RUNS[20:]
+        del _RUNS[30:]
+
+    if use_colab:
+        from tools.dashboard import colab_runner
+
+        def _set_stage(msg: str) -> None:
+            with _RUNS_LOCK:
+                rec["stage"] = msg
+
+        def _colab_worker() -> None:
+            try:
+                rc, out, err = colab_runner.run_episode_on_colab(
+                    episodes_dir=episodes_dir,
+                    task=task,
+                    seed=int(seed),
+                    perturb_cameras=bool(perturb_cameras),
+                    episode_seconds=int(episode_seconds),
+                    gpu=gpu,
+                    progress_cb=_set_stage,
+                )
+                with _RUNS_LOCK:
+                    if rec["status"] == "cancelled":
+                        rec["exit_code"] = -15
+                        rec["finished_at"] = time.time()
+                        return
+                    rec["exit_code"] = int(rc)
+                    rec["status"] = "done" if rc == 0 else "error"
+                    rec["finished_at"] = time.time()
+                    if rc != 0:
+                        rec["error"] = (err or out or "")[-400:]
+            except Exception as exc:
+                with _RUNS_LOCK:
+                    rec["exit_code"] = -1
+                    rec["status"] = "error"
+                    rec["finished_at"] = time.time()
+                    rec["error"] = str(exc)
+
+        threading.Thread(target=_colab_worker, daemon=True).start()
+        return rec
 
     cmd = [
         sys.executable,
@@ -61,6 +385,8 @@ def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: b
         task,
         "--seed",
         str(int(seed)),
+        "--episode-seconds",
+        str(int(episode_seconds)),
         "--overwrite",
         "--out",
         str(episodes_dir),
@@ -68,17 +394,37 @@ def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: b
     if perturb_cameras:
         cmd.append("--perturb-cameras")
 
+    env = dict(os.environ)
+    env["MUJOCO_GL"] = env.get("MUJOCO_GL", "egl")
+    env["PYTHONPATH"] = str(REPO_ROOT)
+
     def _worker() -> None:
         try:
-            proc = subprocess.run(cmd, check=False, cwd=str(REPO_ROOT), capture_output=True, text=True)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             with _RUNS_LOCK:
+                _RUN_PROCS[run_id] = proc
+            out, err = proc.communicate()
+            with _RUNS_LOCK:
+                _RUN_PROCS.pop(run_id, None)
+                if rec["status"] == "cancelled":
+                    rec["exit_code"] = int(proc.returncode or -15)
+                    rec["finished_at"] = time.time()
+                    return
                 rec["exit_code"] = int(proc.returncode)
                 rec["status"] = "done" if proc.returncode == 0 else "error"
                 rec["finished_at"] = time.time()
                 if proc.returncode != 0:
-                    rec["error"] = (proc.stderr or proc.stdout or "")[-400:]
+                    rec["error"] = (err or out or "")[-400:]
         except Exception as exc:
             with _RUNS_LOCK:
+                _RUN_PROCS.pop(run_id, None)
                 rec["exit_code"] = -1
                 rec["status"] = "error"
                 rec["finished_at"] = time.time()
@@ -86,6 +432,19 @@ def _start_task_run(episodes_dir: Path, task: str, seed: int, perturb_cameras: b
 
     threading.Thread(target=_worker, daemon=True).start()
     return rec
+
+
+def _cancel_run(run_id: str) -> bool:
+    with _RUNS_LOCK:
+        proc = _RUN_PROCS.get(run_id)
+        for r in _RUNS:
+            if r["id"] == run_id and r["status"] == "running":
+                r["status"] = "cancelled"
+                r["finished_at"] = time.time()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            return True
+    return False
 
 
 def _scan_episodes(episodes_dir: Path) -> list[dict]:
@@ -102,6 +461,13 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
             meta = json.loads(meta_path.read_text())
         except Exception:
             continue
+        instruction = str(meta.get("instruction") or "")
+        if not instruction and (sub / "result.json").exists():
+            try:
+                res = json.loads((sub / "result.json").read_text())
+                instruction = str(res.get("instruction") or "")
+            except Exception:
+                pass
         health = None
         health_path = sub / "health.json"
         if health_path.exists():
@@ -123,7 +489,7 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
                 "dir": sub.name,
                 "task_id": meta.get("task_id", sub.name),
                 "seed": meta.get("seed"),
-                "instruction": meta.get("instruction", ""),
+                "instruction": instruction,
                 "success": bool(meta.get("success")),
                 "symbolic_success": bool(meta.get("symbolic_success")),
                 "false_accept": bool(meta.get("false_accept")),
@@ -140,12 +506,16 @@ def _scan_episodes(episodes_dir: Path) -> list[dict]:
 
 
 class DashboardHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, episodes_dir: Path, **kwargs):
-        self.episodes_dir = episodes_dir
+    def __init__(self, *args, app_state: dict, **kwargs):
+        self.app_state = app_state
         super().__init__(*args, directory=str(DASHBOARD_DIR), **kwargs)
 
+    @property
+    def episodes_dir(self) -> Path:
+        with _STATE_LOCK:
+            return self.app_state["episodes_dir"]
+
     def log_message(self, format: str, *args) -> None:
-        # Keep stdout clean unless errors occur
         if args and str(args[1]).startswith(("4", "5")):
             super().log_message(format, *args)
 
@@ -158,13 +528,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json_body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+
     def _send_file(self, path: Path) -> None:
         try:
             resolved = path.resolve()
         except Exception:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        # Ensure path stays inside episodes_dir
         if not resolved.is_relative_to(self.episodes_dir):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
@@ -194,18 +571,33 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         req_path = unquote(parsed.path)
 
         if req_path == "/api/episodes":
-            self._send_json(
-                {"episodes_dir": str(self.episodes_dir), "episodes": _scan_episodes(self.episodes_dir)}
-            )
+            ep_dir = self.episodes_dir
+            self._send_json({"episodes_dir": str(ep_dir), "episodes": _scan_episodes(ep_dir)})
             return
 
         if req_path == "/api/tasks":
-            self._send_json({"tasks": _list_available_tasks()})
+            ids, catalog = _load_task_catalog()
+            self._send_json({"tasks": ids, "catalog": catalog})
             return
 
         if req_path == "/api/runs":
             with _RUNS_LOCK:
                 self._send_json({"runs": list(_RUNS)})
+            return
+
+        if req_path == "/api/colab/status":
+            from tools.dashboard import colab_runner
+
+            self._send_json(colab_runner.colab_status())
+            return
+
+        if req_path.startswith("/api/episode/") and req_path.endswith("/analysis"):
+            rel_name = req_path[len("/api/episode/") : -len("/analysis")].strip("/")
+            ep_dir = (self.episodes_dir / rel_name).resolve()
+            if not ep_dir.is_relative_to(self.episodes_dir) or not ep_dir.is_dir():
+                self._send_json({"error": "episode not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(_build_episode_analysis(ep_dir, rel_name))
             return
 
         if req_path.startswith("/episodes/"):
@@ -225,14 +617,46 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
+
+        if req_path == "/api/parse-instruction":
+            body = self._read_json_body()
+            if body is None:
+                self._send_json({"error": "invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            text = str(body.get("instruction", ""))
+            self._send_json(_trace_instruction_regex(text))
+            return
+
+        if req_path == "/api/episodes-dir":
+            body = self._read_json_body()
+            if body is None or not body.get("path"):
+                self._send_json({"error": "missing path"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            new_dir = Path(str(body["path"])).expanduser().resolve()
+            new_dir.mkdir(parents=True, exist_ok=True)
+            with _STATE_LOCK:
+                self.app_state["episodes_dir"] = new_dir
+            self._send_json({"episodes_dir": str(new_dir), "episodes": _scan_episodes(new_dir)})
+            return
+
+        if req_path == "/api/colab/stop":
+            from tools.dashboard import colab_runner
+
+            self._send_json(colab_runner.stop_colab_session())
+            return
+
+        if req_path.startswith("/api/runs/") and req_path.endswith("/cancel"):
+            run_id = req_path[len("/api/runs/") : -len("/cancel")].strip("/")
+            ok = _cancel_run(run_id)
+            self._send_json({"cancelled": ok, "id": run_id})
+            return
+
         if req_path != "/api/run":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            body = json.loads(raw.decode("utf-8"))
-        except Exception:
+
+        body = self._read_json_body()
+        if body is None:
             self._send_json({"error": "invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
             return
         task = str(body.get("task", "")).strip()
@@ -241,29 +665,44 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         try:
             seed = int(body.get("seed", 6000))
+            episode_seconds = int(body.get("episode_seconds", 180))
         except Exception:
-            self._send_json({"error": "invalid seed"}, status=HTTPStatus.BAD_REQUEST)
+            self._send_json({"error": "invalid seed or episode_seconds"}, status=HTTPStatus.BAD_REQUEST)
             return
         perturb = bool(body.get("perturb_cameras", True))
-        rec = _start_task_run(self.episodes_dir, task, seed, perturb)
+        backend = str(body.get("backend", "local")).strip().lower()
+        gpu = str(body.get("gpu", "L4")).strip().upper()
+        rec = _start_task_run(
+            self.episodes_dir,
+            task,
+            seed,
+            perturb,
+            episode_seconds=episode_seconds,
+            backend=backend,
+            gpu=gpu,
+        )
         self._send_json({"run": rec}, status=HTTPStatus.ACCEPTED)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Serve the Track C Episode Debug Dashboard.")
-    ap.add_argument("episodes_dir", type=str, help="Directory containing recorded episodes")
+    ap = argparse.ArgumentParser(description="Serve RoboView Episode Debug & Planner Inspector.")
+    ap.add_argument(
+        "episodes_dir",
+        nargs="?",
+        default=str(REPO_ROOT / "out" / "episodes"),
+        help="Directory containing recorded episodes",
+    )
     ap.add_argument("--host", type=str, default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     args = ap.parse_args()
 
     ep_dir = Path(args.episodes_dir).resolve()
-    if not ep_dir.exists():
-        print(f"Warning: episodes directory does not exist yet: {ep_dir}", file=sys.stderr)
-        ep_dir.mkdir(parents=True, exist_ok=True)
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    app_state = {"episodes_dir": ep_dir}
 
-    handler = functools.partial(DashboardHandler, episodes_dir=ep_dir)
+    handler = functools.partial(DashboardHandler, app_state=app_state)
     server = ThreadingHTTPServer((args.host, args.port), handler)
-    print(f"Episode Debug Dashboard serving {ep_dir}")
+    print(f"RoboView server serving {ep_dir}", flush=True)
     print(f"Open: http://{args.host}:{args.port}/", flush=True)
     try:
         server.serve_forever()

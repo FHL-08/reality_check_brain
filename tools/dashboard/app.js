@@ -1,9 +1,16 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { renderInputsAndRegex, renderPlannerDynamics } from './planner_graph.js';
 
 // ---- Global State ----
 const state = {
   episodes: [],
+  catalog: [],
+  sidebarMode: 'episodes',
+  workspaceView: 'replay',
+  analysis: null,
+  selectedAstarCall: 0,
+  lastPlannerActionIdx: -2,
   currentEp: null,
   meta: null,
   frames: [],
@@ -707,6 +714,43 @@ async function loadEpisodeList() {
 function renderSidebar() {
   const container = document.getElementById('episodeList');
   const query = document.getElementById('epSearch').value.trim().toLowerCase();
+  const failedOnlyWrap = document.getElementById('failedOnlyWrap');
+  if (failedOnlyWrap) failedOnlyWrap.classList.toggle('hidden', state.sidebarMode !== 'episodes');
+
+  if (state.sidebarMode === 'tasks') {
+    const filteredTasks = (state.catalog || []).filter((t) => {
+      if (!query) return true;
+      return `${t.task_id} ${t.tier || ''} ${t.instruction || ''}`.toLowerCase().includes(query);
+    });
+    container.innerHTML = '';
+    for (const t of filteredTasks) {
+      const card = document.createElement('div');
+      card.className = 'task-cat-item';
+      const ordChip = t.ordered ? '<span class="chip chip-amber">ordered</span>' : '';
+      card.innerHTML = `
+        <div class="task-cat-head">
+          <span class="task-cat-id" title="${t.task_id}">${t.task_id}</span>
+          <button class="task-cat-run" type="button">Run</button>
+        </div>
+        <div class="task-cat-meta">
+          <span class="chip chip-muted mono">${t.tier || '—'}</span>
+          <span class="mono">${t.n_goals || 0}g</span>
+          ${ordChip}
+        </div>
+      `;
+      card.querySelector('.task-cat-run').addEventListener('click', () => {
+        const inp = document.getElementById('runTaskInput');
+        if (inp) inp.value = t.task_id;
+        document.getElementById('runTaskForm')?.requestSubmit();
+      });
+      container.appendChild(card);
+    }
+    if (!filteredTasks.length) {
+      container.innerHTML = '<div style="padding:12px;color:var(--text-dim);font-size:11.5px;">No matching tasks.</div>';
+    }
+    return;
+  }
+
   const failedOnly = document.getElementById('failedOnlyToggle').checked;
 
   const filtered = state.episodes.filter((e) => {
@@ -763,12 +807,13 @@ async function selectEpisode(epDir) {
   state.currentEp = epDir;
   renderSidebar();
 
-  const [meta, frames, truthFrames, events, candidates] = await Promise.all([
+  const [meta, frames, truthFrames, events, candidates, analysis] = await Promise.all([
     fetch(`/episodes/${epDir}/meta.json`).then((r) => r.json()),
     fetch(`/episodes/${epDir}/frames.json`).then((r) => r.json()),
     fetch(`/episodes/${epDir}/truth.json`).then((r) => r.json()).catch(() => []),
     fetch(`/episodes/${epDir}/events.json`).then((r) => r.json()).catch(() => []),
     fetch(`/episodes/${epDir}/candidates.json`).then((r) => r.json()).catch(() => []),
+    fetch(`/api/episode/${encodeURIComponent(epDir)}/analysis`).then((r) => r.json()).catch(() => null),
   ]);
 
   state.meta = meta;
@@ -776,6 +821,9 @@ async function selectEpisode(epDir) {
   state.truthFrames = truthFrames || [];
   state.events = events || [];
   state.candidates = candidates || [];
+  state.analysis = analysis;
+  state.selectedAstarCall = 0;
+  state.lastPlannerActionIdx = -2;
   state.frameIdx = 0;
   state.selectedCandBatch = -1;
 
@@ -833,7 +881,83 @@ async function selectEpisode(epDir) {
 
   await viewer.initEpisodeGeoms(meta.geoms_static);
   viewer.resize();
+  renderRoboViewPanels(true);
   await renderCurrentFrame();
+}
+
+function openLightbox(src, label) {
+  const lb = document.getElementById('rvLightbox');
+  const img = document.getElementById('rvLightboxImg');
+  const title = document.getElementById('rvLightboxTitle');
+  if (!lb || !img || !title) return;
+  img.src = src;
+  title.textContent = label || '';
+  lb.classList.remove('hidden');
+}
+
+function seekToTime(t) {
+  state.frameIdx = findFrameIndexForTime(t);
+  document.getElementById('frameSlider').value = String(state.frameIdx);
+  renderCurrentFrame();
+}
+
+function renderRoboViewPanels(force = false) {
+  const frame = state.frames[state.frameIdx];
+  const curT = frame ? Number(frame.t || 0) : 0;
+
+  if (state.workspaceView === 'inputs' || force) {
+    renderInputsAndRegex(state.analysis, document.getElementById('view-inputs'), {
+      onParseCustom: async (text) => {
+        try {
+          const res = await fetch('/api/parse-instruction', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ instruction: text }),
+          });
+          const rx = await res.json();
+          if (state.analysis) {
+            state.analysis = { ...state.analysis, regex_trace: rx };
+            renderRoboViewPanels(true);
+          }
+        } catch (err) {
+          console.error('Parse failed', err);
+        }
+      },
+      onZoomImage: openLightbox,
+    });
+  }
+
+  if (state.workspaceView === 'planner') {
+    const actions = (state.analysis && state.analysis.actions) || [];
+    let actIdx = -1;
+    for (let i = 0; i < actions.length; i++) {
+      if (Number(actions[i].t ?? 0) <= curT + 0.05) actIdx = i;
+    }
+    if (force || actIdx !== state.lastPlannerActionIdx) {
+      state.lastPlannerActionIdx = actIdx;
+      renderPlannerDynamics(state.analysis, curT, document.getElementById('view-planner'), {
+        selectedCallIdx: state.selectedAstarCall,
+        onSelectCall: (idx) => {
+          state.selectedAstarCall = idx;
+          renderRoboViewPanels(true);
+        },
+        onSeekTime: seekToTime,
+      });
+    }
+  }
+}
+
+function switchWorkspaceView(viewName) {
+  state.workspaceView = viewName;
+  document.querySelectorAll('.ws-tab').forEach((b) => b.classList.toggle('active', b.dataset.ws === viewName));
+  document.getElementById('view-replay').classList.toggle('hidden', viewName !== 'replay');
+  document.getElementById('view-inputs').classList.toggle('hidden', viewName !== 'inputs');
+  document.getElementById('view-planner').classList.toggle('hidden', viewName !== 'planner');
+  if (viewName === 'replay') {
+    viewer.resize();
+  } else {
+    renderRoboViewPanels(true);
+  }
 }
 
 function findFrameIndexForTime(t) {
@@ -944,6 +1068,9 @@ async function renderCurrentFrame() {
   const batch = getActiveCandidateBatch(frame.t);
   renderCandidatesTable(batch);
   await viewer.updateFrame(frame, truthFrame, state.layers, batch);
+  if (state.workspaceView === 'planner') {
+    renderRoboViewPanels(false);
+  }
 }
 
 function renderErrorTable(frame, truthFrame) {
@@ -1205,7 +1332,41 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame, switchTab };
+window.__dashboard = { state, viewer, selectEpisode, renderCurrentFrame, switchTab, switchWorkspaceView };
+
+document.querySelectorAll('.ws-tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchWorkspaceView(btn.dataset.ws));
+});
+
+document.querySelectorAll('.sb-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.sidebarMode = btn.dataset.sbMode;
+    document.querySelectorAll('.sb-tab').forEach((b) => b.classList.toggle('active', b === btn));
+    renderSidebar();
+  });
+});
+
+document.getElementById('rvLightboxClose')?.addEventListener('click', () => {
+  document.getElementById('rvLightbox').classList.add('hidden');
+});
+document.getElementById('rvLightbox')?.addEventListener('click', (e) => {
+  if (e.target.id === 'rvLightbox') e.target.classList.add('hidden');
+});
+
+const pickFolderBtn = document.getElementById('pickFolderBtn');
+if (pickFolderBtn && window.roboview && window.roboview.isElectron) {
+  pickFolderBtn.classList.remove('hidden');
+  pickFolderBtn.addEventListener('click', async () => {
+    const dir = await window.roboview.pickEpisodesDir();
+    if (!dir) return;
+    await fetch('/api/episodes-dir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: dir }),
+    });
+    await loadEpisodeList();
+  });
+}
 
 async function initTaskRunner() {
   const form = document.getElementById('runTaskForm');
@@ -1213,19 +1374,57 @@ async function initTaskRunner() {
   const datalist = document.getElementById('taskOptions');
   const seedInput = document.getElementById('runSeedInput');
   const perturbToggle = document.getElementById('runPerturbToggle');
+  const backendSelect = document.getElementById('runBackendSelect');
+  const stopColabBtn = document.getElementById('stopColabBtn');
   const runBtn = document.getElementById('runTaskBtn');
+  const stopBtn = document.getElementById('stopRunBtn');
   const statusEl = document.getElementById('runStatus');
   if (!form || !taskInput || !datalist) return;
+
+  const refreshColabStatus = async () => {
+    try {
+      const res = await fetch('/api/colab/status');
+      const st = await res.json();
+      if (backendSelect && !st.available) {
+        backendSelect.value = 'local';
+        for (const opt of backendSelect.options) {
+          if (opt.value.startsWith('colab:')) opt.disabled = true;
+        }
+      }
+      if (stopColabBtn) {
+        stopColabBtn.classList.toggle('hidden', !st.active);
+      }
+    } catch (_) {
+      // ignore
+    }
+  };
+  refreshColabStatus();
+
+  if (stopColabBtn) {
+    stopColabBtn.addEventListener('click', async () => {
+      stopColabBtn.disabled = true;
+      setStatus('Stopping Colab VM…', 'running');
+      try {
+        await fetch('/api/colab/stop', { method: 'POST' });
+        setStatus('Colab VM stopped', 'done');
+      } finally {
+        stopColabBtn.disabled = false;
+        refreshColabStatus();
+      }
+    });
+  }
 
   try {
     const res = await fetch('/api/tasks');
     const data = await res.json();
+    state.catalog = data.catalog || [];
     datalist.innerHTML = '';
     for (const t of data.tasks || []) {
       const opt = document.createElement('option');
       opt.value = t;
       datalist.appendChild(opt);
     }
+    if (state.sidebarMode === 'tasks') renderSidebar();
   } catch (err) {
     console.error('Failed to load task list', err);
   }
@@ -1242,6 +1441,21 @@ async function initTaskRunner() {
     statusEl.className = `run-status ${cls}`.trim();
   };
 
+  if (stopBtn) {
+    stopBtn.addEventListener('click', async () => {
+      if (!activeRunId) return;
+      await fetch(`/api/runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' }).catch(() => {});
+      stopBtn.classList.add('hidden');
+      runBtn.disabled = false;
+      setStatus('Stopped', 'error');
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      activeRunId = null;
+    });
+  }
+
   const pollRuns = async () => {
     try {
       const res = await fetch('/api/runs');
@@ -1251,13 +1465,17 @@ async function initTaskRunner() {
       if (!cur) return;
       if (cur.status === 'running') {
         const dt = Math.max(0, Math.round(Date.now() / 1000 - cur.started_at));
-        setStatus(`Running ${cur.task} (${dt}s)`, 'running');
+        const stage = cur.stage || `Running ${cur.task}`;
+        setStatus(`${stage} (${dt}s)`, 'running');
         runBtn.disabled = true;
+        if (stopBtn) stopBtn.classList.remove('hidden');
       } else {
         clearInterval(pollTimer);
         pollTimer = null;
         runBtn.disabled = false;
+        if (stopBtn) stopBtn.classList.add('hidden');
         activeRunId = null;
+        refreshColabStatus();
         if (cur.status === 'done') {
           setStatus(`Finished ${cur.task}`, 'done');
           await loadEpisodeList();
@@ -1265,7 +1483,7 @@ async function initTaskRunner() {
             selectEpisode(cur.episode_id);
           }
         } else {
-          setStatus(`Error: ${cur.task}`, 'error');
+          setStatus(`${cur.status === 'cancelled' ? 'Stopped' : 'Error'}: ${cur.error || cur.task}`, 'error');
         }
       }
     } catch (_) {
@@ -1277,8 +1495,11 @@ async function initTaskRunner() {
     ev.preventDefault();
     const task = taskInput.value.trim();
     if (!task) return;
+    const rawBackend = backendSelect ? backendSelect.value : 'local';
+    const isColab = rawBackend.startsWith('colab:');
+    const gpu = isColab ? rawBackend.split(':')[1] : 'L4';
     runBtn.disabled = true;
-    setStatus(`Starting ${task}…`, 'running');
+    setStatus(isColab ? `Starting Colab ${gpu}…` : `Starting ${task}…`, 'running');
     try {
       const res = await fetch('/api/run', {
         method: 'POST',
@@ -1287,6 +1508,8 @@ async function initTaskRunner() {
           task,
           seed: Number(seedInput.value || 6000),
           perturb_cameras: Boolean(perturbToggle.checked),
+          backend: isColab ? 'colab' : 'local',
+          gpu,
         }),
       });
       const data = await res.json();

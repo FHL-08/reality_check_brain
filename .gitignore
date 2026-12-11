@@ -19,3 +19,5 @@ out/
 *.usdc
 *.usdz
 graphify-out/
+node_modules/
+tools/roboview/node_modules/
