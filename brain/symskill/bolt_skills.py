@@ -93,8 +93,9 @@ class BoltSkillsMixin:
         n_flat = float(np.linalg.norm(ax_flat))
         table_z_g = self.table_z_at(Tw[:2, 3])
         z_above_g = float(Tw[2, 3]) - float(table_z_g)
+        standing_height_possible = z_above_g >= 0.65 * 0.5 * (L + hh)
         standing_by_height = z_above_g >= 0.85 * 0.5 * (L + hh) and abs(s_n) > 0.75
-        if abs(s_n) > 0.905 or standing_by_height:
+        if standing_height_possible and (abs(s_n) > 0.905 or standing_by_height):
             table_z = table_z_g
             z_top = table_z + L + hh
             ax_xy = (ax_flat / n_flat) if n_flat > 1e-3 else np.array([1.0, 0.0, 0.0], dtype=np.float64)

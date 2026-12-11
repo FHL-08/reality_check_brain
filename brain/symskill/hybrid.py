@@ -753,8 +753,11 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             R_rot[3:, 3:] = R_meas_tool[3:, 3:]
             P_pre = np.zeros((6, 6), dtype=np.float64)
             P_pre[:3, :3] = np.eye(3, dtype=np.float64)
+            # Tight physical pad-contact prior in tool frame: measured rigid-body in-hand slip
+            # between clamped parallel jaws is <= 3 deg, so noisy occluded wrist held_net
+            # predictions cannot drag a verified pre-closure orientation off-axis.
             P_pre[3:, 3:] = np.diag(
-                [math.radians(12.0) ** 2, math.radians(6.0) ** 2, math.radians(15.0) ** 2]
+                [math.radians(4.0) ** 2, math.radians(4.0) ** 2, math.radians(6.0) ** 2]
             )
             T_pre_rot = rel_meas.copy()
             T_pre_rot[:3, :3] = pre_rel[:3, :3]
