@@ -3948,12 +3948,14 @@ class BoltSkillsMixin:
             return out
 
         # Closed-loop horizontal bore-centering trim from a fresh observation at p_above:
-        # corrects in-hand slip accumulated during transit before descending into the bore mouth.
+        # measures actual in-hand slip relative to the current tool pose (decoupled from
+        # m_above's joint-tolerance residual) before descending into the bore mouth.
         if getattr(self, "sim", None) is not None and hasattr(self, "_wait_for_observation_after"):
             self._wait_for_observation_after(self._sim_time())
             Tbolt_ab, _ = self.bolt_pose_world_and_covariance(part)
             if Tbolt_ab is not None:
-                err_vec = Tbolt_ab[:3, 3] - bore_top
+                p_bolt_expected = (self.tool_pose_world() @ rel_ins)[:3, 3]
+                err_vec = Tbolt_ab[:3, 3] - p_bolt_expected
                 err_h = err_vec - float(np.dot(err_vec, n_hat)) * n_hat
                 err_norm = float(np.linalg.norm(err_h))
                 if 0.0015 < err_norm <= 0.020:

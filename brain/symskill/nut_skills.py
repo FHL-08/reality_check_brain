@@ -617,7 +617,7 @@ class NutSkillsMixin:
         excluded = set(excluded_candidates or ())
         candidates = []
         if tilted_grasp:
-            from brain.symskill.sim_interface import robot_limits_ok
+            from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
             rot_cands = self._nut_seating_rotations_from_rel(measured[:3, :3], fyaw, table_plane)
             has_sim = getattr(self, "sim", None) is not None and hasattr(self.sim, "q")
@@ -1583,7 +1583,7 @@ class NutSkillsMixin:
         penetration, and the `CHANCE_COLLISION_EPS = 1e-3` swept-CAD chance constraint under the
         perceived pose posterior. Selects the single minimum-expected-cost feasible plan.
         """
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         poses = self.scene_parts()
         if part not in poses:
@@ -1821,7 +1821,7 @@ class NutSkillsMixin:
                 had_lim_p = False
                 best_pen_p = float("-inf")
                 for qs in sols_p:
-                    if not robot_limits_ok(qs):
+                    if not robot_limits_ok(qs) or robot_limits_margin(qs) < 0.005:
                         continue
                     had_lim_p = True
                     pen, _ = mujoco_fixture_robot_penetration(qs, fpose, cand["pre_cmd"], table_plane=tplane)
@@ -1842,8 +1842,12 @@ class NutSkillsMixin:
                 pre_ok = False
                 had_lim_pre = False
                 best_pen_pre = float("-inf")
+                best_desc_margin = float("inf")
                 for qs in sols_pre:
-                    if not robot_limits_ok(qs):
+                    if not robot_limits_ok(qs) or robot_limits_margin(qs) < 0.005:
+                        continue
+                    seg_margins = [robot_limits_margin(qs + s * (q_p - qs)) for s in (0.0, 0.25, 0.5, 0.75, 1.0)]
+                    if min(seg_margins) < 0.004:
                         continue
                     had_lim_pre = True
                     pen_pre = mujoco_fixture_robot_penetration(
@@ -1853,6 +1857,7 @@ class NutSkillsMixin:
                         best_pen_pre = float(pen_pre)
                     if pen_pre == 0.0:
                         pre_ok = True
+                        best_desc_margin = float(min(seg_margins))
                         break
                 if not pre_ok:
                     _record_edge(
@@ -1862,6 +1867,7 @@ class NutSkillsMixin:
                     )
                     return False
                 cand["q_pick"] = q_p
+                cand["pick_margin"] = best_desc_margin
             ch_hi = chance_swept_fixture_clearance(
                 p_hi,
                 R_p,
@@ -2053,6 +2059,7 @@ class NutSkillsMixin:
                             + 6.0
                             + contact_pen
                             + ori_risk_pen
+                            + 0.05 / max(float(cand.get("pick_margin", 0.1)), 0.002)
                             + 1000.0 * (cand["pick_prob"] + p_s_prob)
                         )
                         if best_seat is None or cost_a < best_seat["expected_cost"]:
@@ -2203,6 +2210,7 @@ class NutSkillsMixin:
                         + REGRASP_AND_SEAT_TIME
                         + contact_pen
                         + 0.02 * beta_deg
+                        + 0.05 / max(float(cand.get("pick_margin", 0.1)), 0.002)
                         + 1000.0 * (cand["pick_prob"] + float(ch_pl["probability"]))
                     )
                     if best_place is None or cost_b < best_place["expected_cost"]:
@@ -2287,7 +2295,7 @@ class NutSkillsMixin:
         """
         from scipy.spatial.transform import Rotation
 
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         poses = self.scene_parts()
         if part not in poses:

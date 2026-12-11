@@ -3693,12 +3693,12 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
         """
         if not hasattr(getattr(self, "sim", None), "q"):
             return True
-        from brain.symskill.sim_interface import robot_limits_ok
+        from brain.symskill.sim_interface import robot_limits_margin, robot_limits_ok
 
         q_now = self.sim.q()
         target_sols: list[np.ndarray] = []
         for q_t in ur_ik.ik_tcp_all(self.tcp_target_for_pinch(target_pt, R)):
-            if not robot_limits_ok(q_t):
+            if not robot_limits_ok(q_t) or robot_limits_margin(q_t) < 0.004:
                 continue
             if (
                 fpose is not None
@@ -3715,12 +3715,16 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             target_sols.append(q_t)
         if not target_sols:
             return False
-        if min(float(np.max(np.abs(q_t - q_now))) for q_t in target_sols) <= 0.85:
+        if any(
+            float(np.max(np.abs(q_t - q_now))) <= 0.85
+            and all(robot_limits_ok(q_now + s * (q_t - q_now)) for s in (0.25, 0.5, 0.75))
+            for q_t in target_sols
+        ):
             return True
 
         ranked: list[tuple[float, float, np.ndarray]] = []
         for q_h in ur_ik.ik_tcp_all(self.tcp_target_for_pinch(high_pt, R)):
-            if not robot_limits_ok(q_h):
+            if not robot_limits_ok(q_h) or robot_limits_margin(q_h) < 0.004:
                 continue
             if (
                 fpose is not None
@@ -3728,9 +3732,14 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
                 != 0.0
             ):
                 continue
-            best_desc = min(float(np.max(np.abs(q_t - q_h))) for q_t in target_sols)
-            if best_desc <= 0.85:
-                ranked.append((best_desc, float(np.linalg.norm(q_h - q_now)), q_h))
+            valid_desc = [
+                float(np.max(np.abs(q_t - q_h)))
+                for q_t in target_sols
+                if float(np.max(np.abs(q_t - q_h))) <= 0.85
+                and all(robot_limits_ok(q_h + s * (q_t - q_h)) for s in (0.25, 0.5, 0.75))
+            ]
+            if valid_desc:
+                ranked.append((min(valid_desc), float(np.linalg.norm(q_h - q_now)), q_h))
         ranked.sort(key=lambda item: (item[0], item[1]))
         for _, _, q_h in ranked:
             if self.move_to_q_checked(q_h, grip).ok:
@@ -4084,19 +4093,11 @@ class HybridSymbolicExecutor:
                     if b.goal_index < len(self._expanded_from_all)
                     else False
                 )
-                obj_b = next((o for o in scene.objects if o.id == b.object_id), None) if b.object_id else None
-                is_on_edge_nut = (
-                    obj_b is not None
-                    and PARTS.get(b.target_class, {}).get("kind") == "nut"
-                    and hasattr(self.driver, "nut_posture")
-                    and self.driver.nut_posture(obj_b.pose.to_matrix()) != "flat"
-                )
                 if (
                     not is_quant_all
-                    and not is_on_edge_nut
                     and b.object_id is not None
                     and b.assignment_confidence >= 0.5
-                    and b.class_probability >= 0.5
+                    and b.class_probability >= 0.70
                 ):
                     established[b.goal_index] = (b.target_class, b.seat)
                 _log_binding(b)
