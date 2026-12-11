@@ -300,7 +300,11 @@ class WasherSkillsMixin:
         live_off = Tw_now[:3, 3] - self.pinch_pos_world()
         live_off_h = live_off - float(np.dot(live_off, n_hat)) * n_hat
         if float(np.linalg.norm(live_off_h)) <= 0.5 * float(PARTS[mid]["outer_diameter"]):
-            return live_off_h
+            # Precision-weighted fusion between mechanically centered visual-servoed grasp prior
+            # (sigma = 1.5 mm) and occluded side-camera held-washer observation (sigma = 10 mm).
+            w_p = 1.0 / (0.0015**2)
+            w_m = 1.0 / (0.010**2)
+            return (w_p * np.asarray(fallback, dtype=np.float64) + w_m * live_off_h) / (w_p + w_m)
         return fallback
 
     def place_washer_over_bore(

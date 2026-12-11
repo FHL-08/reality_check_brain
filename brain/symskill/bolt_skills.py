@@ -374,7 +374,14 @@ class BoltSkillsMixin:
                 else (
                     tuple(base_yaw + k * (math.pi / 3.0) for k in range(6))
                     if g_now["posture"] == "standing_head_up"
-                    else (base_yaw + math.pi, base_yaw)
+                    else (
+                        base_yaw + math.pi,
+                        base_yaw,
+                        base_yaw + math.pi + math.radians(15.0),
+                        base_yaw + math.pi - math.radians(15.0),
+                        base_yaw + math.radians(15.0),
+                        base_yaw - math.radians(15.0),
+                    )
                 )
             )
             from scipy.stats import norm
