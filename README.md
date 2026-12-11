@@ -29,12 +29,12 @@ cd reality_check_brain
 # Pass --pack-zip pointing to the latest reality-check-contestant-pack.zip from EngineExchange:
 ./scripts/setup_teammate.sh --pack-zip /path/to/reality-check-contestant-pack.zip
 
-# (Optional: on CPU-only laptops, pass --no-vlm to skip downloading the 8.3 GB Qwen3-VL folder)
+# (Optional: on CPU-only laptops, pass --no-vlm to skip downloading the Qwen3-VL folder)
 ```
 
 This automatically:
 - Creates `.venv` (Python 3.12) and installs `.[policy,dev]` (`torch`, `torchvision`, `transformers`, `accelerate`, `safetensors`, `huggingface_hub`, `mujoco`, `pytest`, etc.).
-- Downloads the exact pinned public weights snapshot (`azarath-faisal/reality-check-brain-weights` @ `8241484dc63134940610f8f1aa59c95c864ca595`, including `symskill_rc_lpvds.safetensors` & `symskill_rc_operators.json`) into `out/submission_weights/`.
+- Downloads the [pinned weights snapshot](scripts/submission_weights_revision.txt), including Team Astro's keypoint and real-cell detectors, into `out/submission_weights/`.
 - Extracts the contestant pack to `out/contestant_pack_latest/reality-check-practice`.
 - Verifies `pytest tests/test_isaac_adapter.py` and `rc_checks` (`check_repo` + `check_snapshot`).
 
@@ -51,23 +51,6 @@ RC_USE_SYMSKILL=1 RC_DISABLE_VLM=1 RC_WEIGHTS_DIR=$PWD/out/submission_weights MU
 MUJOCO_GL=egl .venv/bin/python scripts/train_symskill_rc.py
 ```
 *(Note: On 8 GB local GPUs, `local_vlm.py` automatically caps GPU memory so `Qwen3-VL-4B` offloads cleanly without OOM; on the judged 96 GB RTX PRO 6000 it stays 100% on GPU and loads in ~0.9s.)*
-
-### 3. Publish updates to all submit branches & submit on EngineExchange
-```bash
-# After committing edits under submission/ on main (updates submit, submit-symskill, submit-vlm, submit-novlm):
-./scripts/publish_submit.sh
-```
-
-**Verified Submission Branches (all share the same HF repo & revision):**
-- **GitHub Repository:** `https://github.com/FHL-08/reality_check_brain`
-- **Hugging Face Model:** `https://huggingface.co/azarath-faisal/reality-check-brain-weights`
-- **Pinned HF Revision:** `8241484dc63134940610f8f1aa59c95c864ca595`
-
-| Branch | What Runs | 8-Task Public+Hidden (`seeds 0–1`, live VLM) | Unseen 6-Task Stress (`u1–u6`) |
-|---|---|---|---|
-| **`submit-symskill`** *(also `submit`)* | **Recommended:** Live `Qwen3-VL-4B` + `DepthAnythingV2` + 3D CV + **Real SymSkill (16 Lyapunov SE(3) LPV-DS + 21 STRIPS ops + A\* TAMP)** + VPP-VC (`V_jnt+V_box+V_sca+V_eca`) | **16/16 (100.0%)** · Weighted **`85.38`** · `0` stops · `0` violations | **7/12 (58.3%)** · mean **`53.11`** · `0` violations |
-| **`submit-vlm`** | Live `Qwen3-VL-4B` + `DepthAnythingV2` + 3D CV + `skills.py` + VPP-VC | **15/16 (93.8%)** · Weighted `79.81` · `0` stops · `0` violations | 3/10 (30.0%) · mean `28.49` · 1 violation |
-| **`submit-novlm`** | Fast No-VLM 3D CV + `DepthAnythingV2` + `skills.py` + VPP-VC | 27/32 (84.4%, `seeds 0–3` no-VLM) · `0` stops | — |
 
 ---
 
