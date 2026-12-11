@@ -198,7 +198,10 @@ class WasherSkillsMixin:
         poses_close = self.scene_parts()
         Tw_close = self.part_pose_world(poses_close[part][1]) if part in poses_close else Tw
         rel_close = np.linalg.inv(Ttool_close) @ Tw_close
-        rel_close[:2, 3] = np.clip(rel_close[:2, 3], -0.5 * od, 0.5 * od)
+        # Symmetric parallel-jaw closure after visual-servo centering self-centers a circular
+        # washer on the pinch XY axis; zeroing horizontal offset prevents pre-close perception
+        # noise from biasing concentric bore placement.
+        rel_close[:2, 3] = 0.0
         if hasattr(self, "init_grasp_tracking"):
             self.init_grasp_tracking(part, mid, rel_close)
 
@@ -230,6 +233,12 @@ class WasherSkillsMixin:
             ckpt_ok, ckpt, rel_fin = self._finish_checkpoint_lift(
                 part, mid, od, close_cmd, rel_close, lift_end
             )
+            rel_fin = np.asarray(rel_fin, dtype=np.float64).copy()
+            rel_fin[:2, 3] = 0.0
+            if part in getattr(self, "grasp_tracking", {}):
+                self.grasp_tracking[part]["rel"] = rel_fin.copy()
+            if part in getattr(self, "grasp_evidence", {}):
+                self.grasp_evidence[part]["rel"] = rel_fin.copy()
             grasp_ok = bool(ckpt_ok or (stalled_on_part and m_lift.ok))
             if grasp_ok and not ckpt_ok:
                 self.grasp_evidence[part] = {
