@@ -3780,11 +3780,11 @@ class BoltSkillsMixin:
                     (
                         q
                         for q in sols_ab
-                        if all(
-                            robot_limits_ok(q_cur + s * (q - q_cur))
-                            and (
-                                fpose is None
-                                or mujoco_fixture_robot_penetration(
+                        if all(robot_limits_ok(q_cur + (k / 20.0) * (q - q_cur)) for k in range(1, 21))
+                        and (
+                            fpose is None
+                            or all(
+                                mujoco_fixture_robot_penetration(
                                     q_cur + s * (q - q_cur),
                                     fpose,
                                     g_plan,
@@ -3792,8 +3792,8 @@ class BoltSkillsMixin:
                                     check_self=True,
                                 )[0]
                                 == 0.0
+                                for s in (0.2, 0.4, 0.6, 0.8, 1.0)
                             )
-                            for s in (0.2, 0.4, 0.6, 0.8, 1.0)
                         )
                     ),
                     None,
