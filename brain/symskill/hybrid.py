@@ -976,6 +976,20 @@ class HybridExecutor(NutSkillsMixin, BoltSkillsMixin, WasherSkillsMixin):
             s_z = 1.0 if float(np.dot(T[:3, 2], n_hat)) >= 0.0 else -1.0
             R_align, _ = Rotation.align_vectors([n_hat], [s_z * T[:3, 2]])
             T[:3, :3] = R_align.as_matrix() @ T[:3, :3]
+        elif pspec.get("kind") == "bolt":
+            # A resting bolt whose CoM height is below standing height physically lies on the
+            # tabletop; project off stale vertical orientation before computing support height.
+            z_ab_b = float(np.dot(n_hat, T[:3, 3])) - h_plane
+            L_b = float(pspec.get("length", 0.0))
+            hh_b = float(pspec.get("head_height", 0.0))
+            ax_b = T[:3, 0] / max(float(np.linalg.norm(T[:3, 0])), 1e-9)
+            s_nb = float(np.dot(ax_b, n_hat))
+            if z_ab_b < 0.65 * 0.5 * (L_b + hh_b) and abs(s_nb) > 0.7:
+                ax_f = ax_b - s_nb * n_hat
+                if float(np.linalg.norm(ax_f)) > 1e-3:
+                    ax_f = ax_f / float(np.linalg.norm(ax_f))
+                    R_align_b, _ = Rotation.align_vectors([ax_f], [ax_b])
+                    T[:3, :3] = R_align_b.as_matrix() @ T[:3, :3]
         T[:3, 3] += (
             h_plane - float(np.dot(n_hat, T[:3, 3])) - float(np.min((verts @ T[:3, :3].T) @ n_hat))
         ) * n_hat

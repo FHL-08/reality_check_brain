@@ -136,7 +136,10 @@ class BoltSkillsMixin:
                 "pitches": (0.0, 20.0, 30.0),
                 "high_dz": 0.14,
             }
-        head = Tw[:3, 3] + ax * (0.5 * L)
+        ax_use = ax
+        if not standing_height_possible and abs(s_n) > 0.7 and n_flat > 1e-3:
+            ax_use = ax_flat / n_flat
+        head = Tw[:3, 3] + ax_use * (0.5 * L)
         min_head_z = self.table_z_at(head[:2]) + 0.5 * af
         if float(head[2]) < min_head_z:
             head = np.array([float(head[0]), float(head[1]), float(min_head_z)], dtype=np.float64)
@@ -3535,6 +3538,7 @@ class BoltSkillsMixin:
                     if hasattr(self, "grasp_tracking"):
                         self.grasp_tracking.pop(part, None)
                     self._clear_held_class_prior()
+                    self.hold_gripper(1.0, 1.0)
                     self._wait_for_observation_after(self._sim_time())
                     stage_pos3 = np.array(
                         [stage_xy[0], stage_xy[1], float(self.table_z_at(stage_xy)) + 0.02], dtype=np.float64
